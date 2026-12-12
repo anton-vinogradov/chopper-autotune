@@ -14,7 +14,7 @@ from klipper_config import CFG, our_macros, read_like_klipper
 REPO = os.path.dirname(CFG)
 READMES = ('README.md', 'README_RU.md')
 # for scripts and experts: the README names them once, outside the command sections
-EXPERT = {'SOCKET', 'URL', 'TRIM', 'NO_RAW', 'CSV', 'YES'}
+EXPERT = {'SOCKET', 'URL', 'TRIM', 'RAW', 'CSV', 'YES'}
 
 
 def read(name: str) -> str:

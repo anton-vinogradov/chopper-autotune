@@ -153,6 +153,20 @@ def test_a_grid_collect_moves_the_motor_on_each_combo_and_puts_the_driver_back(
     assert front.status({'toolhead': ['homed_axes']})['toolhead']['homed_axes'] == 'xy'
 
 
+@pytest.mark.parametrize('source', SOURCES)
+def test_collect_keeps_samples_for_recompute_by_default(source):
+    from chopper_autotune.analyze import aggregate
+    from chopper_autotune.dataset import Dataset
+    require(source)
+    front = klipper_front.Front(source, printer_cfg())
+    status, root = run_tool(front, collect.collect, [
+        'collect', '--speed', '60', '--tbl', '1', '--toff', '4', '--hstrt', '4', '--hend', '3',
+        '--validate', '0', '--yes'])
+    assert status == 0
+    ds = Dataset.open(root)
+    assert sum(group['n'] for group in aggregate(ds, recompute=True, trim_fraction=0.1)) == 2
+
+
 def run_tool(front, tool, argv):
     kl = front.connect()
     try:
@@ -273,8 +287,9 @@ def test_a_speed_scan_finds_the_resonance_with_the_stock_chopper(source, tmp_pat
     tuned = chip.chopper()
     status, speed, _ = run_tool(front, scan, [
         'find-speed', '--axis', 'x', '--min-speed', '30', '--max-speed', '90', '--step', '10',
-        '--yes', '--no-raw', '--dataset', str(tmp_path / 'scan')])
+        '--yes', '--dataset', str(tmp_path / 'scan')])
     assert (status, speed) == (0, 60)
+    assert not (tmp_path / 'scan' / 'raw.sqlite3').exists()
     assert_clean(front)
     stock = tmc.DRIVERS['2209'].default.fields()
     assert all({name: move['chips']['tmc2209 stepper_x'][name] for name in stock} == stock
@@ -291,7 +306,8 @@ def test_the_map_runs_on_the_registers_in_use(source, tmp_path):
     tuned = chip.chopper()
     assert run_tool(front, resonance_map, [
         'map', '--axis', 'x', '--min-speed', '40', '--max-speed', '80', '--step', '10',
-        '--print-speed', '60', '--yes', '--no-raw', '--dataset', str(tmp_path / 'map')]) == 0
+        '--print-speed', '60', '--yes', '--dataset', str(tmp_path / 'map')]) == 0
+    assert not (tmp_path / 'map' / 'raw.sqlite3').exists()
     assert_clean(front)
     assert {move['speed'] for move in front.moves} == {40, 50, 60, 70, 80}
     assert all(move['chips']['tmc2209 stepper_x'] == tuned for move in front.moves)

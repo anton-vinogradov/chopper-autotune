@@ -30,8 +30,9 @@ def sub_args(args, argv: 'list[str]'):
     argv.append('--yes')
     if args.accel is not None:
         argv += ['--accel', str(args.accel)]
-    for flag, enabled in (('--csv', args.csv), ('--no-raw', args.no_raw),
-                          ('--dry-run', args.dry_run)):
+    if args.raw is not None:
+        argv.append('--raw' if args.raw else '--no-raw')
+    for flag, enabled in (('--csv', args.csv), ('--dry-run', args.dry_run)):
         if enabled:
             argv.append(flag)
     return build_parser().parse_args(argv)

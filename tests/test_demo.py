@@ -337,7 +337,7 @@ def test_show_refuses_a_hot_driver_and_writes_nothing_after_the_release(tmp_path
 def test_scan_args_share_the_find_speed_parser_defaults():
     from chopper_autotune.cli import build_parser
     reference = build_parser().parse_args(['find-speed', '--axis', 'x', '--yes'])
-    got = demo_module._scan_args(demo_args(csv=False, no_raw=True, dry_run=False))
+    got = demo_module._scan_args(demo_args(csv=False, raw=False, dry_run=False))
     for field in ('min_speed', 'max_speed', 'step', 'iterations', 'measure_time'):
         assert getattr(got, field) == getattr(reference, field)
 

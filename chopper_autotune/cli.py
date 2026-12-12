@@ -123,6 +123,14 @@ def add_hearing(parser: argparse.ArgumentParser, recorded: bool = False):
                              '(%s)' % (default % 'off'))
 
 
+def add_raw(parser: argparse.ArgumentParser, default: 'bool | None'):
+    help_text = {None: 'keep raw samples for the register search only by default',
+                 True: 'keep raw samples for analyze --recompute (default: on)',
+                 False: 'keep raw accelerometer samples from the scan (default: off)'}
+    parser.add_argument('--raw', action=argparse.BooleanOptionalAction, default=default,
+                        help=help_text[default])
+
+
 def add_ranges(parser: argparse.ArgumentParser):
     """The register ranges and the hysteresis cap on every command that searches registers,
     their defaults tmc.SEARCH_SPACE."""
@@ -151,8 +159,10 @@ def _gcode_args(argv: 'list[str]', boolean_flags: 'frozenset[str]') -> 'list[str
             if value in TRUE_VALUES:
                 out.append(flag)
             elif value in ('0', 'false', 'no', 'off', 'n', ''):
-                # SKIP_AUDIBLE=0 says no to what a dataset recorded, not just nothing
-                if '--no-' + flag[2:] in boolean_flags:
+                # NO_RAW=0 opts a speed scan in, SKIP_AUDIBLE=0 overrides a dataset.
+                if flag == '--no-raw':
+                    out.append('--raw')
+                elif '--no-' + flag[2:] in boolean_flags:
                     out.append('--no-' + flag[2:])
             else:
                 # silently treating e.g. DRY_RUN=2 as "off" would move the printer; the
@@ -220,6 +230,9 @@ def command_line(command: str, args=None, **changes) -> str:
         # a macro runs without a terminal and never asks to proceed
         if not action.option_strings or action.dest == 'yes' or value == action.default:
             continue
+        if action.dest == 'raw':
+            params.append('NO_RAW=%d' % (not value))
+            continue
         if isinstance(value, bool):
             value = int(value)
         elif isinstance(value, Range):
@@ -282,7 +295,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help='acceleration of the speed scan and the register search, '
                         'default printer max_accel / 10 (can be higher on a two-motor axis, '
                         'see README)')
-    u.add_argument('--no-raw', action='store_true')
+    add_raw(u, default=None)
     u.add_argument('--csv', action='store_true')
     u.add_argument('--socket', default=None)
     u.add_argument('--url', default='http://127.0.0.1:7125')
@@ -315,8 +328,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help='guard fraction of the cruise window (stream, default 0.1); '
                         'with --csv: fraction of the whole capture (default 0.25)')
     c.add_argument('--dataset', default=None, help='dataset directory; pass an existing one to resume')
-    c.add_argument('--no-raw', action='store_true',
-                   help='do not keep raw accelerometer csv (disables analyze --recompute)')
+    add_raw(c, default=True)
     c.add_argument('--dry-run', action='store_true', help='print the plan and ETA, do not move anything')
     c.add_argument('-y', '--yes', action='store_true', help='skip the confirmation prompt')
 
@@ -336,7 +348,7 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument('--accel', type=float, default=None, help='acceleration, default printer max_accel / 10 (can be higher on a two-motor axis, see README)')
     f.add_argument('--trim', type=float, default=None)
     f.add_argument('--dataset', default=None, help='dataset directory; pass an existing one to resume')
-    f.add_argument('--no-raw', action='store_true')
+    add_raw(f, default=False)
     f.add_argument('--dry-run', action='store_true')
     f.add_argument('-y', '--yes', action='store_true')
 
@@ -359,7 +371,7 @@ def build_parser() -> argparse.ArgumentParser:
                     help='acceleration, default printer max_accel / 4 (reaches print speeds)')
     mp.add_argument('--trim', type=float, default=None)
     mp.add_argument('--dataset', default=None, help='dataset directory; pass an existing one to resume')
-    mp.add_argument('--no-raw', action='store_true')
+    add_raw(mp, default=False)
     mp.add_argument('--dry-run', action='store_true')
     mp.add_argument('-y', '--yes', action='store_true')
 

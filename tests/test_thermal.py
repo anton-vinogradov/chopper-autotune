@@ -454,7 +454,7 @@ def test_a_run_stops_at_the_first_move_after_klipper_shut_down():
         attempts.append(direction)
         raise shutdown
     hw = SimpleNamespace(stepper='stepper_x', kl=None)
-    args = SimpleNamespace(csv=False, trim=0.1, no_raw=True)
+    args = SimpleNamespace(csv=False, trim=0.1, raw=False)
     ds = SimpleNamespace(append=lambda record: pytest.fail('no record after a shutdown'))
     with pytest.raises(KlipperShutdown, match=r"Klipper shut down \(TMC 'stepper_x' reports error: "
                                               r"GSTAT: 00000002 drv_err=1\(ErrorShutdown!\)\)"):

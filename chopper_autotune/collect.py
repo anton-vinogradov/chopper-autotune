@@ -1228,7 +1228,7 @@ def measure_baseline(hw: Hardware, ds: Dataset, args, done: set, *check):
     else:
         _, data = capture_stream(hw, dwell, args.measure_time, *check)
     record['score'] = vibration_score(data, args.trim if args.csv else 0.0)
-    if not args.no_raw:
+    if args.raw:
         record['raw'] = ds.store_raw_samples('baseline', data)
     record['status'] = 'ok'
     ds.append(record)
@@ -1275,7 +1275,7 @@ def measure_move(hw: Hardware, ds: Dataset, args, record: dict, speed: float, cr
                     record['score']['overflows'] = lost
             # transients over the full capture: reversal clicks live outside the steady slice
             record['score'].update(transients(data))
-            if not args.no_raw:
+            if args.raw:
                 record['raw'] = ds.store_raw_samples(record['id'], data)
             record['status'] = 'ok'
             break

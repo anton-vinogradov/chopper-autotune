@@ -95,7 +95,7 @@ walks from the first symptom to the shipped result.
 
 ## Two runs by design
 
-The two commands share a dataset on disk. Each run stores its settings in `manifest.json`, scores in `measurements.jsonl` and compressed accelerometer readings in `raw.sqlite3`.
+The two commands share a dataset on disk. Each run stores its settings in `manifest.json` and scores in `measurements.jsonl`. Runs that keep raw accelerometer readings store them compressed in `raw.sqlite3`.
 
 1. **`collect`** — the slow hardware part. Streams samples from the klippy API socket (no CSV churn in `/tmp`, no SD-card wear; `--csv` falls back to the classic `ACCELEROMETER_MEASURE` path). Interrupted or extended runs resume from the same dataset directory: finished measurements are skipped.
 2. **`analyze`** — offline and instant. Raw data is kept in the dataset, so scoring can be reworked and replayed (`--recompute`) without touching the printer.
@@ -245,7 +245,11 @@ Moonraker scans the files under `config`. Thousands of captures in older runs ca
 
 For each completed run that has a `datasets/<run>/raw/` folder, move just that folder outside `config`, for example to `~/chopper-archive/<run>/raw/`. Leave the scores, reports and `chopper-autotune/backups/` in place. Reload Mainsail to check startup. Normal analysis uses the saved scores. To recompute them, return the folder to its original location first.
 
-If you only need the scores, use `CHOPPER_TUNE NO_RAW=1`. This saves disk space and disables recomputation for that run.
+### Which runs keep raw samples?
+
+By default, `CHOPPER_TUNE` and `CHOPPER_COLLECT` keep raw accelerometer samples for the register search so `CHOPPER_ANALYZE RECOMPUTE=1` can recalculate scores. Speed scans in `CHOPPER_TUNE`, `CHOPPER_FIND_SPEED` and `CHOPPER_MAP` use the saved scores for their plots and skip raw storage.
+
+Use `NO_RAW=0` (`RAW=1` or `--raw` over SSH) to keep samples throughout the run. Use `NO_RAW=1` (`RAW=0` or `--no-raw`) to save space. When you resume a dataset, the setting applies only to new measurements. To recompute scores, you need samples for every successful move in the register search.
 
 ### Command reference
 
@@ -270,6 +274,7 @@ When a run without `SAVE=1` has registers to write, its final message and `tune.
 | `AUDIBLE_WEIGHT` | `0.25` | score penalty for an audible combo |
 | `SKIP_AUDIBLE` | `0` | never try or recommend an audible combo, instead of just penalizing it |
 | `ACCEL` | `max_accel/10` | acceleration of the speed scan and the register search moves; on an axis with two motors the default can be higher ([why](#two-motors-on-one-axis-awd)) |
+| `NO_RAW` | register search only | set `0` to keep raw samples for both stages or `1` to disable raw storage throughout the run |
 | `DRY_RUN` | `0` | print the plan, its ranges and the ETA, do not move anything |
 
 **CHOPPER_FIND_SPEED** — resonance speed scan on stock registers (the tuned ones are set aside for the sweep and restored afterwards).
@@ -285,6 +290,7 @@ The console and `find-speed.log` end with the command that tunes the motor at th
 | `MEASURE_TIME` | `1.0` | target cruise seconds per move (shrinks at high speeds to fit the axis) |
 | `ACCEL` | `max_accel/10` | move acceleration; on an axis with two motors the default can be higher ([why](#two-motors-on-one-axis-awd)) |
 | `DATASET` | new | pass an existing directory to resume it |
+| `NO_RAW` | `1` | set `0` to keep raw accelerometer samples alongside the scores and plot |
 | `DRY_RUN` | `0` | plan and ETA only |
 
 **CHOPPER_COLLECT** — register search at a given speed.
@@ -353,6 +359,8 @@ Older versions of the tool copy each file they change next to it: `config/steppe
 **CHOPPER_ENVELOPE** — the motor's **torque ceiling** at the configured current: how fast and how hard each motor can be pushed before it skips a step. Climbs a speed ladder (default `150→350` mm/s at full accel) and an acceleration ladder (`1–4×` `max_accel` at a moderate speed), same single-motor stress and **endstop referee** as `CHOPPER_CURRENT`; the safe ceiling is the last rung before the first skip, reported with a `1.3×` margin. Each stroke runs ±25 mm around the center on each axis it moves (a diagonal on CoreXY; less on a small printer), from standstill to standstill. For the strokes the tools set Klipper's `minimum_cruise_ratio` to 0, so a stroke brakes as hard as it accelerates, undo an `M220` speed factor left from a print, and switch input shaping off (it smooths what the motors get below the planned move; unshaped is the harder load); afterwards all three go back to what they were, and so does the acceleration in force (an `M204` left from a print). The rungs are belt speeds. A rung a stroke still cannot reach at that acceleration, or past what the velocity limits in force let the belt run (√2 times `max_velocity` on CoreXY, where the head runs a diagonal; once on Kalico's `limited_corexy`), is dropped with a note naming what would reach it: a rung never reached would pass as held, and a speed ceiling the test stopped short of is reported as untested, not as a limit. This is the *motor* limit only — which speeds are quiet vs ringy is `CHOPPER_MAP`, and the real top-speed limit is usually hotend flow, not the motor. **Why the ladder tops out at 350:** at 256 microsteps that is already ~450k steps/s on one motor — near the step-generation budget of common 32-bit boards; past it the failure mode is a Klipper "step rate" shutdown mid-test (which aborts and proves nothing about the motor), and printing never cruises there anyway. Raise `MAX_SPEED=` if your microstepping/MCU allows. Read-only (nothing to save). Parameters: `MOTOR`, `MIN_SPEED`, `MAX_SPEED`, `STEP`, `ACCEL_PROBE_SPEED`, `ACCEL`, `DRY_RUN`.
 
 **CHOPPER_MAP** — the **resonance map**: vibration vs speed on the registers you actually print with, over a wide range (default `20→250` mm/s). Where `CHOPPER_FIND_SPEED` scans on *stock* registers to expose the peak it needs for tuning, this scans on the *current* (tuned) ones — the vibration you actually feel — and reports the **resonance peaks** (cruising there causes **VFAs**, the fine vertical banding) and the **quiet dips** between them, as a bar table plus an HTML plot. Pass `PRINT_SPEED=` and it tells you whether your speed sits on a resonance and names the quieter speeds nearby. Honest scope: a constant-velocity sweep measures the motor/chopper vibration signature, **not** your top print speed — the motor holds torque far past any commanded speed (`CHOPPER_ENVELOPE`), the real ceiling is hotend flow, and corner ringing is the input shaper's job (`SHAPER_CALIBRATE`). The peaks/dips (and the `PRINT_SPEED` advice) persist and show in the panel's **Results**. Read-only. An axis with two motors is refused for now, before anything moves ([#129](https://github.com/anton-vinogradov/chopper-autotune/issues/129)). Parameters: `MOTOR` (`A` or `B`, one per run), `MIN_SPEED`, `MAX_SPEED`, `STEP`, `PRINT_SPEED`, `ITERATIONS`, `MEASURE_TIME` (target cruise seconds per move, default `1.0`), `ACCEL`, `DATASET` (pass an existing directory to resume it), `DRY_RUN`.
+
+The map saves scores and a plot by default. Use `CHOPPER_MAP NO_RAW=0` to keep the raw accelerometer samples too.
 
 **CHOPPER_BELTS** — **belt tension by guided pluck**: you pluck belt spans like guitar strings on the display's cue, and the toolhead accelerometer listens. The pluck excites the **transverse string mode** — the one that *is* tension (f ∝ √T). The ringing span shakes its anchor across the belt at f and along it at 2f (the string's tension pulses twice per cycle). Two short jogs before the plucks show the tool how the accelerometer is mounted relative to the X and Y axes. Here a line is one sharp peak in the vibration spectrum. The tool compares one line per belt, the same mode on both. If either line's vibration runs clearly along X or Y, the tool treats both as 2f and halves their frequencies. With `SPAN=` given, it does not halve them if the halved frequency would mean a tension below 2.5 N. Pluck the **longest free span** of each belt mid-span, hard. The head parks at the rear, so that is a side span on a small printer and the front span on a big one. Near-head spans are too short and stiff to ring usefully (field-tested). A belt is accepted once **two plucks agree**: the same line shows in both, within 3 % — repeatability is the control. Verdict: tension ratio (f²) between the same mode of the two belts; with `SPAN=` (plucked span length, cm) also **absolute newtons**, T = μ·(2·L·f)²; `MU=` overrides the belt's linear density (default 7.7 g/m, GT2 6 mm). `SHOW=A`/`SHOW=B` just jogs that belt — on CoreXY that diagonal moves only that belt's loop — so you can see which one is which (also the **Motor A**/**Motor B** touchscreen buttons). Both end with the gantry handed to your hands: the gantry and head motors off and the X/Y homing forgotten, since you move the head next. Z keeps holding and its homing. Parameters: `SPAN`, `MU`, `PLUCKS`, `TOLERANCE`, `SHOW`, `SWEEP`, `DRY_RUN`.
 

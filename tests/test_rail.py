@@ -362,8 +362,8 @@ def test_a_tune_of_both_motors_goes_on_past_the_one_without_a_peak(source, print
     assert pair_off == (printer == 'dual Y' and unpeaked == 'y')
     first = ('Motor A then ran alone, with every X/Y motor off, so the motors of B lost their '
              'sync. Run G28 and SYNC_MOTORS first. ' if pair_off and sync else '')
-    assert said[1:] == ['Chopper: %s: no clear resonance peak. %sTo tune motor %s at the speed it '
-                        'vibrates most: CHOPPER_TUNE MOTOR=%s SPEED=30 NO_RAW=1'
+    assert said[1:] == ['Chopper: %s: no clear resonance peak. %sTune where motor %s vibrates most: '
+                        'CHOPPER_TUNE MOTOR=%s SPEED=30 NO_RAW=1'
                         % (other, first, other, other)]
     assert capsys.readouterr().out.splitlines()[-1] == 'To save: CHOPPER_SAVE MOTOR=' + tuned
 

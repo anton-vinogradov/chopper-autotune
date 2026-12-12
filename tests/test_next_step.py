@@ -87,7 +87,7 @@ def test_a_speed_scan_without_a_peak_names_the_tune_where_the_motor_vibrates_mos
     falling(monkeypatch)
     assert find_speed.run_find_speed(build_parser().parse_args(
         ['find-speed', '--motor', 'b', '--yes', '--no-raw'])) == 0
-    advice = ('B: no clear resonance peak. To tune motor B at the speed it vibrates most: '
+    advice = ('B: no clear resonance peak. Tune where motor B vibrates most: '
               'CHOPPER_TUNE MOTOR=B SPEED=20')
     assert capsys.readouterr().out.splitlines()[-1] == advice
     assert console(stub_printer)[-1] == advice
@@ -95,6 +95,7 @@ def test_a_speed_scan_without_a_peak_names_the_tune_where_the_motor_vibrates_mos
 
 @pytest.mark.parametrize('argv, tune_there', [
     (['tune', '--motor', 'a'], 'CHOPPER_TUNE MOTOR=A SPEED=20'),
+    (['tune', '--motor', 'a', '--raw'], 'CHOPPER_TUNE MOTOR=A SPEED=20 NO_RAW=0'),
     # the run's own parameters stay: a save from the panel, a limit set for a whine
     (['tune', '--motor', 'a', '--save', '--audible-khz', '31', '--skip-audible'],
      'CHOPPER_TUNE MOTOR=A SPEED=20 SAVE=1 AUDIBLE_KHZ=31 SKIP_AUDIBLE=1'),
@@ -104,14 +105,15 @@ def test_a_tune_without_a_peak_names_the_tune_where_the_motor_vibrates_most(
     falling(monkeypatch)
     with pytest.raises(SystemExit) as stopped:
         tune.run_tune(build_parser().parse_args(argv))
-    assert stopped.value.code == ('A: no clear resonance peak. To tune motor A at the speed it '
-                                  'vibrates most: ' + tune_there)
+    assert stopped.value.code == ('A: no clear resonance peak. Tune where motor A vibrates most: '
+                                  + tune_there)
     # the scan, a stage of the tune, adds no advice of its own
     assert 'CHOPPER_' not in capsys.readouterr().out
     assert not [line for line in console(stub_printer) if 'CHOPPER_' in line]
 
 
-@pytest.mark.parametrize('argv', [['tune'], ['tune', '--motor', 'ab', '--save']])
+@pytest.mark.parametrize('argv', [['tune'], ['tune', '--motor', 'ab', '--save'],
+                                  ['tune', '--save', '--raw'], ['tune', '--save', '--no-raw']])
 @pytest.mark.parametrize('speed', [20, 64, 250])
 def test_the_tune_a_failed_scan_names_reaches_the_display_whole(argv, speed):
     # the panel's 2,4 Tune sends MOTOR=AB SAVE=1. KlipperScreen's status line and Mainsail's
@@ -136,7 +138,7 @@ def test_a_tune_of_both_motors_tunes_the_one_with_a_peak(stub_printer, monkeypat
     searched = [Dataset.open(root).manifest() for root in stub_printer.roots]
     assert [manifest['axis'] for manifest in searched if 'search' in manifest] \
         == [{'A': 'x', 'B': 'y'}[tuned]]
-    advice = ('%s: no clear resonance peak. To tune motor %s at the speed it vibrates most: '
+    advice = ('%s: no clear resonance peak. Tune where motor %s vibrates most: '
               'CHOPPER_TUNE MOTOR=%s SPEED=20%s' % (unpeaked, unpeaked, unpeaked, more))
     # the verdict and the save name the tuned motor alone; the other's tune comes after
     said = [line for line in console(stub_printer) if 'CHOPPER_' in line]
@@ -162,8 +164,8 @@ def test_a_tune_with_save_saves_only_the_motor_it_tuned(stub_printer, monkeypatc
     said = console(stub_printer)
     verdict = next(index for index, line in enumerate(said) if line.startswith('Tune done: '))
     assert said[verdict].startswith('Tune done: B ') and said[verdict].endswith(' — saving')
-    assert said[verdict + 1:] == ['A: no clear resonance peak. To tune motor A at the speed it '
-                                  'vibrates most: CHOPPER_TUNE MOTOR=A SPEED=20 SAVE=1']
+    assert said[verdict + 1:] == ['A: no clear resonance peak. Tune where motor A vibrates most: '
+                                  'CHOPPER_TUNE MOTOR=A SPEED=20 SAVE=1']
 
 
 def test_a_tune_where_no_motor_has_a_peak_fails_naming_the_tune_of_each(stub_printer, monkeypatch,
@@ -171,7 +173,7 @@ def test_a_tune_where_no_motor_has_a_peak_fails_naming_the_tune_of_each(stub_pri
     falling(monkeypatch)
     with pytest.raises(SystemExit) as failed:
         tune.run_tune(build_parser().parse_args(['tune', '--save']))
-    advice = '%s: no clear resonance peak. To tune motor %s at the speed it vibrates most: ' \
+    advice = '%s: no clear resonance peak. Tune where motor %s vibrates most: ' \
              'CHOPPER_TUNE MOTOR=%s SPEED=20 SAVE=1'
     # the failure on the display, the other motor's tune in the console before it
     assert failed.value.code == advice % ('B', 'B', 'B')
@@ -192,7 +194,7 @@ def test_a_tune_that_fails_on_motor_b_names_the_tune_of_motor_a_without_a_peak(
     monkeypatch.setattr(tune, 'collect', overheated)
     with pytest.raises(SystemExit) as failed:
         tune.run_tune(build_parser().parse_args(argv))
-    advice = ('A: no clear resonance peak. To tune motor A at the speed it vibrates most: '
+    advice = ('A: no clear resonance peak. Tune where motor A vibrates most: '
               'CHOPPER_TUNE MOTOR=A SPEED=20' + more)
     assert failed.value.code == 'motor B: driver over temperature, stopping'
     assert [line for line in console(stub_printer) if 'CHOPPER_' in line] == [advice]
