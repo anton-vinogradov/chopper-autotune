@@ -1,4 +1,7 @@
 import gzip
+import sqlite3
+from contextlib import closing
+from functools import partial
 
 import pytest
 
@@ -127,3 +130,22 @@ def test_store_raw_failure_warns_instead_of_killing_the_run(tmp_path, capsys):
     ds.store_raw_samples('m1', [[0.1, 1, 2, 3]])
     ds.flush_raw()
     assert 'not stored' in capsys.readouterr().out
+
+
+def test_failed_retry_cannot_read_the_interrupted_attempt(tmp_path, monkeypatch, capsys):
+    ds = Dataset.create(tmp_path / 'ds', {})
+    ds.store_raw_samples('m1', [[0, 1, 0, 0]])
+    ds.flush_raw()  # stopped before the measurement reached measurements.jsonl
+
+    retry = Dataset.create(ds.root, {})
+    with closing(sqlite3.connect(ds.root / 'raw.sqlite3')) as lock:
+        lock.execute('BEGIN IMMEDIATE')
+        monkeypatch.setattr(sqlite3, 'connect', partial(sqlite3.connect, timeout=0))
+        raw = retry.store_raw_samples('m1', [[0, 99, 0, 0]])
+        retry.append({'id': 'm1', 'raw': raw})
+        retry.flush_raw()
+    assert 'database is locked' in capsys.readouterr().out
+
+    reopened = Dataset.open(ds.root)
+    with pytest.raises(SystemExit, match='no capture for m1'):
+        reopened.open_raw(reopened.records()[0])

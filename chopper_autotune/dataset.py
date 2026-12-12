@@ -8,6 +8,7 @@ import os
 import sqlite3
 from contextlib import closing
 from pathlib import Path
+from uuid import uuid4
 
 RESULTS_HOME = Path('~/printer_data/config/chopper-autotune').expanduser()
 RAW_DB = 'raw.sqlite3'
@@ -107,7 +108,7 @@ class Dataset:
         return {r['id'] for r in self.records() if r.get('status') == 'ok'}
 
     def store_raw_samples(self, measurement_id: str, samples) -> str:
-        """Queue the raw capture for a background write and return its path at once.
+        """Queue the raw capture and return its file and row as raw.sqlite3#<capture_id>.
         Formatting + gzipping ~5k lines between moves added 7-10 minutes to a full
         grid (measured) — the writer thread does it while the next move runs. The
         semaphore bounds how many captures wait in RAM; flush_raw() joins the queue."""
@@ -116,6 +117,10 @@ class Dataset:
             from threading import Semaphore
             self._raw_writer = ThreadPoolExecutor(max_workers=1)
             self._raw_gate = Semaphore(4)
+
+        # A stop can leave a capture without its JSONL record. A failed retry of
+        # the same move must never read that earlier capture.
+        capture_id = uuid4().hex
 
         def write():
             try:
@@ -128,8 +133,7 @@ class Dataset:
                 with closing(sqlite3.connect(self.root / RAW_DB)) as db:
                     db.execute('CREATE TABLE IF NOT EXISTS captures '
                                '(id TEXT PRIMARY KEY, csv_gz BLOB NOT NULL)')
-                    db.execute('INSERT OR REPLACE INTO captures (id, csv_gz) VALUES (?, ?)',
-                               (measurement_id, data))
+                    db.execute('INSERT INTO captures (id, csv_gz) VALUES (?, ?)', (capture_id, data))
                     db.commit()
             except (OSError, sqlite3.Error) as e:
                 self._raw_errors.append('%s: %s' % (measurement_id, e))
@@ -138,7 +142,7 @@ class Dataset:
 
         self._raw_gate.acquire()
         self._raw_writer.submit(write)
-        return RAW_DB
+        return RAW_DB + '#' + capture_id
 
     def flush_raw(self):
         """Wait for every queued raw write; call at the end of a run (and before reading
@@ -152,14 +156,16 @@ class Dataset:
 
     def open_raw(self, record: dict):
         self.flush_raw()
-        path = self.root / record['raw']
+        filename, _, capture_id = record['raw'].partition('#')
+        path = self.root / filename
         try:
             # A resumed run can have both old CSV files and new captures in SQLite.
-            if record['raw'] != RAW_DB:
+            if filename != RAW_DB:
                 return gzip.open(path, 'rt')
             with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as db:
+                # The first SQLite builds keyed captures by move ID.
                 row = db.execute('SELECT csv_gz FROM captures WHERE id = ?',
-                                 (record['id'],)).fetchone()
+                                 (capture_id or record['id'],)).fetchone()
             if row is None:
                 raise OSError('no capture for %s' % record['id'])
         except (OSError, sqlite3.Error) as error:
