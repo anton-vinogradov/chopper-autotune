@@ -1,5 +1,11 @@
+import gzip
+import sqlite3
+from contextlib import closing
+from functools import partial
+
 import pytest
 
+from chopper_autotune.analyze import aggregate
 from chopper_autotune.dataset import Dataset
 
 
@@ -67,19 +73,79 @@ def test_save_json_merges_and_survives_garbage(tmp_path):
     assert not list(tmp_path.glob('.*.tmp'))        # atomic write leaves no droppings
 
 
-def test_store_raw_is_backgrounded_and_flush_lands_it(tmp_path):
-    from chopper_autotune.dataset import Dataset
-    ds = Dataset.create(tmp_path / 'ds', {'mode': 'test'})
-    rel = ds.store_raw_samples('m9', [[0.1, 1, 2, 3]])
-    assert rel == 'raw/m9.csv.gz'                   # the path is known synchronously
-    ds.flush_raw()
-    assert (ds.root / rel).exists()
+def test_raw_captures_share_one_file_even_after_resume(tmp_path):
+    root = tmp_path / 'ds'
+    for moves in (range(6), range(6, 12)):
+        ds = Dataset.create(root, {})
+        for i in moves:
+            mid = 'move_%d' % i
+            raw = ds.store_raw_samples(mid, [[0.1, i, 2, 3]])
+            ds.append({'id': mid, 'raw': raw})
+        ds.flush_raw()
+
+    reopened = Dataset.open(root)
+    assert {path for path in root.rglob('*') if path.is_file()} == {
+        reopened.manifest_path, reopened.records_path, root / 'raw.sqlite3'}
+    records = reopened.records()
+    assert len(records) == 12
+    for i, record in enumerate(records):
+        with reopened.open_raw(record) as capture:
+            assert capture.readlines()[1] == '0.100000,%d.000000,2.000000,3.000000\n' % i
+
+
+def test_recompute_reads_old_and_new_captures_in_one_run(tmp_path):
+    ds = Dataset.create(tmp_path / 'ds', {})
+    move = dict(kind='move', status='ok', tbl=1, toff=2, hstrt=2, hend=3, score={})
+    (ds.root / 'raw').mkdir()
+    with gzip.open(ds.root / 'raw/old.csv.gz', 'wt') as capture:
+        capture.write('#time,accel_x,accel_y,accel_z\n')
+        for i in range(16):
+            capture.write('%d,%d,0,0\n' % (i, (-1) ** i))
+    ds.append(dict(move, id='old', raw='raw/old.csv.gz'))
+
+    resumed = Dataset.create(ds.root, {})
+    raw = resumed.store_raw_samples('new', [[i, 3 * (-1) ** i, 0, 0] for i in range(16)])
+    resumed.append(dict(move, id='new', raw=raw))
+    resumed.flush_raw()
+    result, = aggregate(Dataset.open(ds.root), recompute=True, trim_fraction=0)
+    assert result['n'] == 2
+    assert result['magnitude'] == 2
+
+
+@pytest.mark.parametrize('raw', ['raw/old.csv.gz', 'raw.sqlite3'])
+def test_archived_captures_are_needed_only_for_recompute(tmp_path, raw):
+    ds = Dataset.create(tmp_path / 'ds', {})
+    ds.append(dict(kind='move', status='ok', id='m1', raw=raw, tbl=1, toff=2, hstrt=2, hend=3,
+                   score={'median_magnitude': 42}))
+    result, = aggregate(ds, recompute=False, trim_fraction=0)
+    assert result['magnitude'] == 42
+    with pytest.raises(SystemExit, match='Restore the file or run CHOPPER_ANALYZE without RECOMPUTE=1'):
+        aggregate(ds, recompute=True, trim_fraction=0)
+    assert not (ds.root / raw).exists()
 
 
 def test_store_raw_failure_warns_instead_of_killing_the_run(tmp_path, capsys):
-    from chopper_autotune.dataset import Dataset
     ds = Dataset.create(tmp_path / 'ds', {'mode': 'test'})
-    ds.raw_dir.rmdir()                              # nowhere to write
+    (ds.root / 'raw.sqlite3').mkdir()               # nowhere to write
     ds.store_raw_samples('m1', [[0.1, 1, 2, 3]])
     ds.flush_raw()
     assert 'not stored' in capsys.readouterr().out
+
+
+def test_failed_retry_cannot_read_the_interrupted_attempt(tmp_path, monkeypatch, capsys):
+    ds = Dataset.create(tmp_path / 'ds', {})
+    ds.store_raw_samples('m1', [[0, 1, 0, 0]])
+    ds.flush_raw()  # stopped before the measurement reached measurements.jsonl
+
+    retry = Dataset.create(ds.root, {})
+    with closing(sqlite3.connect(ds.root / 'raw.sqlite3')) as lock:
+        lock.execute('BEGIN IMMEDIATE')
+        monkeypatch.setattr(sqlite3, 'connect', partial(sqlite3.connect, timeout=0))
+        raw = retry.store_raw_samples('m1', [[0, 99, 0, 0]])
+        retry.append({'id': 'm1', 'raw': raw})
+        retry.flush_raw()
+    assert 'database is locked' in capsys.readouterr().out
+
+    reopened = Dataset.open(ds.root)
+    with pytest.raises(SystemExit, match='no capture for m1'):
+        reopened.open_raw(reopened.records()[0])

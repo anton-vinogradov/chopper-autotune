@@ -95,7 +95,7 @@ walks from the first symptom to the shipped result.
 
 ## Two runs by design
 
-The tool is deliberately split into two commands sharing one on-disk dataset (`manifest.json` + `measurements.jsonl` + gzipped raw accelerometer CSVs):
+The two commands share a dataset on disk. Each run stores its settings in `manifest.json`, scores in `measurements.jsonl` and compressed accelerometer readings in `raw.sqlite3`.
 
 1. **`collect`** — the slow hardware part. Streams samples from the klippy API socket (no CSV churn in `/tmp`, no SD-card wear; `--csv` falls back to the classic `ACCELEROMETER_MEASURE` path). Interrupted or extended runs resume from the same dataset directory: finished measurements are skipped.
 2. **`analyze`** — offline and instant. Raw data is kept in the dataset, so scoring can be reworked and replayed (`--recompute`) without touching the printer.
@@ -238,6 +238,14 @@ For motor B, repeat steps 1 and 2 and the `APPLY=1` and `CHOPPER_SAVE` lines wit
 The same over SSH: `chopper-autotune tune|collect|analyze|…`. Every macro parameter maps 1:1 to a CLI flag (`MEASURE_TIME=1.5` → `--measure-time 1.5`); boolean flags take `1`/`0`. Run in a terminal, `collect`, `find-speed`, `map`, `belts --sweep`, `current`, `envelope` and `extruder` ask `Proceed? [y/N]` before they move or heat the printer. `--yes` skips the question. Without a terminal the command goes ahead without asking. A macro has no terminal. A command that `ssh` runs without `-t` has no terminal either, for example `ssh pi@printer chopper-autotune collect …`. Progress is reported two ways: `M117` sets `display_status.message` (the Mainsail/Fluidd header, LCDs, and the KlipperScreen status line) to a short form that fits a 16-character LCD row, the main part first and in ASCII (`A 42% ETA 1:05`, `A 0/2/4/7 -42%`; a 12864 shows 16 characters, a 2004 shows 20), and a prefixed `RESPOND` echoes each update in full to the console (Mainsail/Fluidd/KlipperScreen console) — with a `Chopper:` prefix rather than `echo:`, so KlipperScreen does not raise a dismissable notification for every line and swallow taps on the panel. Each channel is used only where Klipper has its command (`[respond]` for the console, `[display_status]` for the display): an unknown command is no error in Klipper, only an `Unknown command` line. The verdict of a run stays in the display message and reaches the console once, as `echo:`: one KlipperScreen notification, at the end of the run. The stages inside `CHOPPER_TUNE` report to the console without one, since the motors still have work.
 
 Datasets and HTML reports land in `~/printer_data/config/chopper-autotune/datasets/` — visible in the web file manager. `collect`/`tune` must run on the printer host (they talk to the klippy unix socket); `analyze` runs anywhere. `uninstall.sh` removes the integration and keeps the datasets.
+
+### If Mainsail is slow to start
+
+Moonraker scans the files under `config`. Thousands of captures in older runs can slow down this scan ([#180](https://github.com/anton-vinogradov/chopper-autotune/issues/180)). New captures share one `raw.sqlite3` file per dataset. The update leaves existing `raw/*.csv.gz` files in place. `CHOPPER_ANALYZE RECOMPUTE=1` reads both formats, even if you resume an older run.
+
+For each completed run that has a `datasets/<run>/raw/` folder, move just that folder outside `config`, for example to `~/chopper-archive/<run>/raw/`. Leave the scores, reports and `chopper-autotune/backups/` in place. Reload Mainsail to check startup. Normal analysis uses the saved scores. To recompute them, return the folder to its original location first.
+
+If you only need the scores, use `CHOPPER_TUNE NO_RAW=1`. This saves disk space and disables recomputation for that run.
 
 ### Command reference
 
