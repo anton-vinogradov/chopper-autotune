@@ -465,7 +465,7 @@ def demo(kl: Klippy, args) -> int:
     from .cli import command_line
     args.source = 'stream'
     args.csv = False
-    args.no_raw = True
+    args.raw = False
 
     hw = rail_of(detect_hardware(kl, args.axis))
     motion = motion_for(kl, hw, args)
@@ -647,6 +647,6 @@ def known_speed(axis: str) -> 'int | None':
 
 def _scan_args(args):
     """Through the real find-speed parser (as tune does), so scan defaults live in one place;
-    demo() has already set args.csv/no_raw, and dry_run never reaches here (early return)."""
+    demo() has already set args.csv and args.raw, and dry_run never reaches here (early return)."""
     from .tune import scan_args
     return scan_args(args, args.axis)

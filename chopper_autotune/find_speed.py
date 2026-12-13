@@ -221,7 +221,7 @@ def tune_at(axis: str, speed: int, args=None) -> str:
 def no_peak(motor: str, tune: str, first: str = '') -> str:
     """The motor first: a 16-character LCD row shows 'FAIL A: no clear' (failure_display).
     first: a sentence on what to do before the tune."""
-    return '%s: no clear resonance peak. %sTo tune motor %s at the speed it vibrates most: %s' % (
+    return '%s: no clear resonance peak. %sTune where motor %s vibrates most: %s' % (
         motor, first and first + ' ', motor, tune)
 
 
