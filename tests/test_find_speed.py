@@ -5,6 +5,28 @@ from chopper_autotune.find_speed import (build_curve, cruise_for, find_peaks, re
                                          scan_id, smooth)
 
 
+def test_motor_b_in_issue_180_selects_the_smoothed_peak_at_104():
+    # Rounded medians at 35..110 mm/s from the TMC2240/LIS2DW report in
+    # https://github.com/anton-vinogradov/chopper-autotune/issues/180#issuecomment-7739020451
+    # The progress log of that version printed means instead of these medians.
+    medians = [
+        712, 653, 679, 685, 628, 642, 650, 805, 914, 1038,
+        1035, 921, 851, 890, 939, 1039, 1128, 1210, 1138, 970,
+        883, 882, 990, 925, 926, 847, 819, 834, 829, 861,
+        914, 969, 1020, 1111, 987, 908, 916, 895, 919, 939,
+        971, 962, 1011, 988, 1041, 1000, 1104, 1204, 1295, 1431,
+        1597, 1803, 1900, 2053, 2085, 1985, 1964, 1869, 1872, 1816,
+        1850, 1897, 2152, 2381, 2694, 3123, 3393, 4025, 5102, 4973,
+        4368, 3916, 3145, 2728, 2433, 2153,
+    ]
+    curve = list(enumerate(medians, 35))
+    smoothed = smooth(medians)
+    assert 52 - 35 in find_peaks(smoothed, prominence_ratio=0)
+    peaks = find_peaks(smoothed)
+    assert [curve[i][0] for i in peaks] == [104]
+    assert recommend(curve, peaks) == 104
+
+
 @pytest.mark.parametrize('resume', [False, True])
 def test_scan_progress_shows_the_same_median_as_the_curve(tmp_path, monkeypatch, capsys, resume):
     from types import SimpleNamespace
