@@ -16,7 +16,7 @@ import sys
 
 from .collect import (Screen, ThermalGuard, autotune_goal, confirmed, coupled_xy, detect_hardware,
                       home_xy, motor_label, refuse_blind_z_hop, refuse_if_printing,
-                      refuse_multi_motor, rehome_unless_hot, run_restore)
+                      refuse_multi_motor, run_restore)
 from .dataset import save_json
 from .klippy import Klippy, find_socket
 
@@ -441,8 +441,7 @@ def current_tune(kl: Klippy, args) -> int:
             *[lambda m=m: kl.gcode('SET_TMC_CURRENT STEPPER=stepper_%s CURRENT=%r'
                                    % (m, configured[m])) for m in motors],
             lambda: kl.gcode('M204 S%.0f' % limits['max_accel']),
-            *restores,
-            lambda: rehome_unless_hot(kl))
+            *restores, home=kl)
 
     unified = unify_recommendation(recommended, configured, coupled_xy(board.kinematics),
                                    args.per_motor)

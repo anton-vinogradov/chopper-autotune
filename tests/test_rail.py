@@ -688,15 +688,20 @@ def refusing(kl, script: str, times: 'set[int]'):
 
 
 @pytest.mark.parametrize('source', SOURCES)
-@pytest.mark.parametrize('write', [OWN_X1, {FIELD: STEALTH}], ids=['registers', 'mode'])
-def test_a_driver_not_put_back_hands_the_gantry_over_and_fails_the_run(source, write, tmp_path,
-                                                                        capsys):
+@pytest.mark.parametrize('twins', [False, True], ids=['single', 'rail'])
+@pytest.mark.parametrize('mode', [False, True], ids=['registers', 'mode'])
+def test_a_driver_not_put_back_hands_the_gantry_over_and_fails_the_run(source, twins, mode,
+                                                                        tmp_path, capsys):
     # a sensorless G28 on what may still be a candidate can home wrong (decision 8); a run
     # that ended well would let TUNE's next motor home on it
     require(source)
-    front = klipper_front.Front(source, own_cfg('meijjaa'))
+    front = klipper_front.Front(source, own_cfg('meijjaa', twins=twins))
+    stepper = 'stepper_x1' if twins else 'stepper_x'
+    write = OWN_X1 if twins else dict(OWN_X1, toff=3, hend=2)
+    if mode:
+        write = {FIELD: STEALTH}
     kl = front.connect()
-    refusing(kl, tmc.set_fields_script('stepper_x1', write), {1})
+    refused = refusing(kl, tmc.set_fields_script(stepper, write), {1})
     try:
         with pytest.raises(rail.RegistersStuck, match='home by hand') as stopped:
             collect.collect(kl, build_parser().parse_args(RUNS['collect'][1] + [
@@ -704,10 +709,14 @@ def test_a_driver_not_put_back_hands_the_gantry_over_and_fails_the_run(source, w
     finally:
         kl.close()
     assert collect.failure_display('collect FAILED: %s' % stopped.value)[:16] == 'FAIL check the X'
-    assert "Not homing: a driver could not be put back" in capsys.readouterr().out
+    log = capsys.readouterr().out
+    assert "Not homing: a driver could not be put back" in log
+    assert 'Recommended for printer.cfg' not in log
     assert len(front.homings) == 1                  # the first alone
-    twin = front.chips[rail_sections('meijjaa', 'x')[1]].chopper()
-    assert {name: twin[name] for name in write} != write
+    assert refused
+    assert not Dataset.open(tmp_path / 'g').manifest().get('winner')
+    driver = front.chips['tmc5160 ' + stepper].chopper()
+    assert {name: driver[name] for name in write} != write
     steppers = front.status({'stepper_enable': None})['stepper_enable']['steppers']
     assert not [name for name, on in steppers.items() if on and name != 'stepper_z']
     assert 'x' not in front.status({'toolhead': ['homed_axes']})['toolhead']['homed_axes']

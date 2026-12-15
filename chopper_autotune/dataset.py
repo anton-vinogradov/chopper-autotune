@@ -50,7 +50,9 @@ def written(path: Path) -> float:
 
 def validation_incomplete(manifest: dict) -> bool:
     """A search that requested repeat measurements records a winner only after they finish.
-    A grid with VALIDATE=0 has no winner by design. Older runs may omit VALIDATE entirely."""
+    Even a grid with VALIDATE=0 needs a completed restore. Older runs may omit both fields."""
+    if manifest.get('cleanup_complete') is False:
+        return True
     count = manifest.get('validate')
     return type(count) is int and count > 0 and not manifest.get('winner')
 

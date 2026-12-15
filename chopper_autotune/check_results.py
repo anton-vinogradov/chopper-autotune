@@ -185,12 +185,14 @@ def _register_moves(report, manifest, moves, driver):
     else:
         winner = manifest.get('winner')
         report['winner'] = None
-        if isinstance(winner, dict):
+        if manifest.get('cleanup_complete') is False:
+            report['issues'].append('cleanup_incomplete')
+        elif isinstance(winner, dict):
             try:
                 report['winner'] = _registers(winner, driver).fields()
             except ValueError:
                 pass
-        if not report['winner']:
+        if not report['winner'] and 'cleanup_incomplete' not in report['issues']:
             report['issues'].append('validation_incomplete' if validation_incomplete(manifest)
                                     else 'unknown_winner')
     for combo, speed, iteration, direction, magnitude in moves:

@@ -23,7 +23,7 @@ from . import __version__
 from .collect import (OVERHEAD_CSV_SEC, OVERHEAD_STREAM_SEC, ForceMove, Screen, check_motor_settings,
                       confirmed, default_dataset_root, detect_hardware, enter_spreadcycle,
                       exit_spreadcycle, fit_row, measure_baseline, now, refuse_if_printing,
-                      refuse_multi_motor, rehome_unless_hot, report_motor_settings, run_restore)
+                      refuse_multi_motor, report_motor_settings, run_restore)
 from .dataset import Dataset, save_json
 from .find_speed import (build_curve, build_speed_plan, find_peaks, find_valleys, planned_ids,
                          refuse_a_failed_scan, run_sweep, smooth, write_report)
@@ -146,8 +146,7 @@ def resonance_map(kl: Klippy, args) -> int:
         failed = run_sweep(hw, ds, args, plan, accel, screen, motion, done)
     finally:
         print('Homing')
-        run_restore(lambda: exit_spreadcycle(kl, hw), lambda: rehome_unless_hot(kl),
-                    ds.flush_raw)
+        run_restore(lambda: exit_spreadcycle(kl, hw), home=kl, after=(ds.flush_raw,))
 
     refuse_a_failed_scan(ds, hw.motor, planned_ids(plan, args.iterations))
     curve = build_curve(ds)

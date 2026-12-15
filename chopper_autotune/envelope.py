@@ -13,7 +13,7 @@ import os
 from .collect import (KLIPPY_DIR, Screen, ThermalGuard, confirmed, coupled_xy, detect_hardware,
                       enter_spreadcycle, exit_spreadcycle, fit_row, full_steps_per_mm, home_xy,
                       rail_twins, refuse_blind_z_hop, refuse_corexz, refuse_if_printing,
-                      rehome_unless_hot, run_restore)
+                      run_restore)
 from .current import (Referee, accel_along, axis_limits, belt_cap, belt_top, free_strokes,
                       keep_axis_limits, lift_axis_limits, live_limits, referee_axis, stress_vector,
                       stroke_accel, stroke_peak, velocity_caps, velocity_needs)
@@ -319,28 +319,30 @@ def envelope(kl: Klippy, args) -> int:
                               short='%s %g%s' % (label, value, unit))
                 print('   %-8g %-6s : %s' % (value, unit, 'SLIP' if skipped else 'holds'))
 
+            # Register the way back before a mode switch that may reach the driver
+            # even if its acknowledgement never arrives.
+            restores.append(lambda mm=m: exit_spreadcycle(kl, hw[mm]))
             enter_spreadcycle(kl, hw[m], restores=False)
-            try:
-                ref = Referee(kl, referee_axis(board.kinematics, m), settings,
-                              board.center[1] if referee_axis(board.kinematics, m) == 'x'
-                              else board.center[0])
-                guard.check()
-                ref.calibrate()
-                print(' speed ceiling (accel %.0f):' % bases[m])
-                s_hold, s_skip = ceiling(
-                    motor_speeds,
-                    lambda v: stress_burst(kl, board, m, vec, v, bases[m], span, guard.check)
-                    or guard.check() or skips(ref.slipped()),
-                    lambda v, sk: report(v, sk, 'mm/s'))
-                print(' accel ceiling (speed %d mm/s):' % args.accel_probe_speed)
-                a_hold, a_skip = ceiling(
-                    motor_accels,
-                    lambda a: stress_burst(kl, board, m, vec, args.accel_probe_speed, a, span, guard.check)
-                    or guard.check() or skips(ref.slipped()),
-                    lambda a, sk: report(a, sk, 'mm/s2'))
-            finally:
-                run_restore(lambda: kl.gcode('M204 S%.0f' % limits['max_accel']),
-                            lambda mm=m: exit_spreadcycle(kl, hw[mm]))
+            ref = Referee(kl, referee_axis(board.kinematics, m), settings,
+                          board.center[1] if referee_axis(board.kinematics, m) == 'x'
+                          else board.center[0])
+            guard.check()
+            ref.calibrate()
+            print(' speed ceiling (accel %.0f):' % bases[m])
+            s_hold, s_skip = ceiling(
+                motor_speeds,
+                lambda v: stress_burst(kl, board, m, vec, v, bases[m], span, guard.check)
+                or guard.check() or skips(ref.slipped()),
+                lambda v, sk: report(v, sk, 'mm/s'))
+            print(' accel ceiling (speed %d mm/s):' % args.accel_probe_speed)
+            a_hold, a_skip = ceiling(
+                motor_accels,
+                lambda a: stress_burst(kl, board, m, vec, args.accel_probe_speed, a, span, guard.check)
+                or guard.check() or skips(ref.slipped()),
+                lambda a, sk: report(a, sk, 'mm/s2'))
+            kl.gcode('M204 S%.0f' % limits['max_accel'])
+            restores[-1]()
+            restores.pop()
             print(' => speed: %s' % verdict(s_hold, s_skip, 'mm/s'))
             print(' => accel: %s' % verdict(a_hold, a_skip, 'mm/s2'))
             achieved[label] = {'speed': ceiling_label(s_hold, s_skip),
@@ -350,8 +352,7 @@ def envelope(kl: Klippy, args) -> int:
             if short:
                 shorts[label] = short
     finally:
-        run_restore(lambda: kl.gcode('M204 S%.0f' % limits['max_accel']), *restores,
-                    lambda: rehome_unless_hot(kl))
+        run_restore(lambda: kl.gcode('M204 S%.0f' % limits['max_accel']), *restores, home=kl)
 
     finale = short = ''
     if achieved:

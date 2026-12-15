@@ -142,6 +142,13 @@ def test_a_missing_or_malformed_winner_is_not_inferred_from_rank(tmp_path, winne
     assert report['winner'] is None and 'unknown_winner' in report['issues']
 
 
+def test_unconfirmed_cleanup_blocks_a_recorded_winner_even_without_validation(tmp_path):
+    write_run(tmp_path, dict(search='grid', validate=0, cleanup_complete=False,
+                             winner=TUNED.fields()), register_moves())
+    report = summarize(tmp_path)
+    assert 'cleanup_incomplete' in report['issues'] and report['winner'] is None
+
+
 def test_unfinished_validation_is_identified_without_reranking(tmp_path):
     write_run(tmp_path, dict(search='descent', validate=3), register_moves())
     report = summarize(tmp_path)

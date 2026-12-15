@@ -28,8 +28,10 @@ def test_run_restore_runs_every_step(capsys):
             raise ValueError('the run failed')
         finally:
             run_restore(boom)
-    # a refusal (a string exit) of one step is no Stop: the run succeeded
-    run_restore(lambda: (_ for _ in ()).throw(SystemExit('Z not homed')))
+    # A refused cleanup step cannot turn into a successful run or a per-motor skip.
+    from chopper_autotune.collect import RunStopped
+    with pytest.raises(RunStopped, match='Z not homed'):
+        run_restore(lambda: (_ for _ in ()).throw(SystemExit('Z not homed')))
 
 
 class FakeKl:

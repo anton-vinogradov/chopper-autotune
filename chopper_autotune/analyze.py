@@ -42,6 +42,9 @@ def dataset_dirs(bases=None) -> 'list[Path]':
 
 def validation_advice(path: Path, manifest: dict) -> str:
     from .collect import motor_label
+    if manifest.get('cleanup_complete') is False:
+        return ('run %s incomplete. Check the log and restore the driver settings before '
+                'homing or repeating the run' % path.name)
     return ('validation incomplete for run %s. Check the measurements and repeat CHOPPER_TUNE MOTOR=%s'
             % (path.name, motor_label(manifest['axis'])))
 

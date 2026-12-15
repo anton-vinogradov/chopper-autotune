@@ -407,8 +407,7 @@ def run_current(monkeypatch, argv, kinematics='corexy', configured=(1.2, 1.2), a
                         ('run_rung', lambda kl, board, m, amps, *more: rung.update(current=amps)),
                         ('Referee', Referee), ('ThermalGuard', Guard),
                         ('home_xy', lambda *args: None), ('refuse_blind_z_hop', lambda *args: None),
-                        ('refuse_if_printing', lambda *args: None),
-                        ('rehome_unless_hot', lambda *args: None)):
+                        ('refuse_if_printing', lambda *args: None)):
         monkeypatch.setattr(current, name, value)
     mk = config or Config(configured)
     monkeypatch.setattr(moonraker, 'Moonraker', lambda url: mk)

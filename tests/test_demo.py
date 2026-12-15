@@ -767,7 +767,6 @@ def test_the_show_puts_back_autotunes_registers_read_live(monkeypatch):
     monkeypatch.setattr(demo_module, 'detect_hardware', hardware)
     monkeypatch.setattr(demo_module, 'known_speed', lambda axis: 58)
     monkeypatch.setattr(demo_module, 'home_xy', lambda kl, script: None)
-    monkeypatch.setattr(demo_module, 'rehome_unless_hot', lambda kl: kl.gcode('G28 X Y'))
     monkeypatch.setattr(demo_module, 'refuse_blind_z_hop', lambda kl, settings: None)
     monkeypatch.setattr(demo_module, 'refuse_if_printing', lambda kl: None)
     monkeypatch.setattr(demo_module, 'ThermalGuard', lambda kl, settings: type(

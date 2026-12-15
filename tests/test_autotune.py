@@ -51,9 +51,11 @@ def test_the_run_puts_back_autotunes_registers_read_live():
     hw = hardware('performance', baseline={'tbl': 1, 'toff': 8, 'hstrt': 7, 'hend': 5})
     resolve_autotune_baseline(Kl(), hw)
     assert hw.baseline == {'tbl': 2, 'toff': 3, 'hstrt': 5, 'hend': 2, 'tpfd': 4}
-    # unreadable: the config stays, the run says a restart brings autotune's back
+    # Without a snapshot there is no way to recover the managed driver's own values.
     hw = hardware('performance', baseline={'tbl': 1, 'toff': 8, 'hstrt': 7, 'hend': 5})
-    resolve_autotune_baseline(Kl(chopconf='// ok'), hw)
+    with pytest.raises(SystemExit, match='stepper_x'):
+        resolve_autotune_baseline(Kl(chopconf='// ok'), hw)
+    resolve_autotune_baseline(Kl(chopconf='// ok'), hw, restores=False)
     assert hw.baseline == {'tbl': 1, 'toff': 8, 'hstrt': 7, 'hend': 5}
     # no autotune: nothing is read, the config is the baseline
     kl, hw = Kl(), hardware(None, baseline={'tbl': 1})

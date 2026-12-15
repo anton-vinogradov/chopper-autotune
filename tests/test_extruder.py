@@ -217,6 +217,45 @@ def test_save_on_an_autotune_extruder_is_refused_before_the_heat_up(monkeypatch)
     assert 'RESTART' not in scripts
 
 
+@pytest.mark.parametrize('fault', ['registers', 'heater', None])
+def test_extruder_waits_for_cleanup_before_saving(fault, monkeypatch):
+    from types import SimpleNamespace
+
+    from chopper_autotune.cli import build_parser
+    from chopper_autotune.collect import RunStopped
+    from chopper_autotune.klippy import KlippyError
+
+    original = tmc.DRIVERS['2209'].default
+    restore = tmc.set_fields_script('extruder', original.fields())
+    events = []
+
+    def send(script):
+        events.append(script)
+        if (fault == 'registers' and script == restore
+                or fault == 'heater' and script == extruder_mod.heat_script(0)):
+            raise KlippyError('write refused')
+
+    kl = SimpleNamespace(settings=lambda: {'tmc2209 extruder': {}, 'extruder': {}},
+                         is_printing=lambda: False, gcode=send, gcode_output=lambda script: [],
+                         subscribe_accel=lambda chip: None)
+    monkeypatch.setattr(extruder_mod, 'detect_hardware', lambda kl, axis: SimpleNamespace(
+        accel_chip='adxl345', display=False))
+    winner = tmc.Chopper(1, 4, 3, 5)
+    monkeypatch.setattr(extruder_mod, 'descent', lambda *args, **kwargs: (winner, {winner: 100.}))
+    monkeypatch.setattr(extruder_mod, 'measure', lambda hw, speed: (100., 0))
+    monkeypatch.setattr('chopper_autotune.analyze._persist', lambda *args: events.append('saved'))
+    args = build_parser().parse_args(['extruder', '--speed', '5', '--yes', '--save'])
+    if fault:
+        with pytest.raises(RunStopped, match='write refused'):
+            extruder_mod.extruder_tune(kl, args)
+        assert 'saved' not in events and extruder_mod.load_winner_state() is None
+    else:
+        assert extruder_mod.extruder_tune(kl, args) == 0
+        assert events[-1] == 'saved'
+    off = 'SET_STEPPER_ENABLE STEPPER=extruder ENABLE=0'
+    assert events.index(restore) < events.index(extruder_mod.heat_script(0)) < events.index(off)
+
+
 def test_autotunes_extruder_is_read_live_and_its_spreadcycle_kept():
     from types import SimpleNamespace
 
@@ -231,6 +270,9 @@ def test_autotunes_extruder_is_read_live_and_its_spreadcycle_kept():
     assert autotune_extruder_baseline(kl, driver, {'tbl': 1}) == {
         'tbl': 2, 'toff': 3, 'hstrt': 5, 'hend': 2, 'tpfd': 4}
     plain = SimpleNamespace(settings=lambda: {}, gcode_output=lambda script: [answers['GCONF']])
+    answers['CHOPCONF'] = '// ok'
+    with pytest.raises(SystemExit, match='extruder'):
+        autotune_extruder_baseline(kl, driver, {'tbl': 1})
     assert resolve_extruder_stealth(plain, driver, driver.spreadcycle_switch) == driver.spreadcycle_switch
     assert autotune_extruder_baseline(plain, driver, {'tbl': 1}) == {'tbl': 1}
 

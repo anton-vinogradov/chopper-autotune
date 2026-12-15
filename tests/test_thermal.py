@@ -309,9 +309,8 @@ def test_a_stop_after_a_motor_of_the_envelope_is_not_swallowed(tmp_path, monkeyp
     assert exits == ['stepper_x']                               # motor A's mode came back
 
 
-def test_a_stop_during_the_current_restore_saves_nothing(tmp_path, monkeypatch):
-    # run_restore swallows a Stop so every step gets its chance; on a run's success path it
-    # re-raises it after them: SAVE=1 must not rewrite run_current and restart Klipper
+@pytest.mark.parametrize('fault', ['current-write-error', 'stop', 'z-lost'])
+def test_an_interrupted_current_restore_saves_nothing(tmp_path, monkeypatch, fault):
     import chopper_autotune.analyze as analyze_mod
     import chopper_autotune.current as cur
     kl = StatusKl()
@@ -320,19 +319,33 @@ def test_a_stop_during_the_current_restore_saves_nothing(tmp_path, monkeypatch):
                                                                      slipped=lambda: 0.0))
     monkeypatch.setattr(cur, 'STATE', str(tmp_path / 'current.json'))
     saved = []
-    monkeypatch.setattr(analyze_mod, 'run_save_currents', lambda mk, items: saved.append(items))
+    monkeypatch.setattr(analyze_mod, 'run_save_currents', lambda mk, items, *rest: saved.append(items))
+    if fault == 'z-lost':
+        kl._settings = dict(SETTINGS, safe_z_home={'z_hop': 10})
+        kl.homed_axes = lambda: '' if 'M204 S3000' in kl.scripts else 'xyz'
     real_gcode = kl.gcode
 
     def gcode(script):
         real_gcode(script)
-        if script == 'M204 S3000':                  # the restore's accel: CHOPPER_STOP lands
+        if fault == 'stop' and script == 'M204 S3000':
             raise SystemExit(143)
+        if fault == 'current-write-error' and script.startswith('SET_TMC_CURRENT'):
+            raise collect_mod.KlippyError('current write failed')
     kl.gcode = gcode
-    with pytest.raises(SystemExit) as stop:
+    monkeypatch.setattr(cur, 'run_rung', lambda *args: None)
+    with pytest.raises(SystemExit) as error:
         cur.current_tune(kl, build_parser().parse_args(['current', '--motor', 'a', '--yes',
                                                         '--save']))
-    assert stop.value.code == 143 and saved == []
-    assert any(script.startswith('G28') for script in kl.scripts[-2:])   # the rest still ran
+    assert saved == [] and not (tmp_path / 'current.json').exists()
+    if fault == 'stop':
+        assert error.value.code == 143
+    elif fault == 'current-write-error':
+        assert 'current write failed' in str(error.value)
+    else:
+        assert 'Z not homed' in str(error.value)
+    assert 'M204 S3000' in kl.scripts
+    assert 'G28 X Y' not in kl.scripts
+    assert gantry_released(kl.scripts[-1], cycle=True)
 
 
 def test_find_speed_ends_with_the_motors_off_after_a_thermal_stop(tmp_path, monkeypatch):
