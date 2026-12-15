@@ -19,11 +19,11 @@ from . import tmc
 from .collect import (Screen, autotune_advice, autotune_goal, autotune_stealth, autotune_tag,
                       capture_stream, confirmed, detect_hardware, live_stealth, managed_registers,
                       refuse_autotune_save, refuse_if_printing, refuse_nothing_to_try, round_order,
-                      run_restore, unexpected_stealth, wake_stepper)
+                      run_restore, show_candidate, unexpected_stealth, wake_stepper)
 from .dataset import load_json, save_json
 from .klippy import Klippy, find_socket
 from .metrics import transients, vibration_score
-from .search import descent_budget, multi_start_descent, penalized_score
+from .search import DESCENT_ROUNDS, descent_budget, multi_start_descent, penalized_score
 
 AMP_CAP = 3.0               # max half-stroke, mm of filament (a retraction-scale swing)
 CRUISE_SEC = 2.4            # oscillation time per measurement
@@ -128,14 +128,16 @@ def measure(hw, speed: float) -> 'tuple[float, int]':
 
 
 def descent(hw, kl, driver, speed: float, hearing: tmc.Hearing, screen: Screen, space: tmc.Space,
-            rounds: int = 2, budget: 'int | None' = None) -> 'tuple[tmc.Chopper, dict]':
+            rounds: int = DESCENT_ROUNDS, budget: 'int | None' = None) -> 'tuple[tmc.Chopper, dict]':
     """Multi-start coordinate descent (search.py — the same engine as the axis tune:
     joint tbl+toff phase and spanning hend seeds, closing the measured toff x hend
     blind spot a per-field single-start walk re-created), evaluating each candidate
     live on the extruder; the cache makes converging starts nearly free."""
     cache = {}
+    measured = 0
 
     def evaluate(combo):
+        nonlocal measured
         if combo not in cache and hearing.skips(combo, driver):
             cache[combo] = float('inf')
         if combo not in cache:
@@ -143,11 +145,8 @@ def descent(hw, kl, driver, speed: float, hearing: tmc.Hearing, screen: Screen, 
             magnitude, clicks = measure(hw, speed)
             cache[combo] = penalized_score(combo, [magnitude], driver, hearing,
                                            clicks_per_move=float(clicks))
-            screen.update('Chopper E cand %d%s: %.0f'
-                          % (len(cache), ' of max %d' % budget if budget else '',
-                             cache[combo]),
-                          short='E %d%s %.0f' % (len(cache), '/%d' % budget if budget else '',
-                                                 cache[combo]))
+            measured += 1
+            show_candidate(screen, 'E', measured, cache[combo], budget)
         return cache[combo]
 
     # the E descent never sweeps tpfd, so its stock is spelled without it — a carried
@@ -266,13 +265,13 @@ def extruder_tune(kl: Klippy, args) -> int:
     space = tmc.Space.of(args)
     refuse_nothing_to_try(driver, space, hearing)   # before the heat-up
 
-    budget = descent_budget(driver, space)
+    budget = descent_budget(driver, space, hearing=hearing)
     print('Extruder chopper tune: tmc%s, current registers %s' % (
         driver_name, baseline_regs or tmc.stock_chopper(driver, False).fields()))
     print('Registers the run tries: %s' % space.text())
     print('  hotend will HEAT to %.0fC (filament stays in); scan %s mm/s on stock '
           'registers%s; then a multi-start register descent at the resonance '
-          '(<=%d candidates x ~%.0fs, usually far fewer — converging starts share the cache)'
+          '(about %d candidates at %.0fs each, before rechecks)'
           % (temp, '%g..%g' % (speeds[0], speeds[-1]) if args.speed is None else args.speed,
              '' if args.speed is None else ' (skipped, SPEED given)', budget, CRUISE_SEC + 0.6))
     if args.dry_run:

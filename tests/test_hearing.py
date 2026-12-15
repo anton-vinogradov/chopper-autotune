@@ -253,6 +253,7 @@ def test_a_recorded_winner_the_hearing_skips_is_neither_recommended_nor_saved(tm
     run_analyze(build_parser().parse_args(['analyze', str(ds.root), '--no-html', *told]))
     out = capsys.readouterr().out
     assert 'tbl3_toff7_hstrt0_hend0, runs below 31 kHz (SKIP_AUDIBLE)' in out
+    assert 'Selected rank' not in out
     assert 'driver_TOFF: 4' in out
     _, winner = tune.winner_of(str(ds.root), build_parser().parse_args(['save', *told]))
     assert winner == tmc.Chopper(3, 4, 0, 0)
@@ -297,6 +298,18 @@ def motor_dataset(root, winner: tmc.Chopper, measured: 'list[tmc.Chopper]'):
     for index, combo in enumerate(measured):
         ds.append({'id': str(index), 'kind': 'move', 'status': 'ok', **combo.fields(),
                    'score': {'median_magnitude': 1000.0}})
+
+
+def test_analyze_can_rank_a_repeated_candidate_above_the_recorded_choice(tmp_path, capsys):
+    # With the audible penalty switched off, TOFF 5 beats TOFF 4 on the frequency margin.
+    quiet, audible = tmc.Chopper(3, 4, 0, 0), tmc.Chopper(3, 5, 0, 0)
+    motor_dataset(tmp_path, quiet, [quiet] * 14 + [audible] * 6)
+    run_analyze(build_parser().parse_args(['analyze', str(tmp_path), '--no-html',
+                                           '--audible-khz', '30', '--audible-weight', '0']))
+    out = capsys.readouterr().out
+    assert 'never re-measured' not in out
+    assert 'Selected rank 2 (n=14). Rank 1 has n=6.' in out
+    assert 'Using the winner recorded by the run: %s' % quiet.label() in out
 
 
 def test_save_never_falls_back_to_an_older_run_when_the_hearing_skips_the_newest(

@@ -180,6 +180,28 @@ def test_validate_recommends_only_from_validated_set(tmp_path, monkeypatch):
     assert len(validated) == 8
 
 
+@pytest.mark.parametrize('include_stock, position, moves', [(True, 14, 14), (False, 11, 6)])
+def test_tune_explains_a_choice_below_the_top_ten(tmp_path, monkeypatch, capsys,
+                                                 include_stock, position, moves):
+    # As in #180 the four batches of repeats leave the first row with only two moves.
+    ds = seed_grid(tmp_path, {t: 1000 + t for t in range(2, 16)})
+    hw = make_hw(FakeKl())
+    args = make_args(validate=1)
+    if not include_stock:
+        args.tbl = tmc.Range(0, 0)
+    measure = drifting(lambda c: 4000 if c == hw.driver.default else 3000, drift=0)
+    monkeypatch.setattr(collect_module, 'run_measurement', measure)
+    validate_and_report(hw, ds, args, [58], 70.0, 1000, set(), None, Screen(hw.kl, display=False))
+    out = capsys.readouterr().out
+    assert 'Selected rank %d (n=%d). Rank 1 has n=2.' % (position, moves) in out
+    if include_stock:
+        assert 'The best rechecked candidate enters the final comparison' in out
+        assert 'extra moves can change the ranking' in out
+    else:
+        assert 'final comparison' not in out
+        assert 'best of the rechecked candidates' in out
+
+
 def test_descent_rechecks_until_its_recommendation_tops_the_table(tmp_path, monkeypatch, capsys):
     # #164: the first three combos the descent meets read low once and regress on the
     # re-check, as tbl0_toff3_hstrt3_hend15_tpfd15 did; checked once, one of them was
@@ -214,6 +236,7 @@ def test_descent_rechecks_until_its_recommendation_tops_the_table(tmp_path, monk
     assert winner == ranked[0]['chopper'] and ranked[0]['n'] >= 6
     assert winner not in order[:3]
     table = capsys.readouterr().out.split('rank  tbl')[-1].split('Recommended for printer.cfg')[0]
+    assert 'Selected rank' not in table
     assert table.split('\n')[1].split()[1:5] == [str(winner.tbl), str(winner.toff),
                                                  str(winner.hstrt), str(winner.hend)]
 
@@ -274,6 +297,7 @@ def test_a_tie_under_drift_claims_no_gain_and_keeps_the_registers(tmp_path, monk
     assert manifest['improvement'] is None and 'less vibration' not in final
     # the motor's registers are Klipper defaults here: the run says to keep them
     assert manifest['kept'] and manifest['winner'] == tmc.DRIVERS['2209'].default.fields()
+    assert 'Selected rank 5 (n=8). Rank 1 has n=6.' in out
     assert 'Keep your registers tbl2_toff3_hstrt5_hend0' in out and final.startswith('Chopper: keep')
 
 
@@ -666,6 +690,7 @@ def test_a_failed_resume_forgets_the_old_winner_until_validation_finishes(
         assert run() == 2
     out = capsys.readouterr().out
     assert 'back-to-back comparison is missing' in out and 'Recommended' not in out
+    assert 'Selected rank' not in out
     assert 'M117 A incomplete' in stub_printer.log
     assert load_json(state) == {'x': {}, 'y': {'quieter': 1.2}}
     assert ds.manifest()['winner'] is None and not ds.manifest()['kept']

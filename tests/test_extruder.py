@@ -88,6 +88,16 @@ def test_extruder_descent_rides_the_shared_engine(monkeypatch):
     assert winner == tmc.Chopper(1, 2, 2, 12)
 
 
+def test_extruder_plan_estimates_candidates_without_tpfd(stub_printer, capsys):
+    from chopper_autotune.cli import build_parser
+    stub_printer.settings = {'tmc2240 extruder': {}, 'extruder': {}}
+    args = build_parser().parse_args(['extruder', '--dry-run', '--tbl', '2', '--toff', '3:4',
+                                      '--hstrt', '4', '--hend', '0'])
+    assert extruder_mod.extruder_tune(stub_printer.kl(), args) == 0
+    assert 'about 2 candidates' in capsys.readouterr().out
+    assert not stub_printer.log
+
+
 def test_extruder_descent_measures_live_and_caches(monkeypatch):
     from chopper_autotune import extruder as ex
     from chopper_autotune.tmc import Range

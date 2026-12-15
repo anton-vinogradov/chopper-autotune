@@ -10,9 +10,11 @@ from . import tmc
 from .dataset import Dataset
 from .tmc import Range
 
+DESCENT_ROUNDS = 2
+
 
 def coordinate_descent(driver: tmc.Driver, space: tmc.Space, start: tmc.Chopper, evaluate,
-                       rounds: int = 2) -> tmc.Chopper:
+                       rounds: int = DESCENT_ROUNDS) -> tmc.Chopper:
     """Greedy descent in the AN-001 tuning order: TBL+TOFF jointly, then HSTRT, HEND, then TPFD.
 
     evaluate(combo) -> penalized score, lower is better; expected to cache, so
@@ -49,22 +51,24 @@ def coordinate_descent(driver: tmc.Driver, space: tmc.Space, start: tmc.Chopper,
     return best
 
 
+def _levels(r: Range) -> 'list[int]':
+    return sorted({r.lo, (r.lo + r.hi) // 2, r.hi})
+
+
 def _spanning_starts(space: tmc.Space, driver: tmc.Driver) -> 'list[tmc.Chopper]':
     """Seeds spread across the (toff, hend) plane. Phase A of the descent sweeps
     (tbl, toff) at a *fixed* hend, so which toff looks best depends on the starting
     hend — a single low-hend start hides the low-toff/high-hend valley. Starting
     from a few hend (and toff) levels lets some run see it. A level the space or the
     driver does not take is seeded at the nearest combo they do."""
-    def levels(r: Range):
-        return sorted({r.lo, (r.lo + r.hi) // 2, r.hi})
     tbl0, hstrt0 = space.tbl.lo, (space.hstrt.lo + space.hstrt.hi) // 2
     seeds = (space.nearest(tmc.Chopper(tbl0, o, hstrt0, e), driver)
-             for o in levels(space.toff) for e in levels(space.hend))
+             for o in _levels(space.toff) for e in _levels(space.hend))
     return list(dict.fromkeys(c for c in seeds if c is not None))
 
 
 def multi_start_descent(driver: tmc.Driver, space: tmc.Space, baseline: tmc.Chopper, evaluate,
-                        rounds: int = 2) -> tmc.Chopper:
+                        rounds: int = DESCENT_ROUNDS) -> tmc.Chopper:
     """Coordinate descent from several seeds; the best result wins. evaluate caches,
     so seeds that converge to the same region cost nothing extra."""
     # the seeds take the start's tpfd spelling: a None next to an explicit value would be
@@ -80,18 +84,22 @@ def multi_start_descent(driver: tmc.Driver, space: tmc.Space, baseline: tmc.Chop
     return best
 
 
-def descent_budget(driver: tmc.Driver, space: tmc.Space, rounds: int = 2) -> int:
-    """Rough upper bound of unique candidates the multi-start descent evaluates.
-
-    Phase A's (tbl, toff) sweep is re-done once per distinct starting hend, so the
-    cost scales with the number of hend seed levels; seeds sharing a hend converge
-    into the same cached region and add little."""
-    pairs = sum(1 for t, o in product(space.tbl.values(), space.toff.values())
-                if not (o == 1 and t < 2))
-    per_round = pairs + len(space.hstrt.values()) + len(space.hend.values())
-    tpfd_count = len(space.tpfd.values()) if driver.has_tpfd and space.tpfd is not None else 0
-    hend_levels = len({space.hend.lo, (space.hend.lo + space.hend.hi) // 2, space.hend.hi})
-    return hend_levels * rounds * per_round + tpfd_count
+def descent_budget(driver: tmc.Driver, space: tmc.Space, rounds: int = DESCENT_ROUNDS,
+                   hearing: tmc.Hearing = tmc.Hearing()) -> int:
+    """Estimate distinct candidates for a fresh search. Starts at the same HEND
+    usually converge after sweeping TBL/TOFF. Ties can keep them on separate paths.
+    The baseline or SEED_FROM can take its own path, including its own TPFD sweep."""
+    allowed = [c for c in space.combos(driver) if not hearing.skips(c, driver)]
+    if not allowed:
+        return 0
+    pairs = len({(c.tbl, c.toff) for c in allowed})
+    # Each sweep revisits the current best, already in the cache.
+    per_round = (pairs - 1) + (len(space.hstrt.values()) - 1) + (len(space.hend.values()) - 1)
+    paths = 1 + len(_levels(space.hend))
+    candidates = min(len(allowed), paths * (1 + rounds * per_round))
+    if driver.has_tpfd and space.tpfd is not None:
+        candidates += min(candidates, paths) * (len(space.tpfd.values()) - 1)
+    return candidates
 
 
 @dataclass

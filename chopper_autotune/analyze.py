@@ -157,6 +157,12 @@ def print_table(ranked: 'list[dict]', top: int, recommended: 'dict | None' = Non
                  a['chopper_freq_hz'] / 1000, 'audible!' if a['audible'] else ''))
 
 
+def print_selection(ranked: 'list[dict]', selected: dict):
+    print('\nSelected rank %d (n=%d). Rank 1 has n=%d. '
+          'The n column counts moves, including repeats.'
+          % (ranked.index(selected) + 1, selected['n'], ranked[0]['n']))
+
+
 def tbl_toff_matrix(ranked: 'list[dict]', driver: tmc.Driver, hearing: tmc.Hearing):
     """Median magnitude per (tbl, toff) cell, with the analytic chopper frequency."""
     tbls = sorted({a['chopper'].tbl for a in ranked})
@@ -1277,11 +1283,19 @@ def run_status(args) -> int:
         print('Last measurement %dm ago — the run looks finished or stalled' % (age // 60))
 
     total = manifest.get('total_moves')
-    if total and rate:
-        from .collect import eta_text
-        remaining = max(0, total - len(moves))
+    if not total or not rate or manifest.get('cleanup_complete') or manifest.get('winner'):
+        return 0
+    from .collect import eta_text
+    estimated = manifest.get('search') == 'descent' or manifest.get('validate')
+    if len(moves) > total or estimated and len(moves) == total:
+        print('Reached the estimate of %d moves' % total)
+        return 0
+    eta = eta_text((total - len(moves)) / rate)
+    if estimated:
+        print('Progress: %d moves of an estimated %d, ETA %s' % (len(moves), total, eta))
+    else:
         print('Progress: %d/%d (%.0f%%), ETA %s'
-              % (len(moves), total, 100 * len(moves) / total, eta_text(remaining / rate)))
+              % (len(moves), total, 100 * len(moves) / total, eta))
     return 0
 
 
@@ -1339,7 +1353,8 @@ def run_analyze(args) -> int:
     saved = manifest.get('winner')
     recorded = tmc.Chopper(saved['tbl'], saved['toff'], saved['hstrt'], saved['hend'],
                            saved.get('tpfd')) if saved else None
-    print_table(ranked, args.top, next((a for a in ranked if a['chopper'] == recorded), None))
+    entry = next((a for a in ranked if a['chopper'] == recorded), None)
+    print_table(ranked, args.top, entry)
 
     if not args.no_html:
         path = args.html or str(Path(dataset) / 'report.html')
@@ -1365,14 +1380,12 @@ def run_analyze(args) -> int:
                   'recommending the best inaudible combo instead'
                   % (validated.label(), hearing.limit_hz / 1000))
         elif validated != best['chopper']:
-            # recommend what the run validated, not an unvalidated re-rank topper
+            if entry is not None:
+                print_selection(ranked, entry)
             print('\nKeeping the registers the run kept: %s (no combo was quieter than them '
                   'in each back-to-back round)' % validated.label() if manifest.get('kept')
-                  else '\nUsing the validated winner recorded by the run: %s '
-                  '(top-ranked %s was never re-measured)'
-                  % (validated.label(), best['chopper'].label()))
-            best = next((a for a in ranked if a['chopper'] == validated),
-                        {'chopper': validated})
+                  else '\nUsing the winner recorded by the run: %s' % validated.label())
+            best = entry or {'chopper': validated}
     from .collect import AUTOTUNE_MEASURED, rail_snippet
     if manifest.get('autotune'):
         print('\nBest measured (not for saving: %s):\n' % AUTOTUNE_MEASURED)

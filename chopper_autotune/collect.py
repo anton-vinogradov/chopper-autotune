@@ -1614,7 +1614,7 @@ def report_winner(hw: Hardware, ds: Dataset, args, screen: Screen, top: int,
     defaults beat them in every round, and a gain over Klipper defaults is claimed only
     when the recommendation vibrates less than them in every round, the penalties left
     out, and the gain is 1.01x or more at two decimals. Without rounds, no claim."""
-    from .analyze import aggregate, print_table, rank
+    from .analyze import aggregate, print_selection, print_table, rank
     from .demo import gain, write_state
     ranked = rank(aggregate(ds, False, args.trim), hw.driver, tmc.Hearing.of(args),
                   tmc.Space.of(args, hw.driver))
@@ -1650,6 +1650,13 @@ def report_winner(hw: Hardware, ds: Dataset, args, screen: Screen, top: int,
     entry = next(entry for entry in ranked if entry['chopper'] == chosen)
     print()
     print_table(ranked, top, entry)
+    if chosen != ranked[0]['chopper']:
+        print_selection(ranked, entry)
+        if rounds:
+            print('The best rechecked candidate enters the final comparison. '
+                  'Those extra moves can change the ranking.')
+        else:
+            print('The tuner chooses the best of the rechecked candidates.')
     finale = 'Chopper: %s%s' % ('keep ' if kept else '', chosen.label())
     # 16 LCD characters: kept registers are the motor's own, the word says enough
     short = '%s %s' % (hw.motor, 'keep' if kept else chosen.compact())
@@ -1795,14 +1802,25 @@ def validate_top(hw: Hardware, ds: Dataset, args, speeds: 'list[int]', travel: f
     return ok, failed, winner, rounds
 
 
+def show_candidate(screen: Screen, motor: str, count: int, score: float, estimate: 'int | None'):
+    # Keep the size of the search visible on a 16-character display. Measurements
+    # can take a different path, so the estimate is never a stopping condition.
+    if estimate and count <= estimate:
+        detail = ' (estimate %d)' % estimate
+        short = '%s %d est %d' % (motor, count, estimate)
+    else:
+        detail = ''
+        short = '%s %d measured' % (motor, count)
+    screen.update('Chopper %s cand %d%s: %.0f' % (motor, count, detail, score), short=short)
+
+
 def run_descent(hw: Hardware, ds: Dataset, args, space: tmc.Space,
                 speeds: 'list[int]', travel: float, accel: float, done: set,
-                motion: ForceMove, screen: Screen) -> 'tuple[int, int]':
-    from .search import dataset_history, descent_budget, multi_start_descent, seed_start
+                motion: ForceMove, screen: Screen, estimate: 'int | None' = None) -> 'tuple[int, int]':
+    from .search import dataset_history, multi_start_descent, seed_start
 
-    stats = {'ok': 0, 'failed': 0}
+    stats = {'ok': 0, 'failed': 0, 'candidates': 0}
     hearing = tmc.Hearing.of(args)
-    budget = descent_budget(hw.driver, space)
     stock = tmc.stock_chopper(hw.driver, space.tpfd is not None)
     history = dataset_history(ds, hw.driver)
 
@@ -1817,6 +1835,7 @@ def run_descent(hw: Hardware, ds: Dataset, args, space: tmc.Space,
             hw, ds, args, combo, speeds, args.iterations, 0, travel, accel, done, motion)
         stats['ok'] += combo_ok
         stats['failed'] += combo_failed
+        stats['candidates'] += 1
         measured = history[combo]
         measured.magnitudes.extend(magnitudes)
         measured.clicks += combo_clicks
@@ -1836,10 +1855,7 @@ def run_descent(hw: Hardware, ds: Dataset, args, space: tmc.Space,
         print('  %s -> %s' % (combo.label(),
                               'failed' if score == float('inf') else '%.1f%s' % (score, note)))
         if score != float('inf'):
-            # without the bound the counter reads as endless (field: run stopped by hand)
-            screen.update('Chopper %s cand %d of max %d: %.0f'
-                          % (hw.motor, len(cache), budget, score),
-                          short='%s %d/%d %.0f' % (hw.motor, len(cache), budget, score))
+            show_candidate(screen, hw.motor, stats['candidates'], score, estimate)
         return score
 
     start = seed_start(Dataset.open(args.seed_from), hw.driver, hearing) if args.seed_from \
@@ -1984,6 +2000,19 @@ def check_iterations(iterations: int):
         raise SystemExit('ITERATIONS must be at least 1')
 
 
+def planned_moves(hw: Hardware, args, candidates: int, speeds: 'list[int]') -> int:
+    """Count both directions at each speed, allowing for every validation round."""
+    iterations = candidates * args.iterations
+    if args.validate:
+        rechecks = min(candidates, MAX_VALIDATE_ROUNDS * args.validate)
+        iterations += rechecks * VALIDATE_EXTRA_ITERATIONS
+        rivals, _ = block_rivals(hw, args)
+        finalists = min(candidates, 1 + len(rivals))
+        if finalists > 1:
+            iterations += finalists * BACK_TO_BACK_ROUNDS
+    return iterations * len(speeds) * 2
+
+
 def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
     check_iterations(args.iterations)
     if args.validate < 0:
@@ -2024,25 +2053,20 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
 
     overhead = OVERHEAD_CSV_SEC if args.csv else OVERHEAD_STREAM_SEC
     per_move = args.measure_time + 2 * max(speeds) / accel + overhead
-    validation_moves = args.validate * VALIDATE_EXTRA_ITERATIONS * len(speeds) * 2
-    # then the back-to-back rounds: the winner, Klipper defaults and the motor's own registers
-    checking = BACK_TO_BACK_ROUNDS * (1 + len(block_rivals(hw, args)[0])) * len(speeds) * 2 \
-        if args.validate else 0
     plan = []
     if args.search == 'grid':
         plan = build_plan(hw.driver, space, speeds, hearing)
-        n_moves = len(plan) * args.iterations * 2 + validation_moves + checking
-        print('Plan: %d combinations x %d speeds -> %d moves of %.1fmm, capture %s, ETA %s'
-              % (len(plan) // len(speeds), len(speeds), n_moves, travel, args.source,
-                 eta_text(n_moves * per_move)))
+        candidates = len(plan) // len(speeds)
+        description = '%d combinations x %d speeds' % (candidates, len(speeds))
     else:
         from .search import descent_budget
-        budget = descent_budget(hw.driver, space)
-        n_moves = budget * len(speeds) * args.iterations * 2 \
-            + MAX_VALIDATE_ROUNDS * validation_moves + checking
-        print('Plan: multi-start coordinate descent, up to %d candidates -> up to %d moves '
-              'of %.1fmm, capture %s, ETA under %s'
-              % (budget, n_moves, travel, args.source, eta_text(n_moves * per_move)))
+        candidates = descent_budget(hw.driver, space, hearing=hearing)
+        description = 'multi-start coordinate descent, about %d candidates' % candidates
+    n_moves = planned_moves(hw, args, candidates, speeds)
+    seconds = n_moves * per_move
+    approx = 'about ' if args.search == 'descent' or args.validate else ''
+    print('Plan: %s -> %s%d moves of %.1fmm, capture %s, ETA %dm %02ds'
+          % (description, approx, n_moves, travel, args.source, seconds // 60, seconds % 60))
     print('Registers the run tries: %s' % space.text())
     if args.dry_run:
         return 0, None
@@ -2128,7 +2152,7 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
         ds.update_manifest(forced_spreadcycle=any(drive.stealth for drive in hw.rail))
         if args.search == 'descent':
             ok, failed = run_descent(hw, ds, args, space, speeds, travel, accel, done,
-                                     motion, screen)
+                                     motion, screen, estimate=None if resuming else candidates)
         else:
             ok, failed = run_grid(kl, hw, ds, args, plan, travel, accel, done, motion, screen)
         winner, rounds = None, {}
