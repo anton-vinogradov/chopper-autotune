@@ -1832,31 +1832,27 @@ def run_descent(hw: Hardware, ds: Dataset, args, space: tmc.Space,
     if cache:
         print('Resuming: %d candidates already measured' % len(cache))
 
-    def measure_candidate(combo: tmc.Chopper):
-        combo_ok, combo_failed, magnitudes, combo_clicks = measure_combo(
-            hw, ds, args, combo, speeds, args.iterations, 0, travel, accel, done, motion)
-        stats['ok'] += combo_ok
-        stats['failed'] += combo_failed
-        stats['candidates'] += 1
-        measured = history[combo]
-        measured.magnitudes.extend(magnitudes)
-        measured.clicks += combo_clicks
-        return measured
-
     def evaluate(combo: tmc.Chopper) -> float:
         if combo in cache:
             return cache[combo]
         if hearing.skips(combo, hw.driver):
             cache[combo] = float('inf')
             return cache[combo]
-        measured = measure_candidate(combo)
+        combo_ok, combo_failed, magnitudes, combo_clicks = measure_combo(
+            hw, ds, args, combo, speeds, args.iterations, 0, travel, accel, done, motion)
+        stats['ok'] += combo_ok
+        stats['failed'] += combo_failed
+        measured = history[combo]
+        measured.magnitudes.extend(magnitudes)
+        measured.clicks += combo_clicks
         score = measured.score(combo, hw.driver, hearing)
         cache[combo] = score
         note = (' audible' if hearing.audible(combo, hw.driver) else '') \
             + (' clicks %d!' % measured.clicks if measured.clicks else '')
         print('  %s -> %s' % (combo.label(),
                               'failed' if score == float('inf') else '%.1f%s' % (score, note)))
-        if score != float('inf'):
+        if combo_ok:
+            stats['candidates'] += 1
             show_candidate(screen, hw.motor, stats['candidates'], score, estimate)
         return score
 

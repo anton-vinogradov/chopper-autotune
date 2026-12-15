@@ -105,6 +105,25 @@ def test_resumed_counter_omits_old_and_skipped_candidates(stub_printer, monkeypa
         'M117 A 1 measured', 'M117 A 2 measured', 'M117 A 3 measured']
 
 
+def test_failed_candidate_is_not_counted_as_measured(stub_printer, monkeypatch):
+    from chopper_autotune import collect as collector
+    measure = collector.run_measurement
+
+    def fail_first(hw, ds, args, combo, *rest):
+        if combo.toff == 2:
+            return {'status': 'failed'}
+        return measure(hw, ds, args, combo, *rest)
+
+    monkeypatch.setattr(collector, 'run_measurement', fail_first)
+    monkeypatch.setattr(collector.Screen, 'INTERVAL_SEC', 0)
+    args = build_parser().parse_args(['collect', '--speed', '58', '--search', 'descent',
+                                      '--tbl', '2', '--toff', '1:3', '--hstrt', '0', '--hend', '0',
+                                      '--validate', '0', '--yes'])
+    assert collect(stub_printer.kl(), args)[0] == 2
+    assert [s for s in stub_printer.log if s.startswith('M117 A ')] == [
+        'M117 A 1 est 3', 'M117 A 2 est 3']
+
+
 @pytest.mark.parametrize('search', ['grid', 'descent'])
 def test_small_plan_only_rechecks_eligible_candidates(stub_printer, capsys, search):
     # At 30 kHz on a TMC2209 only TOFF=3,4 pass for TBL=2. Both the
