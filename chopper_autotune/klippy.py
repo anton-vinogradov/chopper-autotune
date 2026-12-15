@@ -18,6 +18,7 @@ ACCEL_ENDPOINTS = {'lis3dh': 'lis2dw/dump_lis2dw', 'beacon': 'beacon/dump_accel'
 OUTPUT_KEY = 'gcode_output'
 STATUS_KEY = 'chopper_status'
 OUTPUT_MAX = 256           # between scripts the broadcast subscription keeps only a tail
+PRINT_FIELDS = {'print_stats': 'state', 'pause_resume': 'is_paused', 'idle_timeout': 'state'}
 
 
 class KlippyError(RuntimeError):
@@ -26,6 +27,46 @@ class KlippyError(RuntimeError):
 
 class ConsoleFenceLost(KlippyError):
     """The script ran to its end; only the console lines it printed were not seen."""
+
+
+def print_job_active(query, object_list) -> bool:
+    """Use the same job check over Klipper's socket and through Moonraker."""
+    for attempt in range(2):
+        status = query()['status']
+        state = status.get('print_stats', {}).get('state')
+        paused = status.get('pause_resume', {}).get('is_paused')
+        if state in ('printing', 'paused') or paused is True:
+            return True
+        if paused is not None and paused is not False:
+            raise KlippyError('invalid pause_resume.is_paused')
+        if state not in ('standby', 'complete', 'cancelled', 'error', None):
+            raise KlippyError('unknown print_stats.state')
+
+        # Klipper returns null for both an absent object and a missing field.
+        # Check which objects exist before relying on the remaining fields.
+        if state is None or paused is None:
+            names = object_list()
+            if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+                raise KlippyError('invalid objects/list response')
+            if paused is None and 'pause_resume' in names:
+                raise KlippyError('missing pause_resume.is_paused')
+            if state is None and ('print_stats' in names or 'virtual_sdcard' in names):
+                raise KlippyError('missing print_stats.state')
+            if ('print_stats' if state is not None else 'idle_timeout') not in names:
+                raise KlippyError('inconsistent objects/list response')
+        if state is not None:
+            return False
+
+        idle = status.get('idle_timeout', {}).get('state')
+        if idle in ('Ready', 'Idle'):
+            return False
+        if idle != 'Printing':
+            raise KlippyError('unknown idle_timeout.state')
+        # A previous stage can leave idle_timeout at Printing. Allow the macro
+        # to release the queue (1 s) and Klipper two Ready checks (0.5 s each).
+        if not attempt:
+            time.sleep(2.0)
+    return True
 
 
 def fence_markers(token: str) -> 'tuple[str, str]':
@@ -257,11 +298,9 @@ class Klippy:
         return result['status']['toolhead']['homed_axes']
 
     def is_printing(self) -> bool:
-        """True while a job is printing or paused (print_stats needs [virtual_sdcard];
-        without it there is no job state to protect and False is returned)."""
-        result = self.request('objects/query', {'objects': {'print_stats': ['state']}})
-        state = (result['status'].get('print_stats') or {}).get('state')
-        return state in ('printing', 'paused')
+        fields = {name: [field] for name, field in PRINT_FIELDS.items()}
+        return print_job_active(lambda: self.request('objects/query', {'objects': fields}),
+                                self.object_list)
 
     def subscribe_accel(self, accel_chip: str):
         """Chip section like 'adxl345', 'adxl345 head' or 'lis3dh' -> '<module>/dump_<module>'

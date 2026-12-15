@@ -672,6 +672,29 @@ ASKING = [  # every command that asks before it moves or heats the printer
 
 
 @pytest.mark.parametrize('source', SOURCES)
+@pytest.mark.parametrize('module, tool, argv', ASKING + [
+    ('belts', 'belts', ['belts']),
+    ('belts', 'belts', ['belts', '--show', 'a']),
+])
+def test_unreadable_print_state_blocks_motion_and_heat(source, module, tool, argv, monkeypatch):
+    import importlib
+    require(source)
+    front = klipper_front.Front(source, printer_cfg(extra=HOTEND))
+    answer = front.answer
+
+    def fail_print_query(request, *args):
+        if request['method'] == 'objects/query' and 'print_stats' in request['params']['objects']:
+            return {}, 'print query failed'
+        return answer(request, *args)
+
+    monkeypatch.setattr(front, 'answer', fail_print_query)
+    command = getattr(importlib.import_module('chopper_autotune.' + module), tool)
+    with pytest.raises(collect.PrinterBusy, match='print query failed'):
+        run_tool(front, command, argv + ['--yes'])
+    assert front.scripts == []
+
+
+@pytest.mark.parametrize('source', SOURCES)
 @pytest.mark.parametrize('module, tool, argv', ASKING)
 @pytest.mark.parametrize('terminal, yes, answer', [
     (False, False, None),           # a macro: run.sh starts the tool with stdin at /dev/null

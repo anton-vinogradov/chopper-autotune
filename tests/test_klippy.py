@@ -87,6 +87,84 @@ def test_error_response_raises():
     kl.close()
 
 
+@pytest.mark.parametrize('state, paused, busy', [
+    ('standby', False, False), ('complete', False, False), ('cancelled', False, False),
+    ('error', False, False),
+    ('printing', False, True), ('paused', None, True), ('standby', True, True),
+])
+def test_job_state_over_socket(state, paused, busy):
+    kl, server = make_pair()
+    try:
+        with server:
+            status = {'print_stats': {'state': state}, 'pause_resume': {'is_paused': paused}}
+            Responder(server, {'status': status}).start()
+            assert kl.is_printing() is busy
+    finally:
+        kl.close()
+
+
+@pytest.mark.parametrize('registered', [False, True])
+def test_missing_pause_state_is_allowed_only_without_pause_resume(registered):
+    kl = Klippy('<test>')
+    kl.request = lambda method, params: {'status': {'print_stats': {'state': 'standby'},
+                                                    'pause_resume': {'is_paused': None}}}
+    kl.object_list = lambda: ['print_stats', 'pause_resume'] if registered else ['print_stats']
+    if registered:
+        with pytest.raises(KlippyError, match='pause_resume'):
+            kl.is_printing()
+    else:
+        assert kl.is_printing() is False
+
+
+@pytest.mark.parametrize('tracker, motion, busy', [
+    ([], ['Idle'], False), ([], ['Ready'], False),
+    ([], ['Printing', 'Printing'], True), ([], [None], None),
+    ([None], ['Ready'], None), (['virtual_sdcard'], ['Ready'], None),
+    (['print_stats'], ['Idle'], None), (['pause_resume'], ['Idle'], None),
+])
+def test_only_a_printer_without_a_job_tracker_can_use_idle_timeout(monkeypatch, tracker, motion, busy):
+    kl = Klippy('<test>')
+    states = iter(motion)
+
+    def request(method, params=None):
+        if method == 'objects/list':
+            return {'objects': ['idle_timeout', *tracker]}
+        assert method == 'objects/query'
+        assert params['objects'] == {'print_stats': ['state'], 'pause_resume': ['is_paused'],
+                                     'idle_timeout': ['state']}
+        # Klipper returns null for a field of an object that does not exist.
+        return {'status': {'print_stats': {'state': None}, 'pause_resume': {'is_paused': None},
+                           'idle_timeout': {'state': next(states)}}}
+
+    kl.request = request
+    monkeypatch.setattr(time, 'sleep', lambda delay: None)
+    if busy is None:
+        with pytest.raises(KlippyError):
+            kl.is_printing()
+    else:
+        assert kl.is_printing() is busy
+
+
+def test_motion_from_a_previous_stage_can_settle_before_the_next_one(monkeypatch):
+    kl = Klippy('<test>')
+    elapsed = 0.
+
+    def wait(delay):
+        nonlocal elapsed
+        elapsed += delay
+
+    def request(method, params=None):
+        if method == 'objects/list':
+            return {'objects': ['idle_timeout']}
+        # A macro holds the queue through Klipper's first two 0.5 s checks.
+        motion = 'Printing' if elapsed <= 1.5 else 'Ready'
+        return {'status': {'idle_timeout': {'state': motion}}}
+
+    kl.request = request
+    monkeypatch.setattr(time, 'sleep', wait)
+    assert kl.is_printing() is False
+
+
 def test_batches_and_sample_window():
     kl, server_sock = make_pair()
     batches = [

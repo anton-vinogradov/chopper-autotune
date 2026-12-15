@@ -494,8 +494,9 @@ def move_old_copies(mk, dry_run: bool = False) -> dict:
     console line about them (old_copies); dry_run: the line alone. Returns the sections
     Klipper reads otherwise once the copies are gone (old_copies)."""
     moves, line, stale = old_copies(mk, dry_run)
-    if moves and not dry_run and mk.is_printing():
-        raise SystemExit('printer is busy printing, not touching the config')
+    if moves and not dry_run:
+        from .collect import refuse_if_printing
+        refuse_if_printing(mk, 'not touching the config')
     tell(mk, line)
     if dry_run or not moves:
         return stale
@@ -525,8 +526,8 @@ def _persist(mk, writes: 'list[tuple[str, dict[str, str]]]', what: str, lines: '
     can leave files from different items out of sync, but the originals and the record are
     already written by that point. lines: what the console gets once every edit applies,
     before the first upload of the save."""
-    if mk.is_printing():
-        raise SystemExit('printer is busy printing, not touching the config')
+    from .collect import refuse_if_printing
+    refuse_if_printing(mk, 'not touching the config')
     move_old_copies(mk)
     files = active_config_files(mk)
     if not files:
@@ -625,17 +626,14 @@ def run_apply(mk, driver_name: str, steppers: 'list[str]', chopper: tmc.Chopper)
     The motors go on first, in a request of their own (see collect.wake_stepper): toff
     written to a motor Klipper counts as off energizes it, and Klipper's own enable would
     then put its config toff back."""
-    if mk.is_printing():
-        raise SystemExit('printer is busy printing, not touching the drivers')
+    from .collect import refuse_if_printing
+    refuse_if_printing(mk, 'not touching the drivers')
     settings = mk.settings()
     why = rail_mismatch(settings, steppers, driver_name)
     if why:
         raise SystemExit(why)
     mk.gcode('\n'.join('SET_STEPPER_ENABLE STEPPER=%s ENABLE=1' % stepper for stepper in steppers))
-    if len(steppers) > 1:
-        apply_rail(mk, settings, steppers, chopper)
-    else:
-        mk.set_tmc_fields(steppers[0], chopper.fields())
+    apply_rail(mk, settings, steppers, chopper)
     for stepper in steppers:
         if not shares_enable(settings, stepper):
             continue
@@ -693,11 +691,8 @@ def applied_line(mk, manifest: dict, dataset: str, chopper: tmc.Chopper, args) -
 
 
 def apply_rail(mk, settings: dict, steppers: 'list[str]', chopper: tmc.Chopper):
-    """The set into every driver of a rail in one script, as a run writes a candidate: all
-    of them switch at one print time. Klipper stops a script at its first line that fails,
-    so a driver may have the set and its twin not: then each driver gets back the registers
-    its config gives it, as a restart would. Under klipper_tmc_autotune only a restart
-    knows them."""
+    """Klipper stops a script at the first error. Even one driver can take only
+    some fields. Recover the loaded values unless autotune owns the registers."""
     from .collect import autotune_goal, driver_config, motor_label
     try:
         mk.gcode('\n'.join(tmc.set_fields_script(stepper, chopper.fields())
@@ -719,8 +714,8 @@ def apply_rail(mk, settings: dict, steppers: 'list[str]', chopper: tmc.Chopper):
     # the action first: the display shows its first characters (failure_display)
     if stuck:
         raise SystemExit('restart Klipper (RESTART): setting %s on motor %s failed (%s), and %s '
-                         'could not be put back, so the drivers of the motor may run different '
-                         'registers' % (chopper.label(), motor, why, ', '.join(stuck)))
+                         'could not be put back. Check the registers before moving'
+                         % (chopper.label(), motor, why, ', '.join(stuck)))
     raise SystemExit('check the drivers of motor %s (DUMP_TMC): setting %s failed (%s), so each of '
                      '%s is back on the registers of its config' % (motor, chopper.label(), why,
                                                                     ', '.join(steppers)))
@@ -940,8 +935,8 @@ def run_restore_config(args) -> int:
         raise SystemExit('leave MOTOR out: BACKUP=1 puts back the whole last save, every motor '
                          'in it. To set only %s to Klipper\'s default registers: CHOPPER_RESTORE '
                          'DEFAULTS=1 MOTOR=%s' % (motors_text(args.motor), args.motor))
-    if mk.is_printing():
-        raise SystemExit('printer is busy printing, not touching the config')
+    from .collect import refuse_if_printing
+    refuse_if_printing(mk, 'not touching the config')
     move_old_copies(mk)
     if args.backup:
         record = json.loads(mk.download_config(LAST_SAVE, missing_ok=True) or 'null')

@@ -1,6 +1,7 @@
 """Minimal Moonraker HTTP client, stdlib only."""
 from __future__ import annotations
 
+import http.client
 import json
 import posixpath
 import urllib.error
@@ -8,6 +9,7 @@ import urllib.parse
 import urllib.request
 
 from . import tmc
+from .klippy import PRINT_FIELDS, print_job_active
 
 
 class MoonrakerError(RuntimeError):
@@ -39,10 +41,17 @@ class Moonraker:
             raise MoonrakerError('%s %s failed: %s' % (method, path, detail)) from e
         except OSError as e:
             raise MoonrakerError('cannot reach Moonraker at %s: %s' % (self.url, e)) from e
+        except (http.client.HTTPException, ValueError, RecursionError) as e:
+            raise MoonrakerError('invalid Moonraker response to %s %s: %s' % (method, path, e)) from e
+        if not isinstance(payload, dict) or payload.get('result') is None or 'error' in payload:
+            raise MoonrakerError('invalid Moonraker response to %s %s' % (method, path))
         return payload['result']
 
     def gcode(self, script: str):
-        return self._request('POST', '/printer/gcode/script', {'script': script})
+        result = self._request('POST', '/printer/gcode/script', {'script': script})
+        if result != 'ok':
+            raise MoonrakerError('Moonraker did not confirm the G-code script')
+        return result
 
     def set_tmc_fields(self, stepper: str, fields: dict):
         self.gcode(tmc.set_fields_script(stepper, fields))
@@ -60,8 +69,8 @@ class Moonraker:
             return None
 
     def is_printing(self) -> bool:
-        result = self._request('GET', '/printer/objects/query', {'print_stats': 'state'})
-        return result['status'].get('print_stats', {}).get('state') == 'printing'
+        return print_job_active(lambda: self._request('GET', '/printer/objects/query', PRINT_FIELDS),
+                                lambda: self._request('GET', '/printer/objects/list')['objects'])
 
     def list_config_files(self) -> 'list[str]':
         """Every file under the config root, whatever its name ends in: an [include] takes

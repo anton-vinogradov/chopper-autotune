@@ -534,7 +534,7 @@ class ZNotHomed(RunStopped):
 
 
 class PrinterBusy(RunStopped):
-    """A print runs or is paused: no motor of the run may move."""
+    """A print runs, is paused or could not be ruled out."""
 
 
 def homing_z_hop(settings: dict) -> float:
@@ -974,14 +974,15 @@ def park(kl: Klippy, hw: Hardware, release: bool = True):
             + ('\n' + motors_off_but_z(kl) if release else ''))
 
 
-def refuse_if_printing(kl: Klippy):
-    """Tuning homes, disables motors and force-moves the axis — never during a print."""
+def refuse_if_printing(printer, action: str = 'not moving anything'):
+    """An unreadable job state must also stop the run, including its other motors."""
     try:
-        printing = kl.is_printing()
-    except KlippyError:
-        return
-    if printing:
-        raise PrinterBusy('printer is busy printing — not moving anything')
+        printing = printer.is_printing()
+    except Exception as error:
+        raise PrinterBusy('cannot check print state — %s. Check Klipper and retry when idle (%s)'
+                          % (action, error)) from error
+    if printing is not False:
+        raise PrinterBusy('printer is busy printing or paused — %s' % action)
 
 
 def confirmed(args) -> bool:

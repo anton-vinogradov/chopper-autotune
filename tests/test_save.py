@@ -1,3 +1,4 @@
+import http.client
 import json
 import os
 import re
@@ -102,6 +103,50 @@ def test_run_save_refuses_when_printing():
     with pytest.raises(SystemExit, match='busy printing'):
         run_save(mk, [({'driver': '2209', 'stepper': 'stepper_x'}, tmc.Chopper(0, 8, 7, 5))])
     assert mk.uploads == []
+
+
+@pytest.mark.parametrize('operation', ['save', 'apply', 'restore', 'move copies'])
+@pytest.mark.parametrize('state, message', [
+    ('paused', 'paused'), (None, 'missing print_stats.state'), ('unknown', 'unknown print_stats.state'),
+    (OSError('disconnected'), 'disconnected'),
+])
+def test_moonraker_refuses_changes_without_an_idle_printer(monkeypatch, operation, state, message):
+    import io
+    import urllib.parse
+
+    from chopper_autotune import analyze
+    from chopper_autotune.moonraker import Moonraker
+
+    def urlopen(req, timeout):
+        assert req.get_method() == 'GET'
+        path = urllib.parse.urlsplit(req.full_url)
+        if path.path == '/printer/objects/list':
+            result = {'objects': ['print_stats', 'virtual_sdcard', 'idle_timeout']}
+        else:
+            assert path.path == '/printer/objects/query'
+            assert urllib.parse.parse_qs(path.query) == {
+                'print_stats': ['state'], 'pause_resume': ['is_paused'], 'idle_timeout': ['state']}
+            if isinstance(state, Exception):
+                raise state
+            result = {'status': {'print_stats': {'state': state}, 'idle_timeout': {'state': 'Idle'}}}
+        return io.BytesIO(json.dumps({'result': result}).encode())
+
+    monkeypatch.setattr('urllib.request.urlopen', urlopen)
+    mk = FakeMoonraker({'printer.cfg': CFG})
+    if operation == 'move copies':
+        mk.files['printer.chopper-backup.cfg'] = CFG
+    mk.is_printing = Moonraker().is_printing
+    combo = tmc.Chopper(**FIELDS)
+    with pytest.raises(SystemExit, match=message):
+        if operation == 'save':
+            run_save(mk, [({'driver': '2209', 'stepper': 'stepper_x'}, combo)])
+        elif operation == 'apply':
+            analyze.run_apply(mk, '2209', ['stepper_x'], combo)
+        elif operation == 'restore':
+            backup(mk, monkeypatch)
+        else:
+            analyze.move_old_copies(mk)
+    assert not mk.scripts and not mk.uploads and not mk.deletes
 
 
 def test_run_save_refuses_a_winner_klipper_would_not_load():
@@ -391,6 +436,69 @@ def test_moonraker_reads_the_commands_klipper_takes(monkeypatch):
         raise MoonrakerError('cannot reach Moonraker')
     monkeypatch.setattr(mk, '_request', down)
     assert mk.accepted_commands() is None
+
+
+@pytest.mark.parametrize('restore_fails', [False, True])
+def test_partial_apply_on_one_driver_restores_its_loaded_registers_or_warns(restore_fails):
+    from chopper_autotune.analyze import run_apply
+    from chopper_autotune.moonraker import MoonrakerError
+
+    mk = FakeMoonraker({}, settings={'tmc2209 stepper_x': {'driver_hend': 7}})
+    loaded = dict(tmc.KLIPPER_DEFAULT.fields(), hend=7)
+    held = loaded.copy()
+    writes = []
+
+    def apply(script):
+        if not script.startswith('SET_TMC_FIELD'):
+            return
+        writes.append(script)
+        for field, value in re.findall(r'FIELD=(\w+) VALUE=(\d+)', script):
+            if (field == 'toff' and len(writes) == 1) or (restore_fails and len(writes) == 2):
+                raise MoonrakerError('partial write')
+            held[field] = int(value)
+    mk.gcode = apply
+    with pytest.raises(SystemExit, match='restart Klipper' if restore_fails else 'DUMP_TMC'):
+        run_apply(mk, '2209', ['stepper_x'], tmc.Chopper(0, 4, 3, 5))
+    assert writes[1:] == [tmc.set_fields_script('stepper_x', loaded)]
+    assert (held == loaded) is not restore_fails
+    assert not mk.uploads
+
+
+@pytest.mark.parametrize('bad_reply', [
+    b'{"result":', b'{}', b'[]', b'{"result":null}', b'{"result":false}',
+    http.client.IncompleteRead(b'{"res'),
+])
+@pytest.mark.parametrize('restore_confirmed', [False, True])
+def test_unconfirmed_apply_only_attempts_to_restore_once(monkeypatch, bad_reply, restore_confirmed):
+    import io
+    import urllib.parse
+
+    from chopper_autotune.analyze import run_apply
+    from chopper_autotune.moonraker import Moonraker
+
+    mk = Moonraker()
+    mk.is_printing = lambda: False
+    mk.settings = lambda: {'tmc2209 stepper_x': {'driver_hend': 7}}
+    combo = tmc.Chopper(0, 4, 3, 5)
+    loaded = dict(tmc.KLIPPER_DEFAULT.fields(), hend=7)
+    scripts = []
+    ok = b'{"result":"ok"}'
+    replies = iter([ok, bad_reply, ok if restore_confirmed else bad_reply])
+
+    def urlopen(req, timeout):
+        assert req.get_method() == 'POST' and req.full_url.endswith('/printer/gcode/script')
+        scripts.append(urllib.parse.parse_qs(req.data.decode())['script'][0])
+        reply = next(replies)
+        if isinstance(reply, Exception):
+            raise reply
+        return io.BytesIO(reply)
+
+    monkeypatch.setattr('urllib.request.urlopen', urlopen)
+    with pytest.raises(SystemExit, match='DUMP_TMC' if restore_confirmed else 'restart Klipper'):
+        run_apply(mk, '2209', ['stepper_x'], combo)
+    assert scripts == ['SET_STEPPER_ENABLE STEPPER=stepper_x ENABLE=1',
+                       tmc.set_fields_script('stepper_x', combo.fields()),
+                       tmc.set_fields_script('stepper_x', loaded)]
 
 
 def test_apply_refuses_while_printing():

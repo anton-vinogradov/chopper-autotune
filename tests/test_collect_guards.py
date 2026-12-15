@@ -4,7 +4,7 @@ import time
 import pytest
 
 from chopper_autotune.cli import build_parser
-from chopper_autotune.collect import (check_resume, failure_display, refuse_if_printing,
+from chopper_autotune.collect import (PrinterBusy, check_resume, failure_display, refuse_if_printing,
                                       run_restore)
 from chopper_autotune.klippy import KlippyError
 
@@ -44,9 +44,14 @@ class FakeKl:
 
 def test_refuse_if_printing():
     refuse_if_printing(FakeKl(False))
-    with pytest.raises(SystemExit, match='busy printing'):
+    with pytest.raises(PrinterBusy, match='busy printing'):
         refuse_if_printing(FakeKl(True))
-    refuse_if_printing(FakeKl(KlippyError('no print_stats')))   # no [virtual_sdcard]: allow
+
+
+@pytest.mark.parametrize('error', [KlippyError('objects/query timed out'), OSError('socket closed')])
+def test_a_failed_print_check_stops_the_whole_run(error):
+    with pytest.raises(PrinterBusy, match=str(error)):
+        refuse_if_printing(FakeKl(error))
 
 
 @pytest.mark.parametrize('mode', ['demo', 'find-speed', 'resonance-map'])
