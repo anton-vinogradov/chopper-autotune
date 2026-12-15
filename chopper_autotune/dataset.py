@@ -15,6 +15,14 @@ RAW_DB = 'raw.sqlite3'
 NON_TUNING_MODES = ('find-speed', 'demo', 'resonance-map')
 
 
+def scan_id(speed: int, iteration: int, direction: int) -> str:
+    return 'v%03d_i%d_%s' % (speed, iteration, 'fwd' if direction > 0 else 'rev')
+
+
+def valid_magnitude(value) -> bool:
+    return type(value) in (float, int) and 0 < value <= 1e9
+
+
 def load_json(path) -> dict:
     """Best-effort read of a small instrument-state JSON; {} when absent or unreadable."""
     try:

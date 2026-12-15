@@ -55,6 +55,14 @@ def test_a_map_with_a_missing_return_has_no_peak_in_the_json_report(tmp_path):
     assert result['curve'][4] == [52, 100] and result['peaks'] == []
 
 
+def test_a_map_cannot_claim_a_peak_when_two_move_ids_are_swapped(tmp_path):
+    manifest, rows = scan()
+    rows[0]['id'], rows[1]['id'] = 'v048_i0_rev', 'v048_i0_fwd'
+    write_run(tmp_path, dict(manifest, mode='resonance-map'), rows)
+    report = summarize(tmp_path)
+    assert report['quality']['invalid'] == 2 and report['peaks'] == []
+
+
 def test_a_failure_after_a_good_move_is_not_a_successful_retry(tmp_path):
     manifest, rows = scan()
     rows[0]['id'] = 'v048_i0_fwd'

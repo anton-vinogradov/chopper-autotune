@@ -12,7 +12,7 @@ from pathlib import Path
 
 from . import tmc
 from .check_host import motor_values
-from .dataset import validation_incomplete
+from .dataset import scan_id, valid_magnitude, validation_incomplete
 from .peaks import find_peaks, recommend, smooth
 
 
@@ -100,13 +100,15 @@ def _moves(root, driver, scan, quality):
                 combo = None if scan else _registers(row, driver)
                 score = row['score']
                 magnitude = score['median_magnitude']
-                if type(magnitude) not in (float, int) or not 0 < magnitude <= 1e9:
+                if not valid_magnitude(magnitude):
                     raise ValueError
                 overflow = score.get('overflows', 0)
                 if type(overflow) is not int or overflow < 0:
                     raise ValueError
                 key = combo, speed, iteration, direction
                 if identifier is not None and not isinstance(identifier, str):
+                    raise ValueError
+                if scan and identifier is not None and identifier != scan_id(speed, iteration, direction):
                     raise ValueError
                 if key in seen or identifier in ids:
                     quality['duplicates'] += 1

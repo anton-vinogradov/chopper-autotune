@@ -24,9 +24,9 @@ from .collect import (OVERHEAD_CSV_SEC, OVERHEAD_STREAM_SEC, ForceMove, Screen, 
                       confirmed, default_dataset_root, detect_hardware, enter_spreadcycle,
                       exit_spreadcycle, fit_row, measure_baseline, now, refuse_if_printing,
                       refuse_multi_motor, report_motor_settings, run_restore)
-from .dataset import Dataset, load_json, save_json
+from .dataset import Dataset, load_json, save_json, scan_id, valid_magnitude
 from .find_speed import (build_curve, build_speed_plan, find_peaks, find_valleys, planned_ids,
-                         refuse_a_failed_scan, run_sweep, scan_id, smooth, write_report)
+                         refuse_a_failed_scan, run_sweep, smooth, write_report)
 from .klippy import Klippy, find_socket
 
 BAR_WIDTH = 32
@@ -62,9 +62,13 @@ def complete_map(ds: Dataset, planned: 'set[str]') -> bool:
             print('Repeated move after a successful %s. Start a new dataset without DATASET=.'
                   % move['id'])
             return False
-        if move['status'] != 'ok':
+        if move['status'] == 'failed' and move['id'] in planned:
             continue
-        if (move.get('direction') not in (1, -1)
+        if (move['status'] != 'ok' or not valid_magnitude(move['score'].get('median_magnitude'))):
+            print('Invalid reading for %s. Start a new dataset without DATASET=.' % move['id'])
+            return False
+        if (any(type(move.get(key)) is not int for key in ('speed', 'iteration', 'direction'))
+                or move['direction'] not in (1, -1)
                 or move['id'] != scan_id(move['speed'], move['iteration'], move['direction'])):
             print('Incorrect move ID %s. Start a new dataset without DATASET=.' % move['id'])
             return False

@@ -62,7 +62,7 @@ def test_map_state_round_trips():
 
 
 @pytest.mark.parametrize('defect', ['failed', 'missing', 'overflow', 'duplicate', 'wrong_direction',
-                                    'late_failure'])
+                                    'late_failure', 'zero', 'fractional_speed'])
 def test_an_incomplete_map_has_a_diagnostic_plot_but_no_verdict(
         stub_printer, monkeypatch, capsys, defect):
     map_mod.save_state('A', [110], [], '110→90')
@@ -85,6 +85,10 @@ def test_an_incomplete_map_has_a_diagnostic_plot_but_no_verdict(
                 return append(ds, dict(record, status='failed'))
             if defect == 'wrong_direction':
                 record['direction'] = 1
+            if defect == 'zero':
+                record['score']['median_magnitude'] = 0
+            if defect == 'fractional_speed':
+                record['speed'] = 60.5
         append(ds, record)
 
     monkeypatch.setattr(Dataset, 'append', lose_one_return)
@@ -100,6 +104,8 @@ def test_an_incomplete_map_has_a_diagnostic_plot_but_no_verdict(
     report = (stub_printer.roots[0] / 'report.html').read_text()
     assert 'median magnitude' in report and 'incomplete resonance map' in report
     assert 'resonance peaks' not in report
+    replay = check_results.summarize(stub_printer.roots[0])
+    assert replay['replay'] == 'incomplete' and replay['peaks'] == []
     assert load_json(map_mod.STATE) == {'B': previous['B']}
 
 

@@ -14,7 +14,7 @@ from .collect import (OVERHEAD_CSV_SEC, OVERHEAD_STREAM_SEC, ForceMove, RunStopp
                       rail_of, refuse_if_printing,
                       refuse_multi_motor, refuse_other_motion, report_motor_settings,
                       set_rail_fields, tell_next, travel_for)
-from .dataset import Dataset
+from .dataset import Dataset, scan_id
 from .klippy import Klippy, find_socket
 from .peaks import find_peaks, find_valleys, recommend, smooth
 from .rail import motion_for
@@ -28,10 +28,6 @@ def cruise_for(speed: float, accel: float, travel_limit: float, requested: float
         return 0.0
     available = (travel_limit - speed * speed / accel) / speed
     return min(requested, available)
-
-
-def scan_id(speed: int, iteration: int, direction: int) -> str:
-    return 'v%03d_i%d_%s' % (speed, iteration, 'fwd' if direction > 0 else 'rev')
 
 
 def rising_at_edge(curve: 'list[tuple[int, float]]', max_speed: int, step: int) -> bool:
