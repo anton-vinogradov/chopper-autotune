@@ -41,6 +41,13 @@ def save_json(path, data: dict, merge: bool = False):
         pass
 
 
+def validation_incomplete(manifest: dict) -> bool:
+    """A search that requested repeat measurements records a winner only after they finish.
+    A grid with VALIDATE=0 has no winner by design. Older runs may omit VALIDATE entirely."""
+    count = manifest.get('validate')
+    return type(count) is int and count > 0 and not manifest.get('winner')
+
+
 def measured_steppers(manifest: dict) -> 'list[str]':
     """The drivers a dataset measured, the ones its winner is for: a rail run's whole rail
     ('steppers'); else its one motor, as every dataset from before rails."""

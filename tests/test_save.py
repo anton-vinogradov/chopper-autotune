@@ -682,6 +682,49 @@ def test_a_run_without_a_winner_is_not_saved_and_the_line_says_how_to_save_it(
     assert 'driver_TOFF: %d' % A.toff in analyzed.files['printer.cfg'].split('[tmc2209 stepper_y]')[0]
 
 
+def test_a_failed_validation_skips_only_that_motor_and_offers_no_override(runs, save):
+    runs('01_x', 'x', A, age=60)
+    runs('02_x', 'x', top=B, validate=3)
+    runs('03_y', 'y', B)
+    mk = save('MOTOR=AB')
+    assert changed(mk) == {'stepper_y'}
+    reason = console(mk)[0]
+    assert '02_x' in reason and 'incomplete' in reason and 'CHOPPER_TUNE MOTOR=A' in reason
+    assert 'SAVE=1' not in reason
+
+
+def test_a_failed_search_never_saves_the_previous_winner(runs, save):
+    from chopper_autotune.dataset import Dataset
+    runs('01_x', 'x', A, age=60)
+    ds = Dataset(runs('02_x', 'x', validate=3))
+    ds.append({'id': 'baseline', 'kind': 'baseline', 'status': 'ok'})
+    assert changed(save('MOTOR=A')) == {'stepper_x'}
+    ds.append({'id': B.label(), 'kind': 'move', 'status': 'failed', **B.fields(), 'error': 'timeout'})
+    mk = FakeMoonraker({'printer.cfg': CFG_ABE})
+    with pytest.raises(SystemExit, match='incomplete for run 02_x'):
+        save('MOTOR=A', mk=mk)
+    assert not mk.uploads and 'RESTART' not in mk.scripts
+
+
+def test_incomplete_validation_allows_analysis_but_no_recommendation_or_write(
+        runs, monkeypatch, capsys):
+    from chopper_autotune import analyze
+    from chopper_autotune.cli import build_parser
+    root = runs('02_x', 'x', top=A, validate=3)
+    monkeypatch.setattr(analyze, 'Moonraker', lambda url: pytest.fail('contacted the printer'))
+    titles = []
+    monkeypatch.setattr(analyze, 'write_report', lambda ranked, driver, hearing, title, path:
+                        titles.append(title))
+    argv = ['analyze', str(root)]
+    assert analyze.run_analyze(build_parser().parse_args(argv)) == 0
+    assert titles == ['tmc2209 stepper_x (validation incomplete)']
+    out = capsys.readouterr().out
+    assert 'rank  tbl' in out and 'incomplete' in out and 'printer.cfg' not in out
+    for action in ('--apply', '--save'):
+        with pytest.raises(SystemExit, match='incomplete'):
+            analyze.run_analyze(build_parser().parse_args(argv + [action]))
+
+
 def test_a_run_stopped_before_its_first_measurement_leaves_the_older_one_in_force(runs, save):
     # as collect writes it: the noise floor with the motors off, then a move that failed
     from chopper_autotune.dataset import Dataset
