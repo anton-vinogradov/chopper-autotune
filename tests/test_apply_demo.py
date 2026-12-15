@@ -17,6 +17,7 @@ from chopper_autotune import analyze, collect, demo, find_speed, tmc
 from chopper_autotune.analyze import register_options, updated_options
 from chopper_autotune.cli import build_parser
 from chopper_autotune.dataset import Dataset
+from chopper_autotune.klippy import KlippyError
 from test_klipper_front import SOURCES, assert_clean, printer_cfg, require, run_tool
 from test_next_step import pasted
 
@@ -432,6 +433,33 @@ def test_a_demo_while_printing_refuses_before_it_reads_a_driver(source, argv, mo
     with pytest.raises(collect.PrinterBusy, match='busy printing'):
         run_demo(front, monkeypatch, argv, kl)
     assert sent_since(front, start) == [] and front.moves == []
+
+
+@pytest.mark.parametrize('source', SOURCES)
+@pytest.mark.parametrize('read', ['timeout', 'disconnect', 'missing'])
+def test_a_demo_cannot_undo_live_registers_when_it_cannot_read_them(source, read, monkeypatch):
+    require(source)
+    front = klipper_front.Front(source, tuned(printer_cfg(), stepper_x=TUNED['x']))
+    front.run(tmc.set_fields_script('stepper_x', LIVE.fields()))
+    live, start = chips(front), len(front.scripts)
+    kl = front.connect()
+    output = kl.gcode_output
+
+    def unreadable(script):
+        if script == 'DUMP_TMC STEPPER=stepper_x REGISTER=CHOPCONF':
+            if read == 'timeout':
+                raise KlippyError('DUMP_TMC timed out')
+            if read == 'disconnect':
+                raise BrokenPipeError('klippy connection closed')
+            return []
+        return output(script)
+    kl.gcode_output = unreadable
+    with pytest.raises(collect.RunStopped, match='DUMP_TMC.*stepper_x'):
+        run_demo(front, monkeypatch, ['--motor', 'a', '--speed', '60', '--rounds', '1',
+                                      '--repeats', '1'], kl)
+    assert not front.homings and not front.moves
+    assert all(line.startswith('DUMP_TMC ') for line in sent_since(front, start))
+    assert chips(front) == live
 
 
 @pytest.mark.parametrize('source', SOURCES)

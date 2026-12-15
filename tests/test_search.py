@@ -4,6 +4,8 @@ import itertools
 import pytest
 
 from chopper_autotune import tmc
+from chopper_autotune.cli import build_parser
+from chopper_autotune.collect import collect, measurement_id
 from chopper_autotune.dataset import Dataset
 from chopper_autotune.search import (_spanning_starts, coordinate_descent, dataset_history,
                                      descent_budget, multi_start_descent, penalized_score,
@@ -95,6 +97,47 @@ def test_simulate_on_synthetic_grid(tmp_path, capsys):
     assert 'Gap to global optimum: 0.0%' in out
 
 
+def grid_with_one_click(tmp_path, clean_magnitude):
+    ds = Dataset.create(tmp_path / 'grid', {'driver': '2209', 'search': 'grid',
+                                            **tmc.Hearing().manifest_fields()})
+    for combo, magnitude in ((tmc.Chopper(2, 1, 0, 0), 100),
+                             (tmc.Chopper(2, 1, 1, 0), clean_magnitude)):
+        for direction in (1, -1):
+            score = {'median_magnitude': magnitude}
+            if direction == -1:  # the outward move predates click counts
+                score['clicks'] = int(combo.hstrt == 0)
+            ds.append({'id': measurement_id(combo, 58, 0, direction), 'kind': 'move',
+                       'status': 'ok', 'direction': direction, 'speed': 58, 'iteration': 0,
+                       **combo.fields(), 'score': score})
+    return ds
+
+
+@pytest.mark.parametrize('clean_magnitude, winner, score', [
+    (125, 'tbl2_toff1_hstrt1_hend0', 125.0),
+    (175, 'tbl2_toff1_hstrt0_hend0', 150.0),  # one click in two moves costs 50%
+])
+def test_simulate_counts_clicks_per_move_like_a_resumed_descent(
+        tmp_path, capsys, stub_printer, clean_magnitude, winner, score):
+    ds = grid_with_one_click(tmp_path, clean_magnitude)
+    assert run_simulate(argparse.Namespace(dataset=ds.root)) == 0
+    out = capsys.readouterr().out
+    expected = '%s -> %.1f' % (winner, score)
+    assert 'Descent best: ' + expected in out
+    assert 'Global best:  ' + expected in out
+
+    args = build_parser().parse_args(['collect', '--speed', '58', '--search', 'descent',
+                                      '--tbl', '2', '--toff', '1', '--hstrt', '0:1', '--hend', '0',
+                                      '--dataset', str(ds.root), '--validate', '0', '--yes'])
+    assert collect(stub_printer.kl(), args)[0] == 0
+    assert not stub_printer.measured
+    assert 'Descent best ' + winner in capsys.readouterr().out
+
+
+def test_clicks_can_change_the_start_for_the_next_motor(tmp_path):
+    ds = grid_with_one_click(tmp_path, 125)
+    assert seed_start(ds, DRIVER, tmc.Hearing()) == tmc.Chopper(2, 1, 1, 0)
+
+
 def test_seed_start_picks_penalized_best_and_adapts_tpfd(tmp_path):
     ds = Dataset.create(tmp_path / 'seed', {})
     quiet = {'tbl': 0, 'toff': 4, 'hstrt': 7, 'hend': 5, 'tpfd': 4}     # 35.7 kHz
@@ -160,11 +203,10 @@ def test_dataset_history_groups_directions(tmp_path):
                    'tbl': 1, 'toff': 5, 'hstrt': 4, 'hend': 4,
                    'score': {'median_magnitude': magnitude}})
     history = dataset_history(ds)
-    assert history[tmc.Chopper(1, 5, 4, 4)] == [100.0, 200.0]
+    assert history[tmc.Chopper(1, 5, 4, 4)].magnitudes == [100.0, 200.0]
 
 
-def test_dataset_transients_sums_clicks(tmp_path):
-    from chopper_autotune.search import dataset_transients
+def test_dataset_history_sums_clicks(tmp_path):
     ds = Dataset.create(tmp_path / 'ds', {})
     ds.append({'id': 'a_fwd', 'kind': 'move', 'status': 'ok',
                'tbl': 1, 'toff': 5, 'hstrt': 4, 'hend': 4,
@@ -172,7 +214,7 @@ def test_dataset_transients_sums_clicks(tmp_path):
     ds.append({'id': 'a_rev', 'kind': 'move', 'status': 'ok',
                'tbl': 1, 'toff': 5, 'hstrt': 4, 'hend': 4,
                'score': {'median_magnitude': 100.0}})          # pre-clicks record
-    assert dataset_transients(ds)[tmc.Chopper(1, 5, 4, 4)] == 2
+    assert dataset_history(ds)[tmc.Chopper(1, 5, 4, 4)].clicks == 2
 
 
 def test_click_penalty_beats_a_small_median_win():

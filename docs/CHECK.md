@@ -41,6 +41,7 @@ python3 ~/chopper-autotune/check.py --dataset ~/printer_data/config/chopper-auto
 | `Incomplete scan` | Check for missing, failed, duplicate or invalid moves, overflow warnings and deviations from the plan. There is no recommendation. An extended scan may exceed its original plan. |
 | `Recorded winner` | The search recorded this combination. Check the comparison in `tune.log` before [saving](../README.md#review). |
 | `validation_incomplete` | The final check did not finish. [How to resume the search](COMMANDS.md#chopper_analyze). |
+| `cleanup_incomplete` | The run stopped before it could confirm cleanup. Check [the log and printer settings](SETUP.md#homing-and-driver-temperature) before homing. You can inspect the run. Saving and applying it are blocked. |
 
 In the JSON file, `host` describes the machine at check time and `runs[].recorded` describes each original plan. For new runs, `runs[].recorded.motor_settings` and the run log show the `run_current`, `microsteps` and `interpolate` settings Klipper had loaded. Older datasets lack this field. Do not fill the gap with today’s values from `host`. `curve` lists speed and median vibration pairs. `directions` gives counts and mean vibration for each direction. It pools repeats and speeds, so it cannot establish a gain in the final rounds.
 

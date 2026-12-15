@@ -8,7 +8,7 @@ and its composites, workable for PETG at our tiny oscillations; ABS owners pass
 TEMP=240). FORCE_MOVE bypasses Klipper's cold-extrusion protection, so the temperature
 guard here is ours. The motion is a net-zero oscillation of a few mm of filament — it
 never chews one spot of the filament and never drags melt into the cold zone. The
-heater is switched off on every exit path.
+tool requests heater shutdown on every exit path after heating starts.
 """
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ import statistics
 
 from . import tmc
 from .collect import (Screen, autotune_advice, autotune_goal, autotune_stealth, autotune_tag,
-                      capture_stream, confirmed, detect_hardware, live_chopper, live_stealth,
+                      capture_stream, confirmed, detect_hardware, live_stealth, managed_registers,
                       refuse_autotune_save, refuse_if_printing, refuse_nothing_to_try, round_order,
                       run_restore, unexpected_stealth, wake_stepper)
 from .dataset import load_json, save_json
@@ -94,13 +94,7 @@ def autotune_extruder_baseline(kl: Klippy, driver: tmc.Driver, configured: dict)
     extruder klipper_tmc_autotune manages, its own, read live after the enable."""
     if autotune_goal(kl.settings(), 'extruder') is None:
         return configured
-    live = live_chopper(kl, 'extruder', driver)
-    if live is None:
-        print('extruder: klipper_tmc_autotune manages it, and its registers could not be read: '
-              'the run ends on the config registers; restart Klipper afterwards')
-        return configured
-    print('extruder: klipper_tmc_autotune registers %s, put back at the end' % live)
-    return live
+    return managed_registers(kl, 'extruder', driver)
 
 
 def heat_script(temp: float) -> str:
@@ -164,6 +158,23 @@ def descent(hw, kl, driver, speed: float, hearing: tmc.Hearing, screen: Screen, 
     return winner, cache
 
 
+def restore_extruder(kl: Klippy, driver: tmc.Driver, baseline: dict, stealth, untouched: bool):
+    # A stop during heating can leave the driver disabled. Enable it before a
+    # register write so Klipper can switch it off again even without an enable pin.
+    def registers():
+        if not untouched:
+            wake_stepper(kl, 'extruder')
+            fields = tmc.baseline_chopper(baseline, default=driver.default).fields()
+            kl.gcode(tmc.set_fields_script('extruder', fields))
+
+    def mode():
+        if not untouched and stealth:
+            kl.gcode(tmc.set_fields_script('extruder', {stealth[0]: stealth[2]}))
+
+    run_restore(registers, mode, lambda: kl.gcode(heat_script(0)),
+                lambda: kl.gcode('SET_STEPPER_ENABLE STEPPER=extruder ENABLE=0'))
+
+
 def extruder_show(kl: Klippy, speed: float, driver: tmc.Driver, baseline_regs: dict,
                   stealth: 'tuple | None', temp: float) -> int:
     """Audible before/after for the E motor, the E analogue of CHOPPER_DEMO: 2 rounds, each
@@ -207,21 +218,14 @@ def extruder_show(kl: Klippy, speed: float, driver: tmc.Driver, baseline_regs: d
                 magnitude, _ = measure(hw, speed)
                 magnitudes[label].append(magnitude)
                 print('   magnitude %.0f' % magnitude)
-        d = sum(magnitudes['defaults']) / len(magnitudes['defaults'])
-        t = sum(magnitudes['tuned']) / len(magnitudes['tuned'])
-        from .demo import gain, round_result, write_state
-        write_state('extruder', tmc.baseline_chopper(baseline_regs, default=driver.default), d / t)
-        screen.final(round_result('Extruder', d, t), 'E %s' % gain(d, t, short=True))
     finally:
-        run_restore(
-            # the motor on before any register write (wake_stepper): a stop during the heat-up
-            # would otherwise energize a driver without an enable pin that Klipper counts off
-            lambda: untouched or wake_stepper(kl, 'extruder'),
-            lambda: untouched or kl.gcode(tmc.set_fields_script('extruder', baseline_regs)),
-            lambda: untouched or stealth and kl.gcode(tmc.set_fields_script(
-                'extruder', {stealth[0]: stealth[2]})),
-            lambda: kl.gcode(heat_script(0)),
-            lambda: kl.gcode('SET_STEPPER_ENABLE STEPPER=extruder ENABLE=0'))
+        restore_extruder(kl, driver, baseline_regs, stealth, untouched)
+
+    d = sum(magnitudes['defaults']) / len(magnitudes['defaults'])
+    t = sum(magnitudes['tuned']) / len(magnitudes['tuned'])
+    from .demo import gain, round_result, write_state
+    write_state('extruder', tmc.baseline_chopper(baseline_regs, default=driver.default), d / t)
+    screen.final(round_result('Extruder', d, t), 'E %s' % gain(d, t, short=True))
     return 0
 
 
@@ -330,43 +334,33 @@ def extruder_tune(kl: Klippy, args) -> int:
                 scores.append(penalized_score(combo, [magnitude], driver, hearing, float(clicks)))
             rescored[combo] = statistics.mean(scores)
             print('  validate %s: %.0f' % (combo.label(), rescored[combo]))
-        winner = min(rescored, key=rescored.get)
-        save_winner_state(driver_name, winner, autotune_tag(driver_name, autotune_goal(settings, 'extruder')),
-                          hearing)
-
-        print('\n=== Extruder winner ===')
-        print('%s  score %.0f  (f_chop %.1f kHz, h_eff %d)'
-              % (winner.label(), rescored[winner],
-                 tmc.chopper_freq_hz(winner, driver) / 1000.0,
-                 tmc.effective_hysteresis(winner)))
-        print('[tmc%s extruder]' % driver_name)
-        for key, value in winner.fields().items():
-            print('driver_%s: %d' % (key, value))
-        screen.final('Chopper E: %s score %.0f' % (winner.label(), rescored[winner]),
-                     'E %s' % winner.compact())
-
-        if args.save:
-            from .analyze import _persist, register_options, save_refusal
-            from .moonraker import Moonraker
-            why = save_refusal(settings, driver_name, 'extruder', fields=winner.fields())
-            if why:
-                raise SystemExit(why)
-            _persist(Moonraker(args.url),
-                     [('tmc%s extruder' % driver_name, register_options(winner.fields()))],
-                     'the extruder registers')
-        elif autotune_goal(settings, 'extruder') is not None:
-            print(autotune_advice(settings, driver_name, 'extruder'))
-        else:
-            print('SAVE_LAST=1 persists this winner into the config without re-tuning')
-        return 0
     finally:
-        run_restore(
-            # a stock config carries no driver_* lines (empty baseline) — fall back to
-            # Klipper defaults rather than silently leaving the last swept combo active
-            lambda: untouched or wake_stepper(kl, 'extruder'),    # as in extruder_show
-            lambda: untouched or kl.gcode(tmc.set_fields_script(
-                'extruder', baseline_regs or tmc.stock_chopper(driver, False).fields())),
-            lambda: untouched or stealth and kl.gcode(tmc.set_fields_script(
-                'extruder', {stealth[0]: stealth[2]})),
-            lambda: kl.gcode(heat_script(0)),
-            lambda: kl.gcode('SET_STEPPER_ENABLE STEPPER=extruder ENABLE=0'))
+        restore_extruder(kl, driver, baseline_regs, stealth, untouched)
+
+    winner = min(rescored, key=rescored.get)
+    save_winner_state(driver_name, winner, autotune_tag(driver_name, autotune_goal(settings, 'extruder')),
+                      hearing)
+    print('\n=== Extruder winner ===')
+    print('%s  score %.0f  (f_chop %.1f kHz, h_eff %d)'
+          % (winner.label(), rescored[winner],
+             tmc.chopper_freq_hz(winner, driver) / 1000.0,
+             tmc.effective_hysteresis(winner)))
+    print('[tmc%s extruder]' % driver_name)
+    for key, value in winner.fields().items():
+        print('driver_%s: %d' % (key, value))
+    screen.final('Chopper E: %s score %.0f' % (winner.label(), rescored[winner]),
+                 'E %s' % winner.compact())
+    if args.save:
+        from .analyze import _persist, register_options, save_refusal
+        from .moonraker import Moonraker
+        why = save_refusal(settings, driver_name, 'extruder', fields=winner.fields())
+        if why:
+            raise SystemExit(why)
+        _persist(Moonraker(args.url),
+                 [('tmc%s extruder' % driver_name, register_options(winner.fields()))],
+                 'the extruder registers')
+    elif autotune_goal(settings, 'extruder') is not None:
+        print(autotune_advice(settings, driver_name, 'extruder'))
+    else:
+        print('SAVE_LAST=1 persists this winner into the config without re-tuning')
+    return 0

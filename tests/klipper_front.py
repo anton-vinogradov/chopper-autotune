@@ -720,6 +720,7 @@ class Front:
             self.gcode.register_output_handler(
                 lambda line: [listener(line) for listener in list(self.listeners)])
             printer.objects['configfile'] = Configfile(self)
+            printer.objects['idle_timeout'] = types.SimpleNamespace(get_status=lambda t: {'state': 'Ready'})
             toolhead = import_module('toolhead')
             self.toolhead = toolhead.ToolHead(Config(self, 'printer'))
             printer.objects['toolhead'] = self.toolhead

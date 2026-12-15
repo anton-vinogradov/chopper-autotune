@@ -15,6 +15,14 @@ RAW_DB = 'raw.sqlite3'
 NON_TUNING_MODES = ('find-speed', 'demo', 'resonance-map')
 
 
+def scan_id(speed: int, iteration: int, direction: int) -> str:
+    return 'v%03d_i%d_%s' % (speed, iteration, 'fwd' if direction > 0 else 'rev')
+
+
+def valid_magnitude(value) -> bool:
+    return type(value) in (float, int) and 0 < value <= 1e9
+
+
 def load_json(path) -> dict:
     """Best-effort read of a small instrument-state JSON; {} when absent or unreadable."""
     try:
@@ -50,7 +58,9 @@ def written(path: Path) -> float:
 
 def validation_incomplete(manifest: dict) -> bool:
     """A search that requested repeat measurements records a winner only after they finish.
-    A grid with VALIDATE=0 has no winner by design. Older runs may omit VALIDATE entirely."""
+    Even a grid with VALIDATE=0 needs a completed restore. Older runs may omit both fields."""
+    if manifest.get('cleanup_complete') is False:
+        return True
     count = manifest.get('validate')
     return type(count) is int and count > 0 and not manifest.get('winner')
 
@@ -75,6 +85,9 @@ class Dataset:
         ds = cls(root)
         ds.root.mkdir(parents=True, exist_ok=True)
         if not ds.manifest_path.exists():
+            if ds.records_path.exists():
+                raise SystemExit('measurements.jsonl has no manifest.json. Start a new dataset '
+                                 'without DATASET= to avoid mixing runs')
             ds.manifest_path.write_text(json.dumps(manifest, indent=2) + '\n')
         return ds
 

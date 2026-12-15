@@ -69,7 +69,8 @@ Restoring baseline registers, homing
   "speeds": [
     60
   ],
-  "total_moves": 24
+  "total_moves": 24,
+  "cleanup_complete": false
 }
 === measurements.jsonl ===
 {"id": "baseline", "kind": "baseline", "source": "stream", "ts": "<time>", "score": {"samples": 320, "sample_rate_hz": 401.3, "median_magnitude": 4.9891946709401225, "p95_magnitude": 6.788736613313221, "rms": 5.002311778648265}, "status": "ok"}

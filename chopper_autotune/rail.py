@@ -7,13 +7,13 @@ first homing to the last. MAP and CURRENT drive one motor: they refuse such an a
 from __future__ import annotations
 
 import math
-import sys
 
 from . import tmc
-from .collect import (ForceMove, Hardware, RunStopped, ThermalGuard, autotune_goal,
+from .collect import (ForceMove, GantryUnhomed, Hardware, RegistersStuck, RunStopped,
+                      ThermalGuard, autotune_goal,
                       driver_of, exit_spreadcycle, gear_factor, home_xy, motor_label, rail_steppers,
                       rail_twins, refuse_after_shutdown, refuse_blind_z_hop, refuse_if_printing,
-                      refused, rehome_unless_hot, release_gantry, restore_chopper, run_restore,
+                      restore_chopper, restore_drivers, run_restore,
                       set_rail_fields, travel_for, xy_driver_sections)
 from .current import (accel_along, axis_limits, belt_cap, free_strokes, live_limits, stress_vector,
                       velocity_caps, velocity_needs)
@@ -33,17 +33,6 @@ RUNNING_OPTIONS = ('run_current', 'hold_current', 'stealthchop_threshold', 'cool
                    'driver_semin', 'driver_semax', 'driver_seup', 'driver_sedn', 'driver_seimin',
                    'driver_sfilt', 'high_velocity_threshold', 'driver_vhighfs', 'driver_vhighchm',
                    'interpolate')
-
-
-class GantryUnhomed(RunStopped):
-    """A move needs an axis homed that is not, and the run stops and hands the gantry over
-    (decision 7): X or Y lost its homing mid-run (M84, a failed G28), where the motors of a
-    rail may have settled apart while off and a [motors_sync] lost its sync; or Z, which a
-    mesh or [z_thermal_adjust] moves under the moves."""
-
-
-class RegistersStuck(RunStopped):
-    """A register or mode write around a homing failed: no G28 on registers unknown."""
 
 
 def step_option(settings: dict, stepper: str, option: str):
@@ -573,55 +562,6 @@ class RailMove:
                              'failed (%s), so the run stopped' % ' '.join(str(failure).split()))
 
     def restore(self, *after):
-        """Every step of the way back gets its chance (run_restore): each driver its own
-        registers, then its own mode, then the limits, then the closing homing, the bed
-        mesh after it; `after` last. A driver not put back, or a closing homing that
-        failed, ends the run as a failure once every step had its chance, after a refusal
-        of this motor too: what runs next (TUNE's next motor, DEMO's after a refusal of
-        this one) would home on that driver, or on motors of a rail that may sit apart."""
-        kl, drives, failed, unhomed = self.kl, self.drives, [], []
-
-        def tracked(step):
-            def run():
-                try:
-                    step()
-                except BaseException:
-                    failed.append(step)
-                    raise
-            return run
-        run_restore(*[tracked(lambda drive=drive: restore_chopper(kl, drive)) for drive in drives],
-                    *[tracked(lambda drive=drive: exit_spreadcycle(kl, drive)) for drive in drives],
-                    *self.restores, lambda: self.close(failed, unhomed), *self.reloads, *after)
-        flying = sys.exc_info()[1]
-        if flying is not None and not refused(flying):
-            return
-        if failed:
-            # the display shows 'FAIL ' and the first characters of this (failure_display)
-            raise RegistersStuck('check the X/Y drivers (DUMP_TMC), then home by hand: one of the '
-                                 'drivers of %s could not be put back after the run (above)'
-                                 % self.motors)
-        if unhomed:
-            refuse_after_shutdown(unhomed[0])
-            # the display shows 'FAIL ' and the first characters of this (failure_display)
-            raise GantryUnhomed('home X and Y again: the final homing failed (%s), so the run '
-                                'stopped; the X/Y motors are off%s'
-                                % (' '.join(str(unhomed[0]).split()), self.resync))
-
-    def close(self, failed: list, unhomed: list):
-        """The closing homing, on the drivers' own registers. If one of them could not be
-        put back, a G28 might run on a candidate's; if X or Y lost the homing, the motors
-        of a rail may sit apart: the gantry goes to the user's hands instead. So it does
-        when this G28 fails: after a failed homing Klipper switches every motor off."""
-        if not failed and not isinstance(sys.exc_info()[1], GantryUnhomed):
-            try:
-                rehome_unless_hot(self.kl)
-                return
-            except KlippyError as failure:
-                unhomed.append(failure)
-        release_gantry(self.kl, cycle=True)
-        if failed:
-            print('Not homing: a driver could not be put back (above), and a G28 on a candidate\'s '
-                  'registers can home wrong. The X/Y motors are off: check each driver with DUMP_TMC, '
-                  'then home by hand')
-        if unhomed:
-            raise unhomed[0]
+        # Restore the motion limits before homing and reload the bed mesh afterwards.
+        restore_drivers(self.kl, self.drives, *self.restores,
+                        after=(*self.reloads, *after), resync=self.resync)

@@ -14,7 +14,7 @@ from .collect import (OVERHEAD_CSV_SEC, OVERHEAD_STREAM_SEC, ForceMove, RunStopp
                       rail_of, refuse_if_printing,
                       refuse_multi_motor, refuse_other_motion, report_motor_settings,
                       set_rail_fields, tell_next, travel_for)
-from .dataset import Dataset
+from .dataset import Dataset, scan_id
 from .klippy import Klippy, find_socket
 from .peaks import find_peaks, find_valleys, recommend, smooth
 from .rail import motion_for
@@ -28,10 +28,6 @@ def cruise_for(speed: float, accel: float, travel_limit: float, requested: float
         return 0.0
     available = (travel_limit - speed * speed / accel) / speed
     return min(requested, available)
-
-
-def scan_id(speed: int, iteration: int, direction: int) -> str:
-    return 'v%03d_i%d_%s' % (speed, iteration, 'fwd' if direction > 0 else 'rev')
 
 
 def rising_at_edge(curve: 'list[tuple[int, float]]', max_speed: int, step: int) -> bool:
@@ -143,9 +139,10 @@ def write_report(curve: 'list[tuple[int, float]]', peaks: 'list[int]', title: st
     magnitudes = [magnitude for _, magnitude in curve]
     fig = go.Figure()
     fig.add_trace(go.Scatter(x=speeds, y=magnitudes, mode='lines+markers', name='median magnitude'))
-    fig.add_trace(go.Scatter(x=[speeds[i] for i in peaks], y=[magnitudes[i] for i in peaks],
-                             mode='markers', marker={'size': 12, 'color': '#d62728'},
-                             name='resonance peaks'))
+    if peaks:
+        fig.add_trace(go.Scatter(x=[speeds[i] for i in peaks], y=[magnitudes[i] for i in peaks],
+                                 mode='markers', marker={'size': 12, 'color': '#d62728'},
+                                 name='resonance peaks'))
     fig.update_layout(title=title, xaxis_title='speed, mm/s', yaxis_title='median magnitude')
     fig.write_html(path)
 
@@ -241,8 +238,12 @@ def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | 
         **motion.manifest_fields(),
     }
     ds = Dataset.create(root, manifest)
-    refuse_other_motion(ds.manifest(), manifest)
-    check_motor_settings(ds.manifest(), settings)
+    stored = ds.manifest()
+    if stored.get('mode') == 'resonance-map':
+        raise SystemExit('start a new dataset without DATASET=: CHOPPER_FIND_SPEED uses stock '
+                         'registers. Only CHOPPER_MAP can resume this map')
+    refuse_other_motion(stored, manifest)
+    check_motor_settings(stored, settings)
     done = ds.done_ids()
     if done:
         print('Resuming %s: %d measurements already present' % (root, len(done)))

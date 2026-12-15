@@ -219,15 +219,22 @@ def resolve_autotune_baseline(kl: Klippy, hw: Hardware, restores: bool = True):
     restores=False: a tool that leaves the registers alone (map, envelope) only reports."""
     if hw.autotune is None:
         return
-    live = live_chopper(kl, hw.stepper, hw.driver)
+    if restores:
+        hw.baseline = managed_registers(kl, hw.stepper, hw.driver)
+    else:
+        live = live_chopper(kl, hw.stepper, hw.driver)
+        if live is not None:
+            print('%s: klipper_tmc_autotune registers %s' % (hw.stepper, live))
+        return live
+
+
+def managed_registers(kl: Klippy, stepper: str, driver: tmc.Driver) -> dict:
+    live = live_chopper(kl, stepper, driver)
     if live is None:
-        print('%s: klipper_tmc_autotune manages it, and its registers could not be read%s'
-              % (hw.stepper, ': the run ends on the config registers; restart Klipper afterwards '
-                             'to get autotune\'s back' if restores else ''))
-        return
-    print('%s: klipper_tmc_autotune registers %s%s' % (hw.stepper, live, ', put back at the end'
-                                                        if restores else ''))
-    hw.baseline = live
+        raise RunStopped('check %s with DUMP_TMC: cannot read the klipper_tmc_autotune '
+                         'registers to put back after the run' % stepper)
+    print('%s: klipper_tmc_autotune registers %s, put back at the end' % (stepper, live))
+    return live
 
 
 def resolve_stealth(kl: Klippy, hw: Hardware):
@@ -518,6 +525,17 @@ class RunStopped(SystemExit):
     """A stop of the whole run, never a per-motor skip (see demo.run_demo)."""
 
 
+class GantryUnhomed(RunStopped):
+    """A move needs an axis homed that is not, and the run stops and hands the gantry over
+    (decision 7): X or Y lost its homing mid-run (M84, a failed G28), where the motors of a
+    rail may have settled apart while off and a [motors_sync] lost its sync; or Z, which a
+    mesh or [z_thermal_adjust] moves under the moves."""
+
+
+class RegistersStuck(RunStopped):
+    """A register or mode write around a homing failed: no G28 on registers unknown."""
+
+
 def refused(stop: BaseException) -> bool:
     """A refusal of one motor: a SystemExit with a message, not a RunStopped. The integer
     code is the SIGTERM handler's (CHOPPER_STOP), which stops everything."""
@@ -534,7 +552,7 @@ class ZNotHomed(RunStopped):
 
 
 class PrinterBusy(RunStopped):
-    """A print runs or is paused: no motor of the run may move."""
+    """A print runs, is paused or could not be ruled out."""
 
 
 def homing_z_hop(settings: dict) -> float:
@@ -678,6 +696,7 @@ def rehome_unless_hot(kl: Klippy):
     except ZNotHomed as refused:
         print('not re-homing: %s' % refused)
         release_gantry(kl, cycle=True)
+        raise
 
 
 def wake_stepper(kl: Klippy, stepper: str):
@@ -974,14 +993,15 @@ def park(kl: Klippy, hw: Hardware, release: bool = True):
             + ('\n' + motors_off_but_z(kl) if release else ''))
 
 
-def refuse_if_printing(kl: Klippy):
-    """Tuning homes, disables motors and force-moves the axis — never during a print."""
+def refuse_if_printing(printer, action: str = 'not moving anything'):
+    """An unreadable job state must also stop the run, including its other motors."""
     try:
-        printing = kl.is_printing()
-    except KlippyError:
-        return
-    if printing:
-        raise PrinterBusy('printer is busy printing — not moving anything')
+        printing = printer.is_printing()
+    except Exception as error:
+        raise PrinterBusy('cannot check print state — %s. Check Klipper and retry when idle (%s)'
+                          % (action, error)) from error
+    if printing is not False:
+        raise PrinterBusy('printer is busy printing or paused — %s' % action)
 
 
 def confirmed(args) -> bool:
@@ -995,22 +1015,60 @@ def confirmed(args) -> bool:
     return False
 
 
-def run_restore(*steps):
-    """Run every restore step even when one fails or a second SIGTERM lands mid-restore:
-    registers, spreadCycle and homing must each get their chance. A Stop swallowed there
-    (SIGTERM's integer exit, Ctrl-C) still ends the run once the steps are done, unless
-    the run is on its way out already: another exception in flight keeps its own cause."""
-    stop = None
-    for step in steps:
+def run_restore(*steps, home: 'Klippy | None' = None, after=(), resync: str = ''):
+    """Finish independent cleanup even on a second Stop. A failed driver or motion
+    restore rules out homing on the test settings. Only a successful cleanup may
+    lead to another motor, a result or a save."""
+    flying = sys.exc_info()[1]
+    failures = []
+
+    def attempt(step):
         try:
             step()
         except BaseException as failure:
+            failures.append(failure)
             print('restore step failed: %s' % failure)
-            if stop is None and (isinstance(failure, KeyboardInterrupt) or isinstance(
-                    failure, SystemExit) and not isinstance(failure.code, str)):
-                stop = failure
-    if stop is not None and sys.exc_info()[1] is None:
-        raise stop
+
+    for step in steps:
+        attempt(step)
+
+    error = None
+    if home is not None:
+        if failures:
+            error = RegistersStuck('check the X/Y drivers (DUMP_TMC) and motion limits before '
+                                   'you home by hand: restore failed (%s)%s' % (failures[0], resync))
+            print('Not homing: a driver could not be put back or a motion setting failed. %s' % error)
+        elif not isinstance(flying, GantryUnhomed):
+            attempt(lambda: rehome_unless_hot(home))
+            if failures and not isinstance(failures[0], ZNotHomed):
+                error = GantryUnhomed('home X and Y again: the final homing failed (%s)%s'
+                                      % (' '.join(str(failures[0]).split()), resync))
+        if error or isinstance(flying, GantryUnhomed):
+            attempt(lambda: release_gantry(home, cycle=True))
+    for step in after:
+        attempt(step)
+
+    # Keep the original failure or Stop, but never let DEMO skip to the next
+    # motor after a per-motor refusal followed by a failed restore.
+    if not failures or (flying is not None and not refused(flying)):
+        return
+    for failure in failures:
+        if isinstance(failure, KeyboardInterrupt) or (
+                isinstance(failure, SystemExit) and not isinstance(failure.code, str)):
+            raise failure
+    if isinstance(failures[0], ZNotHomed):
+        raise failures[0]
+    refuse_after_shutdown(failures[0])
+    if error is not None:
+        raise error
+    raise RunStopped('restore failed: %s. Check the log and printer settings before continuing'
+                     % failures[0])
+
+
+def restore_drivers(kl: Klippy, drives, *limits, after=(), resync: str = ''):
+    run_restore(*[lambda drive=drive: restore_chopper(kl, drive) for drive in drives],
+                *[lambda drive=drive: exit_spreadcycle(kl, drive) for drive in drives],
+                *limits, home=kl, after=after, resync=resync)
 
 
 def accepted_commands(kl: Klippy) -> 'set[str] | None':
@@ -1159,12 +1217,13 @@ def enter_spreadcycle(kl: Klippy, hw: Hardware, restores: bool = True):
     and forces spreadCycle when needed."""
     wake_stepper(kl, hw.stepper)
     resolve_stealth(kl, hw)
-    resolve_autotune_baseline(kl, hw, restores)
+    live = resolve_autotune_baseline(kl, hw, restores)
     hw.settled = True
     if hw.stealth:
         field, force, _ = hw.stealth
         print('stealthChop is active: forcing spreadCycle for the test')
         kl.gcode(tmc.set_fields_script(hw.stepper, {field: force}))
+    return live
 
 
 def untouched_autotune(hw: Hardware) -> bool:
@@ -1177,7 +1236,8 @@ def untouched_autotune(hw: Hardware) -> bool:
 def restore_chopper(kl: Klippy, hw: Hardware):
     """Put back the registers the driver ran before the run (see resolve_autotune_baseline)."""
     if not untouched_autotune(hw):
-        kl.gcode(tmc.set_fields_script(hw.stepper, hw.baseline or hw.driver.default.fields()))
+        fields = tmc.baseline_chopper(hw.baseline, default=hw.driver.default).fields()
+        kl.gcode(tmc.set_fields_script(hw.stepper, fields))
 
 
 def exit_spreadcycle(kl: Klippy, hw: Hardware):
@@ -1400,12 +1460,7 @@ class ForceMove:
         """The retry runs the same move again."""
 
     def restore(self, *after):
-        """Every step of the way back gets its chance (run_restore): each driver of the
-        rail its own registers, then its own mode, then the closing re-home; `after` last."""
-        kl, rail = self.kl, self.hw.rail
-        run_restore(*[lambda drive=drive: restore_chopper(kl, drive) for drive in rail],
-                    *[lambda drive=drive: exit_spreadcycle(kl, drive) for drive in rail],
-                    lambda: rehome_unless_hot(kl), *after)
+        restore_drivers(self.kl, self.hw.rail, after=after)
 
 
 def measure_combo(hw: Hardware, ds: Dataset, args, combo: tmc.Chopper, speeds: 'list[int]',
@@ -1681,8 +1736,8 @@ def run_grid(kl: Klippy, hw: Hardware, ds: Dataset, args, plan, travel: float, a
     return ok, failed
 
 
-def validate_top(kl: Klippy, hw: Hardware, ds: Dataset, args, speeds: 'list[int]', travel: float,
-                 accel: float, done: set, motion: ForceMove, screen: Screen) -> 'tuple[int, int]':
+def validate_top(hw: Hardware, ds: Dataset, args, speeds: 'list[int]', travel: float,
+                 accel: float, done: set, motion: ForceMove) -> 'tuple[int, int, tmc.Chopper | None, dict]':
     """Re-measure the top candidates until they hold their place.
 
     Validating the top-N once and re-ranking the whole grid just floats a fresh
@@ -1714,7 +1769,7 @@ def validate_top(kl: Klippy, hw: Hardware, ds: Dataset, args, speeds: 'list[int]
             failed += combo_failed
             if combo_failed:
                 print('Could not finish the repeat measurements for %s' % combo.label())
-                return ok, failed
+                return ok, failed, None, {}
             validated.add(combo)
     ranked = rank(aggregate(ds, False, args.trim), hw.driver, tmc.Hearing.of(args), space)
     winner = next((entry['chopper'] for entry in ranked if entry['chopper'] in validated), None)
@@ -1736,29 +1791,22 @@ def validate_top(kl: Klippy, hw: Hardware, ds: Dataset, args, speeds: 'list[int]
             failed += block_failed
             if not rounds:
                 print('The back-to-back comparison is missing one or more moves')
-                return ok, failed
-    report_winner(hw, ds, args, screen, max(10, args.validate), winner, rounds)
-    return ok, failed
+                return ok, failed, None, {}
+    return ok, failed, winner, rounds
 
 
-def run_descent(kl: Klippy, hw: Hardware, ds: Dataset, args, space: tmc.Space,
+def run_descent(hw: Hardware, ds: Dataset, args, space: tmc.Space,
                 speeds: 'list[int]', travel: float, accel: float, done: set,
                 motion: ForceMove, screen: Screen) -> 'tuple[int, int]':
-    from .search import (dataset_history, dataset_transients, descent_budget,
-                         multi_start_descent, penalized_score, seed_start)
+    from .search import dataset_history, descent_budget, multi_start_descent, seed_start
 
     stats = {'ok': 0, 'failed': 0}
     hearing = tmc.Hearing.of(args)
     budget = descent_budget(hw.driver, space)
     stock = tmc.stock_chopper(hw.driver, space.tpfd is not None)
     history = dataset_history(ds, hw.driver)
-    clicks = dataset_transients(ds)
 
-    def score_of(combo: tmc.Chopper) -> float:
-        return penalized_score(combo, history[combo], hw.driver, hearing,
-                               clicks[combo] / len(history[combo]))
-
-    cache = {combo: score_of(combo) for combo in history
+    cache = {combo: measured.score(combo, hw.driver, hearing) for combo, measured in history.items()
              if all(measurement_id(combo, speed, i, d) in done for speed in speeds
                     for i in range(args.iterations) for d in (1, -1))}
     if cache:
@@ -1769,8 +1817,10 @@ def run_descent(kl: Klippy, hw: Hardware, ds: Dataset, args, space: tmc.Space,
             hw, ds, args, combo, speeds, args.iterations, 0, travel, accel, done, motion)
         stats['ok'] += combo_ok
         stats['failed'] += combo_failed
-        history[combo].extend(magnitudes)
-        clicks[combo] += combo_clicks
+        measured = history[combo]
+        measured.magnitudes.extend(magnitudes)
+        measured.clicks += combo_clicks
+        return measured
 
     def evaluate(combo: tmc.Chopper) -> float:
         if combo in cache:
@@ -1778,11 +1828,11 @@ def run_descent(kl: Klippy, hw: Hardware, ds: Dataset, args, space: tmc.Space,
         if hearing.skips(combo, hw.driver):
             cache[combo] = float('inf')
             return cache[combo]
-        measure_candidate(combo)
-        score = score_of(combo) if history[combo] else float('inf')
+        measured = measure_candidate(combo)
+        score = measured.score(combo, hw.driver, hearing)
         cache[combo] = score
         note = (' audible' if hearing.audible(combo, hw.driver) else '') \
-            + (' clicks %d!' % clicks[combo] if clicks[combo] else '')
+            + (' clicks %d!' % measured.clicks if measured.clicks else '')
         print('  %s -> %s' % (combo.label(),
                               'failed' if score == float('inf') else '%.1f%s' % (score, note)))
         if score != float('inf'):
@@ -1802,14 +1852,7 @@ def run_descent(kl: Klippy, hw: Hardware, ds: Dataset, args, space: tmc.Space,
 
     best = multi_start_descent(hw.driver, space, start, evaluate)
     print('Descent best %s' % best.label())
-    if args.validate and stats['failed']:
-        return stats['ok'], stats['failed']
-    if not args.validate:
-        report_winner(hw, ds, args, screen, 10)
-        return stats['ok'], stats['failed']
-    ok, failed = validate_top(kl, hw, ds, args, speeds, travel, accel, done, motion,
-                             screen)
-    return stats['ok'] + ok, stats['failed'] + failed
+    return stats['ok'], stats['failed']
 
 
 def motion_text(manifest: dict) -> str:
@@ -2044,13 +2087,14 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
     }
     ds = Dataset.create(root, manifest)
     if resuming:
-        check_resume(ds.manifest(), speeds, accel, args.measure_time,
+        previous = ds.manifest()
+        check_resume(previous, speeds, accel, args.measure_time,
                      autotune_tag(hw.driver.name, hw.autotune), manifest)
-        check_motor_settings(ds.manifest(), settings)
-        if 'autotune' not in ds.manifest():
+        check_motor_settings(previous, settings)
+        if 'autotune' not in previous:
             # a dataset from before the tool recorded it: the rest is measured now
             ds.update_manifest(autotune=autotune_tag(hw.driver.name, hw.autotune))
-        if validation_incomplete(ds.manifest()) and not args.validate:
+        if previous.get('validate') and validation_incomplete(previous) and not args.validate:
             raise SystemExit('resume with VALIDATE above 0 to finish the incomplete validation, '
                              'or start a new dataset')
         # STATUS counts every move of the dataset against total_moves: beside this run's plan
@@ -2070,9 +2114,10 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
     # Screen asks Klipper first: a Stop there must not land between a rail's prepare and
     # the way back
     screen = Screen(kl, hw.display, popup)
-    if args.validate:
-        # Until this run finishes, the panel has no measured gain for this motor.
-        save_json(RESULTS_HOME / 'state.json', {args.axis: {}}, merge=True)
+    # Even a grid without validation can be saved later. A killed run must
+    # remain ineligible if the printer never acknowledged the restore.
+    ds.update_manifest(cleanup_complete=False)
+    save_json(RESULTS_HOME / 'state.json', {args.axis: {}}, merge=True)
     motion.prepare()
     try:
         started = time.time()
@@ -2082,19 +2127,23 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
             enter_spreadcycle(kl, drive)
         ds.update_manifest(forced_spreadcycle=any(drive.stealth for drive in hw.rail))
         if args.search == 'descent':
-            ok, failed = run_descent(kl, hw, ds, args, space, speeds, travel, accel, done,
+            ok, failed = run_descent(hw, ds, args, space, speeds, travel, accel, done,
                                      motion, screen)
         else:
             ok, failed = run_grid(kl, hw, ds, args, plan, travel, accel, done, motion, screen)
-            if args.validate and not failed:
-                extra_ok, extra_failed = validate_top(kl, hw, ds, args, speeds, travel, accel,
-                                                      done, motion, screen)
-                ok += extra_ok
-                failed += extra_failed
+        winner, rounds = None, {}
+        if args.validate and not failed:
+            extra_ok, extra_failed, winner, rounds = validate_top(
+                hw, ds, args, speeds, travel, accel, done, motion)
+            ok += extra_ok
+            failed += extra_failed
     finally:
         print('Restoring baseline registers, homing')
         motion.restore(ds.flush_raw)
 
+    if not failed and (winner is not None or (not args.validate and args.search == 'descent')):
+        report_winner(hw, ds, args, screen, max(10, args.validate), winner, rounds)
+    ds.update_manifest(cleanup_complete=True)
     print('Done in %dm: %d ok, %d failed -> %s' % ((time.time() - started) // 60, ok, failed, root))
     if validation_incomplete(ds.manifest()):
         reason = ('Motor %s validation incomplete. No registers recommended. '

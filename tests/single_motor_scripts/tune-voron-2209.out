@@ -158,6 +158,7 @@ Baseline noise: median magnitude 5.0
 Descent best tbl1_toff4_hstrt0_hend3
 Validating 3 candidate(s) with 2 extra iterations each
 Measuring tbl1_toff4_hstrt0_hend3 / tbl2_toff3_hstrt5_hend0 / tbl1_toff4_hstrt2_hend3 back to back, 4 rounds: the gain is counted on these moves
+Restoring baseline registers, homing
 
 rank  tbl  toff  hstrt  hend  tpfd  magnitude   spread   n clicks   f_chop 
 1       1     4      0     3     -      638.6      0.0  14      0  34.1kHz 
@@ -182,7 +183,6 @@ driver_TBL: 1
 driver_TOFF: 4
 driver_HSTRT: 2
 driver_HEND: 3
-Restoring baseline registers, homing
 Done in 9m: 334 ok, 0 failed -> <tmp>/chopper-autotune/datasets/<stamp>_x
 === Motor B ===
 Driver tmc2209 on stepper_y (motor B), accelerometer adxl345, kinematics corexy, baseline {'tbl': 1, 'toff': 4, 'hstrt': 2, 'hend': 3}
@@ -323,6 +323,7 @@ Seeded from <tmp>/chopper-autotune/datasets/<stamp>_x: starting at tbl1_toff4_hs
 Descent best tbl1_toff4_hstrt0_hend3
 Validating 3 candidate(s) with 2 extra iterations each
 Measuring tbl1_toff4_hstrt0_hend3 / tbl2_toff3_hstrt5_hend0 / tbl1_toff4_hstrt2_hend3 back to back, 4 rounds: the gain is counted on these moves
+Restoring baseline registers, homing
 
 rank  tbl  toff  hstrt  hend  tpfd  magnitude   spread   n clicks   f_chop 
 1       1     4      0     3     -      638.6      0.0  14      0  34.1kHz 
@@ -347,7 +348,6 @@ driver_TBL: 1
 driver_TOFF: 4
 driver_HSTRT: 2
 driver_HEND: 3
-Restoring baseline registers, homing
 Done in 7m: 290 ok, 0 failed -> <tmp>/chopper-autotune/datasets/<stamp>_y
 
 === Summary ===

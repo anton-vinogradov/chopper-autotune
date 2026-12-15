@@ -3,7 +3,7 @@ import pytest
 from chopper_autotune import tmc
 from chopper_autotune.cli import build_parser
 from chopper_autotune.collect import (Hardware, Screen, VALIDATE_EXTRA_ITERATIONS,
-                                      measurement_id, validate_top)
+                                      measurement_id, report_winner, validate_top)
 from chopper_autotune.dataset import Dataset, validation_incomplete
 
 import chopper_autotune.collect as collect_module
@@ -45,6 +45,13 @@ def seed_dataset(tmp_path):
     return ds
 
 
+def validate_and_report(hw, ds, args, speeds, travel, accel, done, motion, screen):
+    ok, failed, winner, rounds = validate_top(hw, ds, args, speeds, travel, accel, done, motion)
+    if winner is not None:
+        report_winner(hw, ds, args, screen, max(10, args.validate), winner, rounds)
+    return ok, failed
+
+
 def test_validate_top_remeasures_finalists(tmp_path, monkeypatch, capsys):
     ds = seed_dataset(tmp_path)
     kl = FakeKl()
@@ -61,8 +68,8 @@ def test_validate_top_remeasures_finalists(tmp_path, monkeypatch, capsys):
         return record
 
     monkeypatch.setattr(collect_module, 'run_measurement', fake_measurement)
-    ok, failed = validate_top(kl, make_hw(kl), ds, make_args(validate=2), [58], 70.0, 1000,
-                              set(), lambda: None, Screen(kl, display=True))
+    ok, failed = validate_and_report(make_hw(kl), ds, make_args(validate=2), [58], 70.0, 1000,
+                                     set(), lambda: None, Screen(kl, display=True))
 
     # 2 finalists (toff 5 and 6) x 2 extra iterations x 2 directions; they stay on
     # top after validation, so the round loop converges without touching anyone else;
@@ -97,8 +104,8 @@ def test_validate_top_skips_done_ids(tmp_path, monkeypatch):
     stock = tmc.stock_chopper(tmc.DRIVERS['2209'], False)
     done = {measurement_id(best, 58, i, d) for i in (1, 2) for d in (1, -1)} \
         | {measurement_id(c, 58, i, d) for c in (best, stock) for i in range(3, 7) for d in (1, -1)}
-    ok, _ = validate_top(kl, make_hw(kl), ds, make_args(validate=1), [58], 70.0, 1000,
-                         done, lambda: None, Screen(kl, display=True))
+    ok, _ = validate_and_report(make_hw(kl), ds, make_args(validate=1), [58], 70.0, 1000,
+                                done, lambda: None, Screen(kl, display=True))
     assert ok == 0 and calls == []
 
 
@@ -144,8 +151,8 @@ def test_validate_recommends_consistent_combo_not_lucky_seed(tmp_path, monkeypat
     kl = FakeKl()
     monkeypatch.setattr(collect_module, 'run_measurement', validation_fake(true))
 
-    validate_top(kl, make_hw(kl), ds, make_args(validate=2), [58], 70.0, 1000,
-                 set(), lambda d, t: None, Screen(kl, display=True))
+    validate_and_report(make_hw(kl), ds, make_args(validate=2), [58], 70.0, 1000,
+                        set(), lambda d, t: None, Screen(kl, display=True))
     snippet = capsys.readouterr().out.split('Recommended for printer.cfg:')[1]
     assert 'driver_TOFF: 4' in snippet
 
@@ -160,8 +167,8 @@ def test_validate_recommends_only_from_validated_set(tmp_path, monkeypatch):
     kl = FakeKl()
     monkeypatch.setattr(collect_module, 'run_measurement', validation_fake(true))
 
-    validate_top(kl, make_hw(kl), ds, make_args(validate=2), [58], 70.0, 1000,
-                 set(), lambda d, t: None, Screen(kl, display=True))
+    validate_and_report(make_hw(kl), ds, make_args(validate=2), [58], 70.0, 1000,
+                        set(), lambda d, t: None, Screen(kl, display=True))
 
     from chopper_autotune.analyze import aggregate, rank
     ranked = rank(aggregate(ds, False, 0.1), tmc.DRIVERS['2209'], tmc.Hearing())
@@ -196,8 +203,10 @@ def test_descent_rechecks_until_its_recommendation_tops_the_table(tmp_path, monk
     args = build_parser().parse_args(['collect', '--speed', '58', '--tbl', '1:2', '--toff', '2:5',
                                       '--hstrt', '0:3', '--hend', '0:6'])
     args.trim, args.source = 0.1, 'stream'
-    collect_module.run_descent(kl, make_hw(kl), ds, args, tmc.Space.of(args), [58], 70.0, 1000,
-                               set(), lambda d, t: None, Screen(kl, display=True))
+    hw, screen = make_hw(kl), Screen(kl, display=True)
+    collect_module.run_descent(hw, ds, args, tmc.Space.of(args), [58], 70.0, 1000,
+                               set(), None, screen)
+    validate_and_report(hw, ds, args, [58], 70.0, 1000, set(), None, screen)
 
     from chopper_autotune.analyze import aggregate, rank
     ranked = rank(aggregate(ds, False, 0.1), tmc.DRIVERS['2209'], tmc.Hearing())
@@ -252,8 +261,8 @@ def back_to_back_run(tmp_path, monkeypatch, true_of, drift, baseline=None, drive
     shown = screen.final
     screen.final = lambda text, short=None: (finals.append(text), shown(text, short))
     monkeypatch.setattr(collect_module, 'run_measurement', drifting(true_of, drift, clicks_of))
-    validate_top(kl, hw, ds, args or make_args(validate=2), [58], 70.0, 1000, set(),
-                 lambda d, t: None, screen)
+    validate_and_report(hw, ds, args or make_args(validate=2), [58], 70.0, 1000, set(),
+                        lambda d, t: None, screen)
     return ds.manifest(), finals[0]
 
 
@@ -592,6 +601,39 @@ def test_a_run_with_no_gain_clears_the_panel_figure(tmp_path, monkeypatch):
     assert state['x']['quieter'] is None
 
 
+@pytest.mark.parametrize('validate', ['0', '2'])
+def test_failed_restore_blocks_later_save_and_apply(stub_printer, monkeypatch, tmp_path, validate):
+    from chopper_autotune import analyze, tune
+    from chopper_autotune.dataset import load_json
+    from chopper_autotune.klippy import KlippyError
+
+    root = str(tmp_path / 'stopped')
+    args = build_parser().parse_args(['collect', '--axis', 'x', '--dataset', root, '--speed', '58',
+                                      '--tbl', '1', '--toff', '2:3', '--hstrt', '4', '--hend', '2',
+                                      '--validate', validate, '--yes'])
+
+    def fail(kl, drive):
+        raise KlippyError('register timeout')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(collect_module, 'restore_chopper', fail)
+        patch.setattr(collect_module, 'release_gantry', lambda kl, cycle: None)
+        with pytest.raises(collect_module.RunStopped, match='register timeout'):
+            collect_module.collect(stub_printer.kl(), args)
+    assert Dataset.open(root).moves()
+    assert not Dataset.open(root).manifest().get('winner')
+    assert not load_json(collect_module.RESULTS_HOME / 'state.json').get('x')
+    with pytest.raises(SystemExit, match='restore'):
+        tune.winner_of(root)
+    message, item, blocked = analyze.axis_choice(args, 'x', {}, 0, [tmp_path / 'stopped'], None, {})
+    assert blocked and not item and 'restore' in message
+    for action in ('--apply', '--save'):
+        with pytest.raises(SystemExit, match='restore'):
+            analyze.run_analyze(build_parser().parse_args(['analyze', root, '--no-html', action]))
+    assert collect_module.collect(stub_printer.kl(), args)[0] == 0
+    assert tune.winner_of(root)
+
+
 @pytest.mark.parametrize('search', ['grid', 'descent'])
 def test_a_failed_resume_forgets_the_old_winner_until_validation_finishes(
         stub_printer, monkeypatch, tmp_path, search, capsys):
@@ -704,8 +746,8 @@ def test_a_resume_drops_an_unpaired_move_from_an_earlier_comparison(
     plan = [(combo, 58) for combo in (steady, uneven, stock)]
     collect_module.run_grid(kl, hw, ds, args, plan, 70, 1000, done, None, screen)
     # With seven search iterations the missing stroke has just been measured.
-    assert len(dataset_history(ds)[uneven]) == (14 if iterations == 7 else 12)
-    validate_top(kl, hw, ds, args, [58], 70, 1000, done, None, screen)
+    assert len(dataset_history(ds)[uneven].magnitudes) == (14 if iterations == 7 else 12)
+    validate_and_report(hw, ds, args, [58], 70, 1000, done, None, screen)
     assert ds.manifest()['winner'] == steady.fields()
     assert measurement_id(uneven, 58, 6, 1) in ds.done_ids()
     if iterations == 1:
@@ -715,7 +757,7 @@ def test_a_resume_drops_an_unpaired_move_from_an_earlier_comparison(
 
 
 def test_descent_pairs_magnitudes_and_clicks_at_the_same_speed_and_iteration(tmp_path):
-    from chopper_autotune.search import dataset_history, dataset_transients
+    from chopper_autotune.search import dataset_history
 
     ds = Dataset.create(tmp_path / 'resumed', {'search': 'descent', 'validate': 3, 'iterations': 1})
     combo = tmc.DRIVERS['2209'].default
@@ -724,8 +766,9 @@ def test_descent_pairs_magnitudes_and_clicks_at_the_same_speed_and_iteration(tmp
         ds.append(dict(id=measurement_id(combo, speed, iteration, direction), kind='move',
                        speed=speed, iteration=iteration, direction=direction, status='ok',
                        score={'median_magnitude': 1000 + iteration, 'clicks': 1}, **combo.fields()))
-    assert dataset_history(ds)[combo] == [1005, 1005]
-    assert dataset_transients(ds)[combo] == 2
+    measured = dataset_history(ds)[combo]
+    assert measured.magnitudes == [1005, 1005]
+    assert measured.clicks == 2
 
 
 def test_parker_parks_before_drift_reaches_rail():

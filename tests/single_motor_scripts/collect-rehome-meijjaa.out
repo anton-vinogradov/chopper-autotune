@@ -12,6 +12,7 @@ Validating 2 candidate(s) with 2 extra iterations each
 Re-homing to reset accumulated drift
 Re-homing to reset accumulated drift
 Your registers tbl1_toff4_hstrt2_hend3 are not measured back to back (HSTRT 2 is outside HSTRT=4): the winner is not checked against them
+Restoring baseline registers, homing
 
 rank  tbl  toff  hstrt  hend  tpfd  magnitude   spread   n clicks   f_chop 
 1       1     4      4     3     -      637.4      0.0   6      0  34.1kHz 
@@ -24,7 +25,6 @@ driver_TBL: 1
 driver_TOFF: 4
 driver_HSTRT: 4
 driver_HEND: 3
-Restoring baseline registers, homing
 Done in 0m: 12 ok, 0 failed -> <tmp>/dataset
 === manifest.json ===
 {
@@ -89,6 +89,7 @@ Done in 0m: 12 ok, 0 failed -> <tmp>/dataset
     60
   ],
   "total_moves": 24,
+  "cleanup_complete": true,
   "winner": {
     "tbl": 1,
     "toff": 4,

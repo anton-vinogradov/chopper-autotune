@@ -17,11 +17,11 @@ from datetime import datetime
 from . import __version__, tmc
 from .collect import (MOVE_MARGIN, Hardware, RunStopped, Screen, ThermalGuard, capture_stream,
                       coupled_xy, current_registers, default_dataset_root, detect_hardware,
-                      enter_spreadcycle, exit_spreadcycle, fit_measure_time, home_xy,
+                      enter_spreadcycle, fit_measure_time, home_xy,
                       measure_baseline, motor_label, now, rail_of, rail_twins, refuse_after_shutdown,
                       refuse_blind_z_hop, refuse_if_printing, refuse_multi_motor, refused,
-                      rehome_unless_hot, report_motor_settings, restore_chopper, round_order,
-                      run_measurement, run_restore, set_rail_fields, tell_next, travel_for,
+                      report_motor_settings, restore_drivers, round_order,
+                      run_measurement, set_rail_fields, tell_next, travel_for,
                       untouched_autotune)
 from .current import live_limits, velocity_caps
 from .dataset import Dataset
@@ -237,7 +237,7 @@ def refuse_set_live(kl: Klippy, hws: 'list[Hardware]'):
     registers and puts them back at its end, which would undo the live ones. A driver Klipper
     switched off with toff 0 gets the config's toff back when it goes on, so its toff is not
     compared; klipper_tmc_autotune's motors are read live anyway."""
-    apart, motors = {}, set()
+    apart, motors, unreadable = {}, set(), []
     for hw in hws:
         if hw.autotune is not None:
             continue
@@ -245,16 +245,27 @@ def refuse_set_live(kl: Klippy, hws: 'list[Hardware]'):
             config = tmc.baseline_chopper(drive.baseline, default=drive.driver.default)
             try:
                 lines = kl.gcode_output('DUMP_TMC STEPPER=%s REGISTER=CHOPCONF' % drive.stepper)
-            except KlippyError:
+            except (KlippyError, OSError) as error:
+                refuse_after_shutdown(error)
+                unreadable.append('%s (%s)' % (drive.stepper, error))
                 continue
             live = {name: tmc.parse_dump_field(lines, 'CHOPCONF', name) for name in config.fields()}
+            if None in live.values():
+                unreadable.append(drive.stepper)
+                continue
             if live['toff'] == 0:
                 live['toff'] = config.toff
-            if None in live.values() or live == config.fields():
+            if live == config.fields():
                 continue
             apart.setdefault((tmc.Chopper(**live).label(), config.label()),
                              []).append(drive.stepper)
             motors.add(hw.motor)
+    if unreadable:
+        reason = ('check CHOPCONF with DUMP_TMC for %s. The demo could overwrite live '
+                  'registers it could not read. Nothing was moved' % ', '.join(unreadable))
+        if not apart:
+            raise RunStopped(reason)
+        print(reason)
     if not apart:
         return
     runs = '; '.join('%s %s %s, but the config that Klipper loaded gives %s %s'
@@ -341,11 +352,7 @@ def showcase_together(kl, args) -> int:
         results = _play(kl, hw, args, tuned, default, screen,
                         lambda: _sweep(board, speed, accel, span, args, guard.check))
     finally:
-        run_restore(
-            *[lambda axis=axis: restore_chopper(kl, hw[axis]) for axis in MOTORS],
-            *[lambda axis=axis: exit_spreadcycle(kl, hw[axis]) for axis in MOTORS],
-            lambda: kl.gcode('M204 S%.0f' % accel_now),
-            lambda: rehome_unless_hot(kl))
+        restore_drivers(kl, [hw[axis] for axis in MOTORS], lambda: kl.gcode('M204 S%.0f' % accel_now))
     return _verdict(kl, args, results, screen, tuned, default)
 
 
