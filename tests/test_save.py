@@ -706,6 +706,55 @@ def test_a_failed_search_never_saves_the_previous_winner(runs, save):
     assert not mk.uploads and 'RESTART' not in mk.scripts
 
 
+@pytest.mark.parametrize('args', [[], ['--motor', 'a']])
+def test_analyze_of_failed_moves_names_the_run_to_repeat(tmp_path, monkeypatch, args):
+    from chopper_autotune import analyze
+    from chopper_autotune.cli import build_parser
+    from chopper_autotune.dataset import Dataset
+    monkeypatch.setattr(analyze, 'dataset_bases', lambda: (tmp_path,))
+    ds = Dataset.create(tmp_path / 'failed', dict(X, axis='x', search='descent', validate=3))
+    ds.append({'id': B.label(), 'kind': 'move', 'status': 'failed', **B.fields(), 'error': 'timeout'})
+    with pytest.raises(SystemExit, match='validation incomplete for run failed.*CHOPPER_TUNE MOTOR=A'):
+        analyze.run_analyze(build_parser().parse_args(['analyze'] + args))
+
+
+@pytest.fixture
+def demo_run(tmp_path):
+    from chopper_autotune.dataset import Dataset
+    stock = tmc.DRIVERS['2209'].default
+    ds = Dataset.create(tmp_path / 'demo', dict(X, axis='x', mode='demo', speed=60, report=True,
+                                                 rounds=4, repeats=1, default=stock.label(),
+                                                 tuned=B.label()))
+    for combo in (stock, B):
+        for iteration in range(4):
+            for direction, magnitude in ((1, 1000), (-1, 3000)):
+                row = dict(kind='move', speed=60, iteration=iteration, direction=direction,
+                           **combo.fields())
+                if combo == B and iteration == 3 and direction == -1:
+                    ds.append(dict(row, status='failed', error='timeout'))
+                else:
+                    ds.append(dict(row, status='ok', score={'median_magnitude': magnitude}))
+    return ds.root
+
+
+@pytest.mark.parametrize('action', ['--apply', '--save'])
+def test_analyze_never_applies_or_saves_demo_measurements(demo_run, monkeypatch, action):
+    from chopper_autotune import analyze
+    from chopper_autotune.cli import build_parser
+    monkeypatch.setattr(analyze, 'Moonraker', lambda url: pytest.fail('contacted the printer'))
+    with pytest.raises(SystemExit, match='DEMO.*CHOPPER_TUNE'):
+        analyze.run_analyze(build_parser().parse_args(['analyze', str(demo_run), action, '--no-html']))
+
+
+def test_analyze_labels_demo_as_measurements_only(demo_run, capsys):
+    from chopper_autotune import analyze
+    from chopper_autotune.cli import build_parser
+    assert analyze.run_analyze(build_parser().parse_args(['analyze', str(demo_run)])) == 0
+    out = capsys.readouterr().out
+    assert 'rank  tbl' in out and 'DEMO' in out and 'printer.cfg' not in out
+    assert '(DEMO measurements only, no recommendation)' in (demo_run / 'report.html').read_text()
+
+
 def test_incomplete_validation_allows_analysis_but_no_recommendation_or_write(
         runs, monkeypatch, capsys):
     from chopper_autotune import analyze
@@ -735,13 +784,14 @@ def test_a_run_stopped_before_its_first_measurement_leaves_the_older_one_in_forc
     assert changed(save('MOTOR=A')) == {'stepper_x'}
 
 
-def test_only_a_tuning_run_is_the_run_of_a_motor(runs, save):
+@pytest.mark.parametrize('extra', [{}, {'search': 'grid', 'winner': B.fields()}])
+def test_only_a_tuning_run_is_the_run_of_a_motor(runs, save, extra):
     # a speed scan and a demo measure the motor too, but they choose no registers
     from chopper_autotune.dataset import Dataset
     base = runs('01_x', 'x', A, age=60).parent
-    for name, mode in (('02_speed_x', 'find-speed'), ('03_demo_x', 'demo')):
+    for name, mode in (('02_speed_x', 'find-speed'), ('03_demo_x', 'demo'), ('04_map', 'resonance-map')):
         ds = Dataset.create(base / name, {'mode': mode, 'axis': 'x', 'stepper': 'stepper_x',
-                                          'driver': '2209'})
+                                          'driver': '2209', **extra})
         ds.append({'id': B.label(), 'kind': 'move', 'status': 'ok', **B.fields(),
                    'score': {'median_magnitude': 500.0}})
     mk = save('MOTOR=A')

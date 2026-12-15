@@ -467,6 +467,45 @@ def run_show(source, monkeypatch, show: str, argv: 'list[str]' = (), cfg: 'str |
     return front
 
 
+@pytest.mark.parametrize('scan', [False, True], ids=['report on B', 'speed scan on A'])
+def test_an_incomplete_demo_names_the_motor_once_on_the_display(monkeypatch, scan):
+    from chopper_autotune import cli, klippy
+    require(SOURCES[-1])
+    monkeypatch.setattr(collect, 'time', klipper_front.Clock())
+    front = klipper_front.Front(SOURCES[-1], tuned(printer_cfg(), stepper_x=PLAYED['stepper_x'],
+                                                   stepper_y=PLAYED['stepper_y']))
+    for module in (demo_module, klippy):
+        monkeypatch.setattr(module, 'Klippy', lambda path: types.SimpleNamespace(connect=front.connect))
+        monkeypatch.setattr(module, 'find_socket', lambda socket: '<front>')
+    monkeypatch.delenv('CHOPPER_SYNC', raising=False)
+    monkeypatch.setattr(demo_module, 'known_speed', lambda axis: None if scan else 60)
+    motor = 'A' if scan else 'B'
+    capture = collect.capture_stream
+    attempts = 0
+
+    def lose_one(hw, script, duration, *check):
+        nonlocal attempts
+        data = capture(hw, script, duration, *check)
+        if hw.motor == motor and script.startswith('FORCE_MOVE'):
+            attempts += 1
+            if attempts in (6, 7):
+                raise TimeoutError('lost capture')
+        return data
+
+    monkeypatch.setattr(collect, 'capture_stream', lose_one)
+    with pytest.raises(collect.RunStopped, match='motor %s: incomplete' % motor):
+        cli.main(['demo', '--report', '--iterations', '2'])
+    assert_clean(front)
+    failures = [line for line in front.console if 'incomplete' in line]
+    assert len(failures) == 1 and 'motor %s: incomplete' % motor in failures[0]
+    assert [s for s in front.scripts if s.startswith('M117 ')][-1].startswith(
+        'M117 FAIL motor %s: incomplete' % motor)
+    if scan:
+        # No demo or scan of B can follow the failed scan of A.
+        root, = (collect.RESULTS_HOME / 'datasets').iterdir()
+        assert root.name.endswith('_speed_x')
+
+
 @pytest.mark.parametrize('report', [True, False], ids=['report', 'live'])
 def test_lost_reverse_move_cannot_make_identical_sets_look_better(monkeypatch, capsys, report):
     # Each set has four 1000/3000 pairs. Losing a single 3000 from TUNED gave

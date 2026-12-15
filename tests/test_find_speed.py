@@ -203,10 +203,17 @@ def test_a_scan_that_mostly_failed_names_its_first_error(stub_printer, monkeypat
         scan_failing(stub_printer, monkeypatch, failing_every=2)
 
 
-def test_a_few_failed_scan_moves_still_give_a_verdict(stub_printer, monkeypatch, capsys):
-    code, recommended, _ = scan_failing(stub_printer, monkeypatch, failing_every=10)
-    assert code == 2 and recommended == 60
-    assert 'scan moves failed; the first error: drv_err=1' in capsys.readouterr().out
+@pytest.mark.parametrize('rising', [False, True])
+def test_an_incomplete_scan_offers_neither_a_peak_nor_a_fallback_speed(
+        stub_printer, monkeypatch, capsys, rising):
+    result = scan_failing(stub_printer, monkeypatch, failing_every=10, rising=rising)
+    assert result == (2, None, None)
+    assert max(stub_printer.speeds) <= 120
+    out = capsys.readouterr().out
+    assert 'scan moves failed; the first error: drv_err=1' in out and 'Resonance peaks' not in out
+    assert [s for s in stub_printer.log if s.startswith('M117 ')][-1] == 'M117 A scan failed'
+    assert [s for s in stub_printer.log if s.startswith('M118 ')] == [
+        'M118 Motor A: incomplete speed scan. Check the log and repeat the scan.']
 
 
 def test_a_failing_scan_is_not_extended_to_faster_moves(stub_printer, monkeypatch):

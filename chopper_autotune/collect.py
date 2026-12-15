@@ -21,7 +21,8 @@ from typing import Optional
 import numpy as np
 
 from . import __version__, tmc
-from .dataset import Dataset, RESULTS_HOME, measured_steppers, save_json, validation_incomplete
+from .dataset import (NON_TUNING_MODES, Dataset, RESULTS_HOME, measured_steppers, save_json,
+                      validation_incomplete)
 from .klippy import ACCEL_SECTIONS, ConsoleFenceLost, Klippy, KlippyError, find_socket
 from .metrics import parse_accel_csv, transients, vibration_score, window
 
@@ -1809,6 +1810,9 @@ def check_resume(manifest: dict, speeds: 'list[int]', accel: float, measure_time
     same drivers moved the same way (refuse_other_motion), and klipper_tmc_autotune's
     CoolStep changes the current, so its goal must match too (a manifest from before the
     tool recorded it has no key and is not compared)."""
+    if manifest.get('mode') in NON_TUNING_MODES:
+        raise SystemExit('refusing to resume a scan or demo as a register search. '
+                         'Please start a new dataset without DATASET=')
     if run is not None:
         refuse_other_motion(manifest, run)
     mismatched = [

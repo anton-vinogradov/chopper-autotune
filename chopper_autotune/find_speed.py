@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import __version__
-from .collect import (OVERHEAD_CSV_SEC, OVERHEAD_STREAM_SEC, ForceMove, Screen, confirmed,
+from .collect import (OVERHEAD_CSV_SEC, OVERHEAD_STREAM_SEC, ForceMove, RunStopped, Screen, confirmed,
                       default_dataset_root, detect_hardware, enter_spreadcycle, measure_baseline,
                       measure_move, motor_label, now, rail_of, refuse_if_printing,
                       refuse_multi_motor, refuse_other_motion, set_rail_fields, tell_next,
@@ -88,7 +88,7 @@ def refuse_a_failed_scan(ds: Dataset, motor: str, planned: 'set[str]'):
         return
     first = 'the first error: %s' % failures[0].get('error', 'unknown')
     if len(failures) > MAX_FAILED_SHARE * len(last):
-        raise SystemExit('motor %s: the speed scan failed on %d of %d moves; %s'
+        raise RunStopped('motor %s: the speed scan failed on %d of %d moves; %s'
                          % (motor, len(failures), len(last), first))
     print('%d of %d scan moves failed; %s' % (len(failures), len(last), first))
 
@@ -180,7 +180,7 @@ def no_peak(motor: str, tune: str, first: str = '') -> str:
 
 def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | None]':
     """(exit code, the resonance speed to tune at, the speed that vibrates most): None
-    for a speed not found, both None for a dry run or an abort."""
+    for a speed not found, both None for a dry run, an abort or an incomplete scan."""
     args.source = 'csv' if args.csv else 'stream'
     if args.trim is None:
         args.trim = 0.25 if args.csv else 0.1
@@ -265,7 +265,7 @@ def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | 
         # a curve still rising at the range edge means the peak is clipped, not absent
         # (measured: after a belt re-tension the resonance moved past the default 120) —
         # extend the scan upward as far as the axis allows instead of aborting the tune
-        while curve and not peaks and rising_at_edge(curve, args.max_speed, args.step) \
+        while not failed and curve and not peaks and rising_at_edge(curve, args.max_speed, args.step) \
                 and args.max_speed + args.step <= ceiling:
             refuse_a_failed_scan(ds, hw.motor, planned)      # no faster moves on a failing setup
             new_max = min(ceiling, args.max_speed + max(4 * args.step, 40))
@@ -286,9 +286,15 @@ def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | 
         raise SystemExit('no successful measurements')
 
     path = str(root / 'report.html')
-    write_report(curve, peaks, 'resonance scan: motor %s (%s), %s'
-                 % (hw.motor, hw.stepper, args.source), path)
+    title = 'resonance scan: motor %s (%s), %s' % (hw.motor, hw.stepper, args.source)
+    write_report(curve, [] if failed else peaks, ('incomplete ' if failed else '') + title, path)
     print('Done in %dm: report %s' % ((time.time() - started) // 60, path))
+    if failed:
+        # TUNE and DEMO announce their own failure when this scan was a stage.
+        if popup:
+            screen.final('Motor %s: incomplete speed scan. Check the log and repeat the scan.'
+                         % hw.motor, '%s scan failed' % hw.motor)
+        return 2, None, None
 
     recommended = None
     top = max(curve, key=lambda point: point[1])
@@ -300,4 +306,4 @@ def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | 
                      '%s peak %d mm/s' % (hw.motor, recommended))
     else:
         print('Highest magnitude %.0f at %d mm/s' % (top[1], top[0]))
-    return (0 if failed == 0 else 2), recommended, top[0]
+    return 0, recommended, top[0]

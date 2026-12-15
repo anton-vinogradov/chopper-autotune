@@ -73,8 +73,9 @@ def _overall(samples, expected, axis=None, tuned=None):
         # A joint show cannot replace either motor's individual result.
         if axis is not None:
             write_state(axis, tuned, None)
-        raise SystemExit('incomplete demo: %s. Check the capture and repeat the demo '
-                         'for a comparison' % missing)
+        motor = 'motor %s: ' % motor_label(axis) if axis else ''
+        raise RunStopped('%sincomplete demo: %s. Check the capture and repeat the demo '
+                         'for a comparison' % (motor, missing))
     return statistics.mean(samples['default']), statistics.mean(samples['tuned'])
 
 
@@ -518,7 +519,10 @@ def demo(kl: Klippy, args) -> int:
         else:
             print('No previous run to reuse a speed from; scanning for resonance first')
             from .find_speed import scan
-            _, speed, loudest = scan(kl, _scan_args(args))
+            code, speed, loudest = scan(kl, _scan_args(args), popup=False)
+            if code:
+                raise RunStopped('motor %s: incomplete speed scan. Check the log and repeat the demo.'
+                                 % hw.motor)
             if speed is None:
                 raise SystemExit('no clear resonance speed found. To play motor %s at the speed it '
                                  'vibrates most: %s'

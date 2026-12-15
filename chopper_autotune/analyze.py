@@ -19,9 +19,12 @@ from datetime import datetime
 from pathlib import Path
 
 from . import tmc
-from .dataset import (Dataset, RESULTS_HOME, load_json, measured_steppers, save_json,
+from .dataset import (NON_TUNING_MODES, Dataset, RESULTS_HOME, load_json, measured_steppers, save_json,
                       validation_incomplete, written)
 from .moonraker import Moonraker, MoonrakerError
+
+DEMO_ADVICE = ('DEMO measurements are for inspection only. Use CHOPPER_TUNE '
+               'to select registers before applying or saving them.')
 
 
 def dataset_bases() -> 'tuple[Path, ...]':
@@ -50,7 +53,8 @@ def motor_runs(axis: str, runs: 'list[Path] | None' = None):
     from .collect import motor_label
     for path in reversed(dataset_dirs() if runs is None else runs):
         manifest = Dataset(path).manifest()
-        if manifest.get('axis') != axis or 'search' not in manifest:
+        if (manifest.get('axis') != axis or 'search' not in manifest
+                or manifest.get('mode') in NON_TUNING_MODES):
             continue
         # A failed attempt must not silently select an older winner. A baseline alone
         # still means the search never started.
@@ -77,7 +81,7 @@ def latest_dataset(bases=None, axis: 'str | None' = None) -> str:
     for path in reversed(dataset_dirs(bases)):
         # scans and demos are not tuning results: analyzing (worse, SAVE-ing) a
         # two-combo demo dataset as "the latest run" would persist nonsense
-        if Dataset(path).manifest().get('mode') not in ('find-speed', 'demo', 'resonance-map'):
+        if Dataset(path).manifest().get('mode') not in NON_TUNING_MODES:
             return str(path)
     raise SystemExit('no chopper datasets found, pass the dataset directory explicitly')
 
@@ -1294,7 +1298,13 @@ def run_analyze(args) -> int:
         raise SystemExit('drop DATASET= or MOTOR=: %s is a run of motor %s, not of motor %s'
                          % (dataset, motor_label(manifest.get('axis') or '?'), motor_label(axis)))
     driver = tmc.DRIVERS[manifest['driver']]
+    demo = manifest.get('mode') == 'demo'
+    if demo and (args.apply or args.save):
+        raise SystemExit(DEMO_ADVICE)
     aggregates = aggregate(ds, args.recompute, args.trim)
+    incomplete = validation_incomplete(manifest)
+    if incomplete and not aggregates and any(row.get('kind') == 'move' for row in ds.records()):
+        raise SystemExit(validation_advice(ds.root, manifest))
     if not aggregates and not args.dataset and not axis:
         # the action first: the display shows its first characters (failure_display)
         raise SystemExit('add MOTOR=A or MOTOR=B: the newest run, %s, has no successful '
@@ -1302,7 +1312,6 @@ def run_analyze(args) -> int:
                          'motor that has them' % Path(dataset).name)
     if not aggregates:
         raise SystemExit('no successful measurements in %s' % dataset)
-    incomplete = validation_incomplete(manifest)
     if incomplete and (args.apply or args.save):
         raise SystemExit(validation_advice(ds.root, manifest))
     hearing = tmc.Hearing.of(args, manifest)
@@ -1337,13 +1346,15 @@ def run_analyze(args) -> int:
     if not args.no_html:
         path = args.html or str(Path(dataset) / 'report.html')
         title = 'tmc%s %s' % (driver.name, ', '.join(steppers))
-        if incomplete:
+        if demo:
+            title += ' (DEMO measurements only, no recommendation)'
+        elif incomplete:
             title += ' (validation incomplete)'
         write_report(ranked, driver, hearing, title, path)
         print('\nReport: %s' % path)
 
-    if incomplete:
-        print('\n' + validation_advice(ds.root, manifest))
+    if demo or incomplete:
+        print('\n' + (DEMO_ADVICE if demo else validation_advice(ds.root, manifest)))
         return 0
     best = ranked[0]
     if recorded:

@@ -12,6 +12,7 @@ from uuid import uuid4
 
 RESULTS_HOME = Path('~/printer_data/config/chopper-autotune').expanduser()
 RAW_DB = 'raw.sqlite3'
+NON_TUNING_MODES = ('find-speed', 'demo', 'resonance-map')
 
 
 def load_json(path) -> dict:
