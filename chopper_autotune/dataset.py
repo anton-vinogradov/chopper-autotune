@@ -41,6 +41,12 @@ def save_json(path, data: dict, merge: bool = False):
         pass
 
 
+def written(path: Path) -> float:
+    """When a dataset last took data. Resuming a run keeps its original folder name."""
+    records = path / 'measurements.jsonl'
+    return (records if records.is_file() else path / 'manifest.json').stat().st_mtime
+
+
 def validation_incomplete(manifest: dict) -> bool:
     """A search that requested repeat measurements records a winner only after they finish.
     A grid with VALIDATE=0 has no winner by design. Older runs may omit VALIDATE entirely."""

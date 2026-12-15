@@ -9,7 +9,9 @@ PACKAGE = os.path.join(os.path.dirname(__file__), '..', 'chopper_autotune')
 
 def test_every_function_and_class_of_the_package_is_used_by_it():
     trees = {}
-    for path in sorted(glob.glob(os.path.join(PACKAGE, '*.py'))):
+    sources = glob.glob(os.path.join(PACKAGE, '*.py'))
+    sources.append(os.path.join(PACKAGE, '..', 'check.py'))
+    for path in sorted(sources):
         with open(path) as source:
             trees[os.path.basename(path)] = ast.parse(source.read())
     used = {getattr(node, 'id', None) or getattr(node, 'attr', None) or node.name

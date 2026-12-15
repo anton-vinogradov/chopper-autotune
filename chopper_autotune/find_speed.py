@@ -15,6 +15,7 @@ from .collect import (OVERHEAD_CSV_SEC, OVERHEAD_STREAM_SEC, ForceMove, Screen, 
                       travel_for)
 from .dataset import Dataset
 from .klippy import Klippy, find_socket
+from .peaks import find_peaks, find_valleys, recommend, smooth
 from .rail import motion_for
 
 MIN_CRUISE_SEC = 0.25
@@ -26,59 +27,6 @@ def cruise_for(speed: float, accel: float, travel_limit: float, requested: float
         return 0.0
     available = (travel_limit - speed * speed / accel) / speed
     return min(requested, available)
-
-
-def smooth(values: 'list[float]') -> 'list[float]':
-    if len(values) < 3:
-        return list(values)
-    inner = [(values[i - 1] + values[i] + values[i + 1]) / 3 for i in range(1, len(values) - 1)]
-    return [values[0]] + inner + [values[-1]]
-
-
-def find_peaks(magnitudes: 'list[float]', prominence_ratio: float = 0.15) -> 'list[int]':
-    """Indices of local maxima whose prominence exceeds the given share of the curve span."""
-    n = len(magnitudes)
-    if n < 3:
-        return []
-    span = max(magnitudes) - min(magnitudes)
-    if span <= 0:
-        return []
-    peaks = []
-    for i in range(1, n - 1):
-        if not magnitudes[i - 1] <= magnitudes[i] > magnitudes[i + 1]:
-            continue
-        left_min = right_min = magnitudes[i]
-        for j in range(i - 1, -1, -1):
-            if magnitudes[j] > magnitudes[i]:
-                break
-            left_min = min(left_min, magnitudes[j])
-        for j in range(i + 1, n):
-            if magnitudes[j] > magnitudes[i]:
-                break
-            right_min = min(right_min, magnitudes[j])
-        if magnitudes[i] - max(left_min, right_min) >= prominence_ratio * span:
-            peaks.append(i)
-    return peaks
-
-
-def find_valleys(magnitudes: 'list[float]', prominence_ratio: float = 0.15) -> 'list[int]':
-    """Indices of local minima — the mirror of find_peaks — the quiet dips between resonances."""
-    return find_peaks([-magnitude for magnitude in magnitudes], prominence_ratio)
-
-
-def recommend(curve: 'list[tuple[int, float]]', peaks: 'list[int]') -> 'int | None':
-    """Lowest peak speed that is at least half as strong as the strongest peak.
-
-    A weak low-speed hump is a worse tuning point than the dominant resonance:
-    register differences drown in noise there.
-    """
-    if not peaks:
-        return None
-    strongest = max(curve[i][1] for i in peaks)
-    for i in peaks:
-        if curve[i][1] >= 0.5 * strongest:
-            return curve[i][0]
-    return None
 
 
 def scan_id(speed: int, iteration: int, direction: int) -> str:
@@ -150,6 +98,7 @@ def run_sweep(hw, ds: Dataset, args, plan: 'list[tuple[int, float]]', accel: flo
     """Measure vibration at every planned speed, both directions, into ds; return the failed
     count. Whatever chopper registers the caller left in effect are what gets measured."""
     failed = 0
+    previous = scan_magnitudes(ds) if done else {}
     for index, (speed, cruise) in enumerate(plan, 1):
         travel = travel_for(speed, accel, cruise)
         magnitudes = []
@@ -168,19 +117,23 @@ def run_sweep(hw, ds: Dataset, args, plan: 'list[tuple[int, float]]', accel: flo
                 else:
                     failed += 1
         if magnitudes:
-            print('[%d/%d] %d mm/s: median %.1f' % (index, len(plan), speed,
-                                                    sum(magnitudes) / len(magnitudes)))
+            median = statistics.median(previous.get(speed, []) + magnitudes)
+            print('[%d/%d] %d mm/s: median %.1f' % (index, len(plan), speed, median))
         screen.update('Chopper speed scan %d/%d' % (index, len(plan)),
                       short='%s speed %d/%d' % (hw.motor, index, len(plan)))
     return failed
 
 
-def build_curve(ds: Dataset) -> 'list[tuple[int, float]]':
+def scan_magnitudes(ds: Dataset) -> dict:
     by_speed = defaultdict(list)
     for record in ds.records():
         if record.get('kind') == 'speed' and record.get('status') == 'ok':
             by_speed[record['speed']].append(record['score']['median_magnitude'])
-    return [(speed, statistics.median(values)) for speed, values in sorted(by_speed.items())]
+    return by_speed
+
+
+def build_curve(ds: Dataset) -> 'list[tuple[int, float]]':
+    return [(speed, statistics.median(values)) for speed, values in sorted(scan_magnitudes(ds).items())]
 
 
 def write_report(curve: 'list[tuple[int, float]]', peaks: 'list[int]', title: str, path: str):

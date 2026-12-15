@@ -1,0 +1,190 @@
+import json
+import os
+
+import pytest
+
+from chopper_autotune import check_results, tmc
+from chopper_autotune.check_results import read_manifest, summarize
+
+
+STOCK = tmc.DRIVERS['2240'].default
+TUNED = tmc.Chopper(1, 3, 4, 2, 8)
+
+
+def write_run(root, manifest, rows):
+    settings = {'driver': '2240', 'axis': 'y', 'klippy_socket': '/private/path', **manifest}
+    (root / 'manifest.json').write_text(json.dumps(settings))
+    (root / 'measurements.jsonl').write_text(''.join(json.dumps(row) + '\n' for row in rows))
+
+
+def scan():
+    speeds = list(range(48, 57))
+    manifest = dict(mode='find-speed', speeds=speeds, iterations=2)
+    rows = []
+    for speed in speeds:
+        for i, offset in enumerate((0, 0, 0, 1000)):
+            rows.append(dict(kind='speed', status='ok', direction=1 if i % 2 == 0 else -1,
+                             speed=speed, iteration=i // 2, raw='/private/path',
+                             score={'median_magnitude': 100 - 10 * abs(speed - 52) + offset}))
+    return manifest, rows
+
+
+def test_scan_replays_medians_of_all_directions_and_iterations(tmp_path):
+    manifest, rows = scan()
+    write_run(tmp_path, manifest, rows)
+    os.mkfifo(tmp_path / 'raw.sqlite3')
+    result = summarize(tmp_path)
+    assert result['replay'] == 'complete' and result['motor'] == 'B'
+    assert result['curve'][4] == [52, 100]
+    assert result['peaks'] == [52] and result['recommended_speed'] == 52
+    assert 'private' not in json.dumps(result)
+
+
+def test_map_shows_peaks_without_recommending_a_speed(tmp_path):
+    manifest, rows = scan()
+    write_run(tmp_path, dict(manifest, mode='resonance-map'), rows)
+    result = summarize(tmp_path)
+    assert result['peaks'] == [52] and 'recommended_speed' not in result
+
+
+def test_recorded_settings_exclude_names_and_unrecognized_values(tmp_path):
+    manifest, rows = scan()
+    manifest.update(version='0.3.0', accel=2000, capture='stream', trim=float('nan'),
+                    registers=dict(TUNED.fields(), serial='secret'), scan_registers=STOCK.fields(),
+                    accel_chip='adxl345 secret', search='secret')
+    write_run(tmp_path, manifest, rows)
+    result = summarize(tmp_path)
+    assert result['recorded'] == dict(version='0.3.0', accel=2000, iterations=2, capture='stream',
+                                      registers=TUNED.fields(), scan_registers=STOCK.fields())
+    assert result['quality']['raw_references'] == len(rows)
+    assert 'secret' not in json.dumps(result, allow_nan=False)
+
+
+@pytest.mark.parametrize('defect', ['failed', 'duplicates', 'missing', 'invalid', 'unknown_plan',
+                                    'outside_plan', 'overflow_flags'])
+def test_an_incomplete_scan_cannot_confirm_the_speed(tmp_path, defect):
+    manifest, rows = scan()
+    if defect == 'unknown_plan':
+        del manifest['iterations']
+    if defect == 'outside_plan':
+        manifest['speeds'].pop()
+    if defect == 'failed':
+        rows[0].update(status='failed', error='/private/path')
+    if defect == 'duplicates':
+        rows.append(rows[0])
+    if defect == 'overflow_flags':
+        rows[0]['score']['overflows'] = 1
+    if defect == 'missing':
+        rows.pop()
+    write_run(tmp_path, manifest, rows)
+    if defect == 'invalid':
+        with (tmp_path / 'measurements.jsonl').open('ab') as log:
+            log.write(b'{"truncated":')
+    result = summarize(tmp_path)
+    assert result['recommended_speed'] is None and result['replay'] == 'incomplete'
+    assert defect in result['issues'] and 'private' not in json.dumps(result)
+
+
+@pytest.mark.parametrize('value', [True, '/private/path', None, 0, -1, float('inf'), float('nan')])
+def test_invalid_magnitudes_cannot_be_reported(tmp_path, value):
+    manifest, rows = scan()
+    rows[0]['score']['median_magnitude'] = value
+    write_run(tmp_path, manifest, rows)
+    report = summarize(tmp_path)
+    assert report['quality']['invalid'] == report['quality']['missing'] == 1
+    assert 'private' not in json.dumps(report, allow_nan=False)
+
+
+def register_moves():
+    return [dict(kind='move', status='ok', speed=104, iteration=0, direction=d, **combo.fields(),
+                 score=dict(median_magnitude=m, overflows=2 if m == 1300 else 0))
+            for combo, magnitudes in [(STOCK, [900, 900]), (TUNED, [1300, 300])]
+            for d, m in zip((1, -1), magnitudes)]
+
+
+def test_tuning_reports_the_recorded_winner_and_keeps_directions_separate(tmp_path):
+    winner = dict(TUNED.fields(), untrusted='/private/path')
+    write_run(tmp_path, dict(search='descent', winner=winner, improvement=1.12), register_moves())
+    report = summarize(tmp_path)
+    assert report['winner'] == TUNED.fields() and 'improvement' not in report
+    assert report['directions']['winner'] == {'forward': {'count': 1, 'mean': 1300},
+                                               'reverse': {'count': 1, 'mean': 300}}
+    assert report['issues'] == ['overflow_flags'] and report['quality']['overflow_flags'] == 1
+    assert 'private' not in json.dumps(report)
+
+
+def test_equal_direction_counts_can_still_hide_missing_tuning_moves(tmp_path):
+    moves = register_moves()
+    moves[-1]['iteration'] = 1
+    write_run(tmp_path, dict(search='grid', winner=TUNED.fields()), moves)
+    assert 'winner_incomplete_directions' in summarize(tmp_path)['issues']
+
+
+@pytest.mark.parametrize('winner', [None, dict(TUNED.fields(), tbl=True),
+                                    dict(TUNED.fields(), hend='/private/path')])
+def test_a_missing_or_malformed_winner_is_not_inferred_from_rank(tmp_path, winner):
+    write_run(tmp_path, dict(search='grid', winner=winner), register_moves())
+    report = summarize(tmp_path)
+    assert report['winner'] is None and 'unknown_winner' in report['issues']
+
+
+def test_unfinished_validation_is_identified_without_reranking(tmp_path):
+    write_run(tmp_path, dict(search='descent', validate=3), register_moves())
+    report = summarize(tmp_path)
+    assert 'validation_incomplete' in report['issues'] and report['winner'] is None
+
+
+def test_demo_flags_the_unmatched_move_instead_of_reporting_a_gain(tmp_path):
+    write_run(tmp_path, dict(mode='demo', default=STOCK.label(), tuned=TUNED.label(), speed=104),
+              register_moves()[:-1])
+    report = summarize(tmp_path)
+    assert report['directions']['default']['reverse']['count'] == 1
+    assert report['directions']['tuned']['reverse'] == {'count': 0, 'mean': None}
+    assert 'tuned_incomplete_directions' in report['issues']
+
+
+def test_demo_detects_an_entire_missing_round_even_when_the_counts_match(tmp_path):
+    write_run(tmp_path, dict(mode='demo', default=STOCK.label(), tuned=TUNED.label(), speed=104,
+                             rounds=2, repeats=1, report=True), register_moves())
+    result = summarize(tmp_path)
+    assert result['quality']['missing'] == 4 and 'missing' in result['issues']
+    assert result['compared'] == dict(default=STOCK.fields(), tuned=TUNED.fields())
+
+
+@pytest.mark.parametrize('report', [True, False])
+def test_demo_counts_only_moves_from_the_planned_rounds(tmp_path, report):
+    rows = register_moves()
+    if not report:
+        for i, row in enumerate(rows):
+            row['iteration'] = i
+    rows[-1]['iteration'] = 15
+    write_run(tmp_path, dict(mode='demo', default=STOCK.label(), tuned=TUNED.label(), speed=104,
+                             rounds=1, repeats=1, report=report), rows)
+    result = summarize(tmp_path)
+    assert result['quality']['missing'] == 1 and 'outside_plan' in result['issues']
+
+
+@pytest.mark.parametrize('file', ['manifest.json', 'measurements.jsonl', 'directory'])
+def test_does_not_follow_symlinks(tmp_path, file):
+    root = tmp_path / 'private'
+    root.mkdir()
+    write_run(root, *scan())
+    if file == 'directory':
+        (tmp_path / 'link').symlink_to(root)
+        root = tmp_path / 'link'
+    else:
+        (root / file).rename(tmp_path / file)
+        (root / file).symlink_to(tmp_path / file)
+    with pytest.raises(ValueError) as error:
+        summarize(root)
+    assert 'private' not in str(error.value)
+
+
+def test_manifest_and_log_reads_have_size_limits(tmp_path, monkeypatch):
+    write_run(tmp_path, *scan())
+    monkeypatch.setattr(check_results, 'MEASUREMENT_BYTES', 1)
+    with pytest.raises(ValueError, match='measurements.jsonl'):
+        summarize(tmp_path)
+    monkeypatch.setattr(check_results, 'MANIFEST_BYTES', 1)
+    with pytest.raises(ValueError, match='manifest.json'):
+        read_manifest(tmp_path)

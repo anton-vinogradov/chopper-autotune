@@ -5,6 +5,31 @@ from chopper_autotune.find_speed import (build_curve, cruise_for, find_peaks, re
                                          scan_id, smooth)
 
 
+@pytest.mark.parametrize('resume', [False, True])
+def test_scan_progress_shows_the_same_median_as_the_curve(tmp_path, monkeypatch, capsys, resume):
+    from types import SimpleNamespace
+    from chopper_autotune import find_speed
+
+    ds = Dataset.create(tmp_path, {})
+    values = iter([10, 10, 10, 10, 10, 100])
+    if resume:
+        for i in range(2):
+            for direction in (1, -1):
+                ds.append(dict(kind='speed', id=scan_id(104, i, direction), speed=104,
+                               status='ok', score={'median_magnitude': next(values)}))
+
+    def measure(hw, ds, args, record, *rest):
+        record.update(status='ok', score={'median_magnitude': next(values)})
+        ds.append(record)
+
+    monkeypatch.setattr(find_speed, 'measure_move', measure)
+    find_speed.run_sweep(SimpleNamespace(motor='B'), ds, SimpleNamespace(iterations=3, source='stream'),
+                         [(104, 0.4)], 1000, SimpleNamespace(update=lambda *a, **kw: None),
+                         None, ds.done_ids())
+    assert build_curve(ds) == [(104, 10)]
+    assert '104 mm/s: median 10.0' in capsys.readouterr().out
+
+
 def test_scan_sweeps_on_stock_registers_and_restores(tmp_path, monkeypatch):
     # a well-tuned config suppresses the very resonance peak the scan looks for,
     # so the sweep must run on Klipper defaults and restore the tuning afterwards

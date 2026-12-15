@@ -11,6 +11,7 @@ from collections import deque
 SOCKET_CANDIDATES = ('~/printer_data/comms/klippy.sock', '/tmp/klippy_uds')
 SEPARATOR = b'\x03'
 ACCEL_KEY = 'accel'
+ACCEL_SECTIONS = ('adxl345', 'lis2dw', 'lis3dh', 'mpu9250', 'icm20948', 'bmi160')
 # where a section streams its samples, when not at '<type>/dump_<type>': [lis3dh] is a
 # chip variant served by lis2dw.py (Klipper and Kalico), Beacon has its own endpoint
 ACCEL_ENDPOINTS = {'lis3dh': 'lis2dw/dump_lis2dw', 'beacon': 'beacon/dump_accel'}

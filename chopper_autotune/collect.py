@@ -22,7 +22,7 @@ import numpy as np
 
 from . import __version__, tmc
 from .dataset import Dataset, RESULTS_HOME, measured_steppers, save_json, validation_incomplete
-from .klippy import ConsoleFenceLost, Klippy, KlippyError, find_socket
+from .klippy import ACCEL_SECTIONS, ConsoleFenceLost, Klippy, KlippyError, find_socket
 from .metrics import parse_accel_csv, transients, vibration_score, window
 
 CSV_WAIT_SEC = 30.0
@@ -91,9 +91,6 @@ class Hardware:
         """The drivers of this motor's rail, which Klipper steps together: its own, then the
         twins rail_of found."""
         return [self, *self.twins]
-
-
-ACCEL_SECTIONS = ('adxl345', 'lis2dw', 'lis3dh', 'mpu9250', 'icm20948', 'bmi160')
 
 
 def resolve_accel_chip(settings: dict, axis: str, sections=lambda: ()) -> str:

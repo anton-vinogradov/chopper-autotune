@@ -20,14 +20,8 @@ from pathlib import Path
 
 from . import tmc
 from .dataset import (Dataset, RESULTS_HOME, load_json, measured_steppers, save_json,
-                      validation_incomplete)
+                      validation_incomplete, written)
 from .moonraker import Moonraker, MoonrakerError
-
-
-def written(path: Path) -> float:
-    """When a dataset last took data."""
-    records = path / 'measurements.jsonl'
-    return (records if records.is_file() else path / 'manifest.json').stat().st_mtime
 
 
 def dataset_bases() -> 'tuple[Path, ...]':
