@@ -1,5 +1,6 @@
 === Motor A ===
 Driver tmc2209 on stepper_x (motor A), accelerometer adxl345, kinematics corexy, baseline {'tbl': 1, 'toff': 4, 'hstrt': 2, 'hend': 3}
+Klipper settings for stepper_x: run_current=0.8, microsteps=16, interpolate=True
 Note: tmc2209 has no TPFD, skipping the TPFD sweep
 Plan: multi-start coordinate descent, up to 282 candidates -> up to 636 moves of 87.0mm, capture stream, ETA under 0:20
 Registers the run tries: TBL=1:3 TOFF=1:8 HSTRT=0:7 HEND=0:15 MAX_HYSTERESIS=15
@@ -185,6 +186,7 @@ Restoring baseline registers, homing
 Done in 9m: 334 ok, 0 failed -> <tmp>/chopper-autotune/datasets/<stamp>_x
 === Motor B ===
 Driver tmc2209 on stepper_y (motor B), accelerometer adxl345, kinematics corexy, baseline {'tbl': 1, 'toff': 4, 'hstrt': 2, 'hend': 3}
+Klipper settings for stepper_y: run_current=0.8, microsteps=16, interpolate=True
 Note: tmc2209 has no TPFD, skipping the TPFD sweep
 Plan: multi-start coordinate descent, up to 282 candidates -> up to 636 moves of 87.0mm, capture stream, ETA under 0:20
 Registers the run tries: TBL=1:3 TOFF=1:8 HSTRT=0:7 HEND=0:15 MAX_HYSTERESIS=15

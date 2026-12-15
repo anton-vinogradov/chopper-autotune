@@ -1,4 +1,5 @@
 Driver tmc2209 on stepper_x (motor A), accelerometer adxl345, kinematics corexy, baseline {'tbl': 1, 'toff': 4, 'hstrt': 2, 'hend': 3}
+Klipper settings for stepper_x: run_current=0.8, microsteps=16, interpolate=True
 Plan: 2 combinations x 1 speeds -> 24 moves of 87.0mm, capture stream, ETA 0:00
 Registers the run tries: TBL=1 TOFF=3:4 HSTRT=4 HEND=3 MAX_HYSTERESIS=15
 Preparing: home XY, park at center, switch the gantry and head motors off
@@ -15,6 +16,13 @@ Restoring baseline registers, homing
   "axis": "x",
   "stepper": "stepper_x",
   "driver": "2209",
+  "motor_settings": {
+    "stepper_x": {
+      "run_current": 0.8,
+      "microsteps": 16,
+      "interpolate": true
+    }
+  },
   "fclk_hz": 12000000.0,
   "accel_chip": "adxl345",
   "kinematics": "corexy",

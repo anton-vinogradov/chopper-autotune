@@ -1,4 +1,5 @@
 Driver tmc2209 on stepper_x (motor A), accelerometer adxl345, kinematics corexy, registers {'tbl': 1, 'toff': 4, 'hstrt': 2, 'hend': 3}
+Klipper settings for stepper_x: run_current=0.8, microsteps=16, interpolate=True
 Plan: 7 speeds (30..90 step 10) -> 14 moves, capture stream, ETA 0m 23s
 Preparing: home XY, park at center, switch the gantry and head motors off
 Baseline noise: median magnitude 5.0
@@ -23,6 +24,13 @@ Resonance peaks: 60 mm/s (magnitude 799)
   "axis": "x",
   "stepper": "stepper_x",
   "driver": "2209",
+  "motor_settings": {
+    "stepper_x": {
+      "run_current": 0.8,
+      "microsteps": 16,
+      "interpolate": true
+    }
+  },
   "accel_chip": "adxl345",
   "kinematics": "corexy",
   "registers": {

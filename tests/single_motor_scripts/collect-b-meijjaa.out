@@ -1,4 +1,5 @@
 Driver tmc5160 on stepper_y (motor B), accelerometer adxl345, kinematics cartesian, baseline {'tbl': 1, 'toff': 4, 'hstrt': 2, 'hend': 3, 'tpfd': 4}
+Klipper settings for stepper_y: run_current=0.8, microsteps=16, interpolate=True
 Plan: 2 combinations x 1 speeds -> 24 moves of 82.0mm, capture stream, ETA 0:01
 Registers the run tries: TBL=1 TOFF=3:4 HSTRT=4 HEND=3 MAX_HYSTERESIS=15
 Preparing: home XY, park at center, switch the gantry and head motors off
@@ -31,6 +32,13 @@ Done in 0m: 12 ok, 0 failed -> <tmp>/dataset
   "axis": "y",
   "stepper": "stepper_y",
   "driver": "5160",
+  "motor_settings": {
+    "stepper_y": {
+      "run_current": 0.8,
+      "microsteps": 16,
+      "interpolate": true
+    }
+  },
   "fclk_hz": 12000000.0,
   "accel_chip": "adxl345",
   "kinematics": "cartesian",

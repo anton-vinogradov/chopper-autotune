@@ -1,4 +1,5 @@
 Driver tmc2209 on stepper_x (motor A), accelerometer adxl345, kinematics corexy, current registers {'tbl': 1, 'toff': 4, 'hstrt': 2, 'hend': 3}
+Klipper settings for stepper_x: run_current=0.8, microsteps=16, interpolate=True
 Resonance map on motor A at the CURRENT registers (what you print with), accel 750
 Plan: 3 speeds (40..60 step 10) -> 6 moves, capture stream, ETA 0m 08s
 Preparing: home XY, park at center, switch the gantry and head motors off
@@ -26,6 +27,13 @@ Report: <tmp>/dataset/report.html (done in 0m)
   "axis": "x",
   "stepper": "stepper_x",
   "driver": "2209",
+  "motor_settings": {
+    "stepper_x": {
+      "run_current": 0.8,
+      "microsteps": 16,
+      "interpolate": true
+    }
+  },
   "accel_chip": "adxl345",
   "kinematics": "corexy",
   "registers": {
