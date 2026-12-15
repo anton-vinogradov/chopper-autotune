@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import statistics
 from collections import defaultdict
-from dataclasses import replace
+from dataclasses import dataclass, field, replace
 from itertools import product
 
 from . import tmc
@@ -94,26 +94,31 @@ def descent_budget(driver: tmc.Driver, space: tmc.Space, rounds: int = 2) -> int
     return hend_levels * rounds * per_round + tpfd_count
 
 
-def dataset_history(ds: Dataset, driver: 'tmc.Driver | None' = None) -> 'dict[tmc.Chopper, list[float]]':
-    """Measured magnitudes per combo; with a driver, only combos its config can hold."""
-    history = defaultdict(list)
+@dataclass
+class Measurements:
+    """Magnitudes and click count from the same moves of one combination."""
+    magnitudes: 'list[float]' = field(default_factory=list)
+    clicks: int = 0
+
+    def score(self, combo: tmc.Chopper, driver: tmc.Driver, hearing: tmc.Hearing) -> float:
+        if not self.magnitudes:
+            return float('inf')
+        return penalized_score(combo, self.magnitudes, driver, hearing,
+                               self.clicks / len(self.magnitudes))
+
+
+def dataset_history(ds: Dataset, driver: 'tmc.Driver | None' = None) -> 'dict[tmc.Chopper, Measurements]':
+    """With a driver, include only combinations its config can hold."""
+    history = defaultdict(Measurements)
     for record in ds.ranking_moves():
         combo = tmc.Chopper(record['tbl'], record['toff'], record['hstrt'], record['hend'],
                             record.get('tpfd'))
         if driver is not None and tmc.validate(combo, driver) is not None:
             continue
-        history[combo].append(record['score']['median_magnitude'])
+        measured = history[combo]
+        measured.magnitudes.append(record['score']['median_magnitude'])
+        measured.clicks += record['score'].get('clicks', 0)
     return history
-
-
-def dataset_transients(ds: Dataset) -> 'dict[tmc.Chopper, int]':
-    """Total click count per combo (pre-clicks datasets simply count zero)."""
-    clicks = defaultdict(int)
-    for record in ds.ranking_moves():
-        combo = tmc.Chopper(record['tbl'], record['toff'], record['hstrt'], record['hend'],
-                            record.get('tpfd'))
-        clicks[combo] += record['score'].get('clicks', 0)
-    return clicks
 
 
 # One audible click per move costs as much as doubling the vibration: sporadic
@@ -151,7 +156,7 @@ def seed_start(ds: Dataset, driver: tmc.Driver, hearing: tmc.Hearing) -> tmc.Cho
     history = dataset_history(ds, driver)
     if not history:
         raise SystemExit('no successful measurements in the seed dataset %s' % ds.root)
-    best = min(history, key=lambda combo: penalized_score(combo, history[combo], driver, hearing))
+    best = min(history, key=lambda combo: history[combo].score(combo, driver, hearing))
     if not driver.has_tpfd and best.tpfd is not None:
         best = replace(best, tpfd=None)
     return best
@@ -163,8 +168,8 @@ def run_simulate(args) -> int:
     manifest = ds.manifest()
     driver = tmc.DRIVERS[manifest['driver']]
     hearing = tmc.Hearing.of(args, manifest)
-    lookup = {combo: penalized_score(combo, mags, driver, hearing)
-              for combo, mags in dataset_history(ds, driver).items()
+    lookup = {combo: measured.score(combo, driver, hearing)
+              for combo, measured in dataset_history(ds, driver).items()
               if not hearing.skips(combo, driver)}
     if not lookup:
         raise SystemExit('no register measurements in %s — simulate needs a grid dataset'

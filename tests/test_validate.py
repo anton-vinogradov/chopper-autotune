@@ -704,7 +704,7 @@ def test_a_resume_drops_an_unpaired_move_from_an_earlier_comparison(
     plan = [(combo, 58) for combo in (steady, uneven, stock)]
     collect_module.run_grid(kl, hw, ds, args, plan, 70, 1000, done, None, screen)
     # With seven search iterations the missing stroke has just been measured.
-    assert len(dataset_history(ds)[uneven]) == (14 if iterations == 7 else 12)
+    assert len(dataset_history(ds)[uneven].magnitudes) == (14 if iterations == 7 else 12)
     validate_top(kl, hw, ds, args, [58], 70, 1000, done, None, screen)
     assert ds.manifest()['winner'] == steady.fields()
     assert measurement_id(uneven, 58, 6, 1) in ds.done_ids()
@@ -715,7 +715,7 @@ def test_a_resume_drops_an_unpaired_move_from_an_earlier_comparison(
 
 
 def test_descent_pairs_magnitudes_and_clicks_at_the_same_speed_and_iteration(tmp_path):
-    from chopper_autotune.search import dataset_history, dataset_transients
+    from chopper_autotune.search import dataset_history
 
     ds = Dataset.create(tmp_path / 'resumed', {'search': 'descent', 'validate': 3, 'iterations': 1})
     combo = tmc.DRIVERS['2209'].default
@@ -724,8 +724,9 @@ def test_descent_pairs_magnitudes_and_clicks_at_the_same_speed_and_iteration(tmp
         ds.append(dict(id=measurement_id(combo, speed, iteration, direction), kind='move',
                        speed=speed, iteration=iteration, direction=direction, status='ok',
                        score={'median_magnitude': 1000 + iteration, 'clicks': 1}, **combo.fields()))
-    assert dataset_history(ds)[combo] == [1005, 1005]
-    assert dataset_transients(ds)[combo] == 2
+    measured = dataset_history(ds)[combo]
+    assert measured.magnitudes == [1005, 1005]
+    assert measured.clicks == 2
 
 
 def test_parker_parks_before_drift_reaches_rail():

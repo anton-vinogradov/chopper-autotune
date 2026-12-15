@@ -1745,21 +1745,15 @@ def validate_top(kl: Klippy, hw: Hardware, ds: Dataset, args, speeds: 'list[int]
 def run_descent(kl: Klippy, hw: Hardware, ds: Dataset, args, space: tmc.Space,
                 speeds: 'list[int]', travel: float, accel: float, done: set,
                 motion: ForceMove, screen: Screen) -> 'tuple[int, int]':
-    from .search import (dataset_history, dataset_transients, descent_budget,
-                         multi_start_descent, penalized_score, seed_start)
+    from .search import dataset_history, descent_budget, multi_start_descent, seed_start
 
     stats = {'ok': 0, 'failed': 0}
     hearing = tmc.Hearing.of(args)
     budget = descent_budget(hw.driver, space)
     stock = tmc.stock_chopper(hw.driver, space.tpfd is not None)
     history = dataset_history(ds, hw.driver)
-    clicks = dataset_transients(ds)
 
-    def score_of(combo: tmc.Chopper) -> float:
-        return penalized_score(combo, history[combo], hw.driver, hearing,
-                               clicks[combo] / len(history[combo]))
-
-    cache = {combo: score_of(combo) for combo in history
+    cache = {combo: measured.score(combo, hw.driver, hearing) for combo, measured in history.items()
              if all(measurement_id(combo, speed, i, d) in done for speed in speeds
                     for i in range(args.iterations) for d in (1, -1))}
     if cache:
@@ -1770,8 +1764,10 @@ def run_descent(kl: Klippy, hw: Hardware, ds: Dataset, args, space: tmc.Space,
             hw, ds, args, combo, speeds, args.iterations, 0, travel, accel, done, motion)
         stats['ok'] += combo_ok
         stats['failed'] += combo_failed
-        history[combo].extend(magnitudes)
-        clicks[combo] += combo_clicks
+        measured = history[combo]
+        measured.magnitudes.extend(magnitudes)
+        measured.clicks += combo_clicks
+        return measured
 
     def evaluate(combo: tmc.Chopper) -> float:
         if combo in cache:
@@ -1779,11 +1775,11 @@ def run_descent(kl: Klippy, hw: Hardware, ds: Dataset, args, space: tmc.Space,
         if hearing.skips(combo, hw.driver):
             cache[combo] = float('inf')
             return cache[combo]
-        measure_candidate(combo)
-        score = score_of(combo) if history[combo] else float('inf')
+        measured = measure_candidate(combo)
+        score = measured.score(combo, hw.driver, hearing)
         cache[combo] = score
         note = (' audible' if hearing.audible(combo, hw.driver) else '') \
-            + (' clicks %d!' % clicks[combo] if clicks[combo] else '')
+            + (' clicks %d!' % measured.clicks if measured.clicks else '')
         print('  %s -> %s' % (combo.label(),
                               'failed' if score == float('inf') else '%.1f%s' % (score, note)))
         if score != float('inf'):
