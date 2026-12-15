@@ -1,7 +1,7 @@
-"""What a user reads about the commands matches them: every parameter of a macro is in its
-section of README.md and README_RU.md, CHOPPER_STOP reads the same wherever it is described,
-CHOPPER_STOP stops every command that moves the printer, and the start-up self-check knows
-every macro."""
+"""Check both command references against Klipper and the CLI.
+
+Keep the stop instructions in sync with the macro and shell script. All motion
+commands must support stopping and the startup check must cover every macro."""
 import argparse
 import os
 import re
@@ -12,8 +12,8 @@ from chopper_autotune.cli import build_parser
 from klipper_config import CFG, our_macros, read_like_klipper
 
 REPO = os.path.dirname(CFG)
-READMES = ('README.md', 'README_RU.md')
-# for scripts and experts: the README names them once, outside the command sections
+REFERENCES = ('docs/COMMANDS.md', 'docs/COMMANDS_RU.md')
+# Script and expert options may be documented outside the individual sections.
 EXPERT = {'SOCKET', 'URL', 'TRIM', 'RAW', 'CSV', 'YES'}
 
 
@@ -22,17 +22,30 @@ def read(name: str) -> str:
         return source.read()
 
 
-def sections(readme: str) -> 'dict[str, str]':
-    """The paragraphs of each command in the command reference, from its **CHOPPER_X** to
-    the next command's."""
-    start = re.search(r'^### (Command reference|Справочник команд)$', readme, re.M).end()
-    found, name = {}, None
-    for paragraph in readme[start:readme.index('\n## ', start)].split('\n\n'):
-        heading = re.match(r'\*\*(CHOPPER_[A-Z_]+)', paragraph)
-        name = heading.group(1) if heading else name
-        if name:
-            found[name] = found.get(name, '') + paragraph + '\n\n'
+def sections(reference: str) -> 'dict[str, str]':
+    """Use only the body of each macro heading, excluding the index and CLI notes."""
+    found = {}
+    for block in reference.split('\n## ')[1:]:
+        name, _, body = block.partition('\n')
+        if name.startswith('CHOPPER_'):
+            assert name not in found
+            found[name] = body.strip()
     return found
+
+
+@pytest.mark.parametrize('suffix', ('', '_RU'))
+def test_quick_start_links_to_the_reference_and_check(suffix):
+    readme = read('README%s.md' % suffix)
+    assert '](docs/COMMANDS%s.md)' % suffix in readme
+    assert '](docs/CHECK%s.md)' % suffix in readme
+    for page in (readme, read('docs/CHECK%s.md' % suffix)):
+        assert 'python3 ~/chopper-autotune/check.py\n' in page
+
+
+@pytest.mark.parametrize('suffix', ('', '_RU'))
+def test_quick_start_uses_known_macros(suffix):
+    readme = read('README%s.md' % suffix)
+    assert set(re.findall(r'\bCHOPPER_[A-Z_]+\b', readme)) <= set(our_macros())
 
 
 def commands() -> 'dict[str, argparse.ArgumentParser]':
@@ -55,15 +68,15 @@ def parameters(command: str) -> 'list[str]':
 MACRO_COMMANDS = [command for command in commands() if macro(command) in our_macros()]
 
 
-@pytest.mark.parametrize('readme', READMES)
-def test_every_macro_has_a_section_in_the_command_reference(readme):
-    assert sorted(sections(read(readme))) == sorted(our_macros())
+@pytest.mark.parametrize('reference', REFERENCES)
+def test_every_macro_has_a_section_in_the_command_reference(reference):
+    assert sorted(sections(read(reference))) == sorted(our_macros())
 
 
-@pytest.mark.parametrize('readme', READMES)
+@pytest.mark.parametrize('reference', REFERENCES)
 @pytest.mark.parametrize('command', MACRO_COMMANDS)
-def test_every_parameter_of_a_macro_is_in_its_section(readme, command):
-    section = sections(read(readme))[macro(command)]
+def test_every_parameter_of_a_macro_is_in_its_section(reference, command):
+    section = sections(read(reference))[macro(command)]
     assert [name for name in parameters(command) if name not in EXPERT
             and not re.search(r'`%s[`=]' % name, section)] == []
 
@@ -73,9 +86,8 @@ def test_chopper_stop_reads_the_same_wherever_it_is_described():
     # each place in full, to its end: a text cut short is a prefix of the whole one
     comment = read('stop.sh').split('\n#\n')[0]
     assert ' '.join(line[2:] for line in comment.splitlines() if line.startswith('# ')) == text
-    # the plan and the touchscreen panel link to the command reference
-    reference = sections(read('README.md'))['CHOPPER_STOP'].replace('`', '')
-    assert reference.split(' — ', 1)[1] == '%s%s\n\n' % (text[0].lower(), text[1:])
+    reference = sections(read('docs/COMMANDS.md'))['CHOPPER_STOP'].replace('`', '')
+    assert reference == text
 
 
 def test_chopper_stop_stops_every_command_that_moves_the_printer():
@@ -94,5 +106,5 @@ def test_the_self_check_knows_every_macro():
 
 def test_the_command_reference_says_only_not_alone_of_one_motor():
     # on an axis with two motors "the motor alone" is the one without a second motor
-    assert [name for name, section in sections(read('README.md')).items()
+    assert [name for name, section in sections(read('docs/COMMANDS.md')).items()
             if re.search(r'\balone\b', section)] == []
