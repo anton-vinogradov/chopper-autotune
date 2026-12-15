@@ -699,13 +699,29 @@ def test_a_resume_drops_an_unpaired_move_from_an_earlier_comparison(
     first_run = False
     monkeypatch.setattr(collect_module, 'run_measurement', measure)
     done = ds.done_ids()
+    before = len(ds.records())
     assert len(dataset_history(ds)[uneven]) == 12
     validate_top(kl, hw, ds, args, [58], 70, 1000, done, None, Screen(kl, display=False))
     assert ds.manifest()['winner'] == steady.fields()
     assert measurement_id(uneven, 58, 6, 1) in ds.done_ids()
     if iterations == 1:
         # Only the new four rounds on the winner and stock need fresh moves.
-        assert len(ds.done_ids() - done) == 16
+        fresh = ds.records()[before:]
+        assert len(fresh) == 16 and all(row['iteration'] >= 7 for row in fresh)
+
+
+def test_descent_pairs_magnitudes_and_clicks_at_the_same_speed_and_iteration(tmp_path):
+    from chopper_autotune.search import dataset_history, dataset_transients
+
+    ds = Dataset.create(tmp_path / 'resumed', {'search': 'descent', 'validate': 3, 'iterations': 1})
+    combo = tmc.DRIVERS['2209'].default
+    for speed, iteration, direction in [(58, 3, 1), (60, 3, -1), (58, 4, -1),
+                                        (58, 5, 1), (58, 5, -1)]:
+        ds.append(dict(id=measurement_id(combo, speed, iteration, direction), kind='move',
+                       speed=speed, iteration=iteration, direction=direction, status='ok',
+                       score={'median_magnitude': 1000 + iteration, 'clicks': 1}, **combo.fields()))
+    assert dataset_history(ds)[combo] == [1005, 1005]
+    assert dataset_transients(ds)[combo] == 2
 
 
 def test_parker_parks_before_drift_reaches_rail():

@@ -124,9 +124,10 @@ class Dataset:
         just their quieter direction would bias the next choice of finalists."""
         moves = self.moves()
         run = self.manifest()
-        iterations = run.get('iterations')
-        if (run.get('search') not in ('grid', 'descent') or not run.get('validate')
-                or not iterations or run.get('mode') in NON_TUNING_MODES):
+        iterations, validate = run.get('iterations'), run.get('validate')
+        if (run.get('search') not in ('grid', 'descent') or run.get('mode') in NON_TUNING_MODES
+                or type(iterations) is not int or iterations < 1
+                or type(validate) is not int or validate < 1):
             return moves
 
         def repeat(move):
