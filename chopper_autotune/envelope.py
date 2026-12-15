@@ -428,7 +428,7 @@ def envelope(kl: Klippy, args) -> int:
         from .resonance_map import STATE as MAP_STATE
         from .dataset import load_json
         vfa = load_json(MAP_STATE)
-        motors_map = {m: v for m, v in vfa.items() if isinstance(v, dict) and 'dips' in v}
+        motors_map = {m: v for m, v in vfa.items() if isinstance(v, dict) and v.get('complete') is True}
         if motors_map:
             dips = sorted({s for v in motors_map.values() for s in v.get('dips', [])})
             peaks = sorted({s for v in motors_map.values() for s in v.get('peaks', [])})

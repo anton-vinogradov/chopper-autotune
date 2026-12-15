@@ -24,9 +24,9 @@ from .collect import (OVERHEAD_CSV_SEC, OVERHEAD_STREAM_SEC, ForceMove, Screen, 
                       confirmed, default_dataset_root, detect_hardware, enter_spreadcycle,
                       exit_spreadcycle, fit_row, measure_baseline, now, refuse_if_printing,
                       refuse_multi_motor, report_motor_settings, run_restore)
-from .dataset import Dataset, save_json
+from .dataset import Dataset, load_json, save_json
 from .find_speed import (build_curve, build_speed_plan, find_peaks, find_valleys, planned_ids,
-                         refuse_a_failed_scan, run_sweep, smooth, write_report)
+                         refuse_a_failed_scan, run_sweep, scan_id, smooth, write_report)
 from .klippy import Klippy, find_socket
 
 BAR_WIDTH = 32
@@ -36,8 +36,46 @@ STATE = os.path.expanduser('~/printer_data/config/chopper-autotune/map.json')
 
 
 def save_state(motor: str, peaks: 'list[int]', dips: 'list[int]', advice: 'str | None'):
-    """Remember the map per motor so the panel's Results can show where it rings."""
-    save_json(STATE, {motor: {'peaks': peaks, 'dips': dips, 'advice': advice}}, merge=True)
+    """Older versions also saved partial maps. Only a complete one can guide print speed."""
+    save_json(STATE, {motor: {'complete': True, 'peaks': peaks, 'dips': dips, 'advice': advice}},
+              merge=True)
+
+
+def clear_state(motor: str):
+    """A stopped or failed scan must not leave the previous result on the panel."""
+    state = load_json(STATE)
+    if motor in state:
+        del state[motor]
+        save_json(STATE, state)
+        if motor in load_json(STATE):
+            raise SystemExit('cannot clear the previous map for motor %s. Check write access '
+                             'to map.json before repeating the map' % motor)
+
+
+def complete_map(ds: Dataset, planned: 'set[str]') -> bool:
+    """A resume can fill a failed stroke. Check the successful rows used in the curve."""
+    seen = set()
+    for move in ds.records():
+        if move.get('kind') != 'speed':
+            continue
+        if move['id'] in seen:
+            print('Repeated move after a successful %s. Start a new dataset without DATASET=.'
+                  % move['id'])
+            return False
+        if move['status'] != 'ok':
+            continue
+        if (move.get('direction') not in (1, -1)
+                or move['id'] != scan_id(move['speed'], move['iteration'], move['direction'])):
+            print('Incorrect move ID %s. Start a new dataset without DATASET=.' % move['id'])
+            return False
+        if move['score'].get('overflows'):
+            print('Accelerometer overflow on %s. Start a new dataset without DATASET=.' % move['id'])
+            return False
+        seen.add(move['id'])
+    if seen != planned:
+        print('The recorded moves do not match the map plan. Start a new dataset without DATASET=.')
+        return False
+    return True
 
 
 def render_map(curve: 'list[tuple[int, float]]', peaks: 'list[int]',
@@ -113,7 +151,7 @@ def resonance_map(kl: Klippy, args) -> int:
 
     root = Path(args.dataset) if args.dataset else default_dataset_root(
         '%s_map_%s' % (datetime.now().strftime('%Y%m%d_%H%M%S'), args.axis))
-    ds = Dataset.create(root, {
+    manifest = {
         'version': __version__,
         'created': now(),
         'mode': 'resonance-map',
@@ -131,15 +169,23 @@ def resonance_map(kl: Klippy, args) -> int:
         'trim': args.trim,
         'iterations': args.iterations,
         'speeds': [speed for speed, _ in plan],
-    })
-    check_motor_settings(ds.manifest(), settings)
+    }
+    ds = Dataset.create(root, manifest)
+    stored = ds.manifest()
+    check_motor_settings(stored, settings)
+    # A stock-register speed scan uses the same move IDs, as does the other motor.
+    for key in ('mode', 'axis', 'stepper', 'driver', 'registers', 'accel_chip', 'kinematics',
+                'accel', 'measure_time', 'trim', 'capture', 'iterations', 'speeds'):
+        if (key == 'mode' or key in stored) and stored.get(key) != manifest[key]:
+            raise SystemExit('start a new dataset (no DATASET=): different %s for this map' % key)
     done = ds.done_ids()
     if done:
         print('Resuming %s: %d measurements already present' % (root, len(done)))
 
-    motion.prepare()
     started = time.time()
     screen = Screen(kl, hw.display)
+    clear_state(hw.motor)
+    motion.prepare()
     try:
         measure_baseline(hw, ds, args, done)         # the noise floor: motors still off
         enter_spreadcycle(kl, hw, restores=False)    # measure in spreadCycle; registers untouched
@@ -148,17 +194,25 @@ def resonance_map(kl: Klippy, args) -> int:
         print('Homing')
         run_restore(lambda: exit_spreadcycle(kl, hw), home=kl, after=(ds.flush_raw,))
 
-    refuse_a_failed_scan(ds, hw.motor, planned_ids(plan, args.iterations))
+    planned = planned_ids(plan, args.iterations)
+    refuse_a_failed_scan(ds, hw.motor, planned)
     curve = build_curve(ds)
     if not curve:
         raise SystemExit('no successful measurements')
+
+    path = str(root / 'report.html')
+    title = 'resonance map: motor %s (%s), current registers %s' % (hw.motor, hw.stepper, hw.baseline)
+    if failed or not complete_map(ds, planned):
+        write_report(curve, [], 'incomplete ' + title, path)
+        print('Report for incomplete map: %s' % path)
+        screen.final('Motor %s: incomplete resonance map. Check the log and repeat the map.'
+                     % hw.motor, '%s map failed' % hw.motor)
+        return 2
+
     smoothed = smooth([magnitude for _, magnitude in curve])
     peaks = find_peaks(smoothed)
     valleys = find_valleys(smoothed)
-
-    path = str(root / 'report.html')
-    write_report(curve, peaks, 'resonance map: motor %s (%s), current registers %s'
-                 % (hw.motor, hw.stepper, hw.baseline), path)
+    write_report(curve, peaks, title, path)
 
     print('\n=== Resonance map: motor %s @ current registers ===' % hw.motor)
     print('\n'.join(render_map(curve, peaks, valleys)))
@@ -198,4 +252,4 @@ def resonance_map(kl: Klippy, args) -> int:
           'holds torque far past any commanded speed (CHOPPER_ENVELOPE), the real ceiling is '
           'hotend flow, and corner ringing is the input shaper (SHAPER_CALIBRATE).')
     print('Report: %s (done in %dm)' % (path, (time.time() - started) // 60))
-    return 0 if failed == 0 else 2
+    return 0

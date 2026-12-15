@@ -246,6 +246,11 @@ class Panel(ScreenPanel):
             # run.sh failures (not installed, start-up crash) print to the console only
             self.show_status("ERROR:" + data.split("ERROR:", 1)[1].split("\n")[0])
 
+    def complete_maps(self):
+        # Older versions recorded peaks even when a move failed.
+        return {name: entry for name, entry in self.load_json(MAP_STATE).items()
+                if isinstance(entry, dict) and entry.get("complete") is True}
+
     def step_states(self):
         """Which plan steps already left their mark — read from the same sources
         Results uses: saved registers in the live config and the state files."""
@@ -258,7 +263,7 @@ class Panel(ScreenPanel):
             _("3 Current"): bool(self.load_json(CURRENT_STATE)),
             _("5 Extruder"): tuned("extruder"),
             _("Envelope"): bool(self.load_json(ENVELOPE_STATE)),
-            _("Map"): bool(self.load_json(MAP_STATE)),
+            _("Map"): bool(self.complete_maps()),
         }
 
     @staticmethod
@@ -387,8 +392,7 @@ class Panel(ScreenPanel):
                             " (crisp ≤%s)" % crisp if crisp else "",
                             " (%s, approximate)" % recommend["approximate"]
                             if recommend.get("approximate") else ""))
-        vfa_map = self.load_json(MAP_STATE)
-        for name, entry in vfa_map.items():
+        for name, entry in self.complete_maps().items():
             peaks = ",".join(str(s) for s in entry.get("peaks", [])) or "—"
             dips = ",".join(str(s) for s in entry.get("dips", [])) or "—"
             advice = entry.get("advice")

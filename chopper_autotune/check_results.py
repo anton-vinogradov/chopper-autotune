@@ -73,6 +73,7 @@ def _speed(value) -> bool:
 def _moves(root, driver, scan, quality):
     seen = set()
     ids = set()
+    failed_ids = set()
     with _source(root, 'measurements.jsonl', MEASUREMENT_BYTES) as source:
         for index, line in enumerate(iter(lambda: source.readline(32 * 1024), b'')):
             if index >= MAX_RECORDS or len(line) >= 32 * 1024 or source.tell() > MEASUREMENT_BYTES:
@@ -85,8 +86,11 @@ def _moves(root, driver, scan, quality):
                     continue
                 if row.get('kind') != ('speed' if scan else 'move'):
                     raise ValueError
+                identifier = row.get('id')
                 if row.get('status') == 'failed':
                     quality['failed'] += 1
+                    if scan:
+                        failed_ids.add(identifier if isinstance(identifier, str) else None)
                     continue
                 speed, iteration, direction = row['speed'], row['iteration'], row['direction']
                 if (row['status'] != 'ok' or not _speed(speed)
@@ -102,7 +106,6 @@ def _moves(root, driver, scan, quality):
                 if type(overflow) is not int or overflow < 0:
                     raise ValueError
                 key = combo, speed, iteration, direction
-                identifier = row.get('id')
                 if identifier is not None and not isinstance(identifier, str):
                     raise ValueError
                 if key in seen or identifier in ids:
@@ -111,6 +114,7 @@ def _moves(root, driver, scan, quality):
                 seen.add(key)
                 if identifier is not None:
                     ids.add(identifier)
+                    failed_ids.discard(identifier)
                 quality['ok'] += 1
                 quality['raw_references'] += int(bool(row.get('raw')))
                 quality['overflow_flags'] += int(overflow > 0)
@@ -118,6 +122,8 @@ def _moves(root, driver, scan, quality):
                 quality['invalid'] += 1
                 continue
             yield combo, speed, iteration, direction, magnitude
+    if scan and quality['failed'] and not failed_ids:
+        quality['all_failures_retried'] = True
 
 
 def _quality_issues(report):
@@ -148,8 +154,12 @@ def _scan(report, manifest, moves):
             # An extension or resume may have added speeds absent from the original plan.
             issues.append('outside_plan')
     _quality_issues(report)
+    if report['mode'] == 'resonance-map' and quality.get('all_failures_retried'):
+        # A resumed map filled every planned move exactly once. Keep the failed
+        # attempts in the counts so the owner can still see the earlier problem.
+        issues.remove('failed')
     curve = [[s, statistics.median(values[s])] for s in sorted(values)]
-    peaks = find_peaks(smooth([m for _, m in curve]))
+    peaks = [] if issues else find_peaks(smooth([m for _, m in curve]))
     report.update(curve=curve, peaks=[curve[i][0] for i in peaks],
                   replay='incomplete' if issues else 'complete')
     if report['mode'] == 'find-speed':

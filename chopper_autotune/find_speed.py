@@ -143,9 +143,10 @@ def write_report(curve: 'list[tuple[int, float]]', peaks: 'list[int]', title: st
     magnitudes = [magnitude for _, magnitude in curve]
     fig = go.Figure()
     fig.add_trace(go.Scatter(x=speeds, y=magnitudes, mode='lines+markers', name='median magnitude'))
-    fig.add_trace(go.Scatter(x=[speeds[i] for i in peaks], y=[magnitudes[i] for i in peaks],
-                             mode='markers', marker={'size': 12, 'color': '#d62728'},
-                             name='resonance peaks'))
+    if peaks:
+        fig.add_trace(go.Scatter(x=[speeds[i] for i in peaks], y=[magnitudes[i] for i in peaks],
+                                 mode='markers', marker={'size': 12, 'color': '#d62728'},
+                                 name='resonance peaks'))
     fig.update_layout(title=title, xaxis_title='speed, mm/s', yaxis_title='median magnitude')
     fig.write_html(path)
 

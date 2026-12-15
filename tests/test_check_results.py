@@ -47,6 +47,23 @@ def test_map_shows_peaks_without_recommending_a_speed(tmp_path):
     assert result['peaks'] == [52] and 'recommended_speed' not in result
 
 
+def test_a_map_with_a_missing_return_has_no_peak_in_the_json_report(tmp_path):
+    manifest, rows = scan()
+    write_run(tmp_path, dict(manifest, mode='resonance-map'), rows[:-1])
+    result = summarize(tmp_path)
+    assert result['replay'] == 'incomplete' and result['quality']['missing'] == 1
+    assert result['curve'][4] == [52, 100] and result['peaks'] == []
+
+
+def test_a_failure_after_a_good_move_is_not_a_successful_retry(tmp_path):
+    manifest, rows = scan()
+    rows[0]['id'] = 'v048_i0_fwd'
+    rows.append(dict(rows[0], status='failed'))
+    write_run(tmp_path, dict(manifest, mode='resonance-map'), rows)
+    result = summarize(tmp_path)
+    assert result['replay'] == 'incomplete' and result['peaks'] == []
+
+
 def test_recorded_settings_exclude_names_and_unrecognized_values(tmp_path):
     manifest, rows = scan()
     manifest.update(version='0.3.0', accel=2000, capture='stream', trim=float('nan'),
@@ -82,6 +99,7 @@ def test_an_incomplete_scan_cannot_confirm_the_speed(tmp_path, defect):
             log.write(b'{"truncated":')
     result = summarize(tmp_path)
     assert result['recommended_speed'] is None and result['replay'] == 'incomplete'
+    assert result['peaks'] == []
     assert defect in result['issues'] and 'private' not in json.dumps(result)
 
 

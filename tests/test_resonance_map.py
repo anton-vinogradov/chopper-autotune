@@ -1,5 +1,12 @@
+import pytest
+
+import klipper_front
+from chopper_autotune import check_results, collect, resonance_map as map_mod
+from chopper_autotune.cli import build_parser
+from chopper_autotune.dataset import Dataset, load_json, save_json
 from chopper_autotune.find_speed import find_valleys
 from chopper_autotune.resonance_map import quieter_alternatives, render_map
+from test_klipper_front import SOURCES, TUNED, assert_clean, printer_cfg, require, run_tool
 
 
 def test_find_valleys_are_mirrored_peaks():
@@ -37,7 +44,7 @@ def test_render_map_flags_peaks_and_valleys():
 
 
 def test_map_macro_args_translate():
-    from chopper_autotune.cli import _gcode_args, boolean_flags, build_parser
+    from chopper_autotune.cli import _gcode_args, boolean_flags
     parser = build_parser()
     args = parser.parse_args(_gcode_args(
         ['map', 'MOTOR=B', 'MAX_SPEED=300', 'STEP=5', 'PRINT_SPEED=200', 'DRY_RUN=1'],
@@ -46,13 +53,138 @@ def test_map_macro_args_translate():
             and args.print_speed == 200 and args.dry_run)
 
 
-def test_map_state_round_trips(tmp_path, monkeypatch):
-    import json
-
-    from chopper_autotune import resonance_map as map_mod
-    monkeypatch.setattr(map_mod, 'STATE', str(tmp_path / 'map.json'))
+def test_map_state_round_trips():
     map_mod.save_state('A', [140, 210], [170], '200→160/240')
     map_mod.save_state('B', [95], [], None)          # a second motor merges, not replaces
-    state = json.load(open(map_mod.STATE))
-    assert state['A'] == {'peaks': [140, 210], 'dips': [170], 'advice': '200→160/240'}
-    assert state['B'] == {'peaks': [95], 'dips': [], 'advice': None}
+    state = load_json(map_mod.STATE)
+    assert state['A'] == {'complete': True, 'peaks': [140, 210], 'dips': [170], 'advice': '200→160/240'}
+    assert state['B'] == {'complete': True, 'peaks': [95], 'dips': [], 'advice': None}
+
+
+@pytest.mark.parametrize('defect', ['failed', 'missing', 'overflow', 'duplicate', 'wrong_direction',
+                                    'late_failure'])
+def test_an_incomplete_map_has_a_diagnostic_plot_but_no_verdict(
+        stub_printer, monkeypatch, capsys, defect):
+    map_mod.save_state('A', [110], [], '110→90')
+    map_mod.save_state('B', [95], [], None)
+    previous = load_json(map_mod.STATE)
+    append = Dataset.append
+
+    def lose_one_return(ds, record):
+        if record['id'] == 'v060_i0_rev':
+            if defect == 'missing':
+                return
+            if defect == 'failed':
+                record.update(status='failed', error='drv_err=1')
+            if defect == 'overflow':
+                record['score']['overflows'] = 1
+            if defect == 'duplicate':
+                append(ds, record)
+            if defect == 'late_failure':
+                append(ds, record)
+                return append(ds, dict(record, status='failed'))
+            if defect == 'wrong_direction':
+                record['direction'] = 1
+        append(ds, record)
+
+    monkeypatch.setattr(Dataset, 'append', lose_one_return)
+    args = build_parser().parse_args(['map', '--yes', '--max-speed', '100', '--print-speed', '60'])
+    assert map_mod.resonance_map(stub_printer.kl(), args) == 2
+    out = capsys.readouterr().out
+    if defect == 'failed':
+        assert '1 of 18 scan moves failed' in out and 'drv_err=1' in out
+    assert 'Report for incomplete map:' in out and 'VFA' not in out and 'Your print speed' not in out
+    assert 'M117 A map failed' in stub_printer.log
+    assert [s for s in stub_printer.log if s.startswith('M118 ')] == [
+        'M118 Motor A: incomplete resonance map. Check the log and repeat the map.']
+    report = (stub_printer.roots[0] / 'report.html').read_text()
+    assert 'median magnitude' in report and 'incomplete resonance map' in report
+    assert 'resonance peaks' not in report
+    assert load_json(map_mod.STATE) == {'B': previous['B']}
+
+
+@pytest.mark.parametrize('source', SOURCES)
+def test_a_successful_retry_can_complete_a_map(source, tmp_path, monkeypatch):
+    require(source)
+    monkeypatch.setattr(collect, 'time', klipper_front.Clock())
+    original = collect.capture_stream
+
+    def lose_both_attempts(hw, script, duration, *rest):
+        samples = original(hw, script, duration, *rest)
+        if 'DISTANCE=-' in script and 'VELOCITY=60.0 ' in script:
+            raise TimeoutError('no samples on the return stroke')
+        return samples
+
+    args = ['map', '--yes', '--dataset', str(tmp_path), '--print-speed', '60']
+    config = printer_cfg().replace(*TUNED)
+    front = klipper_front.Front(source, config)
+    with monkeypatch.context() as first:
+        first.setattr(collect, 'capture_stream', lose_both_attempts)
+        assert run_tool(front, map_mod.resonance_map, args) == 2
+    assert_clean(front)
+    assert not load_json(map_mod.STATE)
+    before = check_results.summarize(tmp_path)
+    assert before['quality']['missing'] == 1 and not before['peaks']
+
+    front = klipper_front.Front(source, config)
+    assert run_tool(front, map_mod.resonance_map, args) == 0
+    assert_clean(front)
+    assert [move['speed'] for move in front.moves] == [60]
+    assert 'resonance peaks' in (tmp_path / 'report.html').read_text()
+    state = load_json(map_mod.STATE)['A']
+    assert state['complete'] and state['peaks'] == [60] and state['advice']
+    replay = check_results.summarize(tmp_path)
+    assert replay['quality']['failed'] == 1 and replay['quality']['all_failures_retried']
+    assert replay['replay'] == 'complete' and replay['peaks'] == [60]
+
+
+@pytest.mark.parametrize('changed', [dict(mode='find-speed'), dict(axis='y'), dict(iterations=2),
+                                     dict(speeds=[60, 70]), dict(registers={'toff': 3})])
+def test_a_map_cannot_reuse_another_scans_moves(stub_printer, tmp_path, changed):
+    ds = Dataset.create(tmp_path, {'mode': 'resonance-map', **changed})
+    ds.append(dict(kind='speed', id='v060_i0_rev', speed=60, status='ok',
+                   score={'median_magnitude': 5000}))
+    args = build_parser().parse_args(['map', '--yes', '--dataset', str(tmp_path), '--max-speed', '100'])
+    with pytest.raises(SystemExit, match='start a new dataset'):
+        map_mod.resonance_map(stub_printer.kl(), args)
+    assert not stub_printer.log
+
+
+def test_stopping_a_map_clears_the_previous_result(stub_printer, monkeypatch):
+    map_mod.save_state('A', [110], [], '110→90')
+
+    def stop(*args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(map_mod, 'run_sweep', stop)
+    with pytest.raises(KeyboardInterrupt):
+        map_mod.resonance_map(stub_printer.kl(), build_parser().parse_args(['map', '--yes']))
+    assert not load_json(map_mod.STATE)
+
+
+def test_a_map_refuses_to_leave_a_stale_result(stub_printer, monkeypatch):
+    map_mod.save_state('A', [110], [], '110→90')
+    monkeypatch.setattr(map_mod, 'save_json', lambda *args, **kwargs: None)
+    with pytest.raises(SystemExit, match='map.json'):
+        map_mod.resonance_map(stub_printer.kl(), build_parser().parse_args(['map', '--yes']))
+    assert not stub_printer.log
+
+
+def test_the_envelope_uses_only_complete_maps(monkeypatch, capsys):
+    from types import SimpleNamespace
+
+    from chopper_autotune import envelope
+    from test_thermal import StatusKl, hardware
+
+    save_json(map_mod.STATE, {'A': {'peaks': [110], 'dips': [90], 'advice': '110→90'}})
+    map_mod.save_state('B', [95], [80], '95→80')
+    monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0)
+    monkeypatch.setattr(envelope, 'detect_hardware', lambda kl, axis, accel=False: hardware(kl))
+    monkeypatch.setattr(envelope, 'Referee', lambda *a: SimpleNamespace(
+        calibrate=lambda: None, slipped=lambda: 0.0))
+    monkeypatch.setattr(envelope, 'enter_spreadcycle', lambda *a, **kw: None)
+    monkeypatch.setattr(envelope, 'exit_spreadcycle', lambda *a: None)
+    envelope.envelope(StatusKl(), build_parser().parse_args(['envelope', '--yes']))
+    out = capsys.readouterr().out
+    assert 'cruise in the dips (80), avoid the VFA peaks (95) — 95→80' in out
+    assert '110→90' not in out

@@ -290,6 +290,22 @@ def test_the_results_name_each_axis_on_limited_cartesian(tmp_path, panel_module,
             in panel.results_text())
 
 
+def test_the_panel_hides_maps_that_did_not_record_completeness(tmp_path, panel_module, monkeypatch):
+    from chopper_autotune.dataset import save_json
+
+    for name in ('STATE', 'CURRENT_STATE', 'BELTS_STATE', 'ENVELOPE_STATE'):
+        monkeypatch.setattr(panel_module, name, str(tmp_path / 'none.json'))
+    monkeypatch.setattr(panel_module, 'MAP_STATE', resonance_map.STATE)
+    panel = panel_on(panel_module, CFG)
+    panel.motors = []
+    save_json(resonance_map.STATE, {'A': {'peaks': [110], 'dips': [90], 'advice': '110→90'}})
+    assert not panel.step_states()['Map'] and 'map A' not in panel.results_text()
+    resonance_map.save_state('B', [95], [80], '95→80')
+    assert panel.step_states()['Map']
+    assert 'map B: peaks 95 · dips 80 · 95→80' in panel.results_text()
+    assert 'map A' not in panel.results_text()
+
+
 def test_the_panel_shows_only_a_figure_that_a_run_of_that_motor_alone_wrote(tmp_path, panel_module,
                                                                           monkeypatch):
     # an older show of both motors wrote their gain together to each motor: motor A, which
