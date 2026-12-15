@@ -70,6 +70,10 @@ def show_host(host):
 def show_run(run):
     q = run['quality']
     print('Motor %(motor)s, TMC%(driver)s, %(mode)s' % run)
+    for stepper, settings in run['recorded'].get('motor_settings', {}).items():
+        print('  %s at the time of this run: ' % stepper +
+              'run_current=%(run_current)s microsteps=%(microsteps)s interpolate=%(interpolate)s'
+              % settings)
     print('  %(ok)d recorded, %(failed)d failed, %(invalid)d invalid, %(duplicates)d duplicate, '
           '%(overflow_flags)d with overflow flags' % q)
     if q['missing'] is not None:

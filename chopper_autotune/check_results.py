@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import tmc
+from .check_host import motor_values
 from .dataset import validation_incomplete
 from .peaks import find_peaks, recommend, smooth
 
@@ -231,6 +232,15 @@ def _register_moves(report, manifest, moves, driver):
 def _recorded(manifest, driver):
     """Keep the original plan separate from the machine that reads it."""
     data = {}
+    settings = manifest.get('motor_settings')
+    if isinstance(settings, dict):
+        pattern = r'stepper_%s(?:[1-9][0-9]?)?' % manifest['axis']
+        data['motor_settings'] = {
+            stepper: motor_values(values.get('microsteps'), values.get('interpolate'),
+                                  values.get('run_current'))
+            for stepper, values in settings.items()
+            if re.fullmatch(pattern, stepper) and isinstance(values, dict)
+        }
     version = manifest.get('version')
     if isinstance(version, str) and re.fullmatch(r'[0-9]{1,4}(?:\.[0-9]{1,3}){2}', version):
         data['version'] = version

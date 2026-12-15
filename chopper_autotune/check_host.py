@@ -73,17 +73,22 @@ def _current(value):
     return round(value, 3) if type(value) in (float, int) and 0 <= value <= 100 else UNKNOWN
 
 
+def motor_values(steps, interpolate, run_current):
+    """Keep the same three typed fields in live and historical reports."""
+    return {
+        'microsteps': steps if type(steps) is int and steps in (1, 2, 4, 8, 16, 32, 64, 128, 256)
+                      else UNKNOWN,
+        'interpolate': interpolate if type(interpolate) is bool else UNKNOWN,
+        'run_current': _current(run_current),
+    }
+
+
 def _motor(stepper, driver, settings, config, status):
     section = driver + ' ' + stepper
     loaded = _mapping(settings.get(section))
     steps = _mapping(settings.get(stepper)).get('microsteps')
     interpolate = loaded.get('interpolate')
-    values = {
-        'microsteps': steps if type(steps) is int and steps in (1, 2, 4, 8, 16, 32, 64, 128, 256)
-                      else UNKNOWN,
-        'interpolate': interpolate if type(interpolate) is bool else UNKNOWN,
-        'run_current': _current(loaded.get('run_current')),
-    }
+    values = motor_values(steps, interpolate, loaded.get('run_current'))
     # Required fields like run_current have no default.
     defaults = tmc.driver_default(driver).fields() if driver != UNKNOWN else {}
     differences = {}

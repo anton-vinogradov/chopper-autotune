@@ -82,6 +82,9 @@ class Hardware:
     measure_chip: str = ''                         # CHIP= of ACCELEROMETER_MEASURE (--csv)
     twins: 'list[Hardware]' = field(default_factory=list)     # the rail's other drivers (rail_of)
     candidate: 'dict | None' = None                # the registers set_rail_fields wrote last
+    run_current: 'float | None' = None
+    microsteps: 'int | None' = None
+    interpolate: 'bool | None' = None
 
     @property
     def motor(self) -> str:
@@ -709,6 +712,9 @@ def driver_config(settings: dict, stepper: str) -> dict:
     if driver.spreadcycle_switch and float(section.get('stealthchop_threshold') or 0) > 0:
         stealth = driver.spreadcycle_switch
     return {'stepper': stepper, 'driver': driver, 'baseline': baseline, 'stealth': stealth,
+            'run_current': section.get('run_current'),
+            'microsteps': (settings.get(stepper) or {}).get('microsteps'),
+            'interpolate': section.get('interpolate'),
             'autotune': autotune_goal(settings, stepper)}
 
 
@@ -753,6 +759,30 @@ def rail_of(hw: Hardware) -> Hardware:
     hw.twins = [replace(hw, twins=[], **driver_config(settings, twin))
                 for twin in rail_twins(settings, hw.stepper.rsplit('_', 1)[-1])]
     return hw
+
+
+def report_motor_settings(hw: Hardware) -> dict:
+    """Log the Klipper configuration for each driver. Its live current can differ."""
+    settings = {}
+    for drive in hw.rail:
+        values = {'run_current': drive.run_current, 'microsteps': drive.microsteps,
+                  'interpolate': drive.interpolate}
+        settings[drive.stepper] = values
+        print('Klipper settings for %s: %s' % (drive.stepper, ', '.join(
+            '%s=%s' % (key, value if value is not None else 'unknown')
+            for key, value in values.items())))
+    return settings
+
+
+def check_motor_settings(stored: dict, settings: dict):
+    """Compare only settings the original run recorded. Never backfill older datasets."""
+    recorded = stored.get('motor_settings', {})
+    for stepper, values in settings.items():
+        for key, value in values.items():
+            previous = recorded.get(stepper, {}).get(key)
+            if previous is not None and value is not None and previous != value:
+                raise SystemExit('start a new dataset (no DATASET=): %s %s was %s, now %s'
+                                 % (stepper, key, previous, value))
 
 
 def set_rail_fields(kl: Klippy, hw: Hardware, fields: dict):
@@ -1925,6 +1955,7 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
     motion = motion_for(kl, hw, args)
     print('Driver tmc%s on %s (motor %s), accelerometer %s, kinematics %s, baseline %s'
           % (hw.driver.name, hw.stepper, hw.motor, hw.accel_chip, hw.kinematics, hw.baseline))
+    settings = report_motor_settings(hw)
 
     if args.tpfd is not None and not hw.driver.has_tpfd:
         print('Note: tmc%s has no TPFD, skipping the TPFD sweep' % hw.driver.name)
@@ -1991,6 +2022,7 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
         'axis': args.axis,
         'stepper': hw.stepper,
         'driver': hw.driver.name,
+        'motor_settings': settings,
         'fclk_hz': hw.driver.fclk_hz,
         'accel_chip': hw.accel_chip,
         'kinematics': hw.kinematics,
@@ -2014,6 +2046,7 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
     if resuming:
         check_resume(ds.manifest(), speeds, accel, args.measure_time,
                      autotune_tag(hw.driver.name, hw.autotune), manifest)
+        check_motor_settings(ds.manifest(), settings)
         if 'autotune' not in ds.manifest():
             # a dataset from before the tool recorded it: the rest is measured now
             ds.update_manifest(autotune=autotune_tag(hw.driver.name, hw.autotune))

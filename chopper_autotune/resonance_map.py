@@ -20,10 +20,10 @@ from datetime import datetime
 from pathlib import Path
 
 from . import __version__
-from .collect import (OVERHEAD_CSV_SEC, OVERHEAD_STREAM_SEC, ForceMove, Screen, confirmed,
-                      default_dataset_root, detect_hardware, enter_spreadcycle, exit_spreadcycle,
-                      fit_row, measure_baseline, now, refuse_if_printing, refuse_multi_motor,
-                      rehome_unless_hot, run_restore)
+from .collect import (OVERHEAD_CSV_SEC, OVERHEAD_STREAM_SEC, ForceMove, Screen, check_motor_settings,
+                      confirmed, default_dataset_root, detect_hardware, enter_spreadcycle,
+                      exit_spreadcycle, fit_row, measure_baseline, now, refuse_if_printing,
+                      refuse_multi_motor, rehome_unless_hot, report_motor_settings, run_restore)
 from .dataset import Dataset, save_json
 from .find_speed import (build_curve, build_speed_plan, find_peaks, find_valleys, planned_ids,
                          refuse_a_failed_scan, run_sweep, smooth, write_report)
@@ -89,6 +89,7 @@ def resonance_map(kl: Klippy, args) -> int:
     motion = ForceMove(kl, hw)
     print('Driver tmc%s on %s (motor %s), accelerometer %s, kinematics %s, current registers %s'
           % (hw.driver.name, hw.stepper, hw.motor, hw.accel_chip, hw.kinematics, hw.baseline))
+    settings = report_motor_settings(hw)
 
     accel = args.accel or hw.max_accel / 4          # higher than find-speed: reach print speeds
     limit = motion.limit
@@ -121,6 +122,7 @@ def resonance_map(kl: Klippy, args) -> int:
         'axis': args.axis,
         'stepper': hw.stepper,
         'driver': hw.driver.name,
+        'motor_settings': settings,
         'accel_chip': hw.accel_chip,
         'kinematics': hw.kinematics,
         'registers': hw.baseline,
@@ -130,6 +132,7 @@ def resonance_map(kl: Klippy, args) -> int:
         'iterations': args.iterations,
         'speeds': [speed for speed, _ in plan],
     })
+    check_motor_settings(ds.manifest(), settings)
     done = ds.done_ids()
     if done:
         print('Resuming %s: %d measurements already present' % (root, len(done)))

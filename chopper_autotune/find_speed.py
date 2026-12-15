@@ -8,11 +8,12 @@ from datetime import datetime
 from pathlib import Path
 
 from . import __version__
-from .collect import (OVERHEAD_CSV_SEC, OVERHEAD_STREAM_SEC, ForceMove, RunStopped, Screen, confirmed,
-                      default_dataset_root, detect_hardware, enter_spreadcycle, measure_baseline,
-                      measure_move, motor_label, now, rail_of, refuse_if_printing,
-                      refuse_multi_motor, refuse_other_motion, set_rail_fields, tell_next,
-                      travel_for)
+from .collect import (OVERHEAD_CSV_SEC, OVERHEAD_STREAM_SEC, ForceMove, RunStopped, Screen,
+                      check_motor_settings, confirmed, default_dataset_root, detect_hardware,
+                      enter_spreadcycle, measure_baseline, measure_move, motor_label, now,
+                      rail_of, refuse_if_printing,
+                      refuse_multi_motor, refuse_other_motion, report_motor_settings,
+                      set_rail_fields, tell_next, travel_for)
 from .dataset import Dataset
 from .klippy import Klippy, find_socket
 from .peaks import find_peaks, find_valleys, recommend, smooth
@@ -190,6 +191,7 @@ def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | 
     motion = motion_for(kl, hw, args)
     print('Driver tmc%s on %s (motor %s), accelerometer %s, kinematics %s, registers %s'
           % (hw.driver.name, hw.stepper, hw.motor, hw.accel_chip, hw.kinematics, hw.baseline))
+    settings = report_motor_settings(hw)
 
     accel = motion.accel(args.accel, args.max_speed, args.measure_time)
     limit = motion.limit
@@ -226,6 +228,7 @@ def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | 
         'axis': args.axis,
         'stepper': hw.stepper,
         'driver': hw.driver.name,
+        'motor_settings': settings,
         'accel_chip': hw.accel_chip,
         'kinematics': hw.kinematics,
         'registers': hw.baseline,
@@ -239,6 +242,7 @@ def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | 
     }
     ds = Dataset.create(root, manifest)
     refuse_other_motion(ds.manifest(), manifest)
+    check_motor_settings(ds.manifest(), settings)
     done = ds.done_ids()
     if done:
         print('Resuming %s: %d measurements already present' % (root, len(done)))

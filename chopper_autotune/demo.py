@@ -20,8 +20,9 @@ from .collect import (MOVE_MARGIN, Hardware, RunStopped, Screen, ThermalGuard, c
                       enter_spreadcycle, exit_spreadcycle, fit_measure_time, home_xy,
                       measure_baseline, motor_label, now, rail_of, rail_twins, refuse_after_shutdown,
                       refuse_blind_z_hop, refuse_if_printing, refuse_multi_motor, refused,
-                      rehome_unless_hot, restore_chopper, round_order, run_measurement,
-                      run_restore, set_rail_fields, tell_next, travel_for, untouched_autotune)
+                      rehome_unless_hot, report_motor_settings, restore_chopper, round_order,
+                      run_measurement, run_restore, set_rail_fields, tell_next, travel_for,
+                      untouched_autotune)
 from .current import live_limits, velocity_caps
 from .dataset import Dataset
 from .klippy import Klippy, KlippyError, find_socket
@@ -280,6 +281,8 @@ def showcase_together(kl, args) -> int:
     drop in vibration."""
     from .cli import command_line
     hw = {axis: rail_of(detect_hardware(kl, axis)) for axis in MOTORS}
+    for motor in hw.values():
+        report_motor_settings(motor)
     tuned = {axis: rail_registers(hw[axis]) for axis in MOTORS}
     default = {axis: before_registers(args, hw[axis].driver) for axis in MOTORS}
     alike = [axis for axis in MOTORS if plays_same(hw[axis], default[axis])]
@@ -498,6 +501,7 @@ def demo(kl: Klippy, args) -> int:
     args.raw = False
 
     hw = rail_of(detect_hardware(kl, args.axis))
+    settings = report_motor_settings(hw)
     motion = motion_for(kl, hw, args)
     tuned = rail_registers(hw)
     default = before_registers(args, hw.driver)
@@ -559,6 +563,7 @@ def demo(kl: Klippy, args) -> int:
     root = default_dataset_root('%s_demo_%s' % (datetime.now().strftime('%Y%m%d_%H%M%S'), args.axis))
     ds = Dataset.create(root, {'version': __version__, 'created': now(), 'mode': 'demo',
                                'axis': args.axis, 'stepper': hw.stepper, 'driver': hw.driver.name,
+                               'motor_settings': settings,
                                'speed': speed, 'default': default.label(), 'tuned': tuned_label,
                                'report': args.report, 'rounds': rounds, 'repeats': repeats,
                                **motion.manifest_fields()})
