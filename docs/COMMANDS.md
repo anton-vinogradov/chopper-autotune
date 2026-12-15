@@ -15,7 +15,11 @@ At the start of a speed scan, register search, map or demo, the log shows the `r
 
 Scan for a resonance speed and tune the registers of both motors by default.
 
-Each motor's run ends with its winner, Klipper defaults and the motor's current registers measured in turns, 4 rounds of fresh moves. The rounds compare vibration with the audible and click penalties added. The ranking also adds a small penalty for a chopper frequency just above the audible limit and for high hysteresis. The rounds leave this penalty out ([why](SCIENCE.md#practical-rules-distilled-so-far)). Your registers stay unless the winner or Klipper defaults is quieter than them in each of the 4 rounds. So when all of them vibrate alike, your registers stay if they get neither the audible nor the click penalty.
+**How many moves to expect.** `about` in the plan marks an estimate. The move count includes multiple starting points, rechecks and the final comparison. On the display, `est` gives the expected number of candidates. Searches that reach the same settings reuse measurements. Tied scores can send searches down different paths and push the count past the estimate. On resume, the plan covers the full run. The display counts only candidates measured in this session.
+
+**Why the first row can differ from the recommendation.** Look for `Selected rank` and the `n` column in `tune.log`. The best rechecked candidate enters the final comparison. The tuner then ranks all candidates again, including the extra moves. In [#180](https://github.com/anton-vinogradov/chopper-autotune/issues/180#issuecomment-7740991362) the first row had just two moves. The selected row at rank 55 had 14. Two came from the search, four from rechecks and eight from the final comparison.
+
+The final comparison measures the candidate, Klipper defaults and your current registers in turn. Each of four rounds uses fresh measurements with penalties for audible chopper frequencies and clicks. The table also applies a small penalty for frequencies just above the audible threshold and for high hysteresis. The final rounds omit that penalty ([why](SCIENCE.md#practical-rules-distilled-so-far)). Your registers stay unless the candidate or Klipper defaults is quieter in all four rounds.
 
 The run claims a gain over Klipper defaults only when its recommendation vibrates less than them in each round, with the penalties left out. The gain, printed with two decimals, must also be 1.01x or more, for example `1.04x less vibration`. Otherwise the run claims no gain and says why.
 
@@ -82,7 +86,7 @@ After a successful search with a new result to save, the console and `collect.lo
 | `SEED_FROM` | — | start the descent from another dataset's winner (fast second motor); when that winner is outside the ranges, the descent starts from the nearest combination inside them |
 | `AUDIBLE_KHZ` / `AUDIBLE_WEIGHT` / `SKIP_AUDIBLE` | `30` / `0.25` / `0` | the audible limit, its penalty, and skipping instead, as in `CHOPPER_TUNE` |
 | `ITERATIONS` | `1` | repeats per combination |
-| `VALIDATE` | `3` | re-measure the top N candidates with extra runs, round after round until the top N holds, recommend from them, then measure the winner, Klipper defaults and your registers in turns, as in `CHOPPER_TUNE` (`0` = off: the rank 1, with no claim of a gain) |
+| `VALIDATE` | `3` | recheck the top N candidates until the top N holds, for up to four rounds. The best rechecked candidate enters the final comparison as in [`CHOPPER_TUNE`](#chopper_tune). With `0` the run skips rechecks and the comparison and claims no gain |
 | `MEASURE_TIME` | `1.25` | cruise seconds per move |
 | `ACCEL` | `max_accel/10` | move acceleration; on an axis with two motors the default can be higher ([why](AWD.md#two-motors-on-one-axis-awd)) |
 | `TRIM` | `0.1` | guard fraction of the cruise window (with `CSV=1`: `0.25` of the whole capture) |
@@ -238,7 +242,7 @@ Request a stop. The job still tries to restore the settings and may move to home
 
 ## CHOPPER_STATUS
 
-Progress of the most recent run, or of the one `DATASET=` names: measurements done and failed, seconds per move and, for a register search, the share done and the time left.
+Shows successful and failed measurements and seconds per move for the latest run or the one named by `DATASET=`. Register searches with multiple starts or rechecks have an estimated move count. Once the count reaches that estimate, `CHOPPER_STATUS` stops showing time remaining. Wait for the result in the log.
 
 ## Command line
 

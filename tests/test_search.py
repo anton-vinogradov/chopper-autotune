@@ -51,6 +51,104 @@ def test_descent_never_evaluates_invalid():
     descend(checked)
 
 
+@pytest.fixture
+def motor_b_2240(stub_printer, monkeypatch):
+    from chopper_autotune import collect as collector
+    driver = tmc.DRIVERS['2240']
+    hw = collector.detect_hardware(stub_printer.kl(), 'y')
+    hw.driver, hw.baseline = driver, driver.default.fields()
+    monkeypatch.setattr(collector, 'detect_hardware', lambda kl, axis: hw)
+    return stub_printer
+
+
+def test_tmc2240_plan_allows_for_separate_tpfd_sweeps(motor_b_2240, capsys):
+    args = build_parser().parse_args(['collect', '--axis', 'y', '--speed', '52', '--search',
+                                      'descent', '--tpfd', '0:15', '--dry-run'])
+    assert collect(motor_b_2240.kl(), args) == (0, None)
+    out = capsys.readouterr().out
+    # #180 took 358 candidates and 780 moves. Four distinct first sweeps can
+    # each try 1 + 2 * (22 + 7 + 15) + 15 candidates before sharing any results.
+    # The estimate includes 12 rechecks of four moves and 16 comparison moves.
+    assert 'about 416 candidates -> about 896 moves' in out
+    assert 'ETA under' not in out
+    assert not motor_b_2240.log
+
+
+def test_display_keeps_counting_past_the_estimate(motor_b_2240, monkeypatch):
+    # Equal scores across TBL/TOFF let several starts at one HEND stay distinct.
+    # Put the frequency threshold below every candidate to preserve the ties.
+    monkeypatch.setattr('chopper_autotune.collect.Screen.INTERVAL_SEC', 0)
+    motor_b_2240.magnitude = lambda c, i: 1 + abs(c.hstrt - c.hend)
+    args = build_parser().parse_args(['collect', '--axis', 'y', '--speed', '52', '--search',
+                                      'descent', '--tpfd', '0:15', '--audible-khz', '1',
+                                      '--validate', '0', '--yes'])
+    code, root = collect(motor_b_2240.kl(), args)
+    estimate = Dataset.open(root).manifest()['total_moves'] // 2
+    measured = len(set(motor_b_2240.measured))
+    assert code == 0 and measured > estimate
+    assert 'M117 B 1 est %d' % estimate in motor_b_2240.log
+    assert 'M117 B %d measured' % measured in motor_b_2240.log
+    assert not any('of max' in line for line in motor_b_2240.log)
+
+
+def test_resumed_counter_omits_old_and_skipped_candidates(stub_printer, monkeypatch, tmp_path):
+    ds = grid_with_one_click(tmp_path, 125)
+    monkeypatch.setattr('chopper_autotune.collect.Screen.INTERVAL_SEC', 0)
+    args = build_parser().parse_args(['collect', '--speed', '58', '--search', 'descent',
+                                      '--tbl', '2', '--toff', '1:6', '--hstrt', '0', '--hend', '0',
+                                      '--skip-audible', '--validate', '0', '--yes',
+                                      '--dataset', str(ds.root)])
+    assert collect(stub_printer.kl(), args)[0] == 0
+    # TOFF 1 is in the dataset, 5 and 6 are below the frequency threshold.
+    assert {c.toff for c in stub_printer.measured} == {2, 3, 4}
+    assert [s for s in stub_printer.log if s.startswith('M117 A ') and 'measured' in s] == [
+        'M117 A 1 measured', 'M117 A 2 measured', 'M117 A 3 measured']
+
+
+def test_failed_candidate_is_not_counted_as_measured(stub_printer, monkeypatch):
+    from chopper_autotune import collect as collector
+    measure = collector.run_measurement
+
+    def fail_first(hw, ds, args, combo, *rest):
+        if combo.toff == 2:
+            return {'status': 'failed'}
+        return measure(hw, ds, args, combo, *rest)
+
+    monkeypatch.setattr(collector, 'run_measurement', fail_first)
+    monkeypatch.setattr(collector.Screen, 'INTERVAL_SEC', 0)
+    args = build_parser().parse_args(['collect', '--speed', '58', '--search', 'descent',
+                                      '--tbl', '2', '--toff', '1:3', '--hstrt', '0', '--hend', '0',
+                                      '--validate', '0', '--yes'])
+    assert collect(stub_printer.kl(), args)[0] == 2
+    assert [s for s in stub_printer.log if s.startswith('M117 A ')] == [
+        'M117 A 1 est 3', 'M117 A 2 est 3']
+
+
+@pytest.mark.parametrize('search', ['grid', 'descent'])
+def test_small_plan_only_rechecks_eligible_candidates(stub_printer, capsys, search):
+    # At 30 kHz on a TMC2209 only TOFF=3,4 pass for TBL=2. Both the
+    # current and stock registers are outside these ranges, so no final rounds.
+    args = build_parser().parse_args(['collect', '--speed', '52:53', '--iterations', '2',
+                                      '--search', search, '--tbl', '2', '--toff', '3:6',
+                                      '--hstrt', '4', '--hend', '2', '--skip-audible', '--yes'])
+    code, root = collect(stub_printer.kl(), args)
+    assert code == 0
+    assert Dataset.open(root).manifest()['total_moves'] == len(stub_printer.measured) == 32
+    assert 'about 32 moves' in capsys.readouterr().out
+
+
+def test_grid_plan_counts_all_recheck_rounds(stub_printer, capsys):
+    # Four different pairs take the lead as the first readings regress.
+    stub_printer.magnitude = lambda c, i: 100 + c.hend if not i else 300
+    args = build_parser().parse_args(['collect', '--speed', '52', '--validate', '2',
+                                      '--tbl', '2', '--toff', '3', '--hstrt', '4',
+                                      '--hend', '0:9', '--yes'])
+    code, root = collect(stub_printer.kl(), args)
+    assert code == 0
+    assert capsys.readouterr().out.count('Validating 2 candidate') == 4
+    assert Dataset.open(root).manifest()['total_moves'] == len(stub_printer.measured) == 52
+
+
 def test_descent_respects_audible_penalty():
     # magnitude improves mildly with toff, but toff >= 6 pushes f_chop below 30 kHz;
     # the doubled audible score must outweigh the small vibration gain

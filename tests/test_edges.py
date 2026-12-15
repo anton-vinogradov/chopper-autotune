@@ -409,6 +409,16 @@ def test_a_resumed_run_ends_at_the_whole_of_its_progress(stub_printer, monkeypat
     assert manifest['total_moves'] == len(moves) > 10
 
 
+def test_grid_resume_counts_only_moves_reused_by_the_new_plan(stub_printer, tmp_path):
+    root = str(tmp_path / 'resumed')
+    grid = ['--dataset', root, '--search', 'grid', '--validate', '0',
+            '--tbl', '2', '--hstrt', '0', '--hend', '0']
+    run_collect(stub_printer, *grid, '--toff', '4:6')
+    manifest = run_collect(stub_printer, *grid, '--toff', '1:6', '--skip-audible')
+    # Of the six stored moves only the TOFF 4 pair is in the new eight-move grid.
+    assert manifest['total_moves'] == len(Dataset.open(root).moves()) == 12
+
+
 # 5. SPEED of TUNE and DEMO is one speed, and a tune of both motors takes none
 
 @pytest.mark.parametrize('command', ['tune', 'demo'])

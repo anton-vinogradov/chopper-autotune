@@ -2,7 +2,7 @@
 Driver tmc2209 on stepper_x (motor A), accelerometer adxl345, kinematics corexy, baseline {'tbl': 1, 'toff': 4, 'hstrt': 2, 'hend': 3}
 Klipper settings for stepper_x: run_current=0.8, microsteps=16, interpolate=True
 Note: tmc2209 has no TPFD, skipping the TPFD sweep
-Plan: multi-start coordinate descent, up to 282 candidates -> up to 636 moves of 87.0mm, capture stream, ETA under 0:20
+Plan: multi-start coordinate descent, about 356 candidates -> about 784 moves of 87.0mm, capture stream, ETA 25m 28s
 Registers the run tries: TBL=1:3 TOFF=1:8 HSTRT=0:7 HEND=0:15 MAX_HYSTERESIS=15
 Preparing: home XY, park at center, switch the gantry and head motors off
 Baseline noise: median magnitude 5.0
@@ -172,6 +172,9 @@ rank  tbl  toff  hstrt  hend  tpfd  magnitude   spread   n clicks   f_chop
 9       1     4      5     3     -      638.6      0.0   2      0  34.1kHz 
 10      3     4      2     3     -      638.6      0.0   2      0  31.2kHz 
 
+Selected rank 4 (n=10). Rank 1 has n=14. The n column counts moves, including repeats.
+The best rechecked candidate enters the final comparison. Those extra moves can change the ranking.
+
 Keep your registers tbl1_toff4_hstrt2_hend3: the best found, tbl1_toff4_hstrt0_hend3, was not quieter than them in each of 4 back-to-back rounds (639 -> 639)
 
 vs Klipper defaults tbl2_toff3_hstrt5_hend0, back to back: 1.25x less vibration, lower in each of 4 rounds (798 -> 639)
@@ -188,7 +191,7 @@ Done in 9m: 334 ok, 0 failed -> <tmp>/chopper-autotune/datasets/<stamp>_x
 Driver tmc2209 on stepper_y (motor B), accelerometer adxl345, kinematics corexy, baseline {'tbl': 1, 'toff': 4, 'hstrt': 2, 'hend': 3}
 Klipper settings for stepper_y: run_current=0.8, microsteps=16, interpolate=True
 Note: tmc2209 has no TPFD, skipping the TPFD sweep
-Plan: multi-start coordinate descent, up to 282 candidates -> up to 636 moves of 87.0mm, capture stream, ETA under 0:20
+Plan: multi-start coordinate descent, about 356 candidates -> about 784 moves of 87.0mm, capture stream, ETA 25m 28s
 Registers the run tries: TBL=1:3 TOFF=1:8 HSTRT=0:7 HEND=0:15 MAX_HYSTERESIS=15
 Preparing: home XY, park at center, switch the gantry and head motors off
 Baseline noise: median magnitude 5.0
@@ -336,6 +339,9 @@ rank  tbl  toff  hstrt  hend  tpfd  magnitude   spread   n clicks   f_chop
 8       1     4      5     3     -      638.6      0.0   2      0  34.1kHz 
 9       1     4      6     3     -      638.6      0.0   2      0  34.1kHz 
 10      1     4      7     3     -      638.6      0.0   2      0  34.1kHz 
+
+Selected rank 4 (n=10). Rank 1 has n=14. The n column counts moves, including repeats.
+The best rechecked candidate enters the final comparison. Those extra moves can change the ranking.
 
 Keep your registers tbl1_toff4_hstrt2_hend3: the best found, tbl1_toff4_hstrt0_hend3, was not quieter than them in each of 4 back-to-back rounds (639 -> 639)
 

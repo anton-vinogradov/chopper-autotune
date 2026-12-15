@@ -1208,6 +1208,8 @@ def console_safe(text: str) -> str:
 
 
 def eta_text(seconds: float) -> str:
+    if 0 < seconds < 60:
+        return '%ds' % max(1, round(seconds))
     return '%d:%02d' % (seconds // 3600, seconds % 3600 // 60)
 
 
@@ -1614,7 +1616,7 @@ def report_winner(hw: Hardware, ds: Dataset, args, screen: Screen, top: int,
     defaults beat them in every round, and a gain over Klipper defaults is claimed only
     when the recommendation vibrates less than them in every round, the penalties left
     out, and the gain is 1.01x or more at two decimals. Without rounds, no claim."""
-    from .analyze import aggregate, print_table, rank
+    from .analyze import aggregate, print_selection, print_table, rank
     from .demo import gain, write_state
     ranked = rank(aggregate(ds, False, args.trim), hw.driver, tmc.Hearing.of(args),
                   tmc.Space.of(args, hw.driver))
@@ -1650,6 +1652,13 @@ def report_winner(hw: Hardware, ds: Dataset, args, screen: Screen, top: int,
     entry = next(entry for entry in ranked if entry['chopper'] == chosen)
     print()
     print_table(ranked, top, entry)
+    if chosen != ranked[0]['chopper']:
+        print_selection(ranked, entry)
+        if rounds:
+            print('The best rechecked candidate enters the final comparison. '
+                  'Those extra moves can change the ranking.')
+        else:
+            print('The tuner chooses the best of the rechecked candidates.')
     finale = 'Chopper: %s%s' % ('keep ' if kept else '', chosen.label())
     # 16 LCD characters: kept registers are the motor's own, the word says enough
     short = '%s %s' % (hw.motor, 'keep' if kept else chosen.compact())
@@ -1795,14 +1804,25 @@ def validate_top(hw: Hardware, ds: Dataset, args, speeds: 'list[int]', travel: f
     return ok, failed, winner, rounds
 
 
+def show_candidate(screen: Screen, motor: str, count: int, score: float, estimate: 'int | None'):
+    # Keep the size of the search visible on a 16-character display. Measurements
+    # can take a different path, so the estimate is never a stopping condition.
+    if estimate and count <= estimate:
+        detail = ' (estimate %d)' % estimate
+        short = '%s %d est %d' % (motor, count, estimate)
+    else:
+        detail = ''
+        short = '%s %d measured' % (motor, count)
+    screen.update('Chopper %s cand %d%s: %.0f' % (motor, count, detail, score), short=short)
+
+
 def run_descent(hw: Hardware, ds: Dataset, args, space: tmc.Space,
                 speeds: 'list[int]', travel: float, accel: float, done: set,
-                motion: ForceMove, screen: Screen) -> 'tuple[int, int]':
-    from .search import dataset_history, descent_budget, multi_start_descent, seed_start
+                motion: ForceMove, screen: Screen, estimate: 'int | None' = None) -> 'tuple[int, int]':
+    from .search import dataset_history, multi_start_descent, seed_start
 
-    stats = {'ok': 0, 'failed': 0}
+    stats = {'ok': 0, 'failed': 0, 'candidates': 0}
     hearing = tmc.Hearing.of(args)
-    budget = descent_budget(hw.driver, space)
     stock = tmc.stock_chopper(hw.driver, space.tpfd is not None)
     history = dataset_history(ds, hw.driver)
 
@@ -1812,7 +1832,12 @@ def run_descent(hw: Hardware, ds: Dataset, args, space: tmc.Space,
     if cache:
         print('Resuming: %d candidates already measured' % len(cache))
 
-    def measure_candidate(combo: tmc.Chopper):
+    def evaluate(combo: tmc.Chopper) -> float:
+        if combo in cache:
+            return cache[combo]
+        if hearing.skips(combo, hw.driver):
+            cache[combo] = float('inf')
+            return cache[combo]
         combo_ok, combo_failed, magnitudes, combo_clicks = measure_combo(
             hw, ds, args, combo, speeds, args.iterations, 0, travel, accel, done, motion)
         stats['ok'] += combo_ok
@@ -1820,26 +1845,15 @@ def run_descent(hw: Hardware, ds: Dataset, args, space: tmc.Space,
         measured = history[combo]
         measured.magnitudes.extend(magnitudes)
         measured.clicks += combo_clicks
-        return measured
-
-    def evaluate(combo: tmc.Chopper) -> float:
-        if combo in cache:
-            return cache[combo]
-        if hearing.skips(combo, hw.driver):
-            cache[combo] = float('inf')
-            return cache[combo]
-        measured = measure_candidate(combo)
         score = measured.score(combo, hw.driver, hearing)
         cache[combo] = score
         note = (' audible' if hearing.audible(combo, hw.driver) else '') \
             + (' clicks %d!' % measured.clicks if measured.clicks else '')
         print('  %s -> %s' % (combo.label(),
                               'failed' if score == float('inf') else '%.1f%s' % (score, note)))
-        if score != float('inf'):
-            # without the bound the counter reads as endless (field: run stopped by hand)
-            screen.update('Chopper %s cand %d of max %d: %.0f'
-                          % (hw.motor, len(cache), budget, score),
-                          short='%s %d/%d %.0f' % (hw.motor, len(cache), budget, score))
+        if combo_ok:
+            stats['candidates'] += 1
+            show_candidate(screen, hw.motor, stats['candidates'], score, estimate)
         return score
 
     start = seed_start(Dataset.open(args.seed_from), hw.driver, hearing) if args.seed_from \
@@ -1984,6 +1998,31 @@ def check_iterations(iterations: int):
         raise SystemExit('ITERATIONS must be at least 1')
 
 
+def planned_moves(hw: Hardware, args, candidates: int, speeds: 'list[int]') -> int:
+    """Count both directions at each speed, allowing for every validation round."""
+    iterations = candidates * args.iterations
+    if args.validate:
+        rechecks = min(candidates, MAX_VALIDATE_ROUNDS * args.validate)
+        iterations += rechecks * VALIDATE_EXTRA_ITERATIONS
+        rivals, _ = block_rivals(hw, args)
+        finalists = min(candidates, 1 + len(rivals))
+        if finalists > 1:
+            iterations += finalists * BACK_TO_BACK_ROUNDS
+    return iterations * len(speeds) * 2
+
+
+def extra_moves_on_resume(ds: Dataset, args, plan, done: set, space: tmc.Space) -> int:
+    """STATUS counts every move in the dataset, including those outside the new plan."""
+    old = (r for r in ds.records() if r.get('kind') == 'move')
+    if args.search == 'grid' and not args.validate:
+        # A fixed grid only reuses exact IDs. SKIP_AUDIBLE and ITERATIONS can change.
+        reused = sum(measurement_id(combo, speed, i, d) in done
+                     for combo, speed in plan for i in range(args.iterations) for d in (1, -1))
+        return sum(1 for _ in old) - reused
+    return sum(1 for r in old if r.get('status') != 'ok' or space.outside(
+        tmc.Chopper(r['tbl'], r['toff'], r['hstrt'], r['hend'], r.get('tpfd'))))
+
+
 def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
     check_iterations(args.iterations)
     if args.validate < 0:
@@ -2024,25 +2063,20 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
 
     overhead = OVERHEAD_CSV_SEC if args.csv else OVERHEAD_STREAM_SEC
     per_move = args.measure_time + 2 * max(speeds) / accel + overhead
-    validation_moves = args.validate * VALIDATE_EXTRA_ITERATIONS * len(speeds) * 2
-    # then the back-to-back rounds: the winner, Klipper defaults and the motor's own registers
-    checking = BACK_TO_BACK_ROUNDS * (1 + len(block_rivals(hw, args)[0])) * len(speeds) * 2 \
-        if args.validate else 0
     plan = []
     if args.search == 'grid':
         plan = build_plan(hw.driver, space, speeds, hearing)
-        n_moves = len(plan) * args.iterations * 2 + validation_moves + checking
-        print('Plan: %d combinations x %d speeds -> %d moves of %.1fmm, capture %s, ETA %s'
-              % (len(plan) // len(speeds), len(speeds), n_moves, travel, args.source,
-                 eta_text(n_moves * per_move)))
+        candidates = len(plan) // len(speeds)
+        description = '%d combinations x %d speeds' % (candidates, len(speeds))
     else:
         from .search import descent_budget
-        budget = descent_budget(hw.driver, space)
-        n_moves = budget * len(speeds) * args.iterations * 2 \
-            + MAX_VALIDATE_ROUNDS * validation_moves + checking
-        print('Plan: multi-start coordinate descent, up to %d candidates -> up to %d moves '
-              'of %.1fmm, capture %s, ETA under %s'
-              % (budget, n_moves, travel, args.source, eta_text(n_moves * per_move)))
+        candidates = descent_budget(hw.driver, space, hearing=hearing)
+        description = 'multi-start coordinate descent, about %d candidates' % candidates
+    n_moves = planned_moves(hw, args, candidates, speeds)
+    seconds = n_moves * per_move
+    approx = 'about ' if args.search == 'descent' or args.validate else ''
+    print('Plan: %s -> %s%d moves of %.1fmm, capture %s, ETA %dm %02ds'
+          % (description, approx, n_moves, travel, args.source, seconds // 60, seconds % 60))
     print('Registers the run tries: %s' % space.text())
     if args.dry_run:
         return 0, None
@@ -2086,6 +2120,7 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
         **motion.manifest_fields(),
     }
     ds = Dataset.create(root, manifest)
+    done = set()
     if resuming:
         previous = ds.manifest()
         check_resume(previous, speeds, accel, args.measure_time,
@@ -2097,17 +2132,13 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
         if previous.get('validate') and validation_incomplete(previous) and not args.validate:
             raise SystemExit('resume with VALIDATE above 0 to finish the incomplete validation, '
                              'or start a new dataset')
-        # STATUS counts every move of the dataset against total_moves: beside this run's plan
-        # stay the old moves it does not reuse, the failed ones and those outside its ranges
-        stale = [r for r in ds.records() if r.get('kind') == 'move' and (
-            r.get('status') != 'ok' or space.outside(
-                tmc.Chopper(r['tbl'], r['toff'], r['hstrt'], r['hend'], r.get('tpfd'))))]
+        done = ds.done_ids()
+        n_moves += extra_moves_on_resume(ds, args, plan, done, space)
         # A stopped resume must not leave the previous winner available for saving.
-        ds.update_manifest(total_moves=n_moves + len(stale), winner=None, kept=False,
+        ds.update_manifest(total_moves=n_moves, winner=None, kept=False,
                            improvement=None, validate=args.validate,
                            iterations=args.iterations, search=args.search,
                            **hearing.manifest_fields(), **space.manifest_fields())
-    done = ds.done_ids()
     if done:
         print('Resuming %s: %d measurements already present' % (root, len(done)))
 
@@ -2128,7 +2159,7 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
         ds.update_manifest(forced_spreadcycle=any(drive.stealth for drive in hw.rail))
         if args.search == 'descent':
             ok, failed = run_descent(hw, ds, args, space, speeds, travel, accel, done,
-                                     motion, screen)
+                                     motion, screen, estimate=None if resuming else candidates)
         else:
             ok, failed = run_grid(kl, hw, ds, args, plan, travel, accel, done, motion, screen)
         winner, rounds = None, {}

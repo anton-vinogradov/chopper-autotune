@@ -1,6 +1,8 @@
 import argparse
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from chopper_autotune import tmc
 from chopper_autotune.analyze import newest_dataset, run_status
 from chopper_autotune.collect import Screen, detect_hardware
@@ -110,12 +112,41 @@ def test_status_reports_pace_and_eta(tmp_path, capsys):
     assert 'Progress: 20/60 (33%)' in out
 
 
+def test_last_grid_move_still_has_time_left(tmp_path, capsys):
+    ds = make_running_dataset(tmp_path, n=659, total_moves=660, validate=0)
+    run_status(argparse.Namespace(dataset=str(ds.root)))
+    assert '659/660 (99%), ETA 2s' in capsys.readouterr().out
+
+
 def test_status_of_a_run_that_recorded_no_plan_has_no_eta(tmp_path, capsys):
     # a speed scan records no total_moves; nor did the datasets of versions before 0.2.0
     ds = make_running_dataset(tmp_path)
     assert run_status(argparse.Namespace(dataset=str(ds.root))) == 0
     out = capsys.readouterr().out
     assert 'Pace: 2.0 s/move' in out and 'Progress' not in out
+
+
+@pytest.mark.parametrize('moves', [660, 780])
+def test_status_does_not_count_down_past_a_descent_estimate(tmp_path, capsys, moves):
+    # #180 recorded 780 moves against a plan of 660.
+    ds = make_running_dataset(tmp_path, n=moves, total_moves=660, search='descent')
+    run_status(argparse.Namespace(dataset=str(ds.root)))
+    out = capsys.readouterr().out
+    assert '%d ok' % moves in out and 'estimate of 660 moves' in out
+    assert '%' not in out and 'ETA' not in out
+
+
+@pytest.mark.parametrize('finished', [{'cleanup_complete': True},
+                                      {'winner': {'tbl': 0, 'toff': 3, 'hstrt': 4, 'hend': 1}}])
+def test_status_stops_estimating_when_a_search_finishes_early(tmp_path, capsys, finished):
+    ds = make_running_dataset(tmp_path, total_moves=60, validate=3)
+    args = argparse.Namespace(dataset=str(ds.root))
+    run_status(args)
+    assert '20 moves of an estimated 60' in capsys.readouterr().out
+    ds.update_manifest(**finished)
+    run_status(args)
+    out = capsys.readouterr().out
+    assert '20 ok' in out and 'ETA' not in out and '33%' not in out
 
 
 def test_status_pace_ignores_old_pause(tmp_path, capsys):
