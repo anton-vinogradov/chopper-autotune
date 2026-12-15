@@ -610,20 +610,21 @@ def test_the_show_prints_a_small_gain_with_two_decimals_and_names_the_demo_of_ea
     assert shown[-1] == '1.03x less vib'
     assert not (collect.RESULTS_HOME / 'state.json').exists()       # the panel: no gain per motor
     # pasted, each line plays only its motor: its own gain, which the panel shows
-    for line, axis, gain in zip(each, 'xy', ('1.00', '1.06')):
+    for line, axis, gain in zip(each, 'xy', (None, 1.06)):
         kl = front.connect()                            # each run closes its client
         monkeypatch.setattr(demo, 'Klippy', lambda path: types.SimpleNamespace(connect=lambda: kl))
         assert demo.run_demo(pasted(line)) == 0
         assert_clean(front)
         motor = collect.motor_label(axis)
         # two such windows in a row: each names its motor
-        assert front.console[-1] == ('echo: Chopper demo: motor %s, %sx less vibration'
-                                     % (motor, gain))
+        verdict = '1.06x less vibration' if gain else 'same vibration at this precision'
+        short = '1.06x less vib' if gain else 'same vib'
+        assert front.console[-1] == 'echo: Chopper demo: motor %s, %s' % (motor, verdict)
         assert [script for script in front.scripts if script.startswith('M117 ')][-1] \
-            == 'M117 %s %sx less vib' % (motor, gain)
+            == 'M117 %s %s' % (motor, short)
         state = json.loads((collect.RESULTS_HOME / 'state.json').read_text())
         assert state[axis] == {'regs': '/'.join(map(str, TUNED[axis].fields().values())),
-                               'quieter': float(gain), 'own': True}
+                               'quieter': gain, 'own': True}
     shown = [script[len('M117 '):] for script in front.scripts if script.startswith('M117 ')]
     assert max(len(text) for text in shown) <= collect.LCD_WIDTH
 

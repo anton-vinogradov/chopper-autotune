@@ -24,6 +24,12 @@ def test_bar_scales_and_has_min_width():
     assert bar(1, 100) == '#'          # never empty
 
 
+@pytest.mark.parametrize('tuned', [1000, 1004, 996])
+def test_gain_at_display_precision_has_no_direction(tuned):
+    assert demo_module.gain(1000, tuned) == 'same vibration at this precision'
+    assert demo_module.gain(1000, tuned, short=True) == 'same vib'
+
+
 def test_chopper_parser():
     assert _chopper('2,3,5,0') == tmc.Chopper(2, 3, 5, 0)
     assert _chopper('0/2/7/9') == tmc.Chopper(0, 2, 7, 9)
@@ -257,8 +263,8 @@ def test_each_round_of_the_show_prints_its_own_vibrations_and_gain_with_two_deci
     # with one decimal, a gain under 5% reads 1.0x, as if tuning gave nothing; in round 2
     # and overall TUNED vibrates more, which "less vibration" would hide
     from chopper_autotune.collect import LCD_WIDTH
-    kl, sent = show_of_both(monkeypatch, tmp_path, [[1040.0], [1000.0], [1100.0], [1000.0]])
-    assert demo_module.showcase_together(kl, demo_args(dry_run=False, rounds=2)) == 0
+    kl, sent = show_of_both(monkeypatch, tmp_path, [[v, v] for v in (1040, 1000, 1100, 1000)])
+    assert demo_module.showcase_together(kl, demo_args(dry_run=False, rounds=2, repeats=1)) == 0
     out = capsys.readouterr().out
     rounds = ['both motors, defaults 1040 -> tuned 1000: 1.04x less vibration',
               'both motors, defaults 1000 -> tuned 1100: 1.10x more vibration']
@@ -277,11 +283,22 @@ def test_each_round_of_the_show_prints_its_own_vibrations_and_gain_with_two_deci
 def test_the_show_leaves_the_panel_figure_of_each_motor_as_it_was(tmp_path, monkeypatch):
     # the panel shows a figure per motor: the show's would credit each motor with the gain
     # of both together, a motor that gains nothing too
-    kl, _ = show_of_both(monkeypatch, tmp_path, [[2000.0], [1000.0]])
+    kl, _ = show_of_both(monkeypatch, tmp_path, [[2000, 2000], [1000, 1000]])
     demo_module.write_state('x', tmc.Chopper(**TUNED), 1.3)        # motor A's own run
     before = (tmp_path / 'state.json').read_text()
-    assert demo_module.showcase_together(kl, demo_args(dry_run=False, rounds=1)) == 0
+    assert demo_module.showcase_together(kl, demo_args(dry_run=False, rounds=1, repeats=1)) == 0
     assert (tmp_path / 'state.json').read_text() == before
+
+
+@pytest.mark.parametrize('sweeps', [
+    [[1000, 3000], [1000]], [[3000], [1000]], [[1000, 3000], [1000, 0]],
+    [[1000, float('nan')], [1000, 3000]]])
+def test_joint_show_needs_both_directions_on_each_set(tmp_path, monkeypatch, capsys, sweeps):
+    kl, sent = show_of_both(monkeypatch, tmp_path, sweeps)
+    with pytest.raises(SystemExit, match='incomplete'):
+        demo_module.showcase_together(kl, demo_args(dry_run=False, rounds=1, repeats=1))
+    assert 'less vib' not in capsys.readouterr().out + ''.join(sent)
+    assert 'G28' in sent[-1]
 
 
 @pytest.mark.parametrize('b, played', [(TUNED, 'AB'),
@@ -292,7 +309,7 @@ def test_the_show_ends_with_the_demo_of_each_motor(tmp_path, monkeypatch, capsys
     # nothing to play
     from chopper_autotune.cli import build_parser
     from test_next_step import pasted
-    kl, sent = show_of_both(monkeypatch, tmp_path, [[2000.0], [1000.0]], b)
+    kl, sent = show_of_both(monkeypatch, tmp_path, [[2000] * 4, [1000] * 4], b)
     argv = ['demo', '--rounds', '1', '--repeats', '2']
     assert demo_module.showcase_together(kl, build_parser().parse_args(argv)) == 0
     lines = ['To see the gain of motor %s, play only that motor: CHOPPER_DEMO MOTOR=%s ROUNDS=1 '
@@ -448,6 +465,50 @@ def run_show(source, monkeypatch, show: str, argv: 'list[str]' = (), cfg: 'str |
         assert run_demo(front, monkeypatch, argv[1:]) == 0
     assert_clean(front)
     return front
+
+
+@pytest.mark.parametrize('report', [True, False], ids=['report', 'live'])
+def test_lost_reverse_move_cannot_make_identical_sets_look_better(monkeypatch, capsys, report):
+    # Each set has four 1000/3000 pairs. Losing a single 3000 from TUNED gave
+    # DEFAULTS 2000 / TUNED (13000 / 7) = 1.08x even on identical vibration.
+    from chopper_autotune.dataset import Dataset, load_json
+    require(SOURCES[-1])
+    monkeypatch.setattr(collect, 'time', klipper_front.Clock())
+    front = klipper_front.Front(SOURCES[-1], tuned(printer_cfg(), stepper_x=PLAYED['stepper_x']))
+    demo_module.write_state('x', PLAYED['stepper_x'], 1.08)
+    demo_module.write_state('y', PLAYED['stepper_y'], 1.20)
+    capture = collect.capture_stream
+    attempts = 0
+    magnitude = 50
+
+    def lose_reverse(hw, script, duration, *check):
+        nonlocal attempts, magnitude
+        data = capture(hw, script, duration, *check)
+        if script.startswith('FORCE_MOVE'):
+            attempts += 1
+            magnitude = 3000 if 'DISTANCE=-' in script else 1000
+            if attempts in (14, 15):  # TUNED goes first in the last round, retry fails too
+                raise TimeoutError('lost capture')
+        return data
+
+    monkeypatch.setattr(collect, 'capture_stream', lose_reverse)
+    monkeypatch.setattr(collect, 'vibration_score', lambda *args: {'median_magnitude': magnitude})
+    mode = ['--report', '--iterations', '4'] if report else ['--rounds', '4', '--repeats', '1']
+    with pytest.raises(SystemExit, match='incomplete'):
+        run_demo(front, monkeypatch, ['--motor', 'a', '--speed', '60'] + mode)
+    assert_clean(front)
+    assert len(front.homings) >= 2
+    dataset, = (collect.RESULTS_HOME / 'datasets').iterdir()
+    ds = Dataset.open(dataset)
+    failed, = [row for row in ds.records() if row['status'] == 'failed']
+    assert failed['direction'] == -1 and failed['toff'] == PLAYED['stepper_x'].toff
+    manifest = ds.manifest()
+    assert manifest['rounds'] == 4 and manifest['repeats'] == 1
+    assert manifest['report'] is report
+    output = capsys.readouterr().out + ''.join(front.console) + ''.join(front.scripts)
+    assert 'less vib' not in output and 'more vib' not in output
+    state = load_json(collect.RESULTS_HOME / 'state.json')
+    assert state['x']['quieter'] is None and state['y']['quieter'] == 1.20
 
 
 def turns(front, steppers: 'tuple[str, ...]') -> 'list[dict]':
@@ -672,7 +733,7 @@ def test_the_show_puts_back_autotunes_registers_read_live(monkeypatch):
     monkeypatch.setattr(demo_module, 'refuse_if_printing', lambda kl: None)
     monkeypatch.setattr(demo_module, 'ThermalGuard', lambda kl, settings: type(
         'G', (), {'preflight': lambda self: None, 'check': lambda self: None})())
-    monkeypatch.setattr(demo_module, '_sweep', lambda *args, **kwargs: [1.0])
+    monkeypatch.setattr(demo_module, '_sweep', lambda *args, **kwargs: [1.0, 1.0])
     monkeypatch.setattr(demo_module, 'write_state', lambda *args: None)
     demo_module.showcase_together(kl, argparse.Namespace(default=None, speed=None, accel=None,
                                                          rounds=1, repeats=1, dry_run=False))

@@ -171,10 +171,14 @@ def test_a_demo_of_a_rail_plays_both_sets_on_every_driver_and_puts_the_printer_b
                                                                    'stepper_%s1' % axis])
     out = capsys.readouterr().out
     # the floor measured with every motor holding would make the gain above it too high
-    assert 'x less vibration overall' in out and 'above the' not in out
+    # On a 5160 the mock gives TOFF 3 and 5 the same vibration at HEND 2.
+    tie = axis == 'y' and driver == '5160'
+    verdict = 'same vibration at this precision' if tie else 'x less vibration'
+    assert verdict + ' overall' in out and 'above the' not in out
     state = json.loads((collect.RESULTS_HOME / 'state.json').read_text())
     tuned = replace(stock, **TUNED[axis]).fields()
     assert state[axis]['regs'] == '/'.join(str(value) for value in tuned.values())
+    assert (state[axis]['quieter'] is None) == tie
 
 
 @pytest.mark.parametrize('source', SOURCES)
@@ -236,10 +240,12 @@ def test_a_failed_stroke_of_the_show_re_homes_on_the_drivers_own_registers(sourc
     front = klipper_front.Front(source, tuned_cfg(awd_cfg(printer), driver))
     configured, accel = chips(front), limits_in_force(front)['max_accel']
     kl = running_client(front, {1})
-    assert run_demo(front, monkeypatch, ['--speed', '60', '--rounds', '1', '--repeats', '2'],
-                    kl) == 0
+    with pytest.raises(SystemExit, match='incomplete demo: default has 3/4 valid measurements'):
+        run_demo(front, monkeypatch, ['--speed', '60', '--rounds', '1', '--repeats', '2'], kl)
     assert_clean(front)
-    assert capsys.readouterr().out.count("Re-homing on the drivers' own registers") == 1
+    out = capsys.readouterr().out
+    assert out.count("Re-homing on the drivers' own registers") == 1
+    assert 'incomplete round' in out and 'overall' not in out
     assert len(front.homings) == 3                  # the first, before the second stroke, the last
     own = limits_in_force(front)['minimum_cruise_ratio']
     for homing in front.homings:
@@ -671,6 +677,7 @@ def test_a_rail_under_klipper_tmc_autotune_plays_what_it_runs_whatever_its_drive
     stock = tmc.DRIVERS['5160'].default
     assert {(record['toff'], record['hend']) for record, _ in measured(front, demo_root())} \
         == {(stock.toff, stock.hend), (6, stock.hend)}
+    assert Dataset.open(demo_root()).manifest()['tuned'] == replace(stock, toff=6).label()
     assert len(front.homings) == 2 and all(homing['chips'] == found for homing in front.homings)
     assert chips(front) == found
 
