@@ -15,7 +15,7 @@ At the start of a speed scan, register search, map or demo, the log shows the `r
 
 Scan for a resonance speed and tune the registers of both motors by default.
 
-**How many moves to expect.** `about` in the plan and `est` on the display mark an estimate. It includes multiple starting points, rechecks and the final comparison. Searches that reach the same settings reuse measurements. Tied scores can send searches down different paths and push the count past the estimate. On resume, the plan covers the full run. The display counts only candidates measured in this session.
+**How many moves to expect.** `about` in the plan marks an estimate. The move count includes multiple starting points, rechecks and the final comparison. On the display, `est` gives the expected number of candidates. Searches that reach the same settings reuse measurements. Tied scores can send searches down different paths and push the count past the estimate. On resume, the plan covers the full run. The display counts only candidates measured in this session.
 
 **Why the first row can differ from the recommendation.** Look for `Selected rank` and the `n` column in `tune.log`. The best rechecked candidate enters the final comparison. The tuner then ranks all candidates again, including the extra moves. In [#180](https://github.com/anton-vinogradov/chopper-autotune/issues/180#issuecomment-7740991362) the first row had just two moves. The selected row at rank 55 had 14. Two came from the search, four from rechecks and eight from the final comparison.
 

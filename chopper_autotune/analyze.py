@@ -1287,15 +1287,15 @@ def run_status(args) -> int:
         return 0
     from .collect import eta_text
     estimated = manifest.get('search') == 'descent' or manifest.get('validate')
-    if len(moves) > total or estimated and len(moves) == total:
+    if len(moves) > total or (estimated and len(moves) == total):
         print('Reached the estimate of %d moves' % total)
         return 0
     eta = eta_text((total - len(moves)) / rate)
     if estimated:
         print('Progress: %d moves of an estimated %d, ETA %s' % (len(moves), total, eta))
     else:
-        print('Progress: %d/%d (%.0f%%), ETA %s'
-              % (len(moves), total, 100 * len(moves) / total, eta))
+        print('Progress: %d/%d (%d%%), ETA %s'
+              % (len(moves), total, 100 * len(moves) // total, eta))
     return 0
 
 

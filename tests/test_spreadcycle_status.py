@@ -112,6 +112,12 @@ def test_status_reports_pace_and_eta(tmp_path, capsys):
     assert 'Progress: 20/60 (33%)' in out
 
 
+def test_last_grid_move_still_has_time_left(tmp_path, capsys):
+    ds = make_running_dataset(tmp_path, n=659, total_moves=660, validate=0)
+    run_status(argparse.Namespace(dataset=str(ds.root)))
+    assert '659/660 (99%), ETA 2s' in capsys.readouterr().out
+
+
 def test_status_of_a_run_that_recorded_no_plan_has_no_eta(tmp_path, capsys):
     # a speed scan records no total_moves; nor did the datasets of versions before 0.2.0
     ds = make_running_dataset(tmp_path)

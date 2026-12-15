@@ -1208,6 +1208,8 @@ def console_safe(text: str) -> str:
 
 
 def eta_text(seconds: float) -> str:
+    if 0 < seconds < 60:
+        return '%ds' % max(1, round(seconds))
     return '%d:%02d' % (seconds // 3600, seconds % 3600 // 60)
 
 
@@ -2013,6 +2015,18 @@ def planned_moves(hw: Hardware, args, candidates: int, speeds: 'list[int]') -> i
     return iterations * len(speeds) * 2
 
 
+def extra_moves_on_resume(ds: Dataset, args, plan, done: set, space: tmc.Space) -> int:
+    """STATUS counts every move in the dataset, including those outside the new plan."""
+    old = (r for r in ds.records() if r.get('kind') == 'move')
+    if args.search == 'grid' and not args.validate:
+        # A fixed grid only reuses exact IDs. SKIP_AUDIBLE and ITERATIONS can change.
+        reused = sum(measurement_id(combo, speed, i, d) in done
+                     for combo, speed in plan for i in range(args.iterations) for d in (1, -1))
+        return sum(1 for _ in old) - reused
+    return sum(1 for r in old if r.get('status') != 'ok' or space.outside(
+        tmc.Chopper(r['tbl'], r['toff'], r['hstrt'], r['hend'], r.get('tpfd'))))
+
+
 def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
     check_iterations(args.iterations)
     if args.validate < 0:
@@ -2110,6 +2124,7 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
         **motion.manifest_fields(),
     }
     ds = Dataset.create(root, manifest)
+    done = set()
     if resuming:
         previous = ds.manifest()
         check_resume(previous, speeds, accel, args.measure_time,
@@ -2121,17 +2136,13 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
         if previous.get('validate') and validation_incomplete(previous) and not args.validate:
             raise SystemExit('resume with VALIDATE above 0 to finish the incomplete validation, '
                              'or start a new dataset')
-        # STATUS counts every move of the dataset against total_moves: beside this run's plan
-        # stay the old moves it does not reuse, the failed ones and those outside its ranges
-        stale = [r for r in ds.records() if r.get('kind') == 'move' and (
-            r.get('status') != 'ok' or space.outside(
-                tmc.Chopper(r['tbl'], r['toff'], r['hstrt'], r['hend'], r.get('tpfd'))))]
+        done = ds.done_ids()
+        n_moves += extra_moves_on_resume(ds, args, plan, done, space)
         # A stopped resume must not leave the previous winner available for saving.
-        ds.update_manifest(total_moves=n_moves + len(stale), winner=None, kept=False,
+        ds.update_manifest(total_moves=n_moves, winner=None, kept=False,
                            improvement=None, validate=args.validate,
                            iterations=args.iterations, search=args.search,
                            **hearing.manifest_fields(), **space.manifest_fields())
-    done = ds.done_ids()
     if done:
         print('Resuming %s: %d measurements already present' % (root, len(done)))
 
