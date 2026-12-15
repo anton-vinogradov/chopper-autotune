@@ -662,7 +662,7 @@ def test_a_resume_completes_the_first_pair_after_a_stop(stub_printer, monkeypatc
     assert ds.manifest()['winner'] and not validation_incomplete(ds.manifest())
 
 
-@pytest.mark.parametrize('iterations', [1, 2, 5])
+@pytest.mark.parametrize('iterations', [1, 2, 5, 7])
 def test_a_resume_drops_an_unpaired_move_from_an_earlier_comparison(
         tmp_path, monkeypatch, iterations):
     from chopper_autotune.search import dataset_history
@@ -700,8 +700,12 @@ def test_a_resume_drops_an_unpaired_move_from_an_earlier_comparison(
     monkeypatch.setattr(collect_module, 'run_measurement', measure)
     done = ds.done_ids()
     before = len(ds.records())
-    assert len(dataset_history(ds)[uneven]) == 12
-    validate_top(kl, hw, ds, args, [58], 70, 1000, done, None, Screen(kl, display=False))
+    screen = Screen(kl, display=False)
+    plan = [(combo, 58) for combo in (steady, uneven, stock)]
+    collect_module.run_grid(kl, hw, ds, args, plan, 70, 1000, done, None, screen)
+    # With seven search iterations the missing stroke has just been measured.
+    assert len(dataset_history(ds)[uneven]) == (14 if iterations == 7 else 12)
+    validate_top(kl, hw, ds, args, [58], 70, 1000, done, None, screen)
     assert ds.manifest()['winner'] == steady.fields()
     assert measurement_id(uneven, 58, 6, 1) in ds.done_ids()
     if iterations == 1:
