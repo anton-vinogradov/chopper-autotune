@@ -85,6 +85,9 @@ class Dataset:
         ds = cls(root)
         ds.root.mkdir(parents=True, exist_ok=True)
         if not ds.manifest_path.exists():
+            if ds.records_path.exists():
+                raise SystemExit('measurements.jsonl has no manifest.json. Start a new dataset '
+                                 'without DATASET= to avoid mixing runs')
             ds.manifest_path.write_text(json.dumps(manifest, indent=2) + '\n')
         return ds
 

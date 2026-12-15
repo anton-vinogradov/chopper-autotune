@@ -3,7 +3,7 @@ import pytest
 import klipper_front
 from chopper_autotune import check_results, collect, resonance_map as map_mod
 from chopper_autotune.cli import build_parser
-from chopper_autotune.dataset import Dataset, load_json, save_json
+from chopper_autotune.dataset import Dataset, load_json, save_json, scan_id
 from chopper_autotune.find_speed import find_valleys
 from chopper_autotune.resonance_map import quieter_alternatives, render_map
 from test_klipper_front import SOURCES, TUNED, assert_clean, printer_cfg, require, run_tool
@@ -152,6 +152,73 @@ def test_a_map_cannot_reuse_another_scans_moves(stub_printer, tmp_path, changed)
                    score={'median_magnitude': 5000}))
     args = build_parser().parse_args(['map', '--yes', '--dataset', str(tmp_path), '--max-speed', '100'])
     with pytest.raises(SystemExit, match='start a new dataset'):
+        map_mod.resonance_map(stub_printer.kl(), args)
+    assert not stub_printer.log
+
+
+def test_a_stock_scan_cannot_fill_a_missing_map_move(stub_printer, tmp_path):
+    from chopper_autotune.find_speed import scan
+
+    ds = Dataset.create(tmp_path, {'mode': 'resonance-map', 'axis': 'x', 'iterations': 1,
+                                   'speeds': [50, 60, 70]})
+    for speed in (50, 60, 70):
+        for direction in (1, -1):
+            ds.append(dict(kind='speed', id=scan_id(speed, 0, direction), speed=speed,
+                           direction=direction, iteration=0, score={'median_magnitude': 100},
+                           status='failed' if (speed, direction) == (60, -1) else 'ok'))
+    args = build_parser().parse_args(['find-speed', '--yes', '--dataset', str(tmp_path),
+                                      '--min-speed', '50', '--max-speed', '70', '--step', '10',
+                                      '--iterations', '1'])
+    with pytest.raises(SystemExit, match='start a new dataset'):
+        scan(stub_printer.kl(), args)
+    assert not stub_printer.log and 'v060_i0_rev' not in ds.done_ids()
+
+
+@pytest.mark.parametrize('command', ['map', 'find-speed'])
+def test_a_scan_cannot_adopt_measurements_with_no_manifest(command, stub_printer, tmp_path):
+    from chopper_autotune.find_speed import scan
+
+    ds = Dataset(tmp_path)
+    ds.append(dict(kind='speed', id='v060_i0_rev', speed=60, status='ok',
+                   score={'median_magnitude': 5000}))
+    args = build_parser().parse_args([command, '--yes', '--dataset', str(tmp_path)])
+    run = map_mod.resonance_map if command == 'map' else scan
+    with pytest.raises(SystemExit, match='manifest.json'):
+        run(stub_printer.kl(), args)
+    assert not stub_printer.log and not ds.manifest_path.exists()
+
+
+@pytest.mark.parametrize('source', SOURCES)
+def test_a_map_cannot_resume_after_registers_changed_live(source, tmp_path, monkeypatch):
+    require(source)
+    monkeypatch.setattr(collect, 'time', klipper_front.Clock())
+    config = printer_cfg().replace(*TUNED)
+    args = ['map', '--yes', '--dataset', str(tmp_path), '--min-speed', '50', '--max-speed', '70']
+    first = klipper_front.Front(source, config)
+    append = Dataset.append
+
+    def omit_return(ds, move):
+        if move['id'] != 'v060_i0_rev':
+            append(ds, move)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Dataset, 'append', omit_return)
+        assert run_tool(first, map_mod.resonance_map, args) == 2
+    ds = Dataset.open(tmp_path)
+    second = klipper_front.Front(source, config)
+    second.run('SET_TMC_FIELD STEPPER=stepper_x FIELD=toff VALUE=8')
+    with pytest.raises(SystemExit, match='live registers'):
+        run_tool(second, map_mod.resonance_map, args)
+    assert not second.moves and 'v060_i0_rev' not in ds.done_ids()
+    assert ds.manifest()['scan_registers']['toff'] == 4 and not load_json(map_mod.STATE)
+
+
+def test_a_map_without_a_live_reading_cannot_mix_in_new_moves(stub_printer):
+    args = build_parser().parse_args(['map', '--yes', '--min-speed', '50', '--max-speed', '70'])
+    assert map_mod.resonance_map(stub_printer.kl(), args) == 0
+    args.dataset = stub_printer.roots[0]
+    stub_printer.log.clear()
+    with pytest.raises(SystemExit, match='did not record the live registers'):
         map_mod.resonance_map(stub_printer.kl(), args)
     assert not stub_printer.log
 

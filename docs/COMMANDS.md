@@ -200,7 +200,9 @@ The **resonance map**: vibration vs speed on the registers you actually print wi
 
 Only a complete map shows peaks, dips and `PRINT_SPEED` advice in **Results**. Starting a new measurement clears this motor’s previous result. The updated panel and `CHOPPER_ENVELOPE` ignore older maps without a completion flag. You can still [inspect the saved measurements](CHECK.md).
 
-If a move is missing, check the log. Resume with `DATASET=` and the same motor and settings to measure the missing moves. For duplicate readings, an overflow warning, an invalid reading or a change of settings, start a new map without `DATASET=`. An incomplete map may have a diagnostic plot without peak markers.
+If a move is missing, check the log. Repeat `CHOPPER_MAP` with the same motor and settings and pass the run folder as `DATASET=`. The printer homes and parks before checking the live registers. Only missing moves are measured. Wait for the run to finish before reading `report.html`. An interrupted run can leave the previous report in that folder.
+
+Start a new map without `DATASET=` if the settings changed or the run has duplicates, overflow warnings or invalid readings. Do the same for older maps without `scan_registers` in `manifest.json`. A single run can finish without a register reading, but it cannot be resumed. `CHOPPER_FIND_SPEED` uses stock registers and needs its own folder.
 
 The scan moves the printer without editing the configuration. An axis with two motors is refused for now, before anything moves ([#129](https://github.com/anton-vinogradov/chopper-autotune/issues/129)).
 

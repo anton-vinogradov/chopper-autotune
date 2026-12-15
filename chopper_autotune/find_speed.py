@@ -238,8 +238,12 @@ def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | 
         **motion.manifest_fields(),
     }
     ds = Dataset.create(root, manifest)
-    refuse_other_motion(ds.manifest(), manifest)
-    check_motor_settings(ds.manifest(), settings)
+    stored = ds.manifest()
+    if stored.get('mode') == 'resonance-map':
+        raise SystemExit('start a new dataset without DATASET=: CHOPPER_FIND_SPEED uses stock '
+                         'registers. Only CHOPPER_MAP can resume this map')
+    refuse_other_motion(stored, manifest)
+    check_motor_settings(stored, settings)
     done = ds.done_ids()
     if done:
         print('Resuming %s: %d measurements already present' % (root, len(done)))

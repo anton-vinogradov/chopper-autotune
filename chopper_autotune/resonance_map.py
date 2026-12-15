@@ -22,7 +22,7 @@ from pathlib import Path
 from . import __version__
 from .collect import (OVERHEAD_CSV_SEC, OVERHEAD_STREAM_SEC, ForceMove, Screen, check_motor_settings,
                       confirmed, default_dataset_root, detect_hardware, enter_spreadcycle,
-                      exit_spreadcycle, fit_row, measure_baseline, now, refuse_if_printing,
+                      exit_spreadcycle, fit_row, live_chopper, measure_baseline, now, refuse_if_printing,
                       refuse_multi_motor, report_motor_settings, run_restore)
 from .dataset import Dataset, load_json, save_json, scan_id, valid_magnitude
 from .find_speed import (build_curve, build_speed_plan, find_peaks, find_valleys, planned_ids,
@@ -129,7 +129,7 @@ def resonance_map(kl: Klippy, args) -> int:
     refuse_multi_motor(kl.settings(), args.axis)
     hw = detect_hardware(kl, args.axis)
     motion = ForceMove(kl, hw)
-    print('Driver tmc%s on %s (motor %s), accelerometer %s, kinematics %s, current registers %s'
+    print('Driver tmc%s on %s (motor %s), accelerometer %s, kinematics %s, configured registers %s'
           % (hw.driver.name, hw.stepper, hw.motor, hw.accel_chip, hw.kinematics, hw.baseline))
     settings = report_motor_settings(hw)
 
@@ -183,7 +183,12 @@ def resonance_map(kl: Klippy, args) -> int:
         if (key == 'mode' or key in stored) and stored.get(key) != manifest[key]:
             raise SystemExit('start a new dataset (no DATASET=): different %s for this map' % key)
     done = ds.done_ids()
-    if done:
+    planned = planned_ids(plan, args.iterations)
+    resume = bool(done & planned)
+    if resume:
+        if not stored.get('scan_registers'):
+            raise SystemExit('start a new dataset without DATASET=: this map did not record '
+                             'the live registers')
         print('Resuming %s: %d measurements already present' % (root, len(done)))
 
     started = time.time()
@@ -192,20 +197,29 @@ def resonance_map(kl: Klippy, args) -> int:
     motion.prepare()
     try:
         measure_baseline(hw, ds, args, done)         # the noise floor: motors still off
-        enter_spreadcycle(kl, hw, restores=False)    # measure in spreadCycle; registers untouched
+        # APPLY can change the live registers without changing printer.cfg.
+        # Read after enabling the stepper, when its toff is no longer zero.
+        live = enter_spreadcycle(kl, hw, restores=False)
+        if hw.autotune is None:
+            live = live_chopper(kl, hw.stepper, hw.driver)
+        if resume and stored['scan_registers'] != live:
+            raise SystemExit('start a new dataset without DATASET=: cannot confirm the same '
+                             'live registers for this map')
+        if not resume:
+            ds.update_manifest(scan_registers=live)
+        print('Map registers: %s' % (live or 'unknown. This run cannot be resumed'))
         failed = run_sweep(hw, ds, args, plan, accel, screen, motion, done)
     finally:
         print('Homing')
         run_restore(lambda: exit_spreadcycle(kl, hw), home=kl, after=(ds.flush_raw,))
 
-    planned = planned_ids(plan, args.iterations)
     refuse_a_failed_scan(ds, hw.motor, planned)
     curve = build_curve(ds)
     if not curve:
         raise SystemExit('no successful measurements')
 
     path = str(root / 'report.html')
-    title = 'resonance map: motor %s (%s), current registers %s' % (hw.motor, hw.stepper, hw.baseline)
+    title = 'resonance map: motor %s (%s), current registers %s' % (hw.motor, hw.stepper, live or 'unknown')
     if failed or not complete_map(ds, planned):
         write_report(curve, [], 'incomplete ' + title, path)
         print('Report for incomplete map: %s' % path)

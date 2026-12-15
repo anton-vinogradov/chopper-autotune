@@ -225,6 +225,7 @@ def resolve_autotune_baseline(kl: Klippy, hw: Hardware, restores: bool = True):
         live = live_chopper(kl, hw.stepper, hw.driver)
         if live is not None:
             print('%s: klipper_tmc_autotune registers %s' % (hw.stepper, live))
+        return live
 
 
 def managed_registers(kl: Klippy, stepper: str, driver: tmc.Driver) -> dict:
@@ -1216,12 +1217,13 @@ def enter_spreadcycle(kl: Klippy, hw: Hardware, restores: bool = True):
     and forces spreadCycle when needed."""
     wake_stepper(kl, hw.stepper)
     resolve_stealth(kl, hw)
-    resolve_autotune_baseline(kl, hw, restores)
+    live = resolve_autotune_baseline(kl, hw, restores)
     hw.settled = True
     if hw.stealth:
         field, force, _ = hw.stealth
         print('stealthChop is active: forcing spreadCycle for the test')
         kl.gcode(tmc.set_fields_script(hw.stepper, {field: force}))
+    return live
 
 
 def untouched_autotune(hw: Hardware) -> bool:
