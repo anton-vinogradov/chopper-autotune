@@ -89,7 +89,7 @@ def latest_dataset(bases=None, axis: 'str | None' = None) -> str:
 def aggregate(ds: Dataset, recompute: bool, trim_fraction: float) -> 'list[dict]':
     groups = defaultdict(list)
     clicks = defaultdict(int)
-    for record in ds.moves():
+    for record in ds.ranking_moves():
         if recompute:
             if 'raw' not in record:
                 raise SystemExit('--recompute needs raw csv, dataset was collected with --no-raw')

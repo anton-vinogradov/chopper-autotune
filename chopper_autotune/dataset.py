@@ -114,9 +114,31 @@ class Dataset:
         return result
 
     def moves(self) -> 'list[dict]':
-        """The moves measured successfully: the records a ranking scores."""
+        """All successful moves, including a stroke whose return failed."""
         return [record for record in self.records()
                 if record.get('kind') == 'move' and record.get('status') == 'ok']
+
+    def ranking_moves(self) -> 'list[dict]':
+        """A resumed search fills missing directions up to its current iteration
+        count. Later rounds of a past comparison may never be completed. Counting
+        just their quieter direction would bias the next choice of finalists."""
+        moves = self.moves()
+        run = self.manifest()
+        iterations = run.get('iterations')
+        if (run.get('search') not in ('grid', 'descent') or not run.get('validate')
+                or not iterations or run.get('mode') in NON_TUNING_MODES):
+            return moves
+
+        def repeat(move):
+            return (move.get('iteration', -1) >= iterations and 'speed' in move
+                    and move.get('direction') in (1, -1))
+
+        def key(move, direction):
+            return (move['tbl'], move['toff'], move['hstrt'], move['hend'], move.get('tpfd'),
+                    move['speed'], move['iteration'], direction)
+
+        seen = {key(move, move['direction']) for move in moves if repeat(move)}
+        return [move for move in moves if not repeat(move) or key(move, -move['direction']) in seen]
 
     def done_ids(self) -> 'set[str]':
         return {r['id'] for r in self.records() if r.get('status') == 'ok'}

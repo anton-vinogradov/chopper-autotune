@@ -662,6 +662,52 @@ def test_a_resume_completes_the_first_pair_after_a_stop(stub_printer, monkeypatc
     assert ds.manifest()['winner'] and not validation_incomplete(ds.manifest())
 
 
+@pytest.mark.parametrize('iterations', [1, 2, 5])
+def test_a_resume_drops_an_unpaired_move_from_an_earlier_comparison(
+        tmp_path, monkeypatch, iterations):
+    from chopper_autotune.search import dataset_history
+
+    kl = FakeKl()
+    hw = make_hw(kl)
+    args = make_args(validate=3)
+    args.iterations = iterations
+    ds = Dataset.create(tmp_path / 'resumed', {'search': 'grid', 'validate': args.validate,
+                                               'iterations': iterations})
+    steady, uneven = tmc.Chopper(2, 4, 5, 3), tmc.Chopper(2, 4, 5, 2)
+    stock = hw.driver.default
+    first_run = True
+
+    def measure(hw, ds, args, combo, speed, iteration, direction, *rest):
+        magnitude = 3000 if combo == stock else 1950
+        if combo == uneven:
+            magnitude = (900 if direction == 1 else 2900) + (200 if iteration >= 3 else 0)
+        row = dict(id=measurement_id(combo, speed, iteration, direction), kind='move',
+                   speed=speed, iteration=iteration, direction=direction, **combo.fields())
+        if first_run and combo == uneven and iteration == 6 and direction == -1:
+            row.update(status='failed', error='timeout')
+        else:
+            row.update(status='ok', score={'median_magnitude': magnitude})
+        ds.append(row)
+        return row
+
+    # In the previous run the first three pairs put uneven first. Losing its
+    # return stroke in the last round makes its mean 1931 instead of 2000.
+    for iteration in range(7):
+        for combo in (steady, uneven, stock) if iteration < 3 else (uneven, stock):
+            for direction in (1, -1):
+                measure(hw, ds, args, combo, 58, iteration, direction)
+    first_run = False
+    monkeypatch.setattr(collect_module, 'run_measurement', measure)
+    done = ds.done_ids()
+    assert len(dataset_history(ds)[uneven]) == 12
+    validate_top(kl, hw, ds, args, [58], 70, 1000, done, None, Screen(kl, display=False))
+    assert ds.manifest()['winner'] == steady.fields()
+    assert measurement_id(uneven, 58, 6, 1) in ds.done_ids()
+    if iterations == 1:
+        # Only the new four rounds on the winner and stock need fresh moves.
+        assert len(ds.done_ids() - done) == 16
+
+
 def test_parker_parks_before_drift_reaches_rail():
     parks = []
     kl = FakeKl()
