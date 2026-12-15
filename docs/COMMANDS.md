@@ -95,6 +95,8 @@ After a successful search with a new result to save, the console and `collect.lo
 
 If `manifest.json` specifies a positive `validate` and has no `winner`, validation is incomplete. You can inspect the ranking. The tool blocks `APPLY=1` and `SAVE=1`. Resume the register search with a positive `VALIDATE` value or start a new run. Older datasets without `validate` and grid searches with `VALIDATE=0` still allow saving from the ranking. Check the original log first. An older version could record a winner even when the final comparison failed.
 
+If `cleanup_complete` is `false`, the run did not confirm that the printer settings were restored. Saving and applying this result are blocked even with `VALIDATE=0`. [Check the printer](SETUP.md#homing-and-driver-temperature) before resuming. If Klipper rejects a live `APPLY=1` partway through, the tool tries to put back the loaded registers. If that fails or autotune manages the driver, follow the restart instructions in the log before moving.
+
 Offline ranking of a dataset. It ranks only the combinations inside the ranges of the dataset's run.
 
 | parameter | default | meaning |
@@ -128,7 +130,7 @@ Without `SPEED`, a motor with no tune gets a resonance scan first. Only the show
 
 When the motors play one at a time (one motor, or `REPORT=1`), `MEASURE_TIME` sets the target cruise seconds per move (default `1.0`, shorter where the axis is too short). `ACCEL` sets the move acceleration (default `max_accel/10`). On an axis with two motors the default can be higher ([why](AWD.md#two-motors-on-one-axis-awd)). On such an axis, a longer `MEASURE_TIME` can raise the default `ACCEL` in the show of both motors. `DRY_RUN=1` prints what would play and moves nothing. For an axis with two motors, see [Two motors on one axis](AWD.md#two-motors-on-one-axis-awd).
 
-The demo refuses to start when a driver runs registers set live by `CHOPPER_ANALYZE APPLY=1` or `SET_TMC_FIELD` instead of the registers from the config. The console names these registers. The demo reads each driver with `DUMP_TMC` before anything moves, even before a resonance scan. The demo plays the registers that Klipper loaded from its config when it last started. At the end, the demo puts them back on the drivers. Putting them back would undo the registers set live. To keep them, run that `CHOPPER_ANALYZE` again with `MOTOR=` of that motor added and `SAVE=1` in place of `APPLY=1`. Or write them into the config and restart Klipper. To drop them, restart Klipper. `DRY_RUN=1` sends no G-code, so it does not check for registers set live.
+The demo refuses to start when a driver runs registers set live by `CHOPPER_ANALYZE APPLY=1` or `SET_TMC_FIELD` instead of the registers from the config. The console names these registers. The demo reads each driver with `DUMP_TMC` before anything moves, even before a resonance scan. If the demo cannot check the current registers, it stops before moving. Check the output of `DUMP_TMC STEPPER=stepper_x REGISTER=CHOPCONF` for the stepper named in the log. The demo plays the registers that Klipper loaded from its config when it last started. At the end, the demo puts them back on the drivers. Putting them back would undo the registers set live. To keep them, run that `CHOPPER_ANALYZE` again with `MOTOR=` of that motor added and `SAVE=1` in place of `APPLY=1`. Or write them into the config and restart Klipper. To drop them, restart Klipper. `DRY_RUN=1` sends no G-code, so it does not check for registers set live.
 
 When the config gives a motor the same registers as DEFAULTS, the demo of that motor refuses.
 
@@ -196,7 +198,9 @@ Parameters: `MOTOR`, `MIN_SPEED`, `MAX_SPEED`, `STEP`, `ACCEL_PROBE_SPEED`, `ACC
 
 The **resonance map**: vibration vs speed on the registers you actually print with, over a wide range (default `20→250` mm/s). Where `CHOPPER_FIND_SPEED` scans on *stock* registers to expose the peak it needs for tuning, this scans on the *current* (tuned) ones — the vibration you actually feel — and reports the **resonance peaks** (cruising there causes **VFAs**, the fine vertical banding) and the **quiet dips** between them, as a bar table plus an HTML plot. Pass `PRINT_SPEED=` and it tells you whether your speed sits on a resonance and names the quieter speeds nearby. Honest scope: a constant-velocity sweep measures the motor/chopper vibration signature, **not** your top print speed — the motor holds torque far past any commanded speed (`CHOPPER_ENVELOPE`), the real ceiling is hotend flow, and corner ringing is the input shaper's job (`SHAPER_CALIBRATE`).
 
-The peaks/dips (and the `PRINT_SPEED` advice) persist and show in the panel's **Results**.
+Only a complete map shows peaks, dips and `PRINT_SPEED` advice in **Results**. Starting a new measurement clears this motor’s previous result. The updated panel and `CHOPPER_ENVELOPE` ignore older maps without a completion flag. You can still [inspect the saved measurements](CHECK.md).
+
+If a move is missing, check the log. Resume with `DATASET=` and the same motor and settings to measure the missing moves. For duplicate readings, an overflow warning or a change of settings, start a new map without `DATASET=`. An incomplete map may have a diagnostic plot without peak markers.
 
 The scan moves the printer without editing the configuration. An axis with two motors is refused for now, before anything moves ([#129](https://github.com/anton-vinogradov/chopper-autotune/issues/129)).
 
@@ -228,7 +232,7 @@ Parameters: `TEMP`, `SPEED`, `MIN_SPEED`, `MAX_SPEED`, `TBL`, `TOFF`, `HSTRT`, `
 
 ## CHOPPER_STOP
 
-Stop the running job that moves the printer. Before it exits, the job undoes its changes to the driver registers and printer settings. `CHOPPER_EXTRUDER` also switches the hotend heater off, even if it was on before the run. A job that moved X and Y then homes them again. `CHOPPER_BELTS` without `SWEEP=1` switches the X and Y motors off instead of homing: you move the head by hand next.
+Request a stop. The job still tries to restore the settings and may move to home X/Y. `CHOPPER_BELTS` without `SWEEP=1` releases X/Y for manual movement. `CHOPPER_EXTRUDER` asks Klipper to turn the hotend off even if it was on at the start. [Check the printer after any failure](SETUP.md#homing-and-driver-temperature).
 
 ## CHOPPER_STATUS
 
