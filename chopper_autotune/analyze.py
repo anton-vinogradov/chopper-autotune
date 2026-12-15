@@ -19,14 +19,12 @@ from datetime import datetime
 from pathlib import Path
 
 from . import tmc
-from .dataset import Dataset, RESULTS_HOME, load_json, measured_steppers, save_json
+from .dataset import (NON_TUNING_MODES, Dataset, RESULTS_HOME, load_json, measured_steppers, save_json,
+                      validation_incomplete, written)
 from .moonraker import Moonraker, MoonrakerError
 
-
-def written(path: Path) -> float:
-    """When a dataset last took data."""
-    records = path / 'measurements.jsonl'
-    return (records if records.is_file() else path / 'manifest.json').stat().st_mtime
+DEMO_ADVICE = ('DEMO measurements are for inspection only. Use CHOPPER_TUNE '
+               'to select registers before applying or saving them.')
 
 
 def dataset_bases() -> 'tuple[Path, ...]':
@@ -42,6 +40,12 @@ def dataset_dirs(bases=None) -> 'list[Path]':
                    for path in base.iterdir() if (path / 'manifest.json').is_file()), key=written)
 
 
+def validation_advice(path: Path, manifest: dict) -> str:
+    from .collect import motor_label
+    return ('validation incomplete for run %s. Check the measurements and repeat CHOPPER_TUNE MOTOR=%s'
+            % (path.name, motor_label(manifest['axis'])))
+
+
 def motor_runs(axis: str, runs: 'list[Path] | None' = None):
     """The (path, manifest) of each tuning run of the motor on `axis` among runs (default:
     all of them), newest first. A run stopped before its first measurement is skipped,
@@ -49,9 +53,15 @@ def motor_runs(axis: str, runs: 'list[Path] | None' = None):
     from .collect import motor_label
     for path in reversed(dataset_dirs() if runs is None else runs):
         manifest = Dataset(path).manifest()
-        if manifest.get('axis') != axis or 'search' not in manifest:
+        if (manifest.get('axis') != axis or 'search' not in manifest
+                or manifest.get('mode') in NON_TUNING_MODES):
             continue
-        if not manifest.get('winner') and not Dataset(path).moves():
+        # A failed attempt must not silently select an older winner. A baseline alone
+        # still means the search never started.
+        include_failures = validation_incomplete(manifest)
+        if not manifest.get('winner') and not any(
+                r.get('kind') == 'move' and (r.get('status') == 'ok' or include_failures)
+                for r in Dataset(path).records()):
             print('motor %s: skipping run %s: it has no measurements'
                   % (motor_label(axis), path.name))
             continue
@@ -71,7 +81,7 @@ def latest_dataset(bases=None, axis: 'str | None' = None) -> str:
     for path in reversed(dataset_dirs(bases)):
         # scans and demos are not tuning results: analyzing (worse, SAVE-ing) a
         # two-combo demo dataset as "the latest run" would persist nonsense
-        if Dataset(path).manifest().get('mode') not in ('find-speed', 'demo', 'resonance-map'):
+        if Dataset(path).manifest().get('mode') not in NON_TUNING_MODES:
             return str(path)
     raise SystemExit('no chopper datasets found, pass the dataset directory explicitly')
 
@@ -79,7 +89,7 @@ def latest_dataset(bases=None, axis: 'str | None' = None) -> str:
 def aggregate(ds: Dataset, recompute: bool, trim_fraction: float) -> 'list[dict]':
     groups = defaultdict(list)
     clicks = defaultdict(int)
-    for record in ds.moves():
+    for record in ds.ranking_moves():
         if recompute:
             if 'raw' not in record:
                 raise SystemExit('--recompute needs raw csv, dataset was collected with --no-raw')
@@ -1007,6 +1017,8 @@ def axis_choice(args, axis: str, settings: dict, since: float, runs: 'list[Path]
     motor = 'motor ' + motor_label(axis)
     for path, manifest in motor_runs(axis, runs):
         winner = manifest.get('winner')
+        if validation_incomplete(manifest):
+            return '%s: %s' % (motor, validation_advice(path, manifest)), None, True
         driver_name, steppers = manifest.get('driver', 'XXXX'), measured_steppers(manifest)
         why = save_refusal(settings, driver_name, *steppers, autotune=manifest.get('autotune'))
         if why:
@@ -1286,7 +1298,13 @@ def run_analyze(args) -> int:
         raise SystemExit('drop DATASET= or MOTOR=: %s is a run of motor %s, not of motor %s'
                          % (dataset, motor_label(manifest.get('axis') or '?'), motor_label(axis)))
     driver = tmc.DRIVERS[manifest['driver']]
+    demo = manifest.get('mode') == 'demo'
+    if demo and (args.apply or args.save):
+        raise SystemExit(DEMO_ADVICE)
     aggregates = aggregate(ds, args.recompute, args.trim)
+    incomplete = validation_incomplete(manifest)
+    if incomplete and not aggregates and any(row.get('kind') == 'move' for row in ds.records()):
+        raise SystemExit(validation_advice(ds.root, manifest))
     if not aggregates and not args.dataset and not axis:
         # the action first: the display shows its first characters (failure_display)
         raise SystemExit('add MOTOR=A or MOTOR=B: the newest run, %s, has no successful '
@@ -1294,6 +1312,8 @@ def run_analyze(args) -> int:
                          'motor that has them' % Path(dataset).name)
     if not aggregates:
         raise SystemExit('no successful measurements in %s' % dataset)
+    if incomplete and (args.apply or args.save):
+        raise SystemExit(validation_advice(ds.root, manifest))
     hearing = tmc.Hearing.of(args, manifest)
     space = tmc.Space.recorded(manifest)
     ranked = rank(aggregates, driver, hearing, space)
@@ -1325,9 +1345,17 @@ def run_analyze(args) -> int:
 
     if not args.no_html:
         path = args.html or str(Path(dataset) / 'report.html')
-        write_report(ranked, driver, hearing, 'tmc%s %s' % (driver.name, ', '.join(steppers)), path)
+        title = 'tmc%s %s' % (driver.name, ', '.join(steppers))
+        if demo:
+            title += ' (DEMO measurements only, no recommendation)'
+        elif incomplete:
+            title += ' (validation incomplete)'
+        write_report(ranked, driver, hearing, title, path)
         print('\nReport: %s' % path)
 
+    if demo or incomplete:
+        print('\n' + (DEMO_ADVICE if demo else validation_advice(ds.root, manifest)))
+        return 0
     best = ranked[0]
     if recorded:
         validated = recorded

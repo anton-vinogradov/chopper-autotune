@@ -49,6 +49,12 @@ def test_refuse_if_printing():
     refuse_if_printing(FakeKl(KlippyError('no print_stats')))   # no [virtual_sdcard]: allow
 
 
+@pytest.mark.parametrize('mode', ['demo', 'find-speed', 'resonance-map'])
+def test_collect_cannot_resume_a_different_kind_of_run(mode):
+    with pytest.raises(SystemExit, match='start a new dataset'):
+        check_resume({'mode': mode, 'speed': 58}, [58], 300.0, 1.25)
+
+
 def test_check_resume_rejects_different_conditions():
     manifest = {'speeds': [58], 'accel': 300.0, 'measure_time': 1.25}
     check_resume(manifest, [58], 300.0, 1.25)

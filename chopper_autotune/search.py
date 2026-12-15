@@ -97,24 +97,22 @@ def descent_budget(driver: tmc.Driver, space: tmc.Space, rounds: int = 2) -> int
 def dataset_history(ds: Dataset, driver: 'tmc.Driver | None' = None) -> 'dict[tmc.Chopper, list[float]]':
     """Measured magnitudes per combo; with a driver, only combos its config can hold."""
     history = defaultdict(list)
-    for record in ds.records():
-        if record.get('kind') == 'move' and record.get('status') == 'ok':
-            combo = tmc.Chopper(record['tbl'], record['toff'], record['hstrt'], record['hend'],
-                                record.get('tpfd'))
-            if driver is not None and tmc.validate(combo, driver) is not None:
-                continue
-            history[combo].append(record['score']['median_magnitude'])
+    for record in ds.ranking_moves():
+        combo = tmc.Chopper(record['tbl'], record['toff'], record['hstrt'], record['hend'],
+                            record.get('tpfd'))
+        if driver is not None and tmc.validate(combo, driver) is not None:
+            continue
+        history[combo].append(record['score']['median_magnitude'])
     return history
 
 
 def dataset_transients(ds: Dataset) -> 'dict[tmc.Chopper, int]':
     """Total click count per combo (pre-clicks datasets simply count zero)."""
     clicks = defaultdict(int)
-    for record in ds.records():
-        if record.get('kind') == 'move' and record.get('status') == 'ok':
-            combo = tmc.Chopper(record['tbl'], record['toff'], record['hstrt'], record['hend'],
-                                record.get('tpfd'))
-            clicks[combo] += record['score'].get('clicks', 0)
+    for record in ds.ranking_moves():
+        combo = tmc.Chopper(record['tbl'], record['toff'], record['hstrt'], record['hend'],
+                            record.get('tpfd'))
+        clicks[combo] += record['score'].get('clicks', 0)
     return clicks
 
 

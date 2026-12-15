@@ -9,11 +9,11 @@ from dataclasses import fields
 from pathlib import Path
 
 from . import tmc
-from .collect import (Screen, autotune_advice, autotune_manages, collect, driver_of, motor_label,
-                      rail_snippet, rail_steppers, rail_twins, refuse_autotune_save,
-                      refuse_multi_motor, refuse_nothing_to_try, run_motors, save_command,
-                      tell_next, worth_saving)
-from .dataset import Dataset, measured_steppers
+from .collect import (Screen, autotune_advice, autotune_manages, check_iterations, collect,
+                      driver_of, motor_label, rail_snippet, rail_steppers, rail_twins,
+                      refuse_autotune_save, refuse_multi_motor, refuse_nothing_to_try,
+                      run_motors, save_command, tell_next, worth_saving)
+from .dataset import Dataset, measured_steppers, validation_incomplete
 from .find_speed import no_peak, scan, tune_at
 from .klippy import Klippy, find_socket
 from .moonraker import Moonraker
@@ -62,9 +62,11 @@ def winner_of(root: str, args=None) -> 'tuple[dict, tmc.Chopper]':
     """The motor's result in a dataset: the winner its run recorded, unless the hearing
     (the command line's, then the run's) skips it; else a re-rank with that hearing and
     the run's ranges."""
-    from .analyze import aggregate, rank
+    from .analyze import aggregate, rank, validation_advice
     ds = Dataset.open(root)
     manifest = ds.manifest()
+    if validation_incomplete(manifest):
+        raise SystemExit(validation_advice(ds.root, manifest))
     saved = manifest.get('winner')
     driver = tmc.DRIVERS[manifest['driver']]
     hearing = tmc.Hearing.of(args, manifest)
@@ -99,6 +101,7 @@ def improvement_note(manifest: dict) -> str:
 
 
 def run_tune(args) -> int:
+    check_iterations(args.iterations)
     if args.speed is not None and args.axis == 'xy':
         from .cli import command_line
         raise SystemExit('add MOTOR=A or B: each motor has its own resonance speed. For example: %s'
@@ -128,7 +131,14 @@ def run_tune(args) -> int:
     # the commands that tune the motors without a clear peak: the next motor may have one.
     # The console gets them however the run ends, after its verdict or before its failure
     unpeaked = []
-    worst = 0
+
+    def incomplete(axis: str, stage: str):
+        motor = motor_label(axis)
+        text = ('Tune incomplete on motor %s during %s. No motors saved. '
+                'Check tune.log and repeat the run.' % (motor, stage))
+        print(text)
+        screen.final(text, '%s incomplete' % motor)
+
     try:
         seed_root = None
         for axis in axes:
@@ -136,7 +146,9 @@ def run_tune(args) -> int:
             speed = args.speed
             if speed is None:
                 code, recommended, loudest = scan(kl, scan_args(args, axis), popup=False)
-                worst = max(worst, code)
+                if code:
+                    incomplete(axis, 'the speed scan')
+                    return code
                 if args.dry_run:
                     print('(descent plan below assumes SPEED=%d until the scan runs)'
                           % DRY_RUN_SPEED)
@@ -147,7 +159,9 @@ def run_tune(args) -> int:
                     continue
                 speed = recommended
             code, root = collect(kl, collect_args(args, axis, speed, seed_root), popup=False)
-            worst = max(worst, code)
+            if code:
+                incomplete(axis, 'the register search')
+                return code
             if root:
                 winners.append(winner_of(root, args))
                 roots.append(Path(root))
@@ -182,7 +196,7 @@ def run_tune(args) -> int:
         kl.close()
 
     if args.dry_run or not winners:
-        return worst
+        return 0
 
     from .demo import gain
     print('\n=== Summary ===')
@@ -204,4 +218,4 @@ def run_tune(args) -> int:
         run_save_latest(args, run_motors(runs), roots)
     elif changed:
         print('To save: %s' % save_command(changed))
-    return worst
+    return 0

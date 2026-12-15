@@ -20,8 +20,9 @@ from .collect import (MOVE_MARGIN, Hardware, RunStopped, Screen, ThermalGuard, c
                       enter_spreadcycle, exit_spreadcycle, fit_measure_time, home_xy,
                       measure_baseline, motor_label, now, rail_of, rail_twins, refuse_after_shutdown,
                       refuse_blind_z_hop, refuse_if_printing, refuse_multi_motor, refused,
-                      rehome_unless_hot, restore_chopper, round_order, run_measurement,
-                      run_restore, set_rail_fields, tell_next, travel_for, untouched_autotune)
+                      rehome_unless_hot, report_motor_settings, restore_chopper, round_order,
+                      run_measurement, run_restore, set_rail_fields, tell_next, travel_for,
+                      untouched_autotune)
 from .current import live_limits, velocity_caps
 from .dataset import Dataset
 from .klippy import Klippy, KlippyError, find_socket
@@ -35,22 +36,60 @@ def bar(value: float, scale: float) -> str:
     return '#' * max(1, round(BAR_WIDTH * value / scale))
 
 
+def _factor(default: float, tuned: float) -> float:
+    return max(default, tuned) / min(default, tuned)
+
+
 def gain(default: float, tuned: float, short: bool = False) -> str:
     """How many times less the tuned registers vibrate than the defaults, '1.04x less
     vibration', or more where they vibrate more, '1.02x more vibration'. Two decimals: one
     would print a gain under 5% as 1.0x, as if tuning gave nothing. short: for the display,
     '1.04x less vib', three significant digits, so that 'A 12.4x less vib' fits its 16
     characters."""
-    more = tuned > default
-    factor = tuned / default if more else default / tuned
+    factor = _factor(default, tuned)
+    if round(factor, 2) == 1:
+        return 'same vib' if short else 'same vibration at this precision'
     return '%sx %s %s' % ('%#.3g' % factor if short else '%.2f' % factor,
-                          'more' if more else 'less', 'vib' if short else 'vibration')
+                          'more' if tuned > default else 'less', 'vib' if short else 'vibration')
 
 
 def round_result(played: str, default: float, tuned: float) -> str:
     """A round's mean vibration on each set and the gain: 'motor A, defaults 1040 -> tuned
     1000: 1.04x less vibration'."""
     return '%s, defaults %.0f -> tuned %.0f: %s' % (played, default, tuned, gain(default, tuned))
+
+
+def _missing(samples, expected):
+    """A missing return stroke changes the weight of each direction. Even equal
+    counts can hide losses in opposite directions, so require every planned move."""
+    for name, values in samples.items():
+        valid = sum(math.isfinite(value) and value > 0 for value in values)
+        if not valid or valid != expected:
+            return '%s has %d/%d valid measurements' % (name, valid, expected)
+
+
+def _overall(samples, expected, axis=None, tuned=None):
+    missing = _missing(samples, expected)
+    if missing:
+        # A joint show cannot replace either motor's individual result.
+        if axis is not None:
+            write_state(axis, tuned, None)
+        motor = 'motor %s: ' % motor_label(axis) if axis else ''
+        raise RunStopped('%sincomplete demo: %s. Check the capture and repeat the demo '
+                         'for a comparison' % (motor, missing))
+    return statistics.mean(samples['default']), statistics.mean(samples['tuned'])
+
+
+def _show_round(screen, samples, repeats, motor=''):
+    missing = _missing(samples, 2 * repeats)
+    if missing:
+        summary, short = 'incomplete round: ' + missing, 'incomplete round'
+    else:
+        d, t = statistics.mean(samples['default']), statistics.mean(samples['tuned'])
+        summary = round_result('motor ' + motor if motor else 'both motors', d, t)
+        short = (motor + ' ' if motor else '') + gain(d, t, short=True)
+    screen.update(summary, force=True, short=short)
+    print('   => %s' % summary)
 
 
 def run_demo(args) -> int:
@@ -242,6 +281,8 @@ def showcase_together(kl, args) -> int:
     drop in vibration."""
     from .cli import command_line
     hw = {axis: rail_of(detect_hardware(kl, axis)) for axis in MOTORS}
+    for motor in hw.values():
+        report_motor_settings(motor)
     tuned = {axis: rail_registers(hw[axis]) for axis in MOTORS}
     default = {axis: before_registers(args, hw[axis].driver) for axis in MOTORS}
     alike = [axis for axis in MOTORS if plays_same(hw[axis], default[axis])]
@@ -363,22 +404,16 @@ def _play(kl, hw, args, tuned, default, screen, sweep) -> dict:
     playing = {'default': '>> DEFAULTS', 'tuned': '>> TUNED'}
     results = {name: [] for name, _ in configs}
     for r in range(1, args.rounds + 1):
-        round_avg = {}
+        samples = {}
         for name, regs in round_order(configs, r - 1):
             for axis in MOTORS:
                 set_rail_fields(kl, hw[axis], regs[axis].fields())
             screen.update('%d/%d  %s' % (r, args.rounds, playing[name]), force=True,
                           short='%d/%d %s' % (r, args.rounds, name.upper()))
             print('\n>> round %d/%d  %s — listen (both motors)' % (r, args.rounds, playing[name]))
-            mags = sweep()
-            if mags:
-                results[name].extend(mags)
-                round_avg[name] = statistics.mean(mags)
-        if 'default' in round_avg and 'tuned' in round_avg:
-            summary = round_result('both motors', round_avg['default'], round_avg['tuned'])
-            screen.update(summary, force=True,
-                          short=gain(round_avg['default'], round_avg['tuned'], short=True))
-            print('   => %s' % summary)
+            samples[name] = sweep()
+            results[name].extend(samples[name])
+        _show_round(screen, samples, args.repeats)
     return results
 
 
@@ -388,9 +423,7 @@ def _verdict(kl, args, results, screen, tuned, default) -> int:
     and measures its own gain. The panel shows a motor's own gain, so the show leaves it as
     it was."""
     from .cli import command_line
-    if not results['default'] or not results['tuned']:
-        raise SystemExit('show failed to collect measurements')
-    d, t = statistics.mean(results['default']), statistics.mean(results['tuned'])
+    d, t = _overall(results, 2 * args.rounds * args.repeats)
     # a motor that played the same registers in DEFAULTS and TUNED: its own demo has nothing
     # to play (demo)
     same = [axis for axis in MOTORS if tuned[axis] == default[axis]]
@@ -468,6 +501,7 @@ def demo(kl: Klippy, args) -> int:
     args.raw = False
 
     hw = rail_of(detect_hardware(kl, args.axis))
+    settings = report_motor_settings(hw)
     motion = motion_for(kl, hw, args)
     tuned = rail_registers(hw)
     default = before_registers(args, hw.driver)
@@ -489,7 +523,10 @@ def demo(kl: Klippy, args) -> int:
         else:
             print('No previous run to reuse a speed from; scanning for resonance first')
             from .find_speed import scan
-            _, speed, loudest = scan(kl, _scan_args(args))
+            code, speed, loudest = scan(kl, _scan_args(args), popup=False)
+            if code:
+                raise RunStopped('motor %s: incomplete speed scan. Check the log and repeat the demo.'
+                                 % hw.motor)
             if speed is None:
                 raise SystemExit('no clear resonance speed found. To play motor %s at the speed it '
                                  'vibrates most: %s'
@@ -512,9 +549,12 @@ def demo(kl: Klippy, args) -> int:
     motion.plan([(speed, travel)])
 
     live = not args.report
-    mode = 'live showcase, %d rounds' % args.rounds if live else 'measure %d each' % args.iterations
+    rounds = args.rounds if live else args.iterations
+    repeats = args.repeats if live else 1
+    mode = 'live showcase, %d rounds' % rounds if live else 'measure %d each' % rounds
+    tuned_label = tuned.label() if hw.autotune is None else None
     print('Demo on motor %s at %d mm/s (%s): defaults %s vs tuned %s'
-          % (hw.motor, speed, mode, default.label(), tuned.label()))
+          % (hw.motor, speed, mode, default.label(), tuned_label or '(read after homing)'))
     if args.dry_run:
         return 0
 
@@ -523,21 +563,23 @@ def demo(kl: Klippy, args) -> int:
     root = default_dataset_root('%s_demo_%s' % (datetime.now().strftime('%Y%m%d_%H%M%S'), args.axis))
     ds = Dataset.create(root, {'version': __version__, 'created': now(), 'mode': 'demo',
                                'axis': args.axis, 'stepper': hw.stepper, 'driver': hw.driver.name,
-                               'speed': speed, 'default': default.label(), 'tuned': tuned.label(),
+                               'motor_settings': settings,
+                               'speed': speed, 'default': default.label(), 'tuned': tuned_label,
+                               'report': args.report, 'rounds': rounds, 'repeats': repeats,
                                **motion.manifest_fields()})
     # Screen asks Klipper first: a Stop there must not land between a rail's prepare and
     # the way back
     screen = Screen(kl, hw.display)
     motion.prepare()
-    configs = [('default', default), ('tuned', tuned)]
-    results = {name: [] for name, _ in configs}
     try:
         # the noise floor: one motor's are off, a rail's hold (motion.standstill)
         measure_baseline(hw, ds, args, set(), *motion.standstill)
         for drive in hw.rail:
             enter_spreadcycle(kl, drive)
         # as in showcase_together: on autotune's motor, what it runs, read live
-        tuned = rail_registers(hw)
+        if hw.autotune is not None:
+            tuned = rail_registers(hw)
+            ds.update_manifest(tuned=tuned.label())
         if tuned == default:
             raise SystemExit('klipper_tmc_autotune runs the driver defaults on motor %s — nothing '
                              'to demo' % hw.motor)
@@ -546,7 +588,8 @@ def demo(kl: Klippy, args) -> int:
             results = _showcase(kl, hw, args, ds, configs, speed, travel, accel,
                                 motion, screen)
         else:
-            for iteration in range(args.iterations):
+            results = {name: [] for name, _ in configs}
+            for iteration in range(rounds):
                 for name, combo in round_order(configs, iteration):
                     set_rail_fields(kl, hw, combo.fields())
                     for direction in (1, -1):
@@ -560,9 +603,7 @@ def demo(kl: Klippy, args) -> int:
     finally:
         motion.restore(ds.flush_raw)
 
-    if not results['default'] or not results['tuned']:
-        raise SystemExit('demo failed to collect measurements')
-    d, t = statistics.mean(results['default']), statistics.mean(results['tuned'])
+    d, t = _overall(results, 2 * rounds * repeats, args.axis, tuned)
     records = ds.records()
     noise = records[0]['score']['median_magnitude'] if records else 0.0
     scale = max(d, t)
@@ -571,8 +612,9 @@ def demo(kl: Klippy, args) -> int:
     print('  tuned    %-10s %6.0f  %s' % (tuned.label(), t, bar(t, scale)))
     print('\n  %s overall' % gain(d, t))
     # a rail's floor is measured with every motor holding: their noise at standstill, which
-    # the moves have not, would make the gain above it too high
-    if not hw.twins and noise and t > noise and d > noise:
+    # the moves have not, would make the gain above it too high. Subtracting the
+    # floor can also amplify a difference too small to show in the overall result.
+    if not hw.twins and 0 < noise < min(d, t) and round(_factor(d, t), 2) > 1:
         print('  %s above the %.0f noise floor' % (gain(d - noise, t - noise), noise))
     screen.final('Chopper demo: motor %s, %s' % (hw.motor, gain(d, t)),
                  '%s %s' % (hw.motor, gain(d, t, short=True)))
@@ -589,9 +631,10 @@ def write_state(axis: str, tuned: tmc.Chopper, quieter: 'float | None'):
     older version wrote their gain together to each motor, which the panel must not show as
     the gain of one."""
     from .dataset import RESULTS_HOME, save_json
+    shown = round(quieter, 2) if quieter else None
     save_json(RESULTS_HOME / 'state.json',
               {axis: {'regs': '/'.join(str(v) for v in tuned.fields().values()),
-                      'quieter': round(quieter, 2) if quieter else None, 'own': True}},
+                      'quieter': None if shown == 1 else shown, 'own': True}},
               merge=True)
 
 
@@ -603,7 +646,7 @@ def _showcase(kl, hw, args, ds, configs, speed, travel, accel, motion, screen):
     results = {name: [] for name, _ in configs}
     it = 0
     for r in range(1, args.rounds + 1):
-        round_avg = {}
+        samples = {}
         for name, combo in round_order(configs, r - 1):
             set_rail_fields(kl, hw, combo.fields())
             screen.update('%d/%d  %s' % (r, args.rounds, playing[name]), force=True,
@@ -618,14 +661,9 @@ def _showcase(kl, hw, args, ds, configs, speed, travel, accel, motion, screen):
                     it += 1
                     if record['status'] == 'ok':
                         mags.append(record['score']['median_magnitude'])
-            if mags:
-                results[name].extend(mags)
-                round_avg[name] = statistics.mean(mags)
-        if 'default' in round_avg and 'tuned' in round_avg:
-            summary = round_result('motor ' + hw.motor, round_avg['default'], round_avg['tuned'])
-            screen.update(summary, force=True, short='%s %s' % (
-                hw.motor, gain(round_avg['default'], round_avg['tuned'], short=True)))
-            print('   => %s' % summary)
+            samples[name] = mags
+            results[name].extend(mags)
+        _show_round(screen, samples, args.repeats, hw.motor)
     return results
 
 

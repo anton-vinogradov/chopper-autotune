@@ -4,7 +4,7 @@ from chopper_autotune import tmc
 from chopper_autotune.cli import build_parser
 from chopper_autotune.collect import (Hardware, Screen, VALIDATE_EXTRA_ITERATIONS,
                                       measurement_id, validate_top)
-from chopper_autotune.dataset import Dataset
+from chopper_autotune.dataset import Dataset, validation_incomplete
 
 import chopper_autotune.collect as collect_module
 
@@ -104,6 +104,12 @@ def test_validate_top_skips_done_ids(tmp_path, monkeypatch):
 
 def test_validate_extra_iterations_constant():
     assert VALIDATE_EXTRA_ITERATIONS == 2
+
+
+def test_a_negative_shortlist_cannot_bypass_validation(stub_printer):
+    with pytest.raises(SystemExit, match='VALIDATE must be 0 or more'):
+        collect_module.collect(stub_printer.kl(), make_args(validate=-1))
+    assert not stub_printer.roots
 
 
 def validation_fake(true_of):
@@ -584,6 +590,142 @@ def test_a_run_with_no_gain_clears_the_panel_figure(tmp_path, monkeypatch):
     back_to_back_run(tmp_path, monkeypatch, lambda combo: 1000.0, drift=0.01)
     state = json.loads((dataset_mod.RESULTS_HOME / 'state.json').read_text())
     assert state['x']['quieter'] is None
+
+
+@pytest.mark.parametrize('search', ['grid', 'descent'])
+def test_a_failed_resume_forgets_the_old_winner_until_validation_finishes(
+        stub_printer, monkeypatch, tmp_path, search, capsys):
+    from chopper_autotune import tune
+    from chopper_autotune.dataset import load_json, save_json
+
+    root = str(tmp_path / 'resumed')
+    argv = ['collect', '--motor', 'a', '--search', search, '--dataset', root, '--speed', '58',
+            '--tbl', '1:2', '--toff', '2:3', '--hstrt', '4:5', '--hend', '0:2', '--yes']
+
+    def run(*extra):
+        args = build_parser().parse_args(argv + list(extra))
+        return collect_module.collect(stub_printer.kl(), args)[0]
+
+    assert run() == 0
+    ds = Dataset.open(root)
+    assert ds.manifest()['winner']
+    state = collect_module.RESULTS_HOME / 'state.json'
+    save_json(state, {'x': {'quieter': 1.4}, 'y': {'quieter': 1.2}})
+    capsys.readouterr()
+
+    def fail(hw, ds, args, combo, speed, iteration, direction, *rest):
+        record = {'id': measurement_id(combo, speed, iteration, direction), 'kind': 'move',
+                  **combo.fields(), 'iteration': iteration, 'status': 'failed', 'error': 'timeout'}
+        ds.append(record)
+        return record
+
+    with monkeypatch.context() as patch:
+        patch.setattr(collect_module, 'run_measurement', fail)
+        assert run() == 2
+    out = capsys.readouterr().out
+    assert 'back-to-back comparison is missing' in out and 'Recommended' not in out
+    assert 'M117 A incomplete' in stub_printer.log
+    assert load_json(state) == {'x': {}, 'y': {'quieter': 1.2}}
+    assert ds.manifest()['winner'] is None and not ds.manifest()['kept']
+    with pytest.raises(SystemExit, match='incomplete'):
+        tune.winner_of(root)
+    with pytest.raises(SystemExit, match='VALIDATE'):
+        run('--validate', '0')
+    assert run() == 0
+    assert tune.winner_of(root)[1].fields() == ds.manifest()['winner']
+
+
+@pytest.mark.parametrize('search', ['grid', 'descent'])
+def test_a_resume_completes_the_first_pair_after_a_stop(stub_printer, monkeypatch, tmp_path, search):
+    root = str(tmp_path / 'partial')
+    argv = ['collect', '--motor', 'a', '--search', search, '--dataset', root, '--speed', '58',
+            '--tbl', '1:2', '--toff', '2:3', '--hstrt', '4:5', '--hend', '0:2', '--yes']
+    measure = collect_module.run_measurement
+
+    def stop(hw, ds, args, combo, speed, iteration, direction, *rest):
+        if direction == -1:
+            raise KeyboardInterrupt
+        return measure(hw, ds, args, combo, speed, iteration, direction, *rest)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(collect_module, 'run_measurement', stop)
+        with pytest.raises(KeyboardInterrupt):
+            collect_module.collect(stub_printer.kl(), build_parser().parse_args(argv))
+    ds = Dataset.open(root)
+    assert validation_incomplete(ds.manifest())
+    with pytest.raises(SystemExit, match='ITERATIONS must be at least 1'):
+        invalid = build_parser().parse_args(argv + ['--iterations', '-2'])
+        collect_module.collect(stub_printer.kl(), invalid)
+    first, = ds.moves()
+    assert collect_module.collect(stub_printer.kl(), build_parser().parse_args(argv))[0] == 0
+    assert first['id'].replace('_fwd', '_rev') in ds.done_ids()
+    assert ds.manifest()['winner'] and not validation_incomplete(ds.manifest())
+
+
+@pytest.mark.parametrize('iterations', [1, 2, 5, 7])
+def test_a_resume_drops_an_unpaired_move_from_an_earlier_comparison(
+        tmp_path, monkeypatch, iterations):
+    from chopper_autotune.search import dataset_history
+
+    kl = FakeKl()
+    hw = make_hw(kl)
+    args = make_args(validate=3)
+    args.iterations = iterations
+    ds = Dataset.create(tmp_path / 'resumed', {'search': 'grid', 'validate': args.validate,
+                                               'iterations': iterations})
+    steady, uneven = tmc.Chopper(2, 4, 5, 3), tmc.Chopper(2, 4, 5, 2)
+    stock = hw.driver.default
+    first_run = True
+
+    def measure(hw, ds, args, combo, speed, iteration, direction, *rest):
+        magnitude = 3000 if combo == stock else 1950
+        if combo == uneven:
+            magnitude = (900 if direction == 1 else 2900) + (200 if iteration >= 3 else 0)
+        row = dict(id=measurement_id(combo, speed, iteration, direction), kind='move',
+                   speed=speed, iteration=iteration, direction=direction, **combo.fields())
+        if first_run and combo == uneven and iteration == 6 and direction == -1:
+            row.update(status='failed', error='timeout')
+        else:
+            row.update(status='ok', score={'median_magnitude': magnitude})
+        ds.append(row)
+        return row
+
+    # In the previous run the first three pairs put uneven first. Losing its
+    # return stroke in the last round makes its mean 1931 instead of 2000.
+    for iteration in range(7):
+        for combo in (steady, uneven, stock) if iteration < 3 else (uneven, stock):
+            for direction in (1, -1):
+                measure(hw, ds, args, combo, 58, iteration, direction)
+    first_run = False
+    monkeypatch.setattr(collect_module, 'run_measurement', measure)
+    done = ds.done_ids()
+    before = len(ds.records())
+    screen = Screen(kl, display=False)
+    plan = [(combo, 58) for combo in (steady, uneven, stock)]
+    collect_module.run_grid(kl, hw, ds, args, plan, 70, 1000, done, None, screen)
+    # With seven search iterations the missing stroke has just been measured.
+    assert len(dataset_history(ds)[uneven]) == (14 if iterations == 7 else 12)
+    validate_top(kl, hw, ds, args, [58], 70, 1000, done, None, screen)
+    assert ds.manifest()['winner'] == steady.fields()
+    assert measurement_id(uneven, 58, 6, 1) in ds.done_ids()
+    if iterations == 1:
+        # Only the new four rounds on the winner and stock need fresh moves.
+        fresh = ds.records()[before:]
+        assert len(fresh) == 16 and all(row['iteration'] >= 7 for row in fresh)
+
+
+def test_descent_pairs_magnitudes_and_clicks_at_the_same_speed_and_iteration(tmp_path):
+    from chopper_autotune.search import dataset_history, dataset_transients
+
+    ds = Dataset.create(tmp_path / 'resumed', {'search': 'descent', 'validate': 3, 'iterations': 1})
+    combo = tmc.DRIVERS['2209'].default
+    for speed, iteration, direction in [(58, 3, 1), (60, 3, -1), (58, 4, -1),
+                                        (58, 5, 1), (58, 5, -1)]:
+        ds.append(dict(id=measurement_id(combo, speed, iteration, direction), kind='move',
+                       speed=speed, iteration=iteration, direction=direction, status='ok',
+                       score={'median_magnitude': 1000 + iteration, 'clicks': 1}, **combo.fields()))
+    assert dataset_history(ds)[combo] == [1005, 1005]
+    assert dataset_transients(ds)[combo] == 2
 
 
 def test_parker_parks_before_drift_reaches_rail():

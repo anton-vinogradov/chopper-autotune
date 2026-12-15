@@ -46,7 +46,7 @@ One spreadCycle chopper cycle **[datasheet]**:
 - The toolhead ADXL345 samples at 3.2 kHz → it sees **vibration up to ~1.6 kHz**:
   the low-frequency shake that causes ringing in prints and tracks motor losses.
   The ear peaks at 2–5 kHz, a band the sensor is blind to — hence
-  “vibration ≠ perceived loudness” (see the scoring caveat in the README) **[measured]**.
+  “vibration ≠ perceived loudness” ([scoring](METHOD.md#datasheet-driven-scoring-not-just-measurement)) **[measured]**.
 - The chopper itself (tens of kHz) is far beyond the sensor; its frequency is
   *computed* from the registers instead and penalised when audible. The computed
   value is an upper bound: it takes the on phase and the fast decay at their shortest,
@@ -128,17 +128,19 @@ cover the unavoidable ripple — and uses it as the setting; the measured
 to output h_eff 14 at 1.8 A the natural ripple would have to be ~78 mA; its DB
 gives ~12 mA for a 42-40).
 
-**The gap is saturation, and it is ~2× [measured].** The chatter floor is an
-in-situ inductance probe: at 1.8 A the chopper chatters at h_eff −2 and is clean
-from −1, implying a natural ripple ≈ 24 mA against the ≈ 12 mA the small-signal
-DB inductance predicts — effective L at run current is about **half** the
-datasheet figure (a 42-40 rated 1.0 A driven at 1.8 A RMS is deep in
-saturation). The maintainer confirmed the DB carries datasheet units (RMS
-current, small-signal L), so this is genuinely un-modelled physics; a
-saturated-L / derate field would carry it. The RMS→peak convention would only
-*widen* the gap, and **back-EMF is second order** (the chatter floor does not
-shift across 30/58/90 mm/s — what changes with speed is the stakes, not the
-choice). The full exchange — including three of our six questions acknowledged
+**[measured]** At 1.8 A the driver chattered at h_eff −2 and ran clean
+from −1. The threshold stayed the same at 30, 58 and 90 mm/s.
+
+**[hypothesis]** Saturation could explain the gap. The observed threshold
+implies a natural ripple near 24 mA, compared with about 12 mA predicted
+from the database. That would put the effective inductance of this 42-40
+motor at 1.8 A RMS at about half its small-signal value. The motor is rated
+for 1.0 A. We inferred the inductance from the threshold. We did not measure
+it directly. The maintainer confirmed the database uses RMS current and
+small-signal inductance. Converting RMS to peak current widens the gap.
+The stable threshold suggests back-EMF had little effect in this test.
+
+The full exchange — including three of our six questions acknowledged
 as bugs (the TOFF=1/TBL guard, the fclk fallback, the cancelling ×32/32) — is in
 [issue #339](https://github.com/andrewmcgr/klipper_tmc_autotune/issues/339) and
 walked through in the [chronicle](CHRONICLE.md).
@@ -188,19 +190,16 @@ Measured skip thresholds (worst case: belt to 200 mm/s at 10 000 mm/s²):
 | Klipper default | **1.0–1.2 A** (at 1.0 A it slips with a roar — the rig's historical skipped steps, explained) |
 | tuned | **0.40–0.45 A** |
 
-**Chopper tuning bought ~2.5× of torque margin [measured]** — and margin is
-spendable. We dropped `run_current` 1.8 → 1.0 A (2.2× over the measured
-threshold, verified to also hold at 0.7 A), retuned the chopper at the new
-current, and landed on the quietest state this rig has ever measured: at 1.0 A
-the vibration ladder is flat (~940) regardless of registers, the motors run
-3.2× cooler (I²R), and the saturation that broke the analytic model is gone.
+**[measured]** The skip threshold in this free-air test dropped by about
+2.5×. We reduced `run_current` from 1.8 to 1.0 A, about 2.2× the higher
+tuned threshold. The motor also held at 0.7 A. After retuning at 1.0 A,
+vibration was nearly flat across the register settings (around 940).
 
-The distilled causal chain: **tune the chopper → buy torque margin → spend it
-on lower current → end up cooler and quieter than any register combo at high
-current could make you.** The `current` command (`CHOPPER_CURRENT`) automates
-the ladder — endstop referee, bisection to the threshold, a safety margin
-(default 2×), optional save — followed by a chopper retune, since the optimum
-depends on the current.
+At constant resistance, `I²R` gives about 3.2× less winding loss. The test
+did not measure a temperature ratio or the available torque during printing.
+[CHOPPER_CURRENT](COMMANDS.md#chopper_current) uses the endstop to find the
+skip threshold by bisection and applies a multiplier (default 2×). If you
+save a new current, retune at that current and check a representative print.
 
 ## The motor envelope: where the torque ceiling actually is
 
@@ -364,7 +363,7 @@ measured worse than stock here. **[measured]**
   vibrates a few percent more could beat a quieter one. That is why the 4 rounds
   at the end of a tune of motor A or B leave it out. In them, the run compares the
   winner and Klipper defaults with the motor's own registers
-  ([how the rounds go](../README.md#command-reference)).
+  ([how the rounds go](COMMANDS.md#chopper_tune)).
 - A median-based score needs a transient companion metric; “quiet on average”
   is not “clean”. (Implemented: clicks are counted per move and penalized.)
 - The hysteresis **split** matters, not only the total: hend-heavy splits

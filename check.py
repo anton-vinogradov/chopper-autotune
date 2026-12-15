@@ -1,0 +1,153 @@
+"""Read local printer settings and replay saved runs. No installation required."""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import tempfile
+from pathlib import Path
+
+if __name__ == '__main__':
+    sys.dont_write_bytecode = True
+
+from chopper_autotune import __version__, check_host, check_results
+from chopper_autotune.dataset import RESULTS_HOME, written
+
+
+def latest_runs(directory):
+    """Use the same write time as SAVE, limited to the tool's standard folder names."""
+    latest = {}
+    try:
+        for path in directory.iterdir():
+            match = re.fullmatch(r'[0-9]{8}_[0-9]{6}_(?:(speed|map|demo)_)?([xy])', path.name)
+            if match:
+                key = match.groups()
+                try:
+                    stamp = path.lstat().st_mtime if path.is_symlink() else written(path)
+                except OSError:
+                    # Keep damaged datasets visible even if both files are missing.
+                    stamp = path.lstat().st_mtime
+                if key not in latest or (stamp, path) > latest[key]:
+                    latest[key] = (stamp, path)
+    except FileNotFoundError:
+        return []
+    return [path for _, path in sorted(latest.values())]
+
+
+def show_host(host):
+    os_info = host['os']
+    print('Host: {id} {version} ({arch})'.format(**os_info))
+    print('Moonraker %s, firmware %s, MCU %s' %
+          (host['moonraker'], host['firmware'], ', '.join(host['mcu_versions'])))
+    if host['motors'] == check_host.UNKNOWN:
+        print('No X/Y settings available. Check local Moonraker access and Klipper status.')
+        return
+    print('Kinematics: %(kinematics)s. Accelerometer configured: %(accelerometer_configured)s' % host,
+          ', '.join(host['accelerometer_models']))
+    if host['accelerometer_configured'] is False:
+        print('  Check the accelerometer setup before tuning.')
+    print('Loaded settings (* explicitly configured). Register values on the chip may differ.')
+    for motor in host['motors']:
+        explicit = motor['explicit']
+        if explicit == check_host.UNKNOWN:
+            print('  Explicit options unknown for', motor['stepper'])
+            explicit = []
+        values = ' '.join('%s=%s%s' % (key, value, '*' if key in explicit else '')
+                          for key, value in motor['settings'].items())
+        print('  %(stepper)s %(driver)s: ' % motor + values)
+        if motor['driver'] == check_host.UNKNOWN:
+            print('    No supported driver found for this motor.')
+        if motor['autotune_tmc']:
+            print('    klipper_tmc_autotune can override these settings at startup.')
+        print('    Current reported by driver: %s' % motor['status_run_current'])
+        defaults = motor['different_from_tuner_defaults']
+        if isinstance(defaults, dict) and defaults:
+            print('    Differs from the tuner reference: ' +
+                  ', '.join('%s (reference %s)' % item for item in defaults.items()))
+
+
+def show_run(run):
+    q = run['quality']
+    print('Motor %(motor)s, TMC%(driver)s, %(mode)s' % run)
+    for stepper, settings in run['recorded'].get('motor_settings', {}).items():
+        print('  %s at the time of this run: ' % stepper +
+              'run_current=%(run_current)s microsteps=%(microsteps)s interpolate=%(interpolate)s'
+              % settings)
+    print('  %(ok)d recorded, %(failed)d failed, %(invalid)d invalid, %(duplicates)d duplicate, '
+          '%(overflow_flags)d with overflow flags' % q)
+    if q['missing'] is not None:
+        print('  Missing from plan:', q['missing'])
+    if run['issues']:
+        print('  Check:', ', '.join(run['issues']))
+    if 'replay' in run:
+        if run['replay'] == 'incomplete':
+            print('  Incomplete scan. No speed recommendation.')
+        else:
+            print('  Peaks (mm/s):', ', '.join(map(str, run['peaks'])) or 'none')
+            if run.get('recommended_speed'):
+                print('  Replayed tuning speed: %d mm/s' % run['recommended_speed'])
+    else:
+        if run['speeds']:
+            print('  Speeds (mm/s):', ', '.join(map(str, run['speeds'])))
+        if run.get('winner'):
+            print('  Recorded winner:', run['winner'])
+            if run['issues']:
+                print('  Review the original log before using this result.')
+        for label, sides in run['directions'].items():
+            print('  %s moves: %d forward, %d reverse' %
+                  (label, sides['forward']['count'], sides['reverse']['count']))
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--offline', action='store_true', help='skip the local Moonraker query')
+    parser.add_argument('--dataset', type=Path, help='inspect only this dataset, offline')
+    parser.add_argument('--printer', type=int, help='optional numeric label, e.g. 1 or 2')
+    parser.add_argument('--report', action='store_true', help='write a new private JSON file in ~')
+    args = parser.parse_args(argv)
+    if args.printer is not None and not 1 <= args.printer <= 99:
+        parser.error('--printer takes a number from 1 to 99')
+    report = dict(schema=1, check_version=__version__, runs=[])
+    if args.printer is not None:
+        report['printer'] = args.printer
+        print('Printer label:', args.printer)
+    print('Read-only check. No printer commands or uploads.')
+    if not (args.offline or args.dataset):
+        report['host'] = check_host.snapshot()
+        show_host(report['host'])
+    print('Saved runs have their own settings. These results cannot verify print quality.')
+    try:
+        paths = [args.dataset.expanduser()] if args.dataset else latest_runs(RESULTS_HOME / 'datasets')
+    except (OSError, RuntimeError):
+        print('Cannot list saved runs. Check access or use --dataset.', file=sys.stderr)
+        return 1
+    if not paths:
+        print('No saved runs found. This is normal before the first measurement.')
+    for path in paths:
+        print('Reading', path)
+        try:
+            run = check_results.summarize(path)
+        except ValueError as exc:
+            print('  Cannot check run:', exc)
+            report['runs'].append({'error': 'unreadable_dataset'})
+        else:
+            report['runs'].append(run)
+            show_run(run)
+    if args.report:
+        prefix = 'chopper-check-' + ('%d-' % args.printer if args.printer else '')
+        try:
+            with tempfile.NamedTemporaryFile(mode='w', dir=Path.home(), prefix=prefix,
+                                             suffix='.json', delete=False) as out:
+                json.dump(report, out, indent=2, allow_nan=False)
+                out.write('\n')
+        except OSError:
+            print('Cannot write the report. Check home directory permissions and free space.',
+                  file=sys.stderr)
+            return 1
+        print('Review before sharing:', out.name)
+    return int(any('error' in run for run in report['runs']))
+
+
+if __name__ == '__main__':
+    sys.exit(main())

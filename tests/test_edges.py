@@ -361,14 +361,14 @@ def test_a_stopped_resume_under_other_ranges_forgets_the_old_winner_and_its_edge
         run_collect(stub_printer, '--dataset', root)
     manifest = Dataset.open(root).manifest()
     assert manifest['winner'] is None and manifest['max_hysteresis'] == 15
-    # without a winner CHOPPER_SAVE, CHOPPER_ANALYZE and compare rank the dataset, edges of
-    # the old run included, inside the ranges of the new one
-    saved = tune.winner_of(root)[1]
-    assert not on_edge(saved)
+    # Analysis still ranks the measured combos inside the new ranges. The interrupted
+    # validation leaves no recommendation, even though the old run had a winner.
+    with pytest.raises(SystemExit, match='incomplete'):
+        tune.winner_of(root)
     capsys.readouterr()
     run_analyze(build_parser().parse_args(['analyze', root, '--no-html']))
     out = capsys.readouterr().out
-    assert tmc.cfg_snippet(DRIVER, 'stepper_x', saved) in out
+    assert 'Recommended for printer.cfg' not in out
     assert ('measured combos are left out: they are outside the ranges of the last run on '
             'this dataset, TBL=1:3 TOFF=1:8 HSTRT=0:7 HEND=0:15 MAX_HYSTERESIS=15') in out
     run_compare(build_parser().parse_args(['compare', root, root]))

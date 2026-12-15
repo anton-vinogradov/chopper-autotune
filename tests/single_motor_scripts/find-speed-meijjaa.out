@@ -1,4 +1,5 @@
 Driver tmc5160 on stepper_x (motor A), accelerometer adxl345, kinematics cartesian, registers {'tbl': 1, 'toff': 4, 'hstrt': 2, 'hend': 3, 'tpfd': 4}
+Klipper settings for stepper_x: run_current=0.8, microsteps=16, interpolate=True
 Warning: speeds above 70 mm/s skipped, cruise would drop below 0.25s within 120mm
 Plan: 5 speeds (30..70 step 10) -> 10 moves, capture stream, ETA 0m 31s
 Preparing: home XY, park at center, switch the gantry and head motors off
@@ -22,6 +23,13 @@ Resonance peaks: 60 mm/s (magnitude 733)
   "axis": "x",
   "stepper": "stepper_x",
   "driver": "5160",
+  "motor_settings": {
+    "stepper_x": {
+      "run_current": 0.8,
+      "microsteps": 16,
+      "interpolate": true
+    }
+  },
   "accel_chip": "adxl345",
   "kinematics": "cartesian",
   "registers": {

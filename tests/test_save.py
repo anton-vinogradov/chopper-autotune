@@ -682,6 +682,98 @@ def test_a_run_without_a_winner_is_not_saved_and_the_line_says_how_to_save_it(
     assert 'driver_TOFF: %d' % A.toff in analyzed.files['printer.cfg'].split('[tmc2209 stepper_y]')[0]
 
 
+def test_a_failed_validation_skips_only_that_motor_and_offers_no_override(runs, save):
+    runs('01_x', 'x', A, age=60)
+    runs('02_x', 'x', top=B, validate=3)
+    runs('03_y', 'y', B)
+    mk = save('MOTOR=AB')
+    assert changed(mk) == {'stepper_y'}
+    reason = console(mk)[0]
+    assert '02_x' in reason and 'incomplete' in reason and 'CHOPPER_TUNE MOTOR=A' in reason
+    assert 'SAVE=1' not in reason
+
+
+def test_a_failed_search_never_saves_the_previous_winner(runs, save):
+    from chopper_autotune.dataset import Dataset
+    runs('01_x', 'x', A, age=60)
+    ds = Dataset(runs('02_x', 'x', validate=3))
+    ds.append({'id': 'baseline', 'kind': 'baseline', 'status': 'ok'})
+    assert changed(save('MOTOR=A')) == {'stepper_x'}
+    ds.append({'id': B.label(), 'kind': 'move', 'status': 'failed', **B.fields(), 'error': 'timeout'})
+    mk = FakeMoonraker({'printer.cfg': CFG_ABE})
+    with pytest.raises(SystemExit, match='incomplete for run 02_x'):
+        save('MOTOR=A', mk=mk)
+    assert not mk.uploads and 'RESTART' not in mk.scripts
+
+
+@pytest.mark.parametrize('args', [[], ['--motor', 'a']])
+def test_analyze_of_failed_moves_names_the_run_to_repeat(tmp_path, monkeypatch, args):
+    from chopper_autotune import analyze
+    from chopper_autotune.cli import build_parser
+    from chopper_autotune.dataset import Dataset
+    monkeypatch.setattr(analyze, 'dataset_bases', lambda: (tmp_path,))
+    ds = Dataset.create(tmp_path / 'failed', dict(X, axis='x', search='descent', validate=3))
+    ds.append({'id': B.label(), 'kind': 'move', 'status': 'failed', **B.fields(), 'error': 'timeout'})
+    with pytest.raises(SystemExit, match='validation incomplete for run failed.*CHOPPER_TUNE MOTOR=A'):
+        analyze.run_analyze(build_parser().parse_args(['analyze'] + args))
+
+
+@pytest.fixture
+def demo_run(tmp_path):
+    from chopper_autotune.dataset import Dataset
+    stock = tmc.DRIVERS['2209'].default
+    ds = Dataset.create(tmp_path / 'demo', dict(X, axis='x', mode='demo', speed=60, report=True,
+                                                 rounds=4, repeats=1, default=stock.label(),
+                                                 tuned=B.label()))
+    for combo in (stock, B):
+        for iteration in range(4):
+            for direction, magnitude in ((1, 1000), (-1, 3000)):
+                row = dict(kind='move', speed=60, iteration=iteration, direction=direction,
+                           **combo.fields())
+                if combo == B and iteration == 3 and direction == -1:
+                    ds.append(dict(row, status='failed', error='timeout'))
+                else:
+                    ds.append(dict(row, status='ok', score={'median_magnitude': magnitude}))
+    return ds.root
+
+
+@pytest.mark.parametrize('action', ['--apply', '--save'])
+def test_analyze_never_applies_or_saves_demo_measurements(demo_run, monkeypatch, action):
+    from chopper_autotune import analyze
+    from chopper_autotune.cli import build_parser
+    monkeypatch.setattr(analyze, 'Moonraker', lambda url: pytest.fail('contacted the printer'))
+    with pytest.raises(SystemExit, match='DEMO.*CHOPPER_TUNE'):
+        analyze.run_analyze(build_parser().parse_args(['analyze', str(demo_run), action, '--no-html']))
+
+
+def test_analyze_labels_demo_as_measurements_only(demo_run, capsys):
+    from chopper_autotune import analyze
+    from chopper_autotune.cli import build_parser
+    assert analyze.run_analyze(build_parser().parse_args(['analyze', str(demo_run)])) == 0
+    out = capsys.readouterr().out
+    assert 'rank  tbl' in out and 'DEMO' in out and 'printer.cfg' not in out
+    assert '(DEMO measurements only, no recommendation)' in (demo_run / 'report.html').read_text()
+
+
+def test_incomplete_validation_allows_analysis_but_no_recommendation_or_write(
+        runs, monkeypatch, capsys):
+    from chopper_autotune import analyze
+    from chopper_autotune.cli import build_parser
+    root = runs('02_x', 'x', top=A, validate=3)
+    monkeypatch.setattr(analyze, 'Moonraker', lambda url: pytest.fail('contacted the printer'))
+    titles = []
+    monkeypatch.setattr(analyze, 'write_report', lambda ranked, driver, hearing, title, path:
+                        titles.append(title))
+    argv = ['analyze', str(root)]
+    assert analyze.run_analyze(build_parser().parse_args(argv)) == 0
+    assert titles == ['tmc2209 stepper_x (validation incomplete)']
+    out = capsys.readouterr().out
+    assert 'rank  tbl' in out and 'incomplete' in out and 'printer.cfg' not in out
+    for action in ('--apply', '--save'):
+        with pytest.raises(SystemExit, match='incomplete'):
+            analyze.run_analyze(build_parser().parse_args(argv + [action]))
+
+
 def test_a_run_stopped_before_its_first_measurement_leaves_the_older_one_in_force(runs, save):
     # as collect writes it: the noise floor with the motors off, then a move that failed
     from chopper_autotune.dataset import Dataset
@@ -692,13 +784,14 @@ def test_a_run_stopped_before_its_first_measurement_leaves_the_older_one_in_forc
     assert changed(save('MOTOR=A')) == {'stepper_x'}
 
 
-def test_only_a_tuning_run_is_the_run_of_a_motor(runs, save):
+@pytest.mark.parametrize('extra', [{}, {'search': 'grid', 'winner': B.fields()}])
+def test_only_a_tuning_run_is_the_run_of_a_motor(runs, save, extra):
     # a speed scan and a demo measure the motor too, but they choose no registers
     from chopper_autotune.dataset import Dataset
     base = runs('01_x', 'x', A, age=60).parent
-    for name, mode in (('02_speed_x', 'find-speed'), ('03_demo_x', 'demo')):
+    for name, mode in (('02_speed_x', 'find-speed'), ('03_demo_x', 'demo'), ('04_map', 'resonance-map')):
         ds = Dataset.create(base / name, {'mode': mode, 'axis': 'x', 'stepper': 'stepper_x',
-                                          'driver': '2209'})
+                                          'driver': '2209', **extra})
         ds.append({'id': B.label(), 'kind': 'move', 'status': 'ok', **B.fields(),
                    'score': {'median_magnitude': 500.0}})
     mk = save('MOTOR=A')

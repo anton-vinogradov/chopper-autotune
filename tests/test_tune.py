@@ -215,6 +215,63 @@ def test_a_tune_whose_winners_the_config_already_has_writes_nothing(tmp_path, mo
     assert capsys.readouterr().out.splitlines()[-1] == 'To save: CHOPPER_SAVE MOTOR=B'
 
 
+def test_zero_iterations_are_rejected_before_the_speed_scan(stub_printer):
+    with pytest.raises(SystemExit, match='ITERATIONS must be at least 1'):
+        tune.run_tune(tune_args(iterations=0))
+    assert not stub_printer.roots
+
+
+@pytest.mark.parametrize('stage', ['search', 'validation', 'back-to-back', 'scan'])
+def test_one_failed_move_on_b_prevents_the_whole_automatic_save(stub_printer, monkeypatch,
+                                                               capsys, stage):
+    from chopper_autotune import analyze, collect
+
+    stub_printer.settings = {'tmc2209 stepper_' + axis: {} for axis in 'xy'}
+    mk = moonraker(stub_printer.settings)
+    monkeypatch.setattr(tune, 'Moonraker', lambda url: mk)
+    monkeypatch.setattr(analyze, 'Moonraker', lambda url: mk)
+    monkeypatch.setattr(analyze, 'run_save', lambda *args: pytest.fail('saved a partial tune'))
+    scan, measure = tune.scan, collect.run_measurement
+    missed = []
+
+    def scan_axis(kl, args, popup):
+        code, speed, loudest = scan(kl, args, popup)
+        if stage == 'scan' and args.axis == 'y':
+            assert speed
+            return 2, speed, loudest
+        return code, speed, loudest
+
+    def fail_one(hw, ds, args, combo, speed, iteration, direction, *rest):
+        phase = 'search' if iteration == 0 else 'validation' if iteration <= 2 else 'back-to-back'
+        if args.axis == 'y' and phase == stage and not missed:
+            record = {'id': collect.measurement_id(combo, speed, iteration, direction),
+                      'kind': 'move', **combo.fields(), 'speed': speed, 'iteration': iteration,
+                      'direction': direction, 'status': 'failed', 'error': 'not enough samples'}
+            missed.append(record)
+            ds.append(record)
+            return record
+        return measure(hw, ds, args, combo, speed, iteration, direction, *rest)
+
+    monkeypatch.setattr(tune, 'scan', scan_axis)
+    monkeypatch.setattr(collect, 'run_measurement', fail_one)
+    assert tune.run_tune(tune_args(save=True)) == 2
+    out = capsys.readouterr().out
+    assert 'Tune incomplete on motor B' in out and 'CHOPPER_SAVE' not in out
+    assert 'M117 B incomplete' in stub_printer.log
+    assert any(line.startswith('M118 Tune incomplete on motor B') for line in stub_printer.log)
+    assert Dataset.open(stub_printer.roots[1]).manifest()['winner']
+    if stage == 'scan':
+        assert len(stub_printer.roots) == 3
+    else:
+        assert len(missed) == 1
+        assert 'Recommended for printer.cfg' not in out.split('=== Motor B ===')[1]
+        ds = Dataset.open(stub_printer.roots[-1])
+        assert not ds.manifest().get('winner') and not ds.manifest().get('improvement')
+        assert not collect.hear_and_save({}, ds, mk)
+        with pytest.raises(SystemExit, match='incomplete'):
+            tune.winner_of(str(ds.root))
+
+
 def test_winner_of_prefers_the_recorded_winner(tmp_path):
     # the run's validated recommendation, not a full re-rank that can surface
     # an unvalidated lucky combo (winner's curse)

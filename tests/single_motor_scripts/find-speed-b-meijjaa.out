@@ -1,4 +1,5 @@
 Driver tmc5160 on stepper_y (motor B), accelerometer adxl345, kinematics cartesian, registers {'tbl': 1, 'toff': 4, 'hstrt': 2, 'hend': 3, 'tpfd': 4}
+Klipper settings for stepper_y: run_current=0.8, microsteps=16, interpolate=True
 Warning: speeds above 50 mm/s skipped, cruise would drop below 0.25s within 84mm
 Plan: 3 speeds (30..50 step 10) -> 6 moves, capture stream, ETA 0m 16s
 Preparing: home XY, park at center, switch the gantry and head motors off
@@ -20,6 +21,13 @@ Highest magnitude 299 at 50 mm/s
   "axis": "y",
   "stepper": "stepper_y",
   "driver": "5160",
+  "motor_settings": {
+    "stepper_y": {
+      "run_current": 0.8,
+      "microsteps": 16,
+      "interpolate": true
+    }
+  },
   "accel_chip": "adxl345",
   "kinematics": "cartesian",
   "registers": {

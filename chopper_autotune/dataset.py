@@ -12,6 +12,7 @@ from uuid import uuid4
 
 RESULTS_HOME = Path('~/printer_data/config/chopper-autotune').expanduser()
 RAW_DB = 'raw.sqlite3'
+NON_TUNING_MODES = ('find-speed', 'demo', 'resonance-map')
 
 
 def load_json(path) -> dict:
@@ -39,6 +40,19 @@ def save_json(path, data: dict, merge: bool = False):
         os.replace(tmp, path)
     except OSError:
         pass
+
+
+def written(path: Path) -> float:
+    """When a dataset last took data. Resuming a run keeps its original folder name."""
+    records = path / 'measurements.jsonl'
+    return (records if records.is_file() else path / 'manifest.json').stat().st_mtime
+
+
+def validation_incomplete(manifest: dict) -> bool:
+    """A search that requested repeat measurements records a winner only after they finish.
+    A grid with VALIDATE=0 has no winner by design. Older runs may omit VALIDATE entirely."""
+    count = manifest.get('validate')
+    return type(count) is int and count > 0 and not manifest.get('winner')
 
 
 def measured_steppers(manifest: dict) -> 'list[str]':
@@ -100,9 +114,32 @@ class Dataset:
         return result
 
     def moves(self) -> 'list[dict]':
-        """The moves measured successfully: the records a ranking scores."""
+        """All successful moves, including a stroke whose return failed."""
         return [record for record in self.records()
                 if record.get('kind') == 'move' and record.get('status') == 'ok']
+
+    def ranking_moves(self) -> 'list[dict]':
+        """A resumed search fills missing directions up to its current iteration
+        count. Later rounds of a past comparison may never be completed. Counting
+        just their quieter direction would bias the next choice of finalists."""
+        moves = self.moves()
+        run = self.manifest()
+        iterations, validate = run.get('iterations'), run.get('validate')
+        if (run.get('search') not in ('grid', 'descent') or run.get('mode') in NON_TUNING_MODES
+                or type(iterations) is not int or iterations < 1
+                or type(validate) is not int or validate < 1):
+            return moves
+
+        def repeat(move):
+            return (move.get('iteration', -1) >= iterations and 'speed' in move
+                    and move.get('direction') in (1, -1))
+
+        def key(move, direction):
+            return (move['tbl'], move['toff'], move['hstrt'], move['hend'], move.get('tpfd'),
+                    move['speed'], move['iteration'], direction)
+
+        seen = {key(move, move['direction']) for move in moves if repeat(move)}
+        return [move for move in moves if not repeat(move) or key(move, -move['direction']) in seen]
 
     def done_ids(self) -> 'set[str]':
         return {r['id'] for r in self.records() if r.get('status') == 'ok'}

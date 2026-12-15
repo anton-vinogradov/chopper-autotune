@@ -8,13 +8,15 @@ from datetime import datetime
 from pathlib import Path
 
 from . import __version__
-from .collect import (OVERHEAD_CSV_SEC, OVERHEAD_STREAM_SEC, ForceMove, Screen, confirmed,
-                      default_dataset_root, detect_hardware, enter_spreadcycle, measure_baseline,
-                      measure_move, motor_label, now, rail_of, refuse_if_printing,
-                      refuse_multi_motor, refuse_other_motion, set_rail_fields, tell_next,
-                      travel_for)
+from .collect import (OVERHEAD_CSV_SEC, OVERHEAD_STREAM_SEC, ForceMove, RunStopped, Screen,
+                      check_motor_settings, confirmed, default_dataset_root, detect_hardware,
+                      enter_spreadcycle, measure_baseline, measure_move, motor_label, now,
+                      rail_of, refuse_if_printing,
+                      refuse_multi_motor, refuse_other_motion, report_motor_settings,
+                      set_rail_fields, tell_next, travel_for)
 from .dataset import Dataset
 from .klippy import Klippy, find_socket
+from .peaks import find_peaks, find_valleys, recommend, smooth
 from .rail import motion_for
 
 MIN_CRUISE_SEC = 0.25
@@ -26,59 +28,6 @@ def cruise_for(speed: float, accel: float, travel_limit: float, requested: float
         return 0.0
     available = (travel_limit - speed * speed / accel) / speed
     return min(requested, available)
-
-
-def smooth(values: 'list[float]') -> 'list[float]':
-    if len(values) < 3:
-        return list(values)
-    inner = [(values[i - 1] + values[i] + values[i + 1]) / 3 for i in range(1, len(values) - 1)]
-    return [values[0]] + inner + [values[-1]]
-
-
-def find_peaks(magnitudes: 'list[float]', prominence_ratio: float = 0.15) -> 'list[int]':
-    """Indices of local maxima whose prominence exceeds the given share of the curve span."""
-    n = len(magnitudes)
-    if n < 3:
-        return []
-    span = max(magnitudes) - min(magnitudes)
-    if span <= 0:
-        return []
-    peaks = []
-    for i in range(1, n - 1):
-        if not magnitudes[i - 1] <= magnitudes[i] > magnitudes[i + 1]:
-            continue
-        left_min = right_min = magnitudes[i]
-        for j in range(i - 1, -1, -1):
-            if magnitudes[j] > magnitudes[i]:
-                break
-            left_min = min(left_min, magnitudes[j])
-        for j in range(i + 1, n):
-            if magnitudes[j] > magnitudes[i]:
-                break
-            right_min = min(right_min, magnitudes[j])
-        if magnitudes[i] - max(left_min, right_min) >= prominence_ratio * span:
-            peaks.append(i)
-    return peaks
-
-
-def find_valleys(magnitudes: 'list[float]', prominence_ratio: float = 0.15) -> 'list[int]':
-    """Indices of local minima — the mirror of find_peaks — the quiet dips between resonances."""
-    return find_peaks([-magnitude for magnitude in magnitudes], prominence_ratio)
-
-
-def recommend(curve: 'list[tuple[int, float]]', peaks: 'list[int]') -> 'int | None':
-    """Lowest peak speed that is at least half as strong as the strongest peak.
-
-    A weak low-speed hump is a worse tuning point than the dominant resonance:
-    register differences drown in noise there.
-    """
-    if not peaks:
-        return None
-    strongest = max(curve[i][1] for i in peaks)
-    for i in peaks:
-        if curve[i][1] >= 0.5 * strongest:
-            return curve[i][0]
-    return None
 
 
 def scan_id(speed: int, iteration: int, direction: int) -> str:
@@ -140,7 +89,7 @@ def refuse_a_failed_scan(ds: Dataset, motor: str, planned: 'set[str]'):
         return
     first = 'the first error: %s' % failures[0].get('error', 'unknown')
     if len(failures) > MAX_FAILED_SHARE * len(last):
-        raise SystemExit('motor %s: the speed scan failed on %d of %d moves; %s'
+        raise RunStopped('motor %s: the speed scan failed on %d of %d moves; %s'
                          % (motor, len(failures), len(last), first))
     print('%d of %d scan moves failed; %s' % (len(failures), len(last), first))
 
@@ -150,6 +99,7 @@ def run_sweep(hw, ds: Dataset, args, plan: 'list[tuple[int, float]]', accel: flo
     """Measure vibration at every planned speed, both directions, into ds; return the failed
     count. Whatever chopper registers the caller left in effect are what gets measured."""
     failed = 0
+    previous = scan_magnitudes(ds) if done else {}
     for index, (speed, cruise) in enumerate(plan, 1):
         travel = travel_for(speed, accel, cruise)
         magnitudes = []
@@ -168,19 +118,23 @@ def run_sweep(hw, ds: Dataset, args, plan: 'list[tuple[int, float]]', accel: flo
                 else:
                     failed += 1
         if magnitudes:
-            print('[%d/%d] %d mm/s: median %.1f' % (index, len(plan), speed,
-                                                    sum(magnitudes) / len(magnitudes)))
+            median = statistics.median(previous.get(speed, []) + magnitudes)
+            print('[%d/%d] %d mm/s: median %.1f' % (index, len(plan), speed, median))
         screen.update('Chopper speed scan %d/%d' % (index, len(plan)),
                       short='%s speed %d/%d' % (hw.motor, index, len(plan)))
     return failed
 
 
-def build_curve(ds: Dataset) -> 'list[tuple[int, float]]':
+def scan_magnitudes(ds: Dataset) -> dict:
     by_speed = defaultdict(list)
     for record in ds.records():
         if record.get('kind') == 'speed' and record.get('status') == 'ok':
             by_speed[record['speed']].append(record['score']['median_magnitude'])
-    return [(speed, statistics.median(values)) for speed, values in sorted(by_speed.items())]
+    return by_speed
+
+
+def build_curve(ds: Dataset) -> 'list[tuple[int, float]]':
+    return [(speed, statistics.median(values)) for speed, values in sorted(scan_magnitudes(ds).items())]
 
 
 def write_report(curve: 'list[tuple[int, float]]', peaks: 'list[int]', title: str, path: str):
@@ -227,7 +181,7 @@ def no_peak(motor: str, tune: str, first: str = '') -> str:
 
 def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | None]':
     """(exit code, the resonance speed to tune at, the speed that vibrates most): None
-    for a speed not found, both None for a dry run or an abort."""
+    for a speed not found, both None for a dry run, an abort or an incomplete scan."""
     args.source = 'csv' if args.csv else 'stream'
     if args.trim is None:
         args.trim = 0.25 if args.csv else 0.1
@@ -237,6 +191,7 @@ def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | 
     motion = motion_for(kl, hw, args)
     print('Driver tmc%s on %s (motor %s), accelerometer %s, kinematics %s, registers %s'
           % (hw.driver.name, hw.stepper, hw.motor, hw.accel_chip, hw.kinematics, hw.baseline))
+    settings = report_motor_settings(hw)
 
     accel = motion.accel(args.accel, args.max_speed, args.measure_time)
     limit = motion.limit
@@ -273,6 +228,7 @@ def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | 
         'axis': args.axis,
         'stepper': hw.stepper,
         'driver': hw.driver.name,
+        'motor_settings': settings,
         'accel_chip': hw.accel_chip,
         'kinematics': hw.kinematics,
         'registers': hw.baseline,
@@ -286,6 +242,7 @@ def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | 
     }
     ds = Dataset.create(root, manifest)
     refuse_other_motion(ds.manifest(), manifest)
+    check_motor_settings(ds.manifest(), settings)
     done = ds.done_ids()
     if done:
         print('Resuming %s: %d measurements already present' % (root, len(done)))
@@ -312,7 +269,7 @@ def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | 
         # a curve still rising at the range edge means the peak is clipped, not absent
         # (measured: after a belt re-tension the resonance moved past the default 120) —
         # extend the scan upward as far as the axis allows instead of aborting the tune
-        while curve and not peaks and rising_at_edge(curve, args.max_speed, args.step) \
+        while not failed and curve and not peaks and rising_at_edge(curve, args.max_speed, args.step) \
                 and args.max_speed + args.step <= ceiling:
             refuse_a_failed_scan(ds, hw.motor, planned)      # no faster moves on a failing setup
             new_max = min(ceiling, args.max_speed + max(4 * args.step, 40))
@@ -333,9 +290,15 @@ def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | 
         raise SystemExit('no successful measurements')
 
     path = str(root / 'report.html')
-    write_report(curve, peaks, 'resonance scan: motor %s (%s), %s'
-                 % (hw.motor, hw.stepper, args.source), path)
+    title = 'resonance scan: motor %s (%s), %s' % (hw.motor, hw.stepper, args.source)
+    write_report(curve, [] if failed else peaks, ('incomplete ' if failed else '') + title, path)
     print('Done in %dm: report %s' % ((time.time() - started) // 60, path))
+    if failed:
+        # TUNE and DEMO announce their own failure when this scan was a stage.
+        if popup:
+            screen.final('Motor %s: incomplete speed scan. Check the log and repeat the scan.'
+                         % hw.motor, '%s scan failed' % hw.motor)
+        return 2, None, None
 
     recommended = None
     top = max(curve, key=lambda point: point[1])
@@ -347,4 +310,4 @@ def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | 
                      '%s peak %d mm/s' % (hw.motor, recommended))
     else:
         print('Highest magnitude %.0f at %d mm/s' % (top[1], top[0]))
-    return (0 if failed == 0 else 2), recommended, top[0]
+    return 0, recommended, top[0]

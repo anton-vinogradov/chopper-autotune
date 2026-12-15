@@ -5,6 +5,53 @@ from chopper_autotune.find_speed import (build_curve, cruise_for, find_peaks, re
                                          scan_id, smooth)
 
 
+def test_motor_b_in_issue_180_selects_the_smoothed_peak_at_104():
+    # Rounded medians at 35..110 mm/s from the TMC2240/LIS2DW report in
+    # https://github.com/anton-vinogradov/chopper-autotune/issues/180#issuecomment-7739020451
+    # The progress log of that version printed means instead of these medians.
+    medians = [
+        712, 653, 679, 685, 628, 642, 650, 805, 914, 1038,
+        1035, 921, 851, 890, 939, 1039, 1128, 1210, 1138, 970,
+        883, 882, 990, 925, 926, 847, 819, 834, 829, 861,
+        914, 969, 1020, 1111, 987, 908, 916, 895, 919, 939,
+        971, 962, 1011, 988, 1041, 1000, 1104, 1204, 1295, 1431,
+        1597, 1803, 1900, 2053, 2085, 1985, 1964, 1869, 1872, 1816,
+        1850, 1897, 2152, 2381, 2694, 3123, 3393, 4025, 5102, 4973,
+        4368, 3916, 3145, 2728, 2433, 2153,
+    ]
+    curve = list(enumerate(medians, 35))
+    smoothed = smooth(medians)
+    assert 52 - 35 in find_peaks(smoothed, prominence_ratio=0)
+    peaks = find_peaks(smoothed)
+    assert [curve[i][0] for i in peaks] == [104]
+    assert recommend(curve, peaks) == 104
+
+
+@pytest.mark.parametrize('resume', [False, True])
+def test_scan_progress_shows_the_same_median_as_the_curve(tmp_path, monkeypatch, capsys, resume):
+    from types import SimpleNamespace
+    from chopper_autotune import find_speed
+
+    ds = Dataset.create(tmp_path, {})
+    values = iter([10, 10, 10, 10, 10, 100])
+    if resume:
+        for i in range(2):
+            for direction in (1, -1):
+                ds.append(dict(kind='speed', id=scan_id(104, i, direction), speed=104,
+                               status='ok', score={'median_magnitude': next(values)}))
+
+    def measure(hw, ds, args, record, *rest):
+        record.update(status='ok', score={'median_magnitude': next(values)})
+        ds.append(record)
+
+    monkeypatch.setattr(find_speed, 'measure_move', measure)
+    find_speed.run_sweep(SimpleNamespace(motor='B'), ds, SimpleNamespace(iterations=3, source='stream'),
+                         [(104, 0.4)], 1000, SimpleNamespace(update=lambda *a, **kw: None),
+                         None, ds.done_ids())
+    assert build_curve(ds) == [(104, 10)]
+    assert '104 mm/s: median 10.0' in capsys.readouterr().out
+
+
 def test_scan_sweeps_on_stock_registers_and_restores(tmp_path, monkeypatch):
     # a well-tuned config suppresses the very resonance peak the scan looks for,
     # so the sweep must run on Klipper defaults and restore the tuning afterwards
@@ -178,10 +225,17 @@ def test_a_scan_that_mostly_failed_names_its_first_error(stub_printer, monkeypat
         scan_failing(stub_printer, monkeypatch, failing_every=2)
 
 
-def test_a_few_failed_scan_moves_still_give_a_verdict(stub_printer, monkeypatch, capsys):
-    code, recommended, _ = scan_failing(stub_printer, monkeypatch, failing_every=10)
-    assert code == 2 and recommended == 60
-    assert 'scan moves failed; the first error: drv_err=1' in capsys.readouterr().out
+@pytest.mark.parametrize('rising', [False, True])
+def test_an_incomplete_scan_offers_neither_a_peak_nor_a_fallback_speed(
+        stub_printer, monkeypatch, capsys, rising):
+    result = scan_failing(stub_printer, monkeypatch, failing_every=10, rising=rising)
+    assert result == (2, None, None)
+    assert max(stub_printer.speeds) <= 120
+    out = capsys.readouterr().out
+    assert 'scan moves failed; the first error: drv_err=1' in out and 'Resonance peaks' not in out
+    assert [s for s in stub_printer.log if s.startswith('M117 ')][-1] == 'M117 A scan failed'
+    assert [s for s in stub_printer.log if s.startswith('M118 ')] == [
+        'M118 Motor A: incomplete speed scan. Check the log and repeat the scan.']
 
 
 def test_a_failing_scan_is_not_extended_to_faster_moves(stub_printer, monkeypatch):

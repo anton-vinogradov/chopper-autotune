@@ -21,8 +21,9 @@ from typing import Optional
 import numpy as np
 
 from . import __version__, tmc
-from .dataset import Dataset, RESULTS_HOME, measured_steppers
-from .klippy import ConsoleFenceLost, Klippy, KlippyError, find_socket
+from .dataset import (NON_TUNING_MODES, Dataset, RESULTS_HOME, measured_steppers, save_json,
+                      validation_incomplete)
+from .klippy import ACCEL_SECTIONS, ConsoleFenceLost, Klippy, KlippyError, find_socket
 from .metrics import parse_accel_csv, transients, vibration_score, window
 
 CSV_WAIT_SEC = 30.0
@@ -81,6 +82,9 @@ class Hardware:
     measure_chip: str = ''                         # CHIP= of ACCELEROMETER_MEASURE (--csv)
     twins: 'list[Hardware]' = field(default_factory=list)     # the rail's other drivers (rail_of)
     candidate: 'dict | None' = None                # the registers set_rail_fields wrote last
+    run_current: 'float | None' = None
+    microsteps: 'int | None' = None
+    interpolate: 'bool | None' = None
 
     @property
     def motor(self) -> str:
@@ -91,9 +95,6 @@ class Hardware:
         """The drivers of this motor's rail, which Klipper steps together: its own, then the
         twins rail_of found."""
         return [self, *self.twins]
-
-
-ACCEL_SECTIONS = ('adxl345', 'lis2dw', 'lis3dh', 'mpu9250', 'icm20948', 'bmi160')
 
 
 def resolve_accel_chip(settings: dict, axis: str, sections=lambda: ()) -> str:
@@ -711,6 +712,9 @@ def driver_config(settings: dict, stepper: str) -> dict:
     if driver.spreadcycle_switch and float(section.get('stealthchop_threshold') or 0) > 0:
         stealth = driver.spreadcycle_switch
     return {'stepper': stepper, 'driver': driver, 'baseline': baseline, 'stealth': stealth,
+            'run_current': section.get('run_current'),
+            'microsteps': (settings.get(stepper) or {}).get('microsteps'),
+            'interpolate': section.get('interpolate'),
             'autotune': autotune_goal(settings, stepper)}
 
 
@@ -755,6 +759,30 @@ def rail_of(hw: Hardware) -> Hardware:
     hw.twins = [replace(hw, twins=[], **driver_config(settings, twin))
                 for twin in rail_twins(settings, hw.stepper.rsplit('_', 1)[-1])]
     return hw
+
+
+def report_motor_settings(hw: Hardware) -> dict:
+    """Log the Klipper configuration for each driver. Its live current can differ."""
+    settings = {}
+    for drive in hw.rail:
+        values = {'run_current': drive.run_current, 'microsteps': drive.microsteps,
+                  'interpolate': drive.interpolate}
+        settings[drive.stepper] = values
+        print('Klipper settings for %s: %s' % (drive.stepper, ', '.join(
+            '%s=%s' % (key, value if value is not None else 'unknown')
+            for key, value in values.items())))
+    return settings
+
+
+def check_motor_settings(stored: dict, settings: dict):
+    """Compare only settings the original run recorded. Never backfill older datasets."""
+    recorded = stored.get('motor_settings', {})
+    for stepper, values in settings.items():
+        for key, value in values.items():
+            previous = recorded.get(stepper, {}).get(key)
+            if previous is not None and value is not None and previous != value:
+                raise SystemExit('start a new dataset (no DATASET=): %s %s was %s, now %s'
+                                 % (stepper, key, previous, value))
 
 
 def set_rail_fields(kl: Klippy, hw: Hardware, fields: dict):
@@ -1667,6 +1695,9 @@ def validate_top(kl: Klippy, hw: Hardware, ds: Dataset, args, speeds: 'list[int]
     space = tmc.Space.of(args, hw.driver)
     ok = failed = 0
     validated = set()
+    # A resumed search can put a combo with only one direction measured on the shortlist.
+    # Include the search moves just taken, so only missing moves are repeated.
+    done = done | ds.done_ids()
     for _ in range(MAX_VALIDATE_ROUNDS):
         ranked = rank(aggregate(ds, False, args.trim), hw.driver, tmc.Hearing.of(args), space)
         pending = [entry['chopper'] for entry in ranked[:args.validate]
@@ -1677,10 +1708,13 @@ def validate_top(kl: Klippy, hw: Hardware, ds: Dataset, args, speeds: 'list[int]
               % (len(pending), VALIDATE_EXTRA_ITERATIONS))
         for combo in pending:
             combo_ok, combo_failed, _, _ = measure_combo(
-                hw, ds, args, combo, speeds, VALIDATE_EXTRA_ITERATIONS, args.iterations,
+                hw, ds, args, combo, speeds, args.iterations + VALIDATE_EXTRA_ITERATIONS, 0,
                 travel, accel, done, motion)
             ok += combo_ok
             failed += combo_failed
+            if combo_failed:
+                print('Could not finish the repeat measurements for %s' % combo.label())
+                return ok, failed
             validated.add(combo)
     ranked = rank(aggregate(ds, False, args.trim), hw.driver, tmc.Hearing.of(args), space)
     winner = next((entry['chopper'] for entry in ranked if entry['chopper'] in validated), None)
@@ -1701,8 +1735,8 @@ def validate_top(kl: Klippy, hw: Hardware, ds: Dataset, args, speeds: 'list[int]
             ok += block_ok
             failed += block_failed
             if not rounds:
-                print('A move of the back-to-back rounds failed: no gain is claimed, and the '
-                      'winner is recommended unchecked against your registers')
+                print('The back-to-back comparison is missing one or more moves')
+                return ok, failed
     report_winner(hw, ds, args, screen, max(10, args.validate), winner, rounds)
     return ok, failed
 
@@ -1724,7 +1758,9 @@ def run_descent(kl: Klippy, hw: Hardware, ds: Dataset, args, space: tmc.Space,
         return penalized_score(combo, history[combo], hw.driver, hearing,
                                clicks[combo] / len(history[combo]))
 
-    cache = {combo: score_of(combo) for combo in history}
+    cache = {combo: score_of(combo) for combo in history
+             if all(measurement_id(combo, speed, i, d) in done for speed in speeds
+                    for i in range(args.iterations) for d in (1, -1))}
     if cache:
         print('Resuming: %d candidates already measured' % len(cache))
 
@@ -1766,6 +1802,8 @@ def run_descent(kl: Klippy, hw: Hardware, ds: Dataset, args, space: tmc.Space,
 
     best = multi_start_descent(hw.driver, space, start, evaluate)
     print('Descent best %s' % best.label())
+    if args.validate and stats['failed']:
+        return stats['ok'], stats['failed']
     if not args.validate:
         report_winner(hw, ds, args, screen, 10)
         return stats['ok'], stats['failed']
@@ -1802,6 +1840,9 @@ def check_resume(manifest: dict, speeds: 'list[int]', accel: float, measure_time
     same drivers moved the same way (refuse_other_motion), and klipper_tmc_autotune's
     CoolStep changes the current, so its goal must match too (a manifest from before the
     tool recorded it has no key and is not compared)."""
+    if manifest.get('mode') in NON_TUNING_MODES:
+        raise SystemExit('refusing to resume a scan or demo as a register search. '
+                         'Please start a new dataset without DATASET=')
     if run is not None:
         refuse_other_motion(manifest, run)
     mismatched = [
@@ -1850,7 +1891,7 @@ def hear_and_save(settings: dict, ds: Dataset, mk) -> 'list[str]':
     """How to hear and keep what a run found; none when it measured nothing or has nothing
     to save (worth_saving)."""
     manifest = ds.manifest()
-    if not ds.moves() or not worth_saving(settings, [manifest], mk):
+    if validation_incomplete(manifest) or not ds.moves() or not worth_saving(settings, [manifest], mk):
         return []
     from .cli import command_line
     # without MOTOR= ANALYZE takes the newest run of any motor
@@ -1894,7 +1935,16 @@ def save_command(manifests: 'list[dict]') -> str:
     return command_line('save', motor=run_motors(manifests))
 
 
+def check_iterations(iterations: int):
+    # On a resume, negative iterations could cancel the extra validation moves.
+    if iterations < 1:
+        raise SystemExit('ITERATIONS must be at least 1')
+
+
 def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
+    check_iterations(args.iterations)
+    if args.validate < 0:
+        raise SystemExit('VALIDATE must be 0 or more')
     args.source = 'csv' if args.csv else 'stream'
     if args.trim is None:
         args.trim = 0.25 if args.csv else 0.1
@@ -1905,6 +1955,7 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
     motion = motion_for(kl, hw, args)
     print('Driver tmc%s on %s (motor %s), accelerometer %s, kinematics %s, baseline %s'
           % (hw.driver.name, hw.stepper, hw.motor, hw.accel_chip, hw.kinematics, hw.baseline))
+    settings = report_motor_settings(hw)
 
     if args.tpfd is not None and not hw.driver.has_tpfd:
         print('Note: tmc%s has no TPFD, skipping the TPFD sweep' % hw.driver.name)
@@ -1971,6 +2022,7 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
         'axis': args.axis,
         'stepper': hw.stepper,
         'driver': hw.driver.name,
+        'motor_settings': settings,
         'fclk_hz': hw.driver.fclk_hz,
         'accel_chip': hw.accel_chip,
         'kinematics': hw.kinematics,
@@ -1994,21 +2046,23 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
     if resuming:
         check_resume(ds.manifest(), speeds, accel, args.measure_time,
                      autotune_tag(hw.driver.name, hw.autotune), manifest)
+        check_motor_settings(ds.manifest(), settings)
         if 'autotune' not in ds.manifest():
             # a dataset from before the tool recorded it: the rest is measured now
             ds.update_manifest(autotune=autotune_tag(hw.driver.name, hw.autotune))
-        # the hearing and the ranges change no measurement, only what this run tries and
-        # recommends: a winner the old one picked is not this run's, until this run records its own
-        if tmc.Hearing.of(recorded=ds.manifest()) != hearing \
-                or tmc.Space.recorded(ds.manifest()) != space:
-            ds.update_manifest(winner=None, improvement=None, **hearing.manifest_fields(),
-                               **space.manifest_fields())
+        if validation_incomplete(ds.manifest()) and not args.validate:
+            raise SystemExit('resume with VALIDATE above 0 to finish the incomplete validation, '
+                             'or start a new dataset')
         # STATUS counts every move of the dataset against total_moves: beside this run's plan
         # stay the old moves it does not reuse, the failed ones and those outside its ranges
         stale = [r for r in ds.records() if r.get('kind') == 'move' and (
             r.get('status') != 'ok' or space.outside(
                 tmc.Chopper(r['tbl'], r['toff'], r['hstrt'], r['hend'], r.get('tpfd'))))]
-        ds.update_manifest(total_moves=n_moves + len(stale))
+        # A stopped resume must not leave the previous winner available for saving.
+        ds.update_manifest(total_moves=n_moves + len(stale), winner=None, kept=False,
+                           improvement=None, validate=args.validate,
+                           iterations=args.iterations, search=args.search,
+                           **hearing.manifest_fields(), **space.manifest_fields())
     done = ds.done_ids()
     if done:
         print('Resuming %s: %d measurements already present' % (root, len(done)))
@@ -2016,6 +2070,9 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
     # Screen asks Klipper first: a Stop there must not land between a rail's prepare and
     # the way back
     screen = Screen(kl, hw.display, popup)
+    if args.validate:
+        # Until this run finishes, the panel has no measured gain for this motor.
+        save_json(RESULTS_HOME / 'state.json', {args.axis: {}}, merge=True)
     motion.prepare()
     try:
         started = time.time()
@@ -2029,7 +2086,7 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
                                      motion, screen)
         else:
             ok, failed = run_grid(kl, hw, ds, args, plan, travel, accel, done, motion, screen)
-            if args.validate:
+            if args.validate and not failed:
                 extra_ok, extra_failed = validate_top(kl, hw, ds, args, speeds, travel, accel,
                                                       done, motion, screen)
                 ok += extra_ok
@@ -2039,4 +2096,11 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
         motion.restore(ds.flush_raw)
 
     print('Done in %dm: %d ok, %d failed -> %s' % ((time.time() - started) // 60, ok, failed, root))
+    if validation_incomplete(ds.manifest()):
+        reason = ('Motor %s validation incomplete. No registers recommended. '
+                  'Check the measurements and repeat the run.' % hw.motor)
+        print(reason)
+        if popup:
+            screen.final(reason, '%s incomplete' % hw.motor)
+        return 2, str(root)
     return (0 if failed == 0 else 2), str(root)
