@@ -200,7 +200,7 @@ The **resonance map**: vibration vs speed on the registers you actually print wi
 
 Only a complete map shows peaks, dips and `PRINT_SPEED` advice in **Results**. Starting a new measurement clears this motor’s previous result. The updated panel and `CHOPPER_ENVELOPE` ignore older maps without a completion flag. You can still [inspect the saved measurements](CHECK.md).
 
-If a move is missing, check the log. Resume with `DATASET=` and the same motor and settings to measure the missing moves. For duplicate readings, an overflow warning or a change of settings, start a new map without `DATASET=`. An incomplete map may have a diagnostic plot without peak markers.
+If a move is missing, check the log. Resume with `DATASET=` and the same motor and settings to measure the missing moves. For duplicate readings, an overflow warning, an invalid reading or a change of settings, start a new map without `DATASET=`. An incomplete map may have a diagnostic plot without peak markers.
 
 The scan moves the printer without editing the configuration. An axis with two motors is refused for now, before anything moves ([#129](https://github.com/anton-vinogradov/chopper-autotune/issues/129)).
 
@@ -232,7 +232,7 @@ Parameters: `TEMP`, `SPEED`, `MIN_SPEED`, `MAX_SPEED`, `TBL`, `TOFF`, `HSTRT`, `
 
 ## CHOPPER_STOP
 
-Request a stop. The job still tries to restore the settings and may move to home X/Y. `CHOPPER_BELTS` without `SWEEP=1` releases X/Y for manual movement. `CHOPPER_EXTRUDER` asks Klipper to turn the hotend off even if it was on at the start. [Check the printer after any failure](SETUP.md#homing-and-driver-temperature).
+Request a stop. The job still tries to restore the settings and may move to home X/Y. `CHOPPER_BELTS` without `SWEEP=1` releases X/Y for manual movement. `CHOPPER_EXTRUDER` asks Klipper to turn the hotend off even if it was on at the start. After a failure, check the drivers and hotend target before moving.
 
 ## CHOPPER_STATUS
 

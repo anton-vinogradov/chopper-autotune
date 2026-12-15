@@ -1,9 +1,8 @@
 #!/bin/bash
-# Stop the running job that moves the printer. Before it exits, the job undoes its
-# changes to the driver registers and printer settings. CHOPPER_EXTRUDER also switches
-# the hotend heater off, even if it was on before the run. A job that moved X and Y
-# then homes them again. CHOPPER_BELTS without SWEEP=1 switches the X and Y motors off
-# instead of homing: you move the head by hand next.
+# Request a stop. The job still tries to restore the settings and may move to home
+# X/Y. CHOPPER_BELTS without SWEEP=1 releases X/Y for manual movement.
+# CHOPPER_EXTRUDER asks Klipper to turn the hotend off even if it was on at the
+# start. After a failure, check the drivers and hotend target before moving.
 #
 # SIGTERM: the tool's handler turns it into an exit that runs these steps. The [c]
 # bracket keeps the pattern from matching this script.
