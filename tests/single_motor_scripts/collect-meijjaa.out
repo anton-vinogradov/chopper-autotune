@@ -1,7 +1,7 @@
 Driver tmc5160 on stepper_x (motor A), accelerometer adxl345, kinematics cartesian, baseline {'tbl': 1, 'toff': 4, 'hstrt': 2, 'hend': 3, 'tpfd': 4}
 Klipper settings for stepper_x: run_current=0.8, microsteps=16, interpolate=True
 Cruise 1.25s does not fit the axis at 60 mm/s: shrinking to 0.80s (ranking is window-length invariant down to ~0.4s, measured)
-Plan: 2 combinations x 1 speeds -> 24 moves of 120.0mm, capture stream, ETA 0:01
+Plan: 2 combinations x 1 speeds -> about 12 moves of 120.0mm, capture stream, ETA 0m 42s
 Registers the run tries: TBL=1 TOFF=3:4 HSTRT=4 HEND=3 MAX_HYSTERESIS=15
 Preparing: home XY, park at center, switch the gantry and head motors off
 Baseline noise: median magnitude 5.0
@@ -85,7 +85,7 @@ Done in 0m: 12 ok, 0 failed -> <tmp>/dataset
   "speeds": [
     60
   ],
-  "total_moves": 24,
+  "total_moves": 12,
   "cleanup_complete": true,
   "winner": {
     "tbl": 1,
