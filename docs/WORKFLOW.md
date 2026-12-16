@@ -12,8 +12,8 @@ The first run in the [quick start](../README.md) leaves your config unchanged. U
 
 1. **Belts.** Check for binding and match the belts with `CHOPPER_BELTS` before measuring.
 2. **Tune.** Run `CHOPPER_TUNE` for both motors. The second motor starts from the first one's result. A goes first unless only B has a second motor. [Review both results](../README.md#review). To preview the change, add `DRY_RUN=1` to the suggested save command. Keep its `MOTOR` and `REVIEW` values.
-3. **Current.** Record your working `run_current` settings. [CHOPPER_CURRENT](COMMANDS.md#chopper_current) estimates the current from free-air moves. On the reference rig, the skip threshold changed from 1.0–1.2 A to 0.42 A after tuning. Your printer may need more current in a print. Review the limits before using `CHOPPER_CURRENT SAVE=1`, which repeats the test and saves the result.
-4. **Tune again** if the current changed. Repeat step 2 at the new current and check a representative print. If you lose steps, restore the previous currents manually, restart and retune. A later save replaces the backup.
+3. **Current.** Record your working `run_current` values. [CHOPPER_CURRENT](COMMANDS.md#chopper_current) estimates current during free-air moves. Printing may require more current. Review the limits and the proposed values. To use them, copy the complete `CHOPPER_SAVE` command from the result.
+4. **Tune again** if the current changed. Repeat step 2 and check a representative print. If you lose steps, check [the restore preview](COMMANDS.md#chopper_restore) for the original currents and registers. To change only the currents, put the values you recorded back in the TMC sections, restart and retune.
 5. **Extruder.** [CHOPPER_EXTRUDER](COMMANDS.md#chopper_extruder) heats the hotend with filament loaded and tunes the extruder motor.
 6. **Input shaper.** Use Klipper's `SHAPER_CALIBRATE` and then `SAVE_CONFIG` or the Input Shaper panel in KlipperScreen.
 
@@ -28,7 +28,7 @@ On an axis with multiple motors, [skip the current test](AWD.md).
 **Stopping and restoring**
 
 - **Stop** (`CHOPPER_STOP`) — stop the running job that moves the printer. See `CHOPPER_STOP` in the [command reference](COMMANDS.md#command-reference) for what the job undoes and switches off before it exits.
-- **Undo** — the panel's **Restore** button (or `CHOPPER_RESTORE DEFAULTS=1` / `BACKUP=1`): stock chopper registers, or the old values of the registers and currents that the last save changed.
+- [**Restore**](COMMANDS.md#chopper_restore) can undo the last save, preview a whole series or reset the chopper registers to Klipper defaults.
 
 ## The manual way — step by step
 
@@ -41,18 +41,23 @@ The [console example](../README.md#usage) uses automatic speed selection. To sup
 
 ## From the touchscreen — KlipperScreen
 
-With [KlipperScreen](https://github.com/KlipperScreen/KlipperScreen) installed, `install.sh` adds **More → Chopper**. After an update, cancel if the Tune prompt still offers to save and restart Klipper. Restart KlipperScreen to load the updated panel.
+With [KlipperScreen](https://github.com/KlipperScreen/KlipperScreen) installed, `install.sh` adds **More → Chopper**. After an update, cancel if Tune, Current or Extruder still offers to save and restart Klipper. Restart KlipperScreen to load the updated panel.
 
 1. Clear the bed, home all axes and [check nozzle clearance](../README.md#usage). Use **1 Belts** if needed. Tap **2,4 Tune**. Confirm to start both motors' tests. Stay with the printer. Wait for the final message. Tune leaves the config unchanged.
 2. Open **Results**. Under **Last Tune**, check the speed and vibration for each motor. **Loaded settings** shows the registers Klipper loaded. [How to decide](../README.md#review).
-3. Tap the text to close without saving. When there are changes to save, choose **Keep settings** or use the save button. Its label lists the eligible motors (**Save A**, **Save B** or **Save AB**). Confirm to back up the config, write those registers and restart Klipper. If the result has expired, check the latest run. Home again after a restart.
+3. To leave without saving, tap the text or **Keep settings**. To save, check the motors on the button (**Save A**, **Save B**, **Save AB** or **Save E**) and confirm. The tool backs up the config, writes the displayed changes and restarts Klipper. Home again after the restart. If the result expired, check the latest run.
 
-The panel asks for confirmation before starting motion or heating. **3 Current** and **5 Extruder** save automatically after the test. Read the [limits of the current test](COMMANDS.md#chopper_current) before using Current. If you change the current, repeat **2,4 Tune** and review the result again. This is step 4 in the [tuning order](#tuning-order).
+**3 Current** and **5 Extruder** also leave the config unchanged. The first confirmation starts the test. Only a separate confirmation in **Results** saves the result. It needs no further moves or heating.
+
+- **3 Current** runs a [free-air test](COMMANDS.md#chopper_current). In **Results → Last Current**, compare the suggested current with the loaded value for each motor. A ✓ means the test ran. After saving a change, repeat **2,4 Tune** and check a print.
+- **5 Extruder** heats the hotend to **200 °C** and moves loaded filament. Stay with the printer and check that the heater turns off. If 200 °C is unsuitable, cancel and use [CHOPPER_EXTRUDER](COMMANDS.md#chopper_extruder) with a suitable `TEMP`. Check the speed and registers in **Results → Last Extruder**.
+
+**Restore → Undo all** opens a preview. If it does not appear, tap **Restore** again or check the console. Check the date, files and values. Tap **Keep settings** to cancel or **Undo all** and confirm to restore the series. [What each restore option changes](COMMANDS.md#chopper_restore)
 
 ### Other controls
 
 - **Envelope** — the optional speed/acceleration headroom check;
-- **Restore** — the undo: choose **Klipper defaults** (stock chopper registers, tuning off; `run_current` stays) or **Backup** (the old values of the registers and currents that the last save changed; see `CHOPPER_RESTORE` in the [command reference](COMMANDS.md#command-reference)). Either way, an undo of motor A or B clears the measurements of motors A and B from Results. The 1 Belts, 3 Current, Envelope and Map buttons lose their ✓ marks. The 3 Current, Envelope and Map steps took their measurements on the registers that the undo takes away. An undo of the extruder alone keeps the measurements. So does a repeated Backup that finds nothing to put back;
+- **Restore → Backup** undoes only the last save, even if you tap it twice. **Klipper defaults** resets the chopper registers and keeps `run_current`. Restoring A or B clears the measurements for both and the ✓ marks for Belts, Current, Envelope and Map. Restoring only E keeps them.
 - **Show** — set the defaults and the tuned registers in turn on **both** motors and do coordinated moves so you can *hear* the whole printer change; it reports the drop in vibration of both motors together, not of each motor;
 - **Motor A** / **Motor B** — jog just that motor for a moment so you can see which physical motor and belt it is, then release the motors so you can reach in;
 - **Results** also lists run currents and measured skip thresholds, belt measurements, speed and acceleration limits (`350+` means the whole tested range held), and resonance peaks and dips.

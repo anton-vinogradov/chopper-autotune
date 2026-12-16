@@ -13,7 +13,7 @@ import os
 import re
 import statistics
 
-from . import tmc
+from . import review, tmc
 from .collect import (RunStopped, Screen, autotune_advice, autotune_goal, autotune_stealth, autotune_tag,
                       capture_stream, confirmed, detect_hardware, live_stealth, managed_registers,
                       refuse_autotune_save, refuse_if_printing, refuse_nothing_to_try, round_order,
@@ -31,7 +31,7 @@ STATE = os.path.expanduser('~/printer_data/config/chopper-autotune/extruder.json
 
 
 def save_winner_state(driver_name: str, winner: tmc.Chopper, autotune: 'str | None' = None,
-                      hearing: tmc.Hearing = tmc.Hearing()):
+                      hearing: tmc.Hearing = tmc.Hearing()) -> dict:
     """The extruder has no dataset like the axes do; remember the winner so SAVE_LAST=1
     can persist it later without re-running the whole heated tune. autotune: the
     klipper_tmc_autotune goal it was measured under (its CoolStep changes the current);
@@ -40,6 +40,7 @@ def save_winner_state(driver_name: str, winner: tmc.Chopper, autotune: 'str | No
     if autotune:
         state['autotune'] = autotune
     save_json(STATE, state)
+    return state
 
 
 def load_winner_state() -> 'dict | None':
@@ -274,6 +275,8 @@ def extruder_tune(kl: Klippy, args) -> int:
         from .analyze import run_save_latest
         return run_save_latest(args, 'E')
 
+    if not args.dry_run and not args.demo:
+        review.invalidate()
     settings = kl.settings()
     driver, driver_name, baseline_regs, stealth, min_temp = extruder_context(settings)
     if args.save:
@@ -372,8 +375,8 @@ def extruder_tune(kl: Klippy, args) -> int:
         restore_extruder(kl, driver, baseline_regs, stealth, untouched)
 
     winner = min(rescored, key=rescored.get)
-    save_winner_state(driver_name, winner, autotune_tag(driver_name, autotune_goal(settings, 'extruder')),
-                      hearing)
+    goal = autotune_goal(settings, 'extruder')
+    state = save_winner_state(driver_name, winner, autotune_tag(driver_name, goal), hearing)
     print('\n=== Extruder winner ===')
     print('%s  score %.0f  (f_chop %.1f kHz, h_eff %d)'
           % (winner.label(), rescored[winner],
@@ -382,8 +385,19 @@ def extruder_tune(kl: Klippy, args) -> int:
     print('[tmc%s extruder]' % driver_name)
     for key, value in winner.fields().items():
         print('driver_%s: %d' % (key, value))
-    screen.final('Chopper E: %s score %.0f' % (winner.label(), rescored[winner]),
-                 'E %s' % winner.compact())
+    command = ''
+    text = 'Chopper E: %s score %.0f' % (winner.label(), rescored[winner])
+    if not args.save and state:
+        old = tmc.baseline_chopper(baseline_regs, default=driver.default).fields()
+        new = dict(old, **winner.fields())
+        names = '/'.join(old).upper()
+        text = 'E %s at %g mm/s: %s -> %s' % (
+            names, speed, '/'.join(map(str, old.values())), '/'.join(map(str, new.values())))
+        if goal:
+            text += '. Managed by klipper_tmc_autotune'
+        changed = 'E' if not goal and old != new else ''
+        command = review.publish_measurement('extruder', settings, changed, state, [text])
+    screen.final(text + (' — to save: ' + command if command else ''), 'E %s' % winner.compact())
     if args.save:
         from .analyze import _persist, register_options, save_refusal
         from .moonraker import Moonraker
@@ -393,8 +407,10 @@ def extruder_tune(kl: Klippy, args) -> int:
         _persist(Moonraker(args.url),
                  [('tmc%s extruder' % driver_name, register_options(winner.fields()))],
                  'the extruder registers')
-    elif autotune_goal(settings, 'extruder') is not None:
+    elif goal:
         print(autotune_advice(settings, driver_name, 'extruder'))
+    elif command:
+        print('To save: ' + command)
     else:
-        print('SAVE_LAST=1 persists this winner into the config without re-tuning')
+        print('Nothing to save. Your registers stay.')
     return 0

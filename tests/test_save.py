@@ -98,6 +98,22 @@ def test_run_save_backs_up_edits_and_restarts(capsys):
     assert 'Saved the new registers to printer.cfg' in capsys.readouterr().out
 
 
+def test_an_edit_during_the_backup_survives_the_save(monkeypatch):
+    mk = FakeMoonraker({'printer.cfg': BEFORE_SAVE, 'extra.cfg': EXTRA_CFG})
+    upload = mk.upload_config
+
+    def calibrate(name, text):
+        upload(name, text)
+        if name == LAST_SAVE:
+            mk.files['printer.cfg'] += AUTOSAVE
+
+    monkeypatch.setattr(mk, 'upload_config', calibrate)
+    with pytest.raises(SystemExit, match='printer.cfg changed'):
+        run_save(mk, [(X, A)])
+    assert mk.files['printer.cfg'] == BEFORE_SAVE + AUTOSAVE
+    assert 'RESTART' not in mk.scripts
+
+
 def test_run_save_refuses_when_printing():
     mk = FakeMoonraker({'printer.cfg': CFG}, printing=True)
     with pytest.raises(SystemExit, match='busy printing'):
@@ -190,7 +206,12 @@ def test_run_save_ignores_its_own_backups():
     mk.uploads.clear()
     # the copy now sits in the config folder with the same section: must not confuse a re-save
     run_save(mk, item)
-    assert mk.uploads == ['chopper-autotune/backups/printer.cfg.bak', LAST_SAVE, 'printer.cfg']
+    first = 'chopper-autotune/originals/printer.cfg.bak'
+    assert mk.uploads == [first, 'chopper-autotune/backups/printer.cfg.bak', LAST_SAVE, 'printer.cfg']
+    mk.uploads.clear()
+    run_save(mk, item)
+    assert first not in mk.uploads
+    assert mk.files[first] == CFG
 
 
 def test_run_save_uploads_all_backups_before_edits():

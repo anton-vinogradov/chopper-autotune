@@ -618,7 +618,8 @@ driver_TOFF: 3
 # Kalico runs SAVE_CONFIG in PrinterConfig, Klipper in ConfigAutoSave
 @pytest.mark.parametrize('source', [source for source in fetched('configfile.py')
                                     if not (source or '').startswith('kalico')] or [None])
-def test_a_backup_keeps_what_save_config_wrote_after_the_save(source, tmp_path, monkeypatch):
+@pytest.mark.parametrize('series', [False, True])
+def test_a_backup_keeps_what_save_config_wrote_after_the_save(source, tmp_path, monkeypatch, series):
     # SHAPER_CALIBRATE and PROBE_CALIBRATE after a save, then SAVE_CONFIG: its block, and
     # the line it comments out because the block now holds it, outlive the rollback
     require(source)
@@ -633,10 +634,19 @@ def test_a_backup_keeps_what_save_config_wrote_after_the_save(source, tmp_path, 
     autosave.cmd_SAVE_CONFIG(types.SimpleNamespace(error=Exception))
     calibrated = path.read_text()
     monkeypatch.setattr(analyze, 'Moonraker', lambda url: mk)
-    analyze.run_restore_config(types.SimpleNamespace(defaults=False, backup=True, motor=None,
-                                                      whole_files=None, url=''))
-    assert path.read_text() == calibrated.replace(
+    args = types.SimpleNamespace(defaults=False, backup=not series, all=series, motor=None,
+                                 whole_files=None, url='')
+    if series:
+        from chopper_autotune import history
+        analyze.run_save_currents(mk, [('2209', 'stepper_x', 0.8)])
+        analyze.run_restore_config(args)
+        args.review = json.loads(history.preview_path().read_text())['id']
+    analyze.run_restore_config(args)
+    expected = calibrated.replace(
         'driver_TBL: 1\ndriver_TOFF: 8\ndriver_HSTRT: 2\ndriver_HEND: 5\n', 'driver_TOFF: 3\n')
+    if series:
+        expected = expected.replace('uart_pin: PA1\nrun_current: 1.2\n', 'run_current: 1.2\nuart_pin: PA1\n')
+    assert path.read_text() == expected
     config, _ = config_autosave(source, str(path)).load_main_config()
     assert (config.get('input_shaper', 'shaper_freq_x'), config.get('probe', 'z_offset')) \
         == ('52.4', '1.725')
@@ -1480,6 +1490,9 @@ def macro_printer(source: str, *configs: str, ours: str = CFG):
 
 MACRO_LINES = [
     # what the user types, and what the tool gets
+    ('CHOPPER_RESTORE ALL=1 REVIEW=0123456789abcdef',
+     ['ALL=1', 'REVIEW=0123456789abcdef']),
+    ('CHOPPER_SAVE MOTOR=E REVIEW=0123456789abcdef', ['MOTOR=E', 'REVIEW=0123456789abcdef']),
     ('CHOPPER_RESTORE BACKUP=1 WHOLE_FILES=0123456789abcdef',
      ['BACKUP=1', 'WHOLE_FILES=0123456789abcdef']),
     ('CHOPPER_SAVE MOTOR=AB REVIEW=0123456789abcdef DRY_RUN=1',

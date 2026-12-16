@@ -245,16 +245,16 @@ def test_save_on_an_autotune_extruder_is_refused_before_the_heat_up(monkeypatch)
     import pytest
 
     import chopper_autotune.extruder as extruder_mod
+    from chopper_autotune.cli import build_parser
     scripts = []
     kl = SimpleNamespace(settings=lambda: {'tmc2209 extruder': {}, 'autotune_tmc extruder': {'motor': 'x'},
                                            'extruder': {}},
                          gcode=scripts.append)
     with pytest.raises(SystemExit, match=r'not saving \[tmc2209 extruder\]'):
-        extruder_mod.extruder_tune(kl, SimpleNamespace(save_last=False, save=True, temp=200.0))
+        extruder_mod.extruder_tune(kl, build_parser().parse_args(['extruder', '--save']))
     assert scripts == []                                 # no M104: nothing heated
     # SAVE_LAST=1 persists nothing either
     from chopper_autotune import analyze
-    from chopper_autotune.cli import build_parser
     from chopper_autotune.dataset import save_json
     state = {'driver': '2209', 'fields': {'tbl': 1, 'toff': 3, 'hstrt': 5, 'hend': 2}}
     save_json(extruder_mod.STATE, state)

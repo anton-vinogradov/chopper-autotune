@@ -503,6 +503,7 @@ def copies_digest(copies: 'dict[str, str]') -> str:
 
 def matching_record(mk, copies: dict) -> dict | None:
     """Only a missing file permits a preview of whole-file recovery."""
+    from . import history
     try:
         text = mk.download_config(LAST_SAVE, missing_ok=True)
         if text is None:
@@ -512,6 +513,7 @@ def matching_record(mk, copies: dict) -> dict | None:
             raise SystemExit('%s does not match the backup copies. A save may have been '
                              'interrupted. Compare the config with the copies before editing '
                              'or restarting Klipper.' % LAST_SAVE)
+        history.validate(record)
         datetime.fromtimestamp(record['time'])
         sections = record['sections']
         if not isinstance(sections, dict) or not sections:
@@ -578,8 +580,16 @@ def move_old_copies(mk, dry_run: bool = False) -> dict:
     return stale
 
 
+def upload_edit(mk, name, before, edited):
+    """The owner might have edited the file while Moonraker was writing the backups."""
+    if mk.download_config(name) != before:
+        raise SystemExit('%s changed during the operation. Check the files and the journal '
+                         'before retrying or restarting Klipper.' % name)
+    mk.upload_config(name, edited)
+
+
 def _persist(mk, writes: 'list[tuple[str, dict[str, str]]]', what: str, lines: 'list[str]' = (),
-             checked: review.ReviewedSave | None = None):
+             checked: review.ReviewedSave | review.MeasurementSave | None = None):
     """Write options (driver_*, run_current) into config sections through the Moonraker
     files API: the old copies are moved first (move_old_copies), then all edits are made in
     memory, every touched file is backed up and the record of the save (LAST_SAVE)
@@ -587,6 +597,7 @@ def _persist(mk, writes: 'list[tuple[str, dict[str, str]]]', what: str, lines: '
     can leave files from different items out of sync, but the originals and the record are
     already written by that point. lines: what the console gets once every edit applies,
     before the first upload of the save."""
+    from . import history
     from .collect import refuse_if_printing
     refuse_if_printing(mk, 'not touching the config')
     if checked is None:
@@ -611,16 +622,20 @@ def _persist(mk, writes: 'list[tuple[str, dict[str, str]]]', what: str, lines: '
         if name not in edited:
             edited.append(name)
 
+    journal, archives = history.prepare_save(mk, originals, record, edited)
+    refuse_if_printing(mk, 'not touching the config')
+    history.preview_path().unlink(missing_ok=True)
     if checked:
         checked.consume()
     tell(mk, lines)
+    for name, text in archives.items():
+        mk.upload_config(name, text)
     for name in edited:
         mk.upload_config(backup_name(name), originals[name])
-    mk.upload_config(LAST_SAVE, json.dumps({'time': time.time(),
-                                            'copies': copies_digest(backup_copies(mk)),
-                                            'sections': record}, indent=1))
+    journal['copies'] = copies_digest(backup_copies(mk))
+    history.write_record(mk, journal, 'open')
     for name in edited:
-        mk.upload_config(name, files[name])
+        upload_edit(mk, name, originals[name], files[name])
     mk.gcode('RESTART')
     print('\nSaved %s to %s. Copies of these files from before the save are in %s. '
           'Klipper is restarting' % (what, ', '.join(edited), BACKUPS[:-1]))
@@ -819,7 +834,8 @@ def run_save(mk, items: 'list[tuple[dict, tmc.Chopper]]', extruder_state: 'dict 
 def run_save_currents(mk, items: 'list[tuple[str, str, float]]', lines: 'list[str]' = ()):
     """Persist (driver, stepper, amps) run currents, one restart for the batch. lines:
     what the console gets before the write (see _persist)."""
-    _persist(mk, [('tmc%s %s' % (driver, stepper), {'run_current': '%.2f' % amps})
+    from .current import amps_text
+    _persist(mk, [('tmc%s %s' % (driver, stepper), {'run_current': amps_text(amps)})
                   for driver, stepper, amps in items], 'the new run currents', lines)
 
 
@@ -1001,6 +1017,7 @@ def confirm_replacement(mk, copies: dict, moves: dict, confirmation: str | None,
 
 
 def restore_backup(mk, confirmation: str | None) -> int:
+    from . import history
     from .collect import refuse_if_printing
     moves, lines, _ = old_copies(mk)
     record, copies = checked_copies(mk, moves)
@@ -1008,6 +1025,10 @@ def restore_backup(mk, confirmation: str | None) -> int:
         if confirmation is not None:
             raise SystemExit('WHOLE_FILES requires a missing record. Check the last save '
                              'and use CHOPPER_RESTORE BACKUP=1 to undo it.')
+        history.ensure_finished(record)
+        if history.already_restored(mk, record):
+            return 0
+        history.preview_path().unlink(missing_ok=True)
         review.invalidate()
         migrate_copies(mk, moves, lines, record)
         return restore_last_save(mk, record)
@@ -1018,6 +1039,7 @@ def restore_backup(mk, confirmation: str | None) -> int:
     warnings = rails_apart(mk, copies)
     confirm_replacement(mk, copies, moves, confirmation, warnings)
     refuse_if_printing(mk, 'not touching the config')
+    history.preview_path().unlink(missing_ok=True)
     review.invalidate()
     migrate_copies(mk, moves, lines, None)
     tell(mk, ['Replacing whole files: '
@@ -1036,11 +1058,18 @@ def restore_backup(mk, confirmation: str | None) -> int:
 def run_restore_config(args) -> int:
     """The panel's undo: DEFAULTS=1 writes the stock chopper registers into every
     tuned TMC section (run_current stays);
-    BACKUP=1 puts back the lines the last save wrote, currents included."""
+    BACKUP=1 undoes the last save and ALL=1 previews the entire series."""
+    from . import history
     mk = Moonraker(args.url)
-    if args.defaults == args.backup:
-        raise SystemExit('pick one: DEFAULTS=1 (stock chopper registers) or BACKUP=1 (the old '
-                         'values of the registers and currents that the last save changed)')
+    undo_all = getattr(args, 'all', False)
+    token = getattr(args, 'review', None)
+    if sum((args.defaults, args.backup, undo_all)) != 1:
+        raise SystemExit('pick one: DEFAULTS=1 (stock chopper registers), BACKUP=1 (last save) '
+                         'or ALL=1 (preview the series)')
+    if token is not None and not undo_all:
+        raise SystemExit('REVIEW requires ALL=1')
+    if undo_all and args.motor:
+        raise SystemExit('leave MOTOR out: ALL=1 covers every motor in the series')
     if args.backup and args.motor:
         raise SystemExit('leave MOTOR out: BACKUP=1 puts back the whole last save, every motor '
                          'in it. To set only %s to Klipper\'s default registers: CHOPPER_RESTORE '
@@ -1051,6 +1080,8 @@ def run_restore_config(args) -> int:
         return restore_backup(mk, args.whole_files)
     if args.whole_files is not None:
         raise SystemExit('WHOLE_FILES requires BACKUP=1')
+    if undo_all:
+        return history.restore_all(mk, token)
     review.invalidate()
     move_old_copies(mk)
     motors = args.motor or 'ABE'
@@ -1233,6 +1264,10 @@ def run_save_latest(args, motors: 'str | None' = None, runs: 'list[Path] | None'
     # Klipper read the old copies at its last start: each motor is weighed against the
     # config as Klipper reads it once they are gone
     token = getattr(args, 'review', None)
+    if token is not None:
+        pending = load_json(review.path())
+        if isinstance(pending, dict) and pending.get('kind') in ('current', 'extruder'):
+            return review.save_measurement(mk, args, loaded)
     # A rejected confirmation must leave even old backup files in place.
     # A successful write moves them in _persist.
     from_tune = token is not None or runs is not None

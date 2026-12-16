@@ -470,11 +470,11 @@ def build_parser() -> argparse.ArgumentParser:
                         'restart Klipper. The save command writes the latest run of each motor')
     a.add_argument('--url', default='http://127.0.0.1:7125')
 
-    sv = sub.add_parser('save', help='save the latest tuning result for each motor into the config')
+    sv = sub.add_parser('save', help='save reviewed settings or the latest registers for each motor')
     sv.add_argument('--motor', type=_save_motors, default='ABE',
                     help='the motors to save: a, b, e (the extruder) or several, e.g. ab; '
                          'default all three')
-    sv.add_argument('--review', help='use the exact motors and results shown by CHOPPER_TUNE')
+    sv.add_argument('--review', help='save only the result shown by Tune, Current or Extruder')
     add_hearing(sv, recorded=True)
     sv.add_argument('--url', default='http://127.0.0.1:7125')
     sv.add_argument('--dry-run', action='store_true',
@@ -494,6 +494,10 @@ def build_parser() -> argparse.ArgumentParser:
     rs.add_argument('--whole-files', metavar='CODE',
                     help='with --backup and no record, use the code from the preview to replace '
                          'entire files. This discards later edits, including SAVE_CONFIG')
+    rs.add_argument('--all', action='store_true',
+                    help='preview undoing the recorded series of saves, including run currents')
+    rs.add_argument('--review', metavar='CODE',
+                    help='with --all, confirm the exact changes shown in the preview')
     rs.add_argument('--url', default='http://127.0.0.1:7125')
 
     cur = sub.add_parser('current', help='estimate run current per motor from free-air stress '
@@ -501,14 +505,14 @@ def build_parser() -> argparse.ArgumentParser:
     add_motor(cur, True, 'motor a/b/ab (a=stepper_x, b=stepper_y); default ab')
     cur.add_argument('--margin', type=float, default=2.0,
                      help='recommended current = free-air skip threshold x this factor, '
-                          'default 2.0; verify in prints')
+                          'at least 1, default 2.0. Verify in prints')
     cur.add_argument('--per-motor', action='store_true',
                      help='keep the measured per-motor recommendations; by default coupled-XY '
                           'motors both get the max of the two (same part, drag drifts)')
     cur.add_argument('--min-current', type=float, default=0.3,
-                     help='search floor in amps, before applying the margin, default 0.3')
+                     help='positive search floor in amps up to the lowest selected run_current, default 0.3')
     cur.add_argument('--resolution', type=float, default=0.05,
-                     help='threshold resolution in amps, default 0.05')
+                     help='threshold resolution in amps, at least 0.001, default 0.05')
     cur.add_argument('--accel', type=float, default=None,
                      help='stress acceleration, default the printer\'s own: max_accel, on Kalico\'s '
                           'limited_* what the per-axis limits give the stroke')

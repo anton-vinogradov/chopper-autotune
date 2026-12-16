@@ -365,6 +365,7 @@ def built_panel(panel_module, tmp_path, monkeypatch):
     for name in ('STATE', 'BELTS_STATE', 'ENVELOPE_STATE', 'MAP_STATE', 'CURRENT_STATE'):
         monkeypatch.setattr(panel_module, name, str(tmp_path / 'none.json'))
     monkeypatch.setattr(panel_module, 'REVIEW', str(tmp_path / 'review.json'))
+    monkeypatch.setattr(panel_module, 'RESTORE_PREVIEW', str(tmp_path / 'restore-preview.json'))
 
     def button(icon, label, style):
         widget, text = Widget(), Label()
@@ -382,6 +383,7 @@ def built_panel(panel_module, tmp_path, monkeypatch):
             printer=SimpleNamespace(get_config_section=lambda section: config.get(section, False),
                                     get_stat=lambda *args: None),
             gtk=SimpleNamespace(Button=button),
+            _send_action=lambda widget, method, params: sent.append((params['script'], None)),
             _confirm_send_action=lambda widget, confirm, method, params:
                 sent.append((params['script'], confirm)))
         panel = panel_module.Panel(screen, None)
@@ -392,7 +394,7 @@ def built_panel(panel_module, tmp_path, monkeypatch):
 
 def buttons_of(panel):
     """Each button of the panel by the text on it."""
-    return {button.children[0].text: button for menu in (panel.grid, panel.review_menu)
+    return {button.children[0].text: button for menu in (panel.grid, panel.review_menu, panel.restore_menu)
             if menu.visible for button in menu.children}
 
 
@@ -442,10 +444,49 @@ def test_tune_leaves_the_choice_to_save_the_reviewed_motor_to_the_user(built_pan
                            'Save the reviewed settings for B to the config and restart Klipper?')]
 
 
-def test_a_review_without_eligible_motors_explains_why_with_no_save_button(built_panel, tmp_path):
+@pytest.mark.parametrize('label, motors, warning, setting', [
+    ('3 Current', 'A', '100–200 mm/s', 'run_current'),
+    ('3 Current', 'B', 'nozzle contact', 'run_current'),
+    ('3 Current', 'AB', 'higher speeds', 'run_current'),
+    ('5 Extruder', 'E', '200°C', 'extruder registers'),
+])
+def test_current_and_extruder_ask_before_saving(built_panel, tmp_path, label, motors, warning, setting):
+    panel = built_panel(awd_cfg('voron-2209', twins=False))
+    name = label.split()[1]
+    buttons_of(panel)[label].tap()
+    (command, confirm), = panel.sent
+    assert command == 'CHOPPER_' + name.upper()
+    assert 'without saving' in confirm and 'Results' in confirm and warning in confirm
+    assert 'Stop' in buttons_of(panel)
+    review = dict(REVIEW, kind=name.lower(), motors=motors, lines=['Measured ' + motors])
+    (tmp_path / 'review.json').write_text(json.dumps(review))
+    buttons_of(panel)['Results'].tap()
+    assert 'Last ' + name + '\nMeasured ' + motors in panel.status.markup
+    buttons_of(panel)['Keep settings'].tap()
+    assert len(panel.sent) == 1
+    buttons_of(panel)['Results'].tap()
+    buttons_of(panel)['Save ' + motors].tap()
+    command, confirm = panel.sent[-1]
+    assert command == 'CHOPPER_SAVE MOTOR=%s REVIEW=%s' % (motors, review['id'])
+    assert setting in confirm and 'restart Klipper' in confirm
+
+
+def test_results_distinguish_measured_current_from_the_loaded_setting(built_panel, tmp_path,
+                                                                     panel_module, monkeypatch):
+    current = tmp_path / 'current.json'
+    current.write_text(json.dumps({'A': {'threshold': 0.418, 'recommended': 0.836}}))
+    monkeypatch.setattr(panel_module, 'CURRENT_STATE', current)
+    panel = built_panel('[tmc2209 stepper_x]\nrun_current: 1.2\n')
+    buttons_of(panel)['Results'].tap()
+    assert 'run_current: A 1.2A' in panel.status.markup
+    assert 'A 0.418A (suggested 0.836A)' in panel.status.markup
+
+
+@pytest.mark.parametrize('extra', [{}, {'kind': 'current'}, {'kind': 'extruder'}])
+def test_a_review_without_eligible_motors_explains_why_with_no_save_button(built_panel, tmp_path, extra):
     panel = built_panel('')
     (tmp_path / 'review.json').write_text(json.dumps(
-        dict(REVIEW, motors='', lines=['A kept', 'B skipped'])))
+        dict(REVIEW, motors='', lines=['A kept', 'B skipped'], **extra)))
     buttons_of(panel)['Results'].tap()
     assert 'A kept\nB skipped' in panel.status.markup
     assert not any(key.startswith('Save') for key in buttons_of(panel))
@@ -454,6 +495,9 @@ def test_a_review_without_eligible_motors_explains_why_with_no_save_button(built
 
 
 @pytest.mark.parametrize('bad', [None, [], {'motors': 'B'}, dict(REVIEW, motors='E'),
+                                 dict(REVIEW, kind='current', motors='E'),
+                                 dict(REVIEW, kind='extruder'), dict(REVIEW, kind='undo'),
+                                 dict(REVIEW, kind=[]), dict(REVIEW, kind=None), dict(REVIEW, kind='tune'),
                                  dict(REVIEW, motors='AB\nCHOPPER_STOP'),
                                  dict(REVIEW, id=REVIEW['id'] + '\nCHOPPER_STOP'),
                                  dict(REVIEW, lines=[]), dict(REVIEW, lines=[None])])
@@ -501,6 +545,110 @@ def test_the_panel_will_not_save_through_a_replaced_macro(built_panel, tmp_path,
     assert panel.sent == [] and 'CHOPPER_SAVE here runs another tool' in panel.status.markup
 
 
+UNDO = {'id': 'cf0331eb115bea50', 'lines': ['2026-11-18', 'B run_current 1.7 A → 1.4 A']}
+
+
+def request_undo(panel):
+    buttons_of(panel)['Restore'].tap()
+    buttons_of(panel)['Undo all'].tap()
+    assert panel.sent == [('CHOPPER_RESTORE ALL=1', None)]
+    assert 'Stop' in buttons_of(panel)
+
+
+@pytest.mark.parametrize('channel', ['display', 'console', 'reopen'])
+def test_undo_all_previews_the_changes_before_asking_for_confirmation(built_panel, tmp_path, channel):
+    panel = built_panel('')
+    request_undo(panel)
+    (tmp_path / 'restore-preview.json').write_text(json.dumps(UNDO))
+    if channel == 'display':
+        panel.process_update('notify_status_update', {'display_status': {'message': 'Undo all ready'}})
+    elif channel == 'console':
+        panel.process_update('notify_gcode_response', 'Chopper: Undo all ready')
+    else:
+        buttons_of(panel)['Restore'].tap()
+    assert '\n'.join(UNDO['lines']) in panel.status.markup
+    panel.process_update('notify_status_update', {'display_status': {'message': 'Undo all ready'}})
+    assert set(buttons_of(panel)) == {'Undo all', 'Keep settings'}
+    buttons_of(panel)['Undo all'].tap()
+    command, confirm = panel.sent[-1]
+    assert command == 'CHOPPER_RESTORE ALL=1 REVIEW=' + UNDO['id']
+    assert 'restart Klipper' in confirm
+
+
+def test_a_fresh_preview_of_the_same_settings_can_be_declined(built_panel, tmp_path):
+    preview = tmp_path / 'restore-preview.json'
+    preview.write_text(json.dumps(UNDO))
+    panel = built_panel('')
+    request_undo(panel)
+    dataset.save_json(preview, UNDO)
+    buttons_of(panel)['Restore'].tap()
+    buttons_of(panel)['Keep settings'].tap()
+    assert len(panel.sent) == 1 and 'Stop' in buttons_of(panel)
+
+
+@pytest.mark.parametrize('bad', [dict(UNDO, id=UNDO['id'] + '\nCHOPPER_STOP'), dict(UNDO, lines=[])])
+def test_invalid_undo_preview_offers_no_changes(built_panel, tmp_path, bad):
+    panel = built_panel('')
+    request_undo(panel)
+    (tmp_path / 'restore-preview.json').write_text(json.dumps(bad))
+    panel.process_update('notify_gcode_response', 'Chopper: Undo all ready')
+    assert 'Cannot read the preview' in panel.status.markup
+    assert 'Undo all' not in buttons_of(panel) and 'Stop' in buttons_of(panel)
+
+
+def test_undo_all_never_offers_the_previous_preview_after_an_error(built_panel, tmp_path):
+    panel = built_panel('')
+    (tmp_path / 'restore-preview.json').write_text(json.dumps(UNDO))
+    request_undo(panel)
+    panel.process_update('notify_gcode_response', 'Chopper: Undo all ready')
+    assert 'Keep settings' not in buttons_of(panel)
+    panel.process_update('notify_gcode_response', 'ERROR: chopper-autotune restore exited')
+    buttons_of(panel)['Restore'].tap()
+    assert 'Backup' in buttons_of(panel) and 'Keep settings' not in buttons_of(panel)
+
+
+@pytest.mark.parametrize('event', ['Stop', 'FAIL missing file', 'Already restored',
+                                   'echo: restore FAILED: missing file',
+                                   'Chopper: The series has already been restored.'])
+def test_a_late_undo_notification_does_not_replace_the_last_status(built_panel, tmp_path, event):
+    panel = built_panel('')
+    request_undo(panel)
+    if event == 'Stop':
+        buttons_of(panel)['Stop'].tap()
+        assert panel.sent[-1] == ('CHOPPER_STOP', None)
+    elif event.startswith(('echo:', 'Chopper:')):
+        panel.process_update('notify_gcode_response', event)
+    else:
+        panel.process_update('notify_status_update', {'display_status': {'message': event}})
+    status = panel.status.markup
+    (tmp_path / 'restore-preview.json').write_text(json.dumps(UNDO))
+    panel.process_update('notify_gcode_response', 'Chopper: Undo all ready')
+    panel.process_update('notify_status_update', {'display_status': {'message': 'Undo all ready'}})
+    assert panel.status.markup == status
+    assert 'Stop' in buttons_of(panel) and 'Undo all' not in buttons_of(panel)
+
+
+def test_undo_all_rechecks_the_values_the_owner_saw(built_panel, tmp_path):
+    panel = built_panel('')
+    request_undo(panel)
+    preview = tmp_path / 'restore-preview.json'
+    preview.write_text(json.dumps(UNDO))
+    panel.process_update('notify_gcode_response', 'Chopper: Undo all ready')
+    preview.write_text(json.dumps(dict(UNDO, lines=['another save'])))
+    buttons_of(panel)['Undo all'].tap()
+    assert len(panel.sent) == 1 and 'Restore' in panel.status.markup
+
+
+def test_undo_all_refuses_a_replaced_macro_even_for_the_preview(built_panel, tmp_path, panel_module):
+    panel = built_panel('')
+    replaced = panel_on(panel_module, CFG, another_tool(tmp_path, 'CHOPPER_RESTORE'))
+    panel.printer.get_config_section = replaced.printer.get_config_section
+    panel.activate()
+    buttons_of(panel)['⚠ Restore'].tap()
+    buttons_of(panel)['Undo all'].tap()
+    assert panel.sent == [] and 'CHOPPER_RESTORE here runs another tool' in panel.status.markup
+
+
 PLAN = ('The plan here is 1 Belts, one Tune, then 5 Extruder: without Current there is no '
         'second Tune.')
 ENDSTOP = ('%s needs a physical endstop — this machine homes sensorless (StallGuard), and the '
@@ -508,7 +656,7 @@ ENDSTOP = ('%s needs a physical endstop — this machine homes sensorless (Stall
 RAIL = '%s does not work yet on an axis with two motors (chopper-autotune issue #129 on GitHub). '
 CURRENT_ON_A_RAIL = RAIL % '3 Current' + PLAN
 MAP_ON_A_RAIL = RAIL % 'Map' + 'It maps motor A (stepper_x), and stepper_x1 here drives the same axis.'
-COMMANDS = {'2,4 Tune': 'CHOPPER_TUNE MOTOR=AB', '3 Current': 'CHOPPER_CURRENT SAVE=1',
+COMMANDS = {'2,4 Tune': 'CHOPPER_TUNE MOTOR=AB', '3 Current': 'CHOPPER_CURRENT',
             'Envelope': 'CHOPPER_ENVELOPE', 'Map': 'CHOPPER_MAP'}
 
 

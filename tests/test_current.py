@@ -421,3 +421,10 @@ def test_a_rung_sets_and_puts_back_the_exact_current():
     assert currents == ['SET_TMC_CURRENT STEPPER=stepper_x CURRENT=0.4375',
                         'SET_TMC_CURRENT STEPPER=stepper_x CURRENT=0.566']
 
+
+
+def test_bisection_stops_when_rounding_cannot_pick_another_current():
+    def holds(current):
+        pytest.fail('tested an endpoint again at %g A' % current)
+
+    assert bisect_threshold(holds, .3, .301, .001) == .301
