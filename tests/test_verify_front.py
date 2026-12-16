@@ -50,6 +50,35 @@ def test_preview_never_issues_gcode(printer):
     assert printer.front.scripts == []
 
 
+def tune_with_matching_b(monkeypatch, motors):
+    cfg = printer_cfg().replace('uart_pin: P31', 'uart_pin: P31\ndriver_TOFF: 4\ndriver_HEND: 3')
+    mk = connect_printer(monkeypatch, SOURCES[-1], cfg)
+    front = tune_through(mk, monkeypatch, [
+        '--motor', motors, '--no-raw', '--tbl', '2', '--toff', '3:4', '--hstrt', '5', '--hend', '0:3'])
+    _, run = next(analyze.motor_runs('y'))
+    assert run['winner'] == run['tune_comparison']['current']
+    front.scripts.clear()
+    return front
+
+
+@pytest.mark.parametrize('motors', ['B', 'AB'])
+def test_verify_explains_when_tune_kept_the_owners_registers(monkeypatch, motors):
+    front = tune_with_matching_b(monkeypatch, motors)
+    monkeypatch.setenv('CHOPPER_SYNC', '1')
+    with pytest.raises(SystemExit) as refused:
+        main(['verify', 'MOTOR=B'])
+    assert str(refused.value) == 'Tune kept your registers for motor B. There is nothing to compare.'
+    assert not front.scripts and not (dataset.RESULTS_HOME / 'verify-plan.json').exists()
+
+
+def test_only_the_changed_motor_remains_available_to_verify_and_save(monkeypatch):
+    tune_with_matching_b(monkeypatch, 'AB')
+    review = dataset.load_json(dataset.RESULTS_HOME / 'review.json')
+    assert review['motors'] == 'A'
+    preview(PLAN)
+    assert main(['save', 'MOTOR=A', 'REVIEW=' + review['id'], 'DRY_RUN=1']) == 0
+
+
 def test_each_speed_gets_four_fresh_rounds_on_the_owners_registers_and_the_candidate(printer):
     front = printer.front
     original = chips(front)

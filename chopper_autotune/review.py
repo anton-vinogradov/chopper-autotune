@@ -124,10 +124,13 @@ def review_id(lines: list, runs: list) -> str:
     return hashlib.sha256(encoded).hexdigest()[:16]
 
 
-def publish(lines: list, runs: list) -> str:
+def publish(lines: list, runs: list, unchanged: dict | None = None) -> str:
     from .collect import run_motors
     token = review_id(lines, runs)
     record = {'id': token, 'motors': run_motors(runs), 'lines': lines}
+    if unchanged:
+        # Verify can explain these results without adding them to the Save command.
+        record['unchanged'] = unchanged
     store(record)
     return token
 

@@ -176,15 +176,18 @@ def run_tune(args) -> int:
         if not args.dry_run and winners:
             lines = [review.result_line(run, motor_label(run['axis']), autotune_manages(settings, run))
                      for run in runs]
+            unchanged = {run['stepper']: run['winner'] for run in checked
+                         if run['winner'] == run['tune_comparison']['current']}
             # A winning baseline that would need a write means the files and
             # loaded registers differ. Restarting could undo someone's edits.
-            pending = [run for run in changed if run['winner'] == run['tune_comparison']['current']]
+            pending = [run for run in changed if run['stepper'] in unchanged]
             if pending:
                 reason = 'Check config edits pending restart for %s before tuning again' % run_motors(pending)
                 lines.append(reason)
                 print(reason)
                 changed = checked = []
-            token = review.publish(lines, changed) if not args.save else None
+                unchanged = {}
+            token = review.publish(lines, changed, unchanged) if not args.save else None
             if changed:
                 command = save_command(changed, token)
                 tail = 'saving ' + run_motors(changed) if args.save else 'to save: ' + command
