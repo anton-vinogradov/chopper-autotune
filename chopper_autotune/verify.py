@@ -12,8 +12,8 @@ from .cli import command_line
 from .klippy import Klippy, KlippyError, find_socket
 
 STALE = 'Repeat CHOPPER_VERIFY without REVIEW to see the current plan. Nothing moved.'
-NO_TUNE = ('No pending result for this motor. Run CHOPPER_TUNE without SAVE first. '
-           'Verify needs a new candidate compared with your settings.')
+NO_TUNE = ('No pending result for this motor. Verify needs an unsaved CHOPPER_TUNE result '
+           'that differs from your settings.')
 
 
 def _setup(settings, axis):
@@ -81,8 +81,17 @@ def tune_context(kl, settings, axis, sweep, speed):
 
 def _pending(hw, settings):
     record = dataset.load_json(review.path())
-    motors = record.get('motors') if isinstance(record, dict) else None
-    if motors not in ('A', 'B', 'AB') or hw.motor not in motors or not record.get('id'):
+    if not isinstance(record, dict) or not record.get('id') or record.get('kind'):
+        raise SystemExit(NO_TUNE)
+    motors = record.get('motors')
+    if motors not in ('', 'A', 'B', 'AB'):
+        raise SystemExit(NO_TUNE)
+    original = tmc.baseline_chopper(hw.baseline, default=hw.driver.default)
+    if hw.motor not in motors:
+        unchanged = record.get('unchanged')
+        if isinstance(unchanged, dict) and unchanged.get(hw.stepper) == original.fields():
+            raise SystemExit('Tune kept your registers for motor %s. There is nothing to compare.'
+                             % hw.motor)
         raise SystemExit(NO_TUNE)
     items = []
     for motor in motors:
@@ -111,7 +120,6 @@ def _pending(hw, settings):
             or source['setup'] != _setup(settings, run['axis'])):
         raise SystemExit('Motor or sensor settings changed since Tune. Repeat CHOPPER_TUNE.')
     review.check_config(run, settings)
-    original = tmc.baseline_chopper(hw.baseline, default=hw.driver.default)
     if (original.fields() != run['tune_comparison']['current'] or original == candidate
             or hw.driver.has_tpfd != (candidate.tpfd is not None)
             or tmc.validate(original, hw.driver)):

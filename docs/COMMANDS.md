@@ -126,12 +126,12 @@ Offline ranking of a dataset. It ranks only the combinations inside the ranges o
 
 Before saving, check whether Tune helped at other speeds. In [#180](https://github.com/anton-vinogradov/chopper-autotune/issues/180), tuning at 98–99 mm/s reduced vibration there but increased it by nearly 60% at 25 mm/s.
 
-1. After `CHOPPER_TUNE` without `SAVE=1`, enter `CHOPPER_VERIFY MOTOR=A`. Use `MOTOR=B` to check the second motor separately. You need a pending Tune result that differs from your settings and was compared with them.
+1. Check the result of `CHOPPER_TUNE` without `SAVE=1`. If it says `unchanged`, Tune kept your registers. You can skip Verify for that motor without repeating Tune. If Tune compared a different winner with your settings, enter `CHOPPER_VERIFY MOTOR=A` or `CHOPPER_VERIFY MOTOR=B` for that motor.
 2. **While the printer is stationary**, check the registers, speeds and move count. The plan includes the tuning speed and peaks from this motor's Tune scan, including weak peaks. An `uncertain` peak lies near the scan edge, looks like a single spike or lacks support in one or both directions.
 3. If a speed you care about is missing, preview again with `CHOPPER_VERIFY MOTOR=A SPEEDS=25,50`, for example. In `SPEEDS`, list whole **motor speeds** in mm/s within the scan range. On CoreXY, motor speed matches toolhead speed along X or Y. It can differ on diagonals. If you specified `SPEED` in Tune, there was no scan. Add at least one other speed.
 4. Check that the sensor mount is unchanged, the printer is idle, the bed is clear and the nozzle has clearance. **Copy the entire command with `REVIEW` to start motion.** The code works once for this plan. Use `DRY_RUN=1` to preview without issuing a code.
 
-Tune reads the X and Y step modes before the register search so Verify can detect a change before homing. If you tuned with an older version, run Tune again. A new preview replaces the previous confirmation code. Finish other chopper commands first.
+Tune reads the X and Y step modes before the register search so Verify can detect a change before homing. Results from versions that didn't record these modes can't be verified. A new preview replaces the previous confirmation code. Finish other chopper commands first.
 
 At each speed Verify compares your registers with the Tune result in spreadCycle. Four rounds with two register sets in both directions take 16 moves per speed. Three speeds take 48 moves plus XY homing and parking. The limit is 25 speeds to avoid homing on the test registers. Your registers go first in rounds 1 and 4, the Tune result in rounds 2 and 3. Speed order reverses each round.
 

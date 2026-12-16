@@ -68,6 +68,22 @@ def test_bad_plan_cannot_start(pending, args):
     assert not (dataset.RESULTS_HOME / 'verify-plan.json').exists()
 
 
+def test_older_review_without_registers_does_not_prompt_another_tune(pending):
+    review.publish(['A unchanged'], [])
+    with pytest.raises(SystemExit, match='No pending result') as refused:
+        preview()
+    assert 'Run CHOPPER_TUNE' not in str(refused.value)
+
+
+def test_verify_does_not_claim_a_match_after_the_loaded_registers_change(pending):
+    kl, ds = pending
+    original = ds.manifest()['tune_comparison']['current']
+    review.publish(['A unchanged'], [], unchanged={'stepper_x': original})
+    kl.settings()['tmc2240 stepper_x']['driver_tpfd'] = original['tpfd'] + 1
+    with pytest.raises(SystemExit, match='No pending result'):
+        preview()
+
+
 @pytest.mark.parametrize('change', ['speed', 'new preview', 'new tune', 'restore', 'tamper',
                                     'config', 'sensor', 'limits', 'SC', 'sync', 'dry', 'busy'])
 def test_confirmation_rechecks_the_plan_and_printer_before_any_gcode(pending, change, monkeypatch):
