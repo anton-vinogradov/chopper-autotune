@@ -139,8 +139,10 @@ def run_tune(args) -> int:
         for axis in axes:
             print('=== Motor %s ===' % motor_label(axis))
             speed = args.speed
+            sweep = None
             if speed is None:
-                code, recommended, loudest = scan(kl, scan_args(args, axis), popup=False)
+                sweep = scan_args(args, axis)
+                code, recommended, loudest = scan(kl, sweep, popup=False)
                 if code:
                     incomplete(axis, 'the speed scan')
                     return code
@@ -153,7 +155,10 @@ def run_tune(args) -> int:
                                             resync_first(settings, axes, axis)))
                     continue
                 speed = recommended
-            code, root = collect(kl, collect_args(args, axis, speed, seed_root), popup=False)
+            search = collect_args(args, axis, speed, seed_root)
+            if not args.dry_run and not args.save:
+                search.tune_scan = sweep
+            code, root = collect(kl, search, popup=False)
             if code:
                 incomplete(axis, 'the register search')
                 return code

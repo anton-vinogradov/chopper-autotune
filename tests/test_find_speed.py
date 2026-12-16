@@ -265,6 +265,15 @@ def test_failures_of_a_range_this_run_does_not_measure_do_not_count(tmp_path):
         refuse_a_failed_scan(ds, 'A', planned_ids(plan + [(160, 1.0), (180, 1.0), (200, 1.0)], 1))
 
 
+def test_extended_scan_keeps_the_full_plan_for_verification(stub_printer, monkeypatch):
+    from chopper_autotune import check_results
+    scan_failing(stub_printer, monkeypatch, 1000, rising=True)
+    assert max(stub_printer.speeds) > 120
+    report = check_results.summarize(stub_printer.roots[0])
+    assert report['replay'] == 'complete'
+    assert report['curve'][-1][0] == max(stub_printer.speeds)
+
+
 def test_failures_of_the_extended_range_count_too(stub_printer, monkeypatch):
     # the curve rises past 120, and every faster move fails
     with pytest.raises(SystemExit, match='motor A: the speed scan failed on 40 of 142 moves'):

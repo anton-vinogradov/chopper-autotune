@@ -151,12 +151,12 @@ LAUNCHERS = sorted(name for name in os.listdir(REPO) if name.endswith('.sh')
 @pytest.mark.parametrize('script', LAUNCHERS)
 def test_a_launcher_hands_the_tool_the_macro_parameters_as_they_are(tmp_path, script):
     # a detached run has no terminal and never asks to proceed: it needs no --yes. Only
-    # status, a plain analyze and a dry-run save run in the foreground: a run that moves
+    # status, a preview, plain analyze and a dry-run save run in the foreground: a run that moves
     # the printer or restarts Klipper hangs there: RUN_SHELL_COMMAND holds Klipper's queue
     command = script[:-len('.sh')].replace('_', '-')
     called = launched(tmp_path, script, ['MOTOR=A', 'DRY_RUN=1'])
     assert called[:called.index(command)] == (
-        ['--sync'] if script in ('status.sh', 'analyze.sh', 'save.sh') else [])
+        ['--sync'] if script in ('status.sh', 'analyze.sh', 'save.sh', 'verify.sh') else [])
     assert called[called.index(command):] == [command, 'MOTOR=A', 'DRY_RUN=1']
 
 
@@ -220,3 +220,8 @@ def test_a_bad_parameter_reaches_the_console_and_the_display_however_slow_the_st
             == failure_display(message)
         assert failure_display(message)[:16] == display
         assert not [line for line in front.console if line.startswith('!!')]
+
+
+@pytest.mark.parametrize('param', ['REVIEW=abc', 'review=abc', '--review=abc', '--review'])
+def test_verify_releases_the_gcode_queue_before_motion(tmp_path, param):
+    assert launched(tmp_path, 'verify.sh', [param]) == ['verify', param]

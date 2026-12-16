@@ -14,7 +14,7 @@ from pathlib import Path
 from . import tmc
 from .check_host import motor_values
 from .dataset import measurement_id, scan_id, valid_magnitude, validation_incomplete
-from .peaks import find_peaks, recommend, smooth
+from .peaks import checkpoints, find_peaks, recommend, smooth
 from .review import REFERENCES, change_percent
 
 
@@ -150,10 +150,12 @@ def _scan(report, manifest, moves):
     plan = set(speeds) if planned else set()
     observed = 0
     values = defaultdict(list)
-    for _, speed, iteration, _, magnitude, _ in moves:
+    sides = defaultdict(list)
+    for _, speed, iteration, direction, magnitude, _ in moves:
         if speed in plan and iteration < iterations:
             observed += 1
         values[speed].append(magnitude)
+        sides[speed, direction].append(magnitude)
         if len(values) > MAX_SPEEDS:
             raise ValueError('too many speeds for a report')
     if not planned:
@@ -170,10 +172,14 @@ def _scan(report, manifest, moves):
         issues.remove('failed')
     curve = [[s, statistics.median(values[s])] for s in sorted(values)]
     peaks = [] if issues else find_peaks(smooth([m for _, m in curve]))
-    report.update(curve=curve, peaks=[curve[i][0] for i in peaks],
+    report.update(curve=curve, peaks=[curve[i][0] for i in peaks], checkpoints=[],
                   replay='incomplete' if issues else 'complete')
     if report['mode'] == 'find-speed':
         report['recommended_speed'] = None if issues else recommend(curve, peaks)
+    if not issues:
+        forward = [statistics.median(sides[s, 1]) for s in speeds]
+        reverse = [statistics.median(sides[s, -1]) for s in speeds]
+        report['checkpoints'] = checkpoints(curve, forward, reverse, report.get('recommended_speed'))
 
 
 def _demo_move(name, iteration, direction, rounds, repeats, report_mode):
@@ -208,7 +214,7 @@ def _final_plan(manifest, driver, winner):
     return sets, range(first, first + count)
 
 
-def _comparisons(groups, selected, references, speeds, rounds, repeats):
+def comparisons(groups, selected, references, speeds, rounds, repeats):
     def samples(name, speed, direction):
         values, clicks = [], []
         for index in rounds:
@@ -316,12 +322,12 @@ def _register_moves(report, manifest, moves, driver):
         return
     try:
         if demo:
-            report['final_comparisons'] = _comparisons(
+            report['final_comparisons'] = comparisons(
                 final, 'tuned', ['default'], [manifest['speed']], range(rounds), repeats)
         elif sets:
             if report['speeds'] != manifest['speeds']:
                 raise ValueError
-            report['final_comparisons'] = _comparisons(
+            report['final_comparisons'] = comparisons(
                 final, 'winner', [s for s in sets.values() if s != 'winner'],
                 report['speeds'], rounds, 1)
     except ValueError:

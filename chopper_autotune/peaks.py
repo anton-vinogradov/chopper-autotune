@@ -9,30 +9,39 @@ def smooth(values: 'list[float]') -> 'list[float]':
     return [values[0]] + inner + [values[-1]]
 
 
+def _peak_bases(magnitudes, *, edges=False):
+    """Yield each maximum and the higher of its two surrounding valleys."""
+    n = len(magnitudes)
+    for i, height in enumerate(magnitudes):
+        if not edges and i in (0, n - 1):
+            continue
+        if i and magnitudes[i - 1] > height:
+            continue
+        if i + 1 < n and magnitudes[i + 1] >= height:
+            continue
+        valleys = []
+        for side in (range(i - 1, -1, -1), range(i + 1, n)):
+            if not side:
+                continue
+            valley = height
+            for j in side:
+                if magnitudes[j] > height:
+                    break
+                valley = min(valley, magnitudes[j])
+            valleys.append(valley)
+        if valleys:
+            yield i, max(valleys)
+
+
 def find_peaks(magnitudes: 'list[float]', prominence_ratio: float = 0.15) -> 'list[int]':
     """Indices of local maxima whose prominence exceeds the given share of the curve span."""
-    n = len(magnitudes)
-    if n < 3:
+    if len(magnitudes) < 3:
         return []
     span = max(magnitudes) - min(magnitudes)
     if span <= 0:
         return []
-    peaks = []
-    for i in range(1, n - 1):
-        if not magnitudes[i - 1] <= magnitudes[i] > magnitudes[i + 1]:
-            continue
-        left_min = right_min = magnitudes[i]
-        for j in range(i - 1, -1, -1):
-            if magnitudes[j] > magnitudes[i]:
-                break
-            left_min = min(left_min, magnitudes[j])
-        for j in range(i + 1, n):
-            if magnitudes[j] > magnitudes[i]:
-                break
-            right_min = min(right_min, magnitudes[j])
-        if magnitudes[i] - max(left_min, right_min) >= prominence_ratio * span:
-            peaks.append(i)
-    return peaks
+    return [i for i, base in _peak_bases(magnitudes)
+            if magnitudes[i] - base >= prominence_ratio * span]
 
 
 def find_valleys(magnitudes: 'list[float]', prominence_ratio: float = 0.15) -> 'list[int]':
@@ -53,3 +62,63 @@ def recommend(curve: 'list[tuple[int, float]]', peaks: 'list[int]') -> 'int | No
         if curve[i][1] >= 0.5 * strongest:
             return curve[i][0]
     return None
+
+
+def _check_peaks(smoothed, required=()):
+    # A dominant peak can hide smaller ones if we use the whole scan's span (#180).
+    return {i: base for i, base in _peak_bases(smoothed, edges=True)
+            if smoothed[i] > base and (smoothed[i] - base >= 0.15 * smoothed[i] or i in required)}
+
+
+def _peak_warnings(i, base, raw, sides):
+    warnings = []
+    if i <= 1 or i >= len(raw) - 2:
+        warnings.append('near scan edge')
+    # A single spike can fill all three points of a smoothed maximum.
+    window = raw[max(0, i - 1):i + 2]
+    if not any(a > base and b > base for a, b in zip(window, window[1:])):
+        warnings.append('possible single spike')
+    # Allow a shift of one scan step between the two directions.
+    fwd, rev = (any(j in side for j in range(i - 1, i + 2)) for side in sides)
+    if fwd != rev:
+        warnings.append('forward only' if fwd else 'reverse only')
+    elif not fwd:
+        warnings.append('neither direction meets the peak threshold')
+    return warnings
+
+
+def add_speeds(points, primary, extra=()) -> 'list[dict]':
+    """Merge requested speeds with a plan, including when there was no scan."""
+    by_speed = {point['speed']: dict(point) for point in points}
+    if primary is not None and primary not in by_speed:
+        by_speed[primary] = dict(speed=primary, reason='tuning speed', uncertain=False)
+    for speed in extra:
+        if speed not in by_speed:
+            by_speed[speed] = dict(speed=speed, reason='user speed', uncertain=False)
+    return [by_speed[speed] for speed in sorted(by_speed)]
+
+
+def checkpoints(curve, forward, reverse, primary, extra=()) -> 'list[dict]':
+    """Select speeds to compare from a complete scan of one motor, in speed order."""
+    if len(forward) != len(curve) or len(reverse) != len(curve):
+        raise ValueError('incomplete scan directions')
+    extra = tuple(extra)
+    requested = extra if primary is None else (*extra, primary)
+    if any(type(s) is not int or not curve or not curve[0][0] <= s <= curve[-1][0]
+           for s in requested):
+        raise ValueError('check speeds must be integers within the scanned range')
+    raw = [m for _, m in curve]
+    smoothed = smooth(raw)
+    tuning = set(find_peaks(smoothed))
+    sides = [_check_peaks(smooth(values)) for values in (forward, reverse)]
+    required = {i for i, (s, _) in enumerate(curve) if s in requested}
+    points = []
+    for i, base in _check_peaks(smoothed, required).items():
+        speed = curve[i][0]
+        peak = 'peak' if i in tuning or i in (0, len(curve) - 1) else 'weak peak'
+        reasons = ['tuning speed'] if speed == primary else []
+        reasons.append('%s (%.0f%% prominence)' % (peak, 100 * (smoothed[i] - base) / smoothed[i]))
+        warnings = _peak_warnings(i, base, raw, sides)
+        points.append(dict(speed=speed, reason=', '.join(reasons + warnings),
+                           uncertain=bool(warnings)))
+    return add_speeds(points, primary, extra)

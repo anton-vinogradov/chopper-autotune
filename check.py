@@ -11,7 +11,7 @@ from pathlib import Path
 if __name__ == '__main__':
     sys.dont_write_bytecode = True
 
-from chopper_autotune import __version__, check_host, check_results
+from chopper_autotune import __version__, check_host, check_results, verification_report
 from chopper_autotune.dataset import RESULTS_HOME, written
 
 
@@ -68,8 +68,20 @@ def show_host(host):
 
 
 def show_run(run):
-    q = run['quality']
     print('Motor %(motor)s, TMC%(driver)s, %(mode)s' % run)
+    if run['mode'] == 'verify':
+        if 'motor_settings' in run:
+            print('  Loaded current %(run_current)s A, microsteps %(microsteps)s, '
+                  'interpolate %(interpolate)s' % run['motor_settings'])
+        if 'live_run_current' in run:
+            print('  Current reported by driver: %s' % run['live_run_current'])
+        if 'setup' in run:
+            print('  Slope control: %s' % run['setup']['slope_control'])
+        for line in run['lines']:
+            print('  ' + line)
+        print('  ' + run['verdict'])
+        return
+    q = run['quality']
     for stepper, settings in run['recorded'].get('motor_settings', {}).items():
         print('  %s at the time of this run: ' % stepper +
               'run_current=%(run_current)s microsteps=%(microsteps)s interpolate=%(interpolate)s'
@@ -84,9 +96,19 @@ def show_run(run):
         if run['replay'] == 'incomplete':
             print('  Incomplete scan. No speed recommendation.')
         else:
-            print('  Peaks (mm/s):', ', '.join(map(str, run['peaks'])) or 'none')
+            print('  Peaks in the tuning filter (mm/s):', ', '.join(map(str, run['peaks'])) or 'none')
             if run.get('recommended_speed'):
                 print('  Replayed tuning speed: %d mm/s' % run['recommended_speed'])
+            points = run['checkpoints']
+            if points:
+                print('  Suggested verification speeds (no comparison performed):')
+                for point in points:
+                    flag = ' [uncertain]' if point['uncertain'] else ''
+                    print('    %(speed)d mm/s: %(reason)s' % point + flag)
+            if len(points) == 1:
+                print('  One speed cannot show whether the result holds at other speeds.')
+            elif not points:
+                print('  No verification speeds found.')
     else:
         if run['speeds']:
             print('  Speeds (mm/s):', ', '.join(map(str, run['speeds'])))
@@ -111,7 +133,7 @@ def show_run(run):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--offline', action='store_true', help='skip the local Moonraker query')
-    parser.add_argument('--dataset', type=Path, help='inspect only this dataset, offline')
+    parser.add_argument('--dataset', type=Path, help='inspect one dataset directory or verification.json offline')
     parser.add_argument('--printer', type=int, help='optional numeric label, e.g. 1 or 2')
     parser.add_argument('--report', action='store_true', help='write a new private JSON file in ~')
     args = parser.parse_args(argv)
@@ -128,6 +150,9 @@ def main(argv=None):
     print('Saved runs have their own settings. These results cannot verify print quality.')
     try:
         paths = [args.dataset.expanduser()] if args.dataset else latest_runs(RESULTS_HOME / 'datasets')
+        verification = RESULTS_HOME / 'verification.json'
+        if not args.dataset and (verification.exists() or verification.is_symlink()):
+            paths.append(verification)
     except (OSError, RuntimeError):
         print('Cannot list saved runs. Check access or use --dataset.', file=sys.stderr)
         return 1
@@ -136,7 +161,8 @@ def main(argv=None):
     for path in paths:
         print('Reading', path)
         try:
-            run = check_results.summarize(path)
+            run = (verification_report.replay(path) if path.suffix == '.json'
+                   else check_results.summarize(path))
         except ValueError as exc:
             print('  Cannot check run:', exc)
             report['runs'].append({'error': 'unreadable_dataset'})
