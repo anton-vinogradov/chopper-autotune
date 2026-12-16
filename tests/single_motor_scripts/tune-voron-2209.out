@@ -178,6 +178,8 @@ The best rechecked candidate enters the final comparison. Those extra moves can 
 Keep your registers tbl1_toff4_hstrt2_hend3: the best found, tbl1_toff4_hstrt0_hend3, was not quieter than them in each of 4 back-to-back rounds (639 -> 639)
 
 vs Klipper defaults tbl2_toff3_hstrt5_hend0, back to back: 1.25x less vibration, lower in each of 4 rounds (798 -> 639)
+Final mean at 60 mm/s vs defaults: forward -20.0%, reverse -20.0%
+Final mean at 60 mm/s vs candidate: forward +0.0%, reverse +0.0%
 
 Recommended for printer.cfg:
 
@@ -346,6 +348,8 @@ The best rechecked candidate enters the final comparison. Those extra moves can 
 Keep your registers tbl1_toff4_hstrt2_hend3: the best found, tbl1_toff4_hstrt0_hend3, was not quieter than them in each of 4 back-to-back rounds (639 -> 639)
 
 vs Klipper defaults tbl2_toff3_hstrt5_hend0, back to back: 1.25x less vibration, lower in each of 4 rounds (798 -> 639)
+Final mean at 60 mm/s vs defaults: forward -20.0%, reverse -20.0%
+Final mean at 60 mm/s vs candidate: forward +0.0%, reverse +0.0%
 
 Recommended for printer.cfg:
 
