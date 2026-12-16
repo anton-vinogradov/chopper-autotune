@@ -489,12 +489,11 @@ def build_parser() -> argparse.ArgumentParser:
                          'e.g. ab; default all three. On an axis with two or more motors, a or b '
                          'resets every driver of the axis')
     rs.add_argument('--backup', action='store_true',
-                    help='undo the last save: the driver_* and run_current lines it wrote get '
-                         'back the values they had before it. The rest of the config stays. '
-                         'Some older versions of the tool keep no record of the lines they save. '
-                         'If one of them made the last save, whole files go back from the copies '
-                         'in chopper-autotune/backups. This also undoes what SAVE_CONFIG wrote '
-                         'after that save')
+                    help='undo the last recorded changes to driver_* and run_current. If the '
+                         'record is missing, preview whole-file recovery without writing')
+    rs.add_argument('--whole-files', metavar='CODE',
+                    help='with --backup and no record, use the code from the preview to replace '
+                         'entire files. This discards later edits, including SAVE_CONFIG')
     rs.add_argument('--url', default='http://127.0.0.1:7125')
 
     cur = sub.add_parser('current', help='estimate run current per motor from free-air stress '

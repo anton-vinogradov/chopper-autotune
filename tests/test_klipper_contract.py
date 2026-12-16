@@ -633,7 +633,8 @@ def test_a_backup_keeps_what_save_config_wrote_after_the_save(source, tmp_path, 
     autosave.cmd_SAVE_CONFIG(types.SimpleNamespace(error=Exception))
     calibrated = path.read_text()
     monkeypatch.setattr(analyze, 'Moonraker', lambda url: mk)
-    analyze.run_restore_config(types.SimpleNamespace(defaults=False, backup=True, motor=None, url=''))
+    analyze.run_restore_config(types.SimpleNamespace(defaults=False, backup=True, motor=None,
+                                                      whole_files=None, url=''))
     assert path.read_text() == calibrated.replace(
         'driver_TBL: 1\ndriver_TOFF: 8\ndriver_HSTRT: 2\ndriver_HEND: 5\n', 'driver_TOFF: 3\n')
     config, _ = config_autosave(source, str(path)).load_main_config()
@@ -685,10 +686,15 @@ def test_klipper_reads_the_saved_registers_whatever_folder_a_cfg_include_takes(s
     section = dict(read_main_config(source, str(tmp_path / 'printer.cfg'), monkeypatch)
                    .items('tmc2209 stepper_x'))
     assert {option: section[option] for option in SAVED} == SAVED
-    # and CHOPPER_RESTORE finds them: without a record, whole files go back from them
+    # Without a record, restoring the copy requires the code from the preview.
     (tmp_path / analyze.LAST_SAVE).unlink()
     monkeypatch.setattr(analyze, 'Moonraker', lambda url: mk)
-    analyze.run_restore_config(types.SimpleNamespace(defaults=False, backup=True, motor=None, url=''))
+    args = types.SimpleNamespace(defaults=False, backup=True, motor=None, whole_files=None, url='')
+    with pytest.raises(SystemExit, match='WHOLE_FILES=') as refusal:
+        analyze.run_restore_config(args)
+    assert (tmp_path / 'config/steppers.cfg').read_text() != STEPPERS
+    args.whole_files = str(refusal.value).split('WHOLE_FILES=')[1]
+    analyze.run_restore_config(args)
     assert (tmp_path / 'config/steppers.cfg').read_text() == STEPPERS
 
 
@@ -1474,6 +1480,8 @@ def macro_printer(source: str, *configs: str, ours: str = CFG):
 
 MACRO_LINES = [
     # what the user types, and what the tool gets
+    ('CHOPPER_RESTORE BACKUP=1 WHOLE_FILES=0123456789abcdef',
+     ['BACKUP=1', 'WHOLE_FILES=0123456789abcdef']),
     ('CHOPPER_SAVE MOTOR=AB REVIEW=0123456789abcdef DRY_RUN=1',
      ['MOTOR=AB', 'REVIEW=0123456789abcdef', 'DRY_RUN=1']),
     ('CHOPPER_COLLECT SPEED=55 DRY_RUN=1 ; my note', ['SPEED=55', 'DRY_RUN=1']),

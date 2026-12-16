@@ -185,9 +185,17 @@ When `DEFAULTS=1` or `BACKUP=1` rolls back motor A or B, the command clears the 
 
 Each save writes the lines it changes to `chopper-autotune/last-save.json` in the config folder. Before it writes, each save also copies every file it changes into `chopper-autotune/backups`: `printer.cfg` to `chopper-autotune/backups/printer.cfg.bak`, `config/steppers.cfg` to `chopper-autotune/backups/config/steppers.cfg.bak`. The names of the copies do not end in `.cfg`, so Klipper does not read them through any `[include]` whose pattern ends in `.cfg`, not even `[include **/*.cfg]`.
 
-Some older versions of the tool write no `last-save.json`. When a save by such a version is the last one, `BACKUP=1` puts back whole files from the copies. This also undoes anything written to these files after the tool copied them, including what `SAVE_CONFIG` wrote. The console says so as the files go back. `BACKUP=1` takes no `MOTOR`: it always puts back the whole last save. Each mode restarts Klipper once when it changes the config; both refuse while printing.
+`BACKUP=1` covers every motor in the last save. Omit `MOTOR`. Both modes refuse to run while printing and restart Klipper after writing the config.
 
-Older versions of the tool copy each file they change next to it: `config/steppers.cfg` to `config/steppers.chopper-backup.cfg`. Through `[include config/*.cfg]`, Klipper reads such a copy too, after the file, and uses the old values from it. Each save moves such copies into `chopper-autotune/backups` before it writes. `CHOPPER_SAVE` and `CHOPPER_RESTORE` move them even when they have nothing to write. `CHOPPER_SAVE DRY_RUN=1` only names them. If Klipper reads one of them through an `[include]`, the console names the sections where Klipper uses old values from it. After the copies move, Klipper stops using their old values at its next restart.
+**If a save or restore was interrupted**, check which files changed before you retry. Keep a separate copy of the current config, the backups and `last-save.json` if present.
+
+- **The record matches the copies.** To undo the save, run `CHOPPER_RESTORE BACKUP=1`. It skips lines that already have their original values. If the files are correct but you lost the restart confirmation, check which settings Klipper loaded. Restart Klipper while idle if it still uses the previous settings.
+- **The record is damaged or disagrees with the copies.** Restore stops before moving copies, editing files or restarting Klipper. Compare the affected TMC sections with the backups. Recover only the values you can verify. Keep the record even if it is damaged. Deleting it would hide the conflict.
+- **There is no record.** This can happen with older versions or after an interrupted first save. With copies available, `CHOPPER_RESTORE BACKUP=1` lists the files it would replace and stops. Check the list against the backups. To keep later edits, copy only the needed lines by hand.
+
+**Replacing whole files discards all later changes, including `SAVE_CONFIG` calibrations.** Only if you want to replace every listed file, copy the full command with `WHOLE_FILES` from the preview. Over SSH use `chopper-autotune restore --backup --whole-files CODE` with the displayed code. A change to a file or its copy invalidates the code. Review a new preview before trying again. The touchscreen never confirms replacement for you.
+
+Older versions may leave `config/steppers.chopper-backup.cfg` beside `config/steppers.cfg`. An `[include config/*.cfg]` can load the copy and override your settings. Save and restore move these copies into `chopper-autotune/backups` after checking them. The console lists affected sections. Klipper stops reading those copies after the next restart. A preview or a conflict leaves the copies in place.
 
 ## CHOPPER_CURRENT
 
