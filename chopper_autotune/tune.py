@@ -1,14 +1,14 @@
 """One-command pipeline: resonance speed scan + register descent per motor, optional save.
 
 The second motor is seeded with the first one's winner automatically; with --save
-all winners are written into the Klipper config in one batch with a single restart.
+only winners compared with the owner's settings can be written to the config.
 """
 from __future__ import annotations
 
 from dataclasses import fields
 from pathlib import Path
 
-from . import tmc
+from . import review, tmc
 from .collect import (Screen, autotune_advice, autotune_manages, check_iterations, collect,
                       driver_of, motor_label, rail_snippet, rail_steppers, rail_twins,
                       refuse_autotune_save, refuse_multi_motor, refuse_nothing_to_try,
@@ -53,6 +53,7 @@ def collect_args(args, axis: str, speed: int, seed_from: 'str | None'):
     if seed_from:
         argv += ['--seed-from', seed_from]
     search = sub_args(args, argv)
+    search.for_tune = True
     for field in fields(tmc.Space):
         setattr(search, field.name, getattr(args, field.name))
     return search
@@ -92,16 +93,10 @@ def winner_of(root: str, args=None) -> 'tuple[dict, tmc.Chopper]':
     return manifest, ranked[0]['chopper']
 
 
-def improvement_note(manifest: dict) -> str:
-    """' -46%' when the run measured the winner quieter than Klipper defaults; ''
-    when the reference was not measured or did not lose."""
-    quieter = manifest.get('improvement') or 0
-    pct = round((1 - 1 / quieter) * 100) if quieter > 1 else 0
-    return ' -%d%%' % pct if pct >= 1 else ''
-
-
 def run_tune(args) -> int:
     check_iterations(args.iterations)
+    if not args.dry_run:
+        review.invalidate()
     if args.speed is not None and args.axis == 'xy':
         from .cli import command_line
         raise SystemExit('add MOTOR=A or B: each motor has its own resonance speed. For example: %s'
@@ -170,27 +165,30 @@ def run_tune(args) -> int:
             raise SystemExit(unpeaked.pop())
         winners.sort(key=lambda winner: winner[0]['stepper'])      # A, B: the order shown
         runs = [manifest for manifest, _ in winners]
-        free = [manifest for manifest in runs if not autotune_manages(settings, manifest)]
-        changed = worth_saving(settings, runs, Moonraker(args.url))
+        checked = [run for run in runs if review.compared(run)]
+        changed = worth_saving(settings, checked, Moonraker(args.url))
 
-        # the run's outcome must reach the screen: the console summary below only lands
-        # in the detached log, and SAVE=1 restarts Klipper, wiping the status line — so
-        # say how it ended (popup included) while the connection is still alive
         if not args.dry_run and winners:
-            # a motor klipper_tmc_autotune manages now is marked: Save skips it
-            labels = ' · '.join(
-                '%s %s%s%s%s' % (motor_label(manifest['stepper'].rsplit('_', 1)[-1]),
-                                 'keep ' if manifest.get('kept') else '', combo.compact(),
-                                 improvement_note(manifest),
-                                 ' (autotune)' if autotune_manages(settings, manifest) else '')
-                for manifest, combo in winners)
-            tail = (' — autotune resets these at start' if not free
-                    else ' — your registers stay' if not changed
-                    else ' — saving' if args.save
-                    else ' — to save: ' + save_command(changed))
-            screen.final('Tune done: %s%s' % (labels, tail), 'Done ' + ' '.join(
-                motor_label(manifest['stepper'].rsplit('_', 1)[-1]) + improvement_note(manifest).strip()
-                for manifest, _ in winners))
+            lines = [review.result_line(run, motor_label(run['axis']), autotune_manages(settings, run))
+                     for run in runs]
+            # A winning baseline that would need a write means the files and
+            # loaded registers differ. Restarting could undo someone's edits.
+            pending = [run for run in changed if run['winner'] == run['tune_comparison']['current']]
+            if pending:
+                reason = 'Check config edits pending restart for %s before tuning again' % run_motors(pending)
+                lines.append(reason)
+                print(reason)
+                changed = checked = []
+            token = review.publish(lines, changed) if not args.save else None
+            if changed:
+                command = save_command(changed, token)
+                tail = 'saving ' + run_motors(changed) if args.save else 'to save: ' + command
+            else:
+                tail = 'your registers stay'
+            # The detached log is not the console. Show the same comparisons there and
+            # in Results, before a requested restart clears the display.
+            screen.final('Tune done: %s — %s' % (' · '.join(lines), tail),
+                         'Done ' + run_motors(runs))
     finally:
         tell_next(kl, unpeaked)
         kl.close()
@@ -200,12 +198,15 @@ def run_tune(args) -> int:
 
     from .demo import gain
     print('\n=== Summary ===')
-    for manifest, combo in winners:
+    for (manifest, combo), line in zip(winners, lines):
+        print(line)
         steppers = measured_steppers(manifest)
         if autotune_manages(settings, manifest):
             # no snippet: pasting it would change nothing, autotune writes its own at start
             print('%s: %s\n' % (', '.join(steppers),
                                 autotune_advice(settings, manifest['driver'], *steppers)))
+            continue
+        if not review.compared(manifest):
             continue
         print(rail_snippet(tmc.DRIVERS[manifest['driver']], steppers, combo))
         if manifest.get('kept'):
@@ -213,9 +214,9 @@ def run_tune(args) -> int:
         if manifest.get('improvement'):
             print('# %s than Klipper defaults\n' % gain(manifest['improvement'], 1.0))
         print()
-    if args.save:
+    if args.save and checked:
         from .analyze import run_save_latest
-        run_save_latest(args, run_motors(runs), roots)
+        run_save_latest(args, run_motors(checked), roots)
     elif changed:
-        print('To save: %s' % save_command(changed))
+        print('To save: %s' % command)
     return 0

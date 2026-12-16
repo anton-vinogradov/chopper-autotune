@@ -376,11 +376,9 @@ def test_what_would_spoil_a_rail_demo_is_refused_before_anything_moves(source, c
     if case == 'max_velocity, show':
         assert 'it caps the head at 100 of the 113 mm/s' in message
     if case.startswith('registers apart'):
-        assert message.endswith('Copy the driver_* lines of one section into the others and '
-                                'restart Klipper. Or run CHOPPER_SAVE MOTOR=A: it writes the '
-                                'latest tuning result of motor A into the section of each '
-                                'driver. It does not save a result older than the last '
-                                'CHOPPER_RESTORE that rolled this motor back. Nothing was moved')
+        assert message.endswith('Check the driver_* lines for each driver and restart Klipper '
+                                'after edits. Nothing was moved')
+        assert 'CHOPPER_SAVE' not in message
 
 
 def apart_on_a(cfg: str) -> str:

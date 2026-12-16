@@ -9,6 +9,7 @@ from chopper_autotune import tmc, tune
 from chopper_autotune.cli import build_parser
 from chopper_autotune.dataset import Dataset
 from chopper_autotune.moonraker import MoonrakerError
+from test_next_step import reviewed_save
 
 
 @pytest.fixture(autouse=True)
@@ -49,6 +50,9 @@ def make_dataset(tmp_path, axis, toff, winner=True):
     combo = tmc.Chopper(0, toff, 7, 5)
     ds = Dataset.create(tmp_path / axis, {
         'axis': axis, 'search': 'descent', 'driver': '2209', 'stepper': 'stepper_' + axis,
+        'speeds': [58 if axis == 'x' else 52], 'motor_settings': {'stepper_' + axis: {}},
+        'tune_comparison': {'current': tmc.KLIPPER_DEFAULT.fields(), 'selected': [1000] * 4,
+                            'defaults': [1040] * 4, 'yours': [1040] * 4},
         'trim': 0.1, **({'winner': combo.fields()} if winner else {})})
     ds.append({'id': 'a', 'kind': 'move', 'status': 'ok', **combo.fields(),
                'score': {'median_magnitude': 1000.0}})
@@ -87,7 +91,7 @@ def test_tune_runs_both_axes_and_seeds_second(tmp_path, monkeypatch, capsys):
     assert '[tmc2209 stepper_x]' in out and 'driver_TOFF: 8' in out
     assert '[tmc2209 stepper_y]' in out and 'driver_TOFF: 6' in out
     # one way to save this run: the command for its motors
-    assert 'To save: CHOPPER_SAVE MOTOR=AB\n' in out and 'CHOPPER_ANALYZE' not in out
+    assert 'To save: ' + reviewed_save('AB') + '\n' in out and 'CHOPPER_ANALYZE' not in out
 
 
 def test_tune_single_axis_with_explicit_speed(tmp_path, monkeypatch):
@@ -116,7 +120,7 @@ def test_the_summary_gives_the_gain_over_klipper_defaults_with_two_decimals(tmp_
     assert tune.run_tune(tune_args(axis='y', speed=52)) == 0
     assert '\ndriver_HEND: 5\n# 1.04x less vibration than Klipper defaults\n' \
         in capsys.readouterr().out
-    assert finals[-1].startswith('Tune done: B 0/5/7/5 -4%')
+    assert 'B 0/5/7/5 at 52 mm/s only. Vibration vs yours (Klipper defaults) -3.8% (4/4)' in finals[-1]
 
 
 def test_tune_save_saves_what_save_with_the_motors_of_the_run_saves(tmp_path, monkeypatch):
@@ -137,7 +141,7 @@ def test_tune_save_saves_what_save_with_the_motors_of_the_run_saves(tmp_path, mo
     monkeypatch.setattr(analyze, 'Moonraker', lambda url: mk)
     monkeypatch.setattr(tune, 'Moonraker', lambda url: mk)
     saved = []
-    monkeypatch.setattr(analyze, 'run_save', lambda mk, items, extruder_state=None, lines=():
+    monkeypatch.setattr(analyze, 'run_save', lambda mk, items, extruder_state=None, lines=(), checked=None:
                         saved.append(([manifest['stepper'] for manifest, _ in items], extruder_state,
                                       lines)))
     monkeypatch.setattr(tune, 'find_socket', lambda explicit=None: '<sock>')
@@ -211,8 +215,8 @@ def test_a_tune_whose_winners_the_config_already_has_writes_nothing(tmp_path, mo
     # one register away from the winner: motor B has something to write, motor A has not
     settings['tmc2209 stepper_y']['driver_hend'] = 4
     assert tune.run_tune(tune_args()) == 0
-    assert finals[-1].endswith(' — to save: CHOPPER_SAVE MOTOR=B')
-    assert capsys.readouterr().out.splitlines()[-1] == 'To save: CHOPPER_SAVE MOTOR=B'
+    assert finals[-1].endswith(' — to save: ' + reviewed_save('B'))
+    assert capsys.readouterr().out.splitlines()[-1] == 'To save: ' + reviewed_save('B')
 
 
 def test_zero_iterations_are_rejected_before_the_speed_scan(stub_printer):
@@ -318,10 +322,11 @@ def test_tune_reports_the_outcome_on_screen(tmp_path, monkeypatch, capsys):
 
     monkeypatch.setattr(tune, 'Screen', FakeScreen)
     assert tune.run_tune(tune_args()) == 0
-    assert finals and finals[-1].startswith('Tune done: A 0/8/7/5 · B 0/2/7/5')
-    assert finals[-1].endswith(' — to save: CHOPPER_SAVE MOTOR=AB')
+    assert finals[-1].startswith('Tune done: A 0/8/7/5 at 58 mm/s')
+    assert ' · B 0/2/7/5 at 52 mm/s' in finals[-1]
+    assert finals[-1].endswith(' — to save: ' + reviewed_save('AB'))
     assert tune.run_tune(tune_args(axis='y', speed=52)) == 0
-    assert finals[-1].endswith(' — to save: CHOPPER_SAVE MOTOR=B')
+    assert finals[-1].endswith(' — to save: ' + reviewed_save('B'))
     # a motor whose own registers held against the winner says so: the config Klipper loaded
     # gave them
     loaded = {'tmc2209 stepper_' + axis: {'driver_tbl': 0, 'driver_toff': toff, 'driver_hstrt': 7,
@@ -329,10 +334,12 @@ def test_tune_reports_the_outcome_on_screen(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(tune.Klippy, 'settings', lambda self: loaded)
     files = dict(loaded)
     monkeypatch.setattr(tune, 'Moonraker', lambda url: moonraker(files))
-    Dataset.open(roots['y']).update_manifest(kept=True, winner={'tbl': 0, 'toff': 2, 'hstrt': 7,
-                                                                'hend': 5})
+    motor_b = Dataset.open(roots['y'])
+    original = motor_b.manifest()['winner']
+    motor_b.update_manifest(kept=True, tune_comparison=dict(motor_b.manifest()['tune_comparison'],
+                                                           current=original))
     assert tune.run_tune(tune_args()) == 0
-    assert finals[-1].startswith('Tune done: A 0/8/7/5 · B keep 0/2/7/5')
+    assert 'B 0/2/7/5 at 52 mm/s only. Vibration vs yours unchanged' in finals[-1]
     Dataset.open(roots['x']).update_manifest(kept=True)
     capsys.readouterr()
     assert tune.run_tune(tune_args()) == 0
@@ -348,12 +355,11 @@ def test_tune_reports_the_outcome_on_screen(tmp_path, monkeypatch, capsys):
     assert finals[-1].endswith(' — your registers stay')
     assert 'cannot reach Moonraker at http://x' in capsys.readouterr().out
     monkeypatch.setattr(tune, 'Moonraker', lambda url: moonraker(files))
-    # Klipper runs them, but its next start reads others from the files (an old copy moved,
-    # a hand edit): CHOPPER_SAVE writes them, so the tune names it
+    # The file no longer holds the registers that won. A reviewed save would overwrite an edit.
     files['tmc2209 stepper_y'] = {'driver_toff': 3}
     assert tune.run_tune(tune_args()) == 0
-    assert finals[-1].endswith(' — to save: CHOPPER_SAVE MOTOR=B')
-    assert capsys.readouterr().out.splitlines()[-1] == 'To save: CHOPPER_SAVE MOTOR=B'
+    assert 'Check config edits pending restart for B' in finals[-1]
+    assert 'To save:' not in capsys.readouterr().out
 
     # a failure must speak too — via the global CLI announcer now (any tool, any error)
     finals.clear()
@@ -388,15 +394,6 @@ def test_cli_announces_failures_on_the_display(monkeypatch):
     assert said == []                               # a plain code is not a message
 
 
-def test_improvement_note_formats_the_quieter_factor():
-    from chopper_autotune.tune import improvement_note
-    assert improvement_note({'improvement': 1.85}) == ' -46%'
-    assert improvement_note({'improvement': 1.0}) == ''      # nothing won
-    assert improvement_note({'improvement': 1.003}) == ''     # a statistical tie is not -0%
-    assert improvement_note({'improvement': 0.9}) == ''      # defaults measured quieter
-    assert improvement_note({}) == ''                        # reference never measured
-
-
 def test_save_on_an_autotune_motor_is_refused_before_tuning(monkeypatch):
     # klipper_tmc_autotune rewrites the chopper at every start: SAVE=1 could not work,
     # so say it now instead of after twenty minutes of tuning
@@ -416,10 +413,8 @@ def test_save_on_an_autotune_motor_is_refused_before_tuning(monkeypatch):
 
 def test_a_run_under_autotune_advises_instead_of_offering_to_paste(tmp_path, monkeypatch, capsys):
     # pasting the snippet would change nothing: autotune writes its own chopper at start
-    ds = Dataset.create(tmp_path / 'x', {'driver': '2209', 'stepper': 'stepper_x', 'trim': 0.1,
-                                         'autotune': 'performance'})
-    ds.append({'id': 'a', 'kind': 'move', 'status': 'ok', **tmc.Chopper(0, 8, 7, 5).fields(),
-               'score': {'median_magnitude': 1000.0}})
+    ds = Dataset.open(make_dataset(tmp_path, 'x', 8))
+    ds.update_manifest(autotune='performance')
     monkeypatch.setattr(tune.Klippy, 'settings', lambda self: {
         'tmc2209 stepper_x': {}, 'autotune_tmc stepper_x': {'sg4_thrs': 80}})
     monkeypatch.setattr(tune, 'find_socket', lambda explicit=None: '<sock>')
@@ -437,11 +432,8 @@ def test_autotune_on_one_motor_marks_only_that_one(tmp_path, monkeypatch, capsys
     # Save still persists the other motor: its hint must not go away
     roots = {}
     for axis, autotune in (('x', 'performance'), ('y', None)):
-        ds = Dataset.create(tmp_path / axis, {'driver': '2209', 'stepper': 'stepper_' + axis,
-                                              'trim': 0.1, 'autotune': autotune})
-        ds.append({'id': 'a', 'kind': 'move', 'status': 'ok', **tmc.Chopper(0, 8, 7, 5).fields(),
-                   'score': {'median_magnitude': 1000.0}})
-        roots[axis] = str(ds.root)
+        roots[axis] = make_dataset(tmp_path, axis, 8)
+        Dataset.open(roots[axis]).update_manifest(autotune=autotune)
     monkeypatch.setattr(tune.Klippy, 'settings', lambda self: {
         'tmc2209 stepper_x': {}, 'autotune_tmc stepper_x': {'sg4_thrs': 80}, 'tmc2209 stepper_y': {}})
     monkeypatch.setattr(tune, 'find_socket', lambda explicit=None: '<sock>')
@@ -455,18 +447,16 @@ def test_autotune_on_one_motor_marks_only_that_one(tmp_path, monkeypatch, capsys
     out = capsys.readouterr().out
     assert 'stepper_x: klipper_tmc_autotune' in out and 'driver_SGTHRS: 80' in out
     assert 'stepper_y: klipper_tmc_autotune' not in out
-    assert 'To save: CHOPPER_SAVE MOTOR=B\n' in out           # Save skips motor A
+    assert 'To save: ' + reviewed_save('B') + '\n' in out           # Save skips motor A
     assert out.count('driver_TOFF: 8') == 1          # a snippet for B only, advice for A
-    assert '(autotune)' in finals[-1] and finals[-1].count('(autotune)') == 1
-    assert finals[-1].endswith('to save: CHOPPER_SAVE MOTOR=B')
+    assert finals[-1].count('Managed by klipper_tmc_autotune') == 1
+    assert finals[-1].endswith('to save: ' + reviewed_save('B'))
 
 
 def test_a_tmc2208_under_autotune_gets_the_advice_not_a_paste(tmp_path, monkeypatch, capsys):
     # no CoolStep, so no 'measured under' tag: yet autotune still writes its own at start
-    ds = Dataset.create(tmp_path / 'x', {'driver': '2208', 'stepper': 'stepper_x', 'trim': 0.1,
-                                         'autotune': None})
-    ds.append({'id': 'a', 'kind': 'move', 'status': 'ok', **tmc.Chopper(0, 8, 7, 5).fields(),
-               'score': {'median_magnitude': 1000.0}})
+    ds = Dataset.open(make_dataset(tmp_path, 'x', 8))
+    ds.update_manifest(driver='2208')
     monkeypatch.setattr(tune.Klippy, 'settings', lambda self: {
         'tmc2208 stepper_x': {}, 'autotune_tmc stepper_x': {}})
     monkeypatch.setattr(tune, 'find_socket', lambda explicit=None: '<sock>')

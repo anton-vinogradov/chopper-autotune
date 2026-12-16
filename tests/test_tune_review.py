@@ -1,0 +1,178 @@
+"""A Tune result is reviewed before it can replace the owner's settings."""
+
+import re
+
+import pytest
+
+import klipper_front
+from chopper_autotune import analyze, collect, dataset, review as tune_review, tune
+from chopper_autotune.cli import build_parser, main
+from test_klipper_front import SOURCES, assert_clean, printer_cfg, require
+from test_rail import resonance_at, tune_through
+
+
+@pytest.fixture
+def printer(monkeypatch):
+    require(SOURCES[-1])
+    monkeypatch.setattr(collect, 'time', klipper_front.Clock())
+    resonance_at(monkeypatch)
+    return klipper_front.FrontMoonraker(SOURCES[-1], printer_cfg())
+
+
+def result():
+    return dataset.load_json(dataset.RESULTS_HOME / 'review.json')
+
+
+def save(review, *extra):
+    return main(['save', 'MOTOR=' + review['motors'], 'REVIEW=' + review['id'], *extra])
+
+
+@pytest.mark.parametrize('measured, verdict', [
+    ([900, 900, 900, 1001], 'inconclusive (3/4 lower)'),
+    ([997] * 4, 'no clear change'),
+    ([1100] * 4, '+10.0% (4/4)'),
+])
+def test_vibration_verdict_requires_a_clear_change_in_every_round(measured, verdict):
+    assert tune_review.vibration(measured, [1000] * 4) == verdict
+
+
+def test_excluded_owner_registers_never_reach_auto_save(stub_printer, monkeypatch, capsys):
+    # Both motors start with TBL=0, outside the default search.
+    saved = []
+    monkeypatch.setattr(analyze, 'run_save_latest', lambda *args: saved.append(args))
+    assert tune.run_tune(build_parser().parse_args(['tune', '--save'])) == 0
+    assert 'TBL 0 is outside' in capsys.readouterr().out
+    assert not saved
+    assert not any('saving' in line for line in stub_printer.log if line.startswith('M118 Tune'))
+
+
+def test_skipped_comparison_is_named_without_a_save_hint(stub_printer, capsys):
+    assert tune.run_tune(build_parser().parse_args(['tune', '--motor', 'b', '--speed', '104'])) == 0
+    assert 'CHOPPER_SAVE' not in capsys.readouterr().out
+    assert result()['motors'] == ''
+    line, = result()['lines']
+    assert '104 mm/s' in line and 'not compared' in line and 'TBL 0 is outside' in line
+    assert any(line in sent for sent in stub_printer.log)
+    main(['analyze', str(stub_printer.roots[-1]), '--no-html'])
+    analysis = capsys.readouterr().out
+    assert 'Not compared with your registers' in analysis
+    assert 'Recommended for printer.cfg' not in analysis
+
+
+def test_save_confirms_the_same_result_once(printer, monkeypatch, capsys):
+    assert_clean(tune_through(printer, monkeypatch, ['--no-raw']))
+    review = result()
+    assert review['motors'] == 'AB'
+    assert re.fullmatch('[0-9a-f]{16}', review['id'])
+    assert 'CHOPPER_SAVE MOTOR=AB REVIEW=' + review['id'] in capsys.readouterr().out
+    for line in review['lines']:
+        assert '60 mm/s' in line and '0.8 A' in line
+        assert 'yours' in line and 'Klipper' in line and '4/4' in line
+        assert any(line in message for message in printer.front.console)
+    assert save(review, 'DRY_RUN=1') == 0
+    assert not printer.uploads and not printer.restarts
+    assert save(review) == 0
+    assert printer.restarts == 1
+    assert 'driver_TOFF' in printer.files['printer.cfg']
+    with pytest.raises(SystemExit, match='review'):
+        save(review)
+    assert printer.restarts == 1
+
+
+@pytest.mark.parametrize('change', ['config', 'current', 'microsteps', 'interpolate', 'winner',
+                                    'new run', 'empty', 'wrong motors'])
+def test_changed_review_never_writes_even_the_unchanged_motor(printer, monkeypatch, change):
+    assert_clean(tune_through(printer, monkeypatch, ['--no-raw']))
+    review = result()
+    assert review['motors'] == 'AB'
+    if change == 'winner':
+        path, manifest = next(analyze.motor_runs('y'))
+        dataset.Dataset.open(path).update_manifest(winner=dict(manifest['winner'], toff=7))
+    elif change == 'new run':
+        monkeypatch.setattr(tune, 'scan', lambda *a, **kw: (2, None, None))
+        monkeypatch.setattr(tune, 'Klippy', lambda path: printer.front)
+        assert tune.run_tune(build_parser().parse_args(['tune'])) == 2
+    elif change == 'empty':
+        review['id'] = ''
+    elif change == 'wrong motors':
+        review['motors'] = 'A'
+    else:
+        before, after = {'config': ('uart_pin: P31', 'uart_pin: P31\ndriver_HEND: 9'),
+                         'current': ('run_current: 0.8', 'run_current: 0.9'),
+                         'microsteps': ('microsteps: 16', 'microsteps: 32'),
+                         'interpolate': ('uart_pin: P31', 'uart_pin: P31\ninterpolate: False')}[change]
+        printer.files['printer.cfg'] = printer.files['printer.cfg'].replace(before, after, 1)
+    original = dict(printer.files)
+    with pytest.raises(SystemExit):
+        save(review)
+    assert not printer.uploads and not printer.restarts
+    assert printer.files == original
+
+
+@pytest.mark.parametrize('automatic', [False, True])
+def test_one_excluded_motor_does_not_prevent_saving_the_checked_one(monkeypatch, automatic):
+    require(SOURCES[-1])
+    monkeypatch.setattr(collect, 'time', klipper_front.Clock())
+    resonance_at(monkeypatch)
+    cfg = printer_cfg().replace('uart_pin: P30', 'uart_pin: P30\ndriver_TBL: 0')
+    mk = klipper_front.FrontMoonraker(SOURCES[-1], cfg)
+    front = tune_through(mk, monkeypatch, ['--no-raw'] + ['--save'] * automatic)
+    assert_clean(front)
+    final = next(line for line in front.console if line.startswith('echo: Tune done:'))
+    assert 'not compared' in final and 'TBL 0 is outside' in final and 'Keep yours' in final
+    if not automatic:
+        assert result()['motors'] == 'B'
+        with pytest.raises(SystemExit, match='not compared'):
+            main(['save', 'MOTOR=A'])
+        assert not mk.uploads and not mk.restarts
+        assert save(result()) == 0
+    assert mk.restarts == 1
+    old_x, old_y = cfg.split('[tmc2209 stepper_y]')
+    new_x, new_y = mk.files['printer.cfg'].split('[tmc2209 stepper_y]')
+    assert new_x == old_x and new_y != old_y and 'driver_TOFF' in new_y
+
+
+def test_the_owners_result_is_distinct_from_the_gain_over_defaults(printer, monkeypatch):
+    cfg = printer_cfg().replace('uart_pin: P30', 'uart_pin: P30\ndriver_TOFF: 6')
+    mk = klipper_front.FrontMoonraker(printer.source, cfg)
+    assert_clean(tune_through(mk, monkeypatch, ['--motor', 'a', '--speed', '104', '--no-raw']))
+    line, = result()['lines']
+    assert '104 mm/s only' in line
+    assert 'vs yours -25.9% (4/4), vs Klipper -20.0% (4/4)' in line
+    assert save(result()) == 0
+
+
+def test_auto_save_cannot_overwrite_an_unloaded_edit(printer, monkeypatch):
+    cfg = printer.files['printer.cfg'].replace('run_current: 0.8', 'run_current: 0.4', 1)
+    printer.files['printer.cfg'] = cfg
+    with pytest.raises(SystemExit, match='run_current'):
+        tune_through(printer, monkeypatch, ['--motor', 'a', '--save', '--no-raw'])
+    assert not printer.uploads and not printer.restarts
+    assert printer.files == {'printer.cfg': cfg}
+
+
+def test_file_changed_between_confirmation_and_write_is_left_alone(printer, monkeypatch):
+    assert_clean(tune_through(printer, monkeypatch, ['--motor', 'a', '--no-raw']))
+    original = analyze.active_config_files
+    edited = printer.files['printer.cfg'].replace('microsteps: 16', 'microsteps: 32', 1)
+
+    def change_file(mk):
+        mk.files['printer.cfg'] = edited
+        return original(mk)
+
+    monkeypatch.setattr(analyze, 'active_config_files', change_file)
+    with pytest.raises(SystemExit, match='microsteps'):
+        save(result())
+    assert not printer.uploads and not printer.restarts
+    assert printer.files == {'printer.cfg': edited}
+
+
+def test_busy_printer_can_retry_the_same_review_when_idle(printer, monkeypatch):
+    assert_clean(tune_through(printer, monkeypatch, ['--motor', 'a', '--no-raw']))
+    reviewed = result()
+    with monkeypatch.context() as patch:
+        patch.setattr(printer, 'is_printing', lambda: True)
+        with pytest.raises(collect.PrinterBusy):
+            save(reviewed)
+    assert not printer.uploads and not printer.restarts
+    assert save(reviewed) == 0 and printer.restarts == 1

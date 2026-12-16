@@ -18,7 +18,7 @@ from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
-from . import tmc
+from . import review, tmc
 from .dataset import (NON_TUNING_MODES, Dataset, RESULTS_HOME, load_json, measured_steppers, save_json,
                       validation_incomplete, written)
 from .moonraker import Moonraker, MoonrakerError
@@ -527,7 +527,8 @@ def move_old_copies(mk, dry_run: bool = False) -> dict:
     return stale
 
 
-def _persist(mk, writes: 'list[tuple[str, dict[str, str]]]', what: str, lines: 'list[str]' = ()):
+def _persist(mk, writes: 'list[tuple[str, dict[str, str]]]', what: str, lines: 'list[str]' = (),
+             checked: review.ReviewedSave | None = None):
     """Write options (driver_*, run_current) into config sections through the Moonraker
     files API: the old copies are moved first (move_old_copies), then all edits are made in
     memory, every touched file is backed up and the record of the save (LAST_SAVE)
@@ -537,10 +538,15 @@ def _persist(mk, writes: 'list[tuple[str, dict[str, str]]]', what: str, lines: '
     before the first upload of the save."""
     from .collect import refuse_if_printing
     refuse_if_printing(mk, 'not touching the config')
+    if checked is None:
+        review.invalidate()
     move_old_copies(mk)
     files = active_config_files(mk)
     if not files:
         raise SystemExit('could not read printer.cfg via Moonraker')
+    if checked:
+        # Check the snapshot we edit. The files may have changed since preview.
+        checked.check(file_settings(list(files), files.__getitem__))
     originals = dict(files)
     edited, record = [], {}
     for section, options in writes:
@@ -554,6 +560,8 @@ def _persist(mk, writes: 'list[tuple[str, dict[str, str]]]', what: str, lines: '
         if name not in edited:
             edited.append(name)
 
+    if checked:
+        checked.consume()
     tell(mk, lines)
     for name in edited:
         mk.upload_config(backup_name(name), originals[name])
@@ -731,12 +739,14 @@ def apply_rail(mk, settings: dict, steppers: 'list[str]', chopper: tmc.Chopper):
 
 
 def run_save(mk, items: 'list[tuple[dict, tmc.Chopper]]', extruder_state: 'dict | None' = None,
-             lines: 'list[str]' = ()):
+             lines: 'list[str]' = (), checked: review.ReviewedSave | None = None):
     """Persist chopper winners into the Klipper config, each into every section of the
     rail its dataset measured, one restart for the batch; the extruder's stored winner
     (see extruder.save_winner_state) rides along. lines: what the console gets before the
     write (see _persist)."""
     settings = mk.settings()
+    if checked:
+        checked.check(settings)
     for manifest, combo in items:
         why = save_refusal(settings, manifest['driver'], *measured_steppers(manifest),
                            fields=combo.fields(), autotune=manifest.get('autotune'))
@@ -752,7 +762,7 @@ def run_save(mk, items: 'list[tuple[dict, tmc.Chopper]]', extruder_state: 'dict 
     if extruder_state:
         writes.append(('tmc%s extruder' % extruder_state['driver'],
                        register_options(extruder_state['fields'])))
-    _persist(mk, writes, 'the new registers', lines)
+    _persist(mk, writes, 'the new registers', lines, checked)
 
 
 def run_save_currents(mk, items: 'list[tuple[str, str, float]]', lines: 'list[str]' = ()):
@@ -946,6 +956,7 @@ def run_restore_config(args) -> int:
                          'DEFAULTS=1 MOTOR=%s' % (motors_text(args.motor), args.motor))
     from .collect import refuse_if_printing
     refuse_if_printing(mk, 'not touching the config')
+    review.invalidate()
     move_old_copies(mk)
     if args.backup:
         record = json.loads(mk.download_config(LAST_SAVE, missing_ok=True) or 'null')
@@ -1023,6 +1034,9 @@ def axis_choice(args, axis: str, settings: dict, since: float, runs: 'list[Path]
         winner = manifest.get('winner')
         if validation_incomplete(manifest):
             return '%s: %s' % (motor, validation_advice(path, manifest)), None, True
+        if manifest.get('tune_comparison') is not None and not review.compared(manifest):
+            return ('%s: not saving run %s. Your registers were not compared. '
+                    'Keep your settings or repeat CHOPPER_TUNE.' % (motor, path.name)), None, True
         driver_name, steppers = manifest.get('driver', 'XXXX'), measured_steppers(manifest)
         why = save_refusal(settings, driver_name, *steppers, autotune=manifest.get('autotune'))
         if why:
@@ -1129,7 +1143,12 @@ def run_save_latest(args, motors: 'str | None' = None, runs: 'list[Path] | None'
     loaded = mk.settings()
     # Klipper read the old copies at its last start: each motor is weighed against the
     # config as Klipper reads it once they are gone
-    settings = settings_without(loaded, move_old_copies(mk, args.dry_run))
+    token = getattr(args, 'review', None)
+    # A rejected confirmation must leave even old backup files in place.
+    # A successful write moves them in _persist.
+    from_tune = token is not None or runs is not None
+    stale = old_copies(mk, True)[2] if from_tune else move_old_copies(mk, args.dry_run)
+    settings = settings_without(loaded, stale)
     lines, refusals, items, extruder_state = [], [], [], None
     for motor in motors or args.motor:
         since = 0.0 if runs else last_restore(motor)
@@ -1143,6 +1162,10 @@ def run_save_latest(args, motors: 'str | None' = None, runs: 'list[Path] | None'
         lines.append(line)
         if refused:
             refusals.append(line)
+    checked = review.confirm(token, motors or args.motor, items) if from_tune else None
+    if checked and items:
+        checked.check(loaded)
+        checked.check(restart_settings(mk))
     if not items and not extruder_state and refusals:
         # the refusal is the failure: the display shows what to change, and the console
         # gets it once, as the failure (M118 from a detached run, stderr from a dry run)
@@ -1152,6 +1175,8 @@ def run_save_latest(args, motors: 'str | None' = None, runs: 'list[Path] | None'
         tell(mk, lines + ['Nothing to save, Klipper keeps running'])
     elif args.dry_run:
         tell(mk, lines + ['DRY_RUN=1: nothing written, Klipper keeps running'])
+    elif checked:
+        run_save(mk, items, extruder_state, lines, checked)
     else:
         run_save(mk, items, extruder_state, lines)
     return 0
@@ -1389,6 +1414,8 @@ def run_analyze(args) -> int:
     from .collect import AUTOTUNE_MEASURED, rail_snippet
     if manifest.get('autotune'):
         print('\nBest measured (not for saving: %s):\n' % AUTOTUNE_MEASURED)
+    elif manifest.get('tune_comparison') is not None and not review.compared(manifest):
+        print('\nBest measured. Not compared with your registers. Keep your settings.\n')
     else:
         print('\nRecommended for printer.cfg:\n')
     print(rail_snippet(driver, steppers, best['chopper']))

@@ -461,18 +461,16 @@ def test_a_gain_that_two_decimals_show_as_1_00x_is_not_claimed(tmp_path, monkeyp
 
 @pytest.mark.parametrize('defaults, shown, pct', [
     (1007.0, 1.01, 1),            # the least gain that two decimals show
-    (1046.0, 1.05, 5),            # 4.4% of the exact factor, 5% of the factor as printed
+    (1046.0, 1.05, 4),            # compute percent before rounding the factor to 1.05
 ])
-def test_a_gain_is_claimed_as_two_decimals_show_it(tmp_path, monkeypatch, capsys, defaults,
+def test_percent_uses_the_unrounded_gain(tmp_path, monkeypatch, capsys, defaults,
                                                    shown, pct):
-    from chopper_autotune.tune import improvement_note
     manifest, final = back_to_back_run(
         tmp_path, monkeypatch, lambda combo: defaults if combo == STOCK_5160 else 1000.0,
         drift=0.0, driver='5160')
     assert 'back to back: %.2fx less vibration, lower in each of 4 rounds (%.0f -> 1000)' \
         % (shown, defaults) in capsys.readouterr().out
     assert manifest['improvement'] == shown and final.endswith(' — %d%% less vibration' % pct)
-    assert improvement_note(manifest) == ' -%d%%' % pct
 
 
 def test_klipper_defaults_that_lose_the_rounds_by_their_whine_alone_give_no_gain(

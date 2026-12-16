@@ -652,7 +652,8 @@ def test_the_show_prints_a_small_gain_with_two_decimals_and_names_the_demo_of_ea
             == 'M117 %s %s' % (motor, short)
         state = json.loads((collect.RESULTS_HOME / 'state.json').read_text())
         assert state[axis] == {'regs': '/'.join(map(str, TUNED[axis].fields().values())),
-                               'quieter': gain, 'own': True}
+                               'quieter': pytest.approx(500 / 470, abs=0.005) if gain else None,
+                               'speed': 60, 'own': True}
     shown = [script[len('M117 '):] for script in front.scripts if script.startswith('M117 ')]
     assert max(len(text) for text in shown) <= collect.LCD_WIDTH
 

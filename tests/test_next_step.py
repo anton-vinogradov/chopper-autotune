@@ -9,7 +9,22 @@ import pytest
 
 from chopper_autotune import collect, current, find_speed, moonraker, tmc, tune
 from chopper_autotune.cli import _gcode_args, boolean_flags, build_parser
-from chopper_autotune.dataset import Dataset
+from chopper_autotune.dataset import Dataset, load_json
+
+
+def reviewed_save(motors):
+    result = load_json(collect.RESULTS_HOME / 'review.json')
+    assert result['motors'] == motors
+    return 'CHOPPER_SAVE MOTOR=%s REVIEW=%s' % (motors, result['id'])
+
+
+@pytest.fixture
+def stock_printer(stub_printer, monkeypatch):
+    # The stub normally starts at TBL=0, excluded by the default search.
+    hardware = collect.detect_hardware
+    monkeypatch.setattr(collect, 'detect_hardware', lambda kl, axis: replace(
+        hardware(kl, axis), baseline={}))
+    return stub_printer
 
 
 def console(printer) -> 'list[str]':
@@ -96,7 +111,7 @@ def test_a_speed_scan_without_a_peak_names_the_tune_where_the_motor_vibrates_mos
 @pytest.mark.parametrize('argv, tune_there', [
     (['tune', '--motor', 'a'], 'CHOPPER_TUNE MOTOR=A SPEED=20'),
     (['tune', '--motor', 'a', '--raw'], 'CHOPPER_TUNE MOTOR=A SPEED=20 NO_RAW=0'),
-    # the run's own parameters stay: a save from the panel, a limit set for a whine
+    # the run's own parameters stay: an explicit save, a limit set for a whine
     (['tune', '--motor', 'a', '--save', '--audible-khz', '31', '--skip-audible'],
      'CHOPPER_TUNE MOTOR=A SPEED=20 SAVE=1 AUDIBLE_KHZ=31 SKIP_AUDIBLE=1'),
 ])
@@ -116,7 +131,7 @@ def test_a_tune_without_a_peak_names_the_tune_where_the_motor_vibrates_most(
                                   ['tune', '--save', '--raw'], ['tune', '--save', '--no-raw']])
 @pytest.mark.parametrize('speed', [20, 64, 250])
 def test_the_tune_a_failed_scan_names_reaches_the_display_whole(argv, speed):
-    # the panel's 2,4 Tune sends MOTOR=AB SAVE=1. KlipperScreen's status line and Mainsail's
+    # the panel's 2,4 Tune sends MOTOR=AB. KlipperScreen's status line and Mainsail's
     # header show 120 characters of a failure, a 16-character LCD row its first words
     tune_there = find_speed.tune_at('x', speed, build_parser().parse_args(argv))
     shown = collect.failure_display('tune FAILED: ' + find_speed.no_peak('A', tune_there))
@@ -131,28 +146,28 @@ def peak_on(*motors: str):
 
 @pytest.mark.parametrize('tuned, unpeaked', [('A', 'B'), ('B', 'A')])
 @pytest.mark.parametrize('argv, more', [(['tune'], ''), (['tune', '--skip-audible'], ' SKIP_AUDIBLE=1')])
-def test_a_tune_of_both_motors_tunes_the_one_with_a_peak(stub_printer, monkeypatch, capsys,
+def test_a_tune_of_both_motors_tunes_the_one_with_a_peak(stock_printer, monkeypatch, capsys,
                                                           tuned, unpeaked, argv, more):
     scanned(monkeypatch, peak_on(tuned))
     assert tune.run_tune(build_parser().parse_args(argv)) == 0
-    searched = [Dataset.open(root).manifest() for root in stub_printer.roots]
+    searched = [Dataset.open(root).manifest() for root in stock_printer.roots]
     assert [manifest['axis'] for manifest in searched if 'search' in manifest] \
         == [{'A': 'x', 'B': 'y'}[tuned]]
     advice = ('%s: no clear resonance peak. Tune where motor %s vibrates most: '
               'CHOPPER_TUNE MOTOR=%s SPEED=20%s' % (unpeaked, unpeaked, unpeaked, more))
     # the verdict and the save name the tuned motor alone; the other's tune comes after
-    said = [line for line in console(stub_printer) if 'CHOPPER_' in line]
+    said = [line for line in console(stock_printer) if 'CHOPPER_' in line]
     assert len(said) == 2 and said[1] == advice
     assert said[0].startswith('Tune done: %s ' % tuned) and ' %s ' % unpeaked not in said[0]
-    assert said[0].endswith(' — to save: CHOPPER_SAVE MOTOR=%s' % tuned)
+    assert said[0].endswith(' — to save: ' + reviewed_save(tuned))
     out = capsys.readouterr().out
-    assert advice in out.splitlines() and out.splitlines()[-1] == 'To save: CHOPPER_SAVE MOTOR=' + tuned
+    assert advice in out.splitlines() and out.splitlines()[-1] == 'To save: ' + reviewed_save(tuned)
     # pasted, it tunes the other motor as the run would have, at the speed it vibrates most
     assert vars(pasted(advice)) == dict(vars(build_parser().parse_args(argv)),
                                         axis={'A': 'x', 'B': 'y'}[unpeaked], speed=20)
 
 
-def test_a_tune_with_save_saves_only_the_motor_it_tuned(stub_printer, monkeypatch):
+def test_a_tune_with_save_saves_only_the_motor_it_tuned(stock_printer, monkeypatch):
     from chopper_autotune import analyze
     scanned(monkeypatch, peak_on('B'))
     saves = []
@@ -160,10 +175,10 @@ def test_a_tune_with_save_saves_only_the_motor_it_tuned(stub_printer, monkeypatc
                         lambda args, motors=None, runs=None: saves.append((motors, runs)))
     assert tune.run_tune(build_parser().parse_args(['tune', '--save'])) == 0
     assert [(motors, [str(root) for root in runs]) for motors, runs in saves] \
-        == [('B', [str(stub_printer.roots[-1])])]
-    said = console(stub_printer)
+        == [('B', [str(stock_printer.roots[-1])])]
+    said = console(stock_printer)
     verdict = next(index for index, line in enumerate(said) if line.startswith('Tune done: '))
-    assert said[verdict].startswith('Tune done: B ') and said[verdict].endswith(' — saving')
+    assert said[verdict].startswith('Tune done: B ') and said[verdict].endswith(' — saving B')
     assert said[verdict + 1:] == ['A: no clear resonance peak. Tune where motor A vibrates most: '
                                   'CHOPPER_TUNE MOTOR=A SPEED=20 SAVE=1']
 
@@ -201,15 +216,15 @@ def test_a_tune_that_fails_on_motor_b_names_the_tune_of_motor_a_without_a_peak(
     assert advice in capsys.readouterr().out.splitlines()
 
 
-def test_a_tune_names_one_next_step_its_own(stub_printer, capsys):
+def test_a_tune_names_one_next_step_its_own(stock_printer, capsys):
     tune.run_tune(build_parser().parse_args(['tune', '--no-raw']))
     out = capsys.readouterr().out
     # neither the scan's nor the register search's advice: the tune's save, once
     assert [line for line in out.splitlines() if 'CHOPPER_' in line or 'chopper-autotune ' in line] \
-        == ['To save: CHOPPER_SAVE MOTOR=AB']
-    said = [line for line in console(stub_printer) if 'CHOPPER_' in line]
+        == ['To save: ' + reviewed_save('AB')]
+    said = [line for line in console(stock_printer) if 'CHOPPER_' in line]
     assert len(said) == 1 and said[0].startswith('Tune done: ') \
-        and said[0].endswith(' — to save: CHOPPER_SAVE MOTOR=AB')
+        and said[0].endswith(' — to save: ' + reviewed_save('AB'))
 
 
 @pytest.mark.parametrize('motor', ['a', 'b'])

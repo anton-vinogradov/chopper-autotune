@@ -1674,7 +1674,7 @@ def report_winner(hw: Hardware, ds: Dataset, args, screen: Screen, top: int,
                  mean_magnitude(rounds, beaten), mean_magnitude(rounds, stock)))
     if by_penalties:
         print('\n' + '\n'.join(by_penalties))
-    improvement = None
+    improvement = ratio = None
     if stock in rounds and chosen != stock:
         reference, measured = mean_magnitude(rounds, stock), mean_magnitude(rounds, chosen)
         # the claim is less vibration, so it leaves out the penalties for a whine and clicks
@@ -1682,12 +1682,12 @@ def report_winner(hw: Hardware, ds: Dataset, args, screen: Screen, top: int,
         # two decimals print a gain under 0.5% as 1.00x
         shown = round(reference / measured, 2)
         if lower and shown > 1:
-            # the gain as printed, so that the percent, the manifest and the panel show it too
+            ratio = reference / measured
             improvement = shown
             print('\nvs Klipper defaults %s, back to back: %s, lower in each of %d rounds '
                   '(%.0f -> %.0f)' % (stock.label(), gain(reference, measured),
                                       BACK_TO_BACK_ROUNDS, reference, measured))
-            pct = round((1 - 1 / improvement) * 100)
+            pct = round((1 - 1 / ratio) * 100)
             finale += ' — %d%% less vibration' % pct
             short += ' -%d%%' % pct
         elif lower:
@@ -1699,10 +1699,28 @@ def report_winner(hw: Hardware, ds: Dataset, args, screen: Screen, top: int,
                   'so no gain this run can tell from noise (%.0f -> %.0f)'
                   % (stock.label(), BACK_TO_BACK_ROUNDS, reference, measured))
     # the panel's vibration column: this run's claim, or none (not an older run's)
-    write_state(hw.stepper.rsplit('_', 1)[-1], shown_registers(hw, chosen), improvement)
+    speeds = args.speed.values()
+    custom = (hw.driver.has_tpfd and stock.tpfd is None and any(
+        (getattr(drive, 'baseline', None) or {}).get('tpfd', hw.driver.default.tpfd)
+        != hw.driver.default.tpfd for drive in hw.rail))
+    write_state(hw.stepper.rsplit('_', 1)[-1], shown_registers(hw, chosen), ratio,
+                speeds[0] if len(speeds) == 1 else None, custom)
     # record the recommendation: save/tune must persist THIS combo, not whatever
     # unvalidated one floats to the top of a later full re-rank
-    ds.update_manifest(winner=chosen.fields(), kept=kept, improvement=improvement)
+    result = dict(winner=chosen.fields(), kept=kept, improvement=improvement)
+    if getattr(args, 'for_tune', False):
+        from .review import comparison
+        comparison_data = comparison(rounds, chosen, current, stock)
+        if not comparison_data['current']:
+            _, reason = block_rivals(hw, args)
+            comparison_data['skipped'] = reason or 'no other registers to compare'
+        result['tune_comparison'] = comparison_data
+    ds.update_manifest(**result)
+    if 'tune_comparison' in result and not result['tune_comparison']['current']:
+        print('\nNo comparison with your registers. Keep your settings.')
+        screen.final('Motor %s: your registers were not compared. Keep your settings.' % hw.motor,
+                     '%s not compared' % hw.motor)
+        return entry
     if hw.autotune is not None:
         # what to do about it the command says once, at its end (what_next, the tune's summary)
         print('\nBest measured (klipper_tmc_autotune manages this motor):\n')
@@ -1921,6 +1939,9 @@ def check_resume(manifest: dict, speeds: 'list[int]', accel: float, measure_time
 
 def run_collect(args) -> int:
     from .moonraker import Moonraker
+    if not args.dry_run:
+        from .review import invalidate
+        invalidate()
     kl = Klippy(find_socket(args.socket)).connect()
     try:
         code, root = collect(kl, args)
@@ -1987,9 +2008,9 @@ def run_motors(manifests: 'list[dict]') -> str:
     return ''.join(motor_label(manifest['stepper'].rsplit('_', 1)[-1]) for manifest in manifests)
 
 
-def save_command(manifests: 'list[dict]') -> str:
+def save_command(manifests: 'list[dict]', review: 'str | None' = None) -> str:
     from .cli import command_line
-    return command_line('save', motor=run_motors(manifests))
+    return command_line('save', motor=run_motors(manifests), review=review)
 
 
 def check_iterations(iterations: int):
@@ -2135,7 +2156,7 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
         done = ds.done_ids()
         n_moves += extra_moves_on_resume(ds, args, plan, done, space)
         # A stopped resume must not leave the previous winner available for saving.
-        ds.update_manifest(total_moves=n_moves, winner=None, kept=False,
+        ds.update_manifest(total_moves=n_moves, winner=None, kept=False, tune_comparison=None,
                            improvement=None, validate=args.validate,
                            iterations=args.iterations, search=args.search,
                            **hearing.manifest_fields(), **space.manifest_fields())

@@ -17,7 +17,7 @@ from chopper_autotune.dataset import Dataset
 from chopper_autotune.klippy import KlippyError
 from test_klipper_front import (AT_RUNTIME, AWD, SOURCES, assert_clean, awd_cfg, limits_in_force,
                                 require, run_tool)
-from test_next_step import pasted
+from test_next_step import pasted, reviewed_save
 
 RUNS = {
     'collect': (collect.collect, ['collect', '--speed', '60', '--tbl', '1:1', '--toff', '3:4',
@@ -263,7 +263,7 @@ def test_a_whole_tune_finds_the_quietest_chopper_of_each_rail(source, printer, m
             winners[tuple(manifest['steppers'])] = (winner['toff'], winner['hend'])
     assert winners == {('stepper_x', 'stepper_x1'): (4, 3), ('stepper_y', 'stepper_y1'): (4, 3)}
     # the one way to keep both rails, each whole
-    assert capsys.readouterr().out.splitlines()[-1] == 'To save: CHOPPER_SAVE MOTOR=AB'
+    assert capsys.readouterr().out.splitlines()[-1] == 'To save: ' + reviewed_save('AB')
     assert front.moves == []
     assert front.homings and all(homing['chips'] == stock for homing in front.homings)
     assert {section: chip.chopper() for section, chip in front.chips.items()} == stock
@@ -329,7 +329,7 @@ def test_a_tune_of_both_motors_runs_the_pair_before_the_motor_alone(source, sync
     assert runs.index('=== Motor B ===') < runs.index('=== Motor A ===')
     assert summary.index('[tmc5160 stepper_x]') < summary.index('[tmc5160 stepper_y]') \
         < summary.index('[tmc5160 stepper_y1]')
-    assert summary.splitlines()[-1] == 'To save: CHOPPER_SAVE MOTOR=AB'
+    assert summary.splitlines()[-1] == 'To save: ' + reviewed_save('AB')
 
 
 @pytest.mark.parametrize('source', SOURCES)
@@ -357,7 +357,7 @@ def test_a_tune_of_both_motors_goes_on_past_the_one_without_a_peak(source, print
             (collect.RESULTS_HOME / 'datasets').iterdir()] == ['x' if unpeaked == 'y' else 'y']
     said = [line for line in front.console if 'CHOPPER_' in line]
     assert said[0].startswith('echo: Tune done: %s ' % tuned)
-    assert said[0].endswith(' — to save: CHOPPER_SAVE MOTOR=%s' % tuned)
+    assert said[0].endswith(' — to save: ' + reviewed_save(tuned))
     pair_off = any(re.search(r'STEPPER="stepper_y1?" ENABLE=0', script) for script in front.scripts)
     assert pair_off == (printer == 'dual Y' and unpeaked == 'y')
     first = ('Motor A then ran alone, with every X/Y motor off, so the motors of B lost their '
@@ -365,7 +365,7 @@ def test_a_tune_of_both_motors_goes_on_past_the_one_without_a_peak(source, print
     assert said[1:] == ['Chopper: %s: no clear resonance peak. %sTune where motor %s vibrates most: '
                         'CHOPPER_TUNE MOTOR=%s SPEED=30 NO_RAW=1'
                         % (other, first, other, other)]
-    assert capsys.readouterr().out.splitlines()[-1] == 'To save: CHOPPER_SAVE MOTOR=' + tuned
+    assert capsys.readouterr().out.splitlines()[-1] == 'To save: ' + reviewed_save(tuned)
 
 
 @pytest.mark.parametrize('source', SOURCES)
@@ -1487,7 +1487,7 @@ def test_a_rail_run_ending_on_the_registers_of_the_config_offers_nothing_to_hear
 
 
 @pytest.mark.parametrize('source', SOURCES)
-def test_a_rail_run_ending_on_registers_a_restart_would_change_names_how_to_save_them(
+def test_tune_flags_pending_rail_edits_but_explicit_save_can_still_write_the_registers(
         source, monkeypatch):
     # printer.cfg gives stepper_y1 a set of its own since Klipper started, as a copy moved
     # without a restart leaves it: the drivers run the defaults, the run ends on them
@@ -1512,7 +1512,9 @@ def test_a_rail_run_ending_on_registers_a_restart_would_change_names_how_to_save
     front = tune_through(mk, monkeypatch, AROUND_STOCK[1:-2] + ['--motor', 'b', '--tpfd', '4',
                                                                 '--no-raw'])
     done = [line for line in front.console if line.startswith('echo: Tune done: ')]
-    assert len(done) == 1 and done[0].endswith(' — to save: CHOPPER_SAVE MOTOR=B')
+    assert len(done) == 1 and 'Check config edits pending restart for B' in done[0]
+    assert 'unchanged' in done[0] and 'not compared' not in done[0]
+    assert 'CHOPPER_SAVE' not in done[0]
     assert mk.restarts == 0
     assert analyze.run_save_latest(build_parser().parse_args(['save', '--motor', 'b'])) == 0
     assert mk.restarts == 1 and chips(mk.front) == stock
