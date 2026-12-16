@@ -39,6 +39,51 @@ def test_extruder_context_requires_a_driver():
         extruder_context({'extruder': {}})
 
 
+@pytest.mark.parametrize('temp, minimum', [('199', 200), ('nan', 200), ('inf', 200), ('200', 'nan')])
+def test_invalid_extruder_temperature_stops_before_heating(stub_printer, temp, minimum):
+    from chopper_autotune.cli import build_parser
+    stub_printer.settings = {'tmc2209 extruder': {}, 'extruder': {'min_extrude_temp': minimum}}
+    args = build_parser().parse_args(['extruder', '--temp', temp, '--yes'])
+    with pytest.raises(SystemExit, match='TEMP'):
+        extruder_mod.extruder_tune(stub_printer.kl(), args)
+    assert not stub_printer.log
+
+
+def ready_extruder(temperature, report):
+    from types import SimpleNamespace
+    status = {'extruder': {'temperature': temperature, 'can_extrude': True}}
+
+    def output(script):
+        assert script == 'M105'
+        if isinstance(report, Exception):
+            raise report
+        return report
+
+    return SimpleNamespace(request=lambda *args: {'status': status}, gcode_output=output)
+
+
+@pytest.mark.parametrize('report', [
+    ['B:60.0 /60.0 T1:205.0 /205.0'], ['T0:200.0 /200.0', 'T0:0.0 /200.0'],
+    ['T0:nan /200.0'], ['T0:200.0x /200.0'], ['T0:190.0 /200.0'], OSError('no reply'),
+])
+def test_missing_ambiguous_or_cold_t0_stops_the_extruder(report):
+    from chopper_autotune.collect import RunStopped
+    with pytest.raises(RunStopped, match='M105'):
+        extruder_mod.require_hot_extruder(ready_extruder(200., report), 200.)
+
+
+def test_a_zero_t0_stops_the_extruder_even_with_min_extrude_temp_zero():
+    from chopper_autotune.collect import RunStopped
+    with pytest.raises(RunStopped, match='M105'):
+        extruder_mod.require_hot_extruder(ready_extruder(200., ['T0:0.0 /200.0']), 0.)
+
+
+@pytest.mark.parametrize('t0', ['200', '200.0', '200.00'])
+def test_m105_rounding_keeps_a_ready_extruder_at_its_configured_minimum(t0):
+    report = ['B:60.0 /60.0 T0:%s /201.0 T1:0.0 /0.0' % t0]
+    extruder_mod.require_hot_extruder(ready_extruder(200.04, report), 200.04)
+
+
 def test_extruder_macro_args_translate():
     from chopper_autotune.cli import _gcode_args, boolean_flags, build_parser
     parser = build_parser()
@@ -82,7 +127,7 @@ def test_extruder_descent_rides_the_shared_engine(monkeypatch):
 
     monkeypatch.setattr(ex, 'multi_start_descent', fake_engine)
     space = tmc.Space.of(build_parser().parse_args(['extruder']))
-    winner, cache = ex.descent(None, None, tmc.DRIVERS['2209'], 5.0, tmc.Hearing(), None, space)
+    winner, cache = ex.descent(None, None, tmc.DRIVERS['2209'], 5.0, 170, tmc.Hearing(), None, space)
     assert captured['space'] == space and space.tpfd is None
     assert captured['start'] == tmc.KLIPPER_DEFAULT
     assert winner == tmc.Chopper(1, 2, 2, 12)
@@ -105,7 +150,7 @@ def test_extruder_descent_measures_live_and_caches(monkeypatch):
     forced = tmc.Space(Range(2, 2), Range(3, 3), Range(4, 5), Range(0, 1))
     measured = []
 
-    def fake_measure(hw, speed):
+    def fake_measure(hw, speed, min_temp):
         measured.append(speed)
         return 100.0, 0
 
@@ -119,8 +164,8 @@ def test_extruder_descent_measures_live_and_caches(monkeypatch):
         def update(self, text, force=False, short=None):
             pass
 
-    winner, cache = ex.descent(None, FakeKl(), ex.tmc.DRIVERS['2209'], 5.0, tmc.Hearing(), FakeScreen(),
-                               forced)
+    winner, cache = ex.descent(None, FakeKl(), ex.tmc.DRIVERS['2209'], 5.0, 170, tmc.Hearing(),
+                               FakeScreen(), forced)
     assert winner in cache
     assert len(measured) == len(cache)          # every combo measured exactly once (cache)
     assert (winner.tbl, winner.toff) == (2, 3)  # stayed inside the forced ranges
@@ -134,13 +179,13 @@ def test_extruder_descent_never_measures_what_the_hearing_skips(monkeypatch):
     driver, hearing = tmc.DRIVERS['2209'], tmc.Hearing(limit_hz=33000, skip=True)
     sent, measured = [], []
 
-    def fake_measure(hw, speed):
+    def fake_measure(hw, speed, min_temp):
         fields = dict(re.findall(r'FIELD=(\w+) VALUE=(\d+)', sent[-1]))
         measured.append(tmc.Chopper(*(int(fields[name]) for name in ('tbl', 'toff', 'hstrt', 'hend'))))
         return 100.0 + abs(measured[-1].toff - 5) * 10, 0     # quietest at an audible toff 5
 
     monkeypatch.setattr(ex, 'measure', fake_measure)
-    winner, _ = ex.descent(None, SimpleNamespace(gcode=sent.append), driver, 5.0, hearing,
+    winner, _ = ex.descent(None, SimpleNamespace(gcode=sent.append), driver, 5.0, 170, hearing,
                            SimpleNamespace(update=lambda text, force=False, short=None: None),
                            tmc.Space(tmc.Range(0, 3), tmc.Range(1, 8), tmc.Range(0, 7),
                                      tmc.Range(0, 15)))
@@ -252,7 +297,7 @@ def test_extruder_waits_for_cleanup_before_saving(fault, monkeypatch):
         accel_chip='adxl345', display=False))
     winner = tmc.Chopper(1, 4, 3, 5)
     monkeypatch.setattr(extruder_mod, 'descent', lambda *args, **kwargs: (winner, {winner: 100.}))
-    monkeypatch.setattr(extruder_mod, 'measure', lambda hw, speed: (100., 0))
+    monkeypatch.setattr(extruder_mod, 'measure', lambda hw, speed, min_temp: (100., 0))
     monkeypatch.setattr('chopper_autotune.analyze._persist', lambda *args: events.append('saved'))
     args = build_parser().parse_args(['extruder', '--speed', '5', '--yes', '--save'])
     if fault:
@@ -337,10 +382,10 @@ def test_the_show_ends_with_both_vibrations_and_the_gain_as_the_demo_of_a_motor_
     monkeypatch.setattr(extruder_mod, 'detect_hardware', lambda kl, axis: SimpleNamespace(
         accel_chip='adxl345', display=True))
     played = iter([1000., tuned, tuned, 1000.])            # DEFAULTS first, then TUNED first
-    monkeypatch.setattr(extruder_mod, 'measure', lambda hw, speed: (next(played), 0))
+    monkeypatch.setattr(extruder_mod, 'measure', lambda hw, speed, min_temp: (next(played), 0))
     assert extruder_mod.extruder_show(kl, 5.0, tmc.DRIVERS['2209'],
                                       {'tbl': 1, 'toff': 4, 'hstrt': 2, 'hend': 3}, None,
-                                      200.0) == 0
+                                      200.0, 170) == 0
     assert 'M118 ' + said in sent and 'M117 ' + shown in sent
 
 
@@ -358,7 +403,12 @@ def test_the_demo_says_the_filament_speed_it_plays_at(argv, said, monkeypatch, c
     monkeypatch.setattr(extruder_mod, 'Screen', lambda kl, display: SimpleNamespace(
         update=lambda *a, **k: None, final=lambda *a: None))
     played = []
-    monkeypatch.setattr(extruder_mod, 'measure', lambda hw, speed: (played.append(speed), (1000., 0))[1])
+
+    def play(hw, speed, min_temp):
+        played.append(speed)
+        return 1000., 0
+
+    monkeypatch.setattr(extruder_mod, 'measure', play)
     args = build_parser().parse_args(['extruder', '--demo', '--yes'] + argv)
     assert extruder_mod.extruder_tune(kl, args) == 0
     assert 'saved registers at %g mm/s of filament.' % said in capsys.readouterr().out

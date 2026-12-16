@@ -103,7 +103,7 @@ def run_extruder(monkeypatch, *params: str) -> 'tuple[list[str], list[tmc.Choppe
     monkeypatch.setattr(extruder_mod, 'save_winner_state',
                         lambda name, winner, *rest: winners.append(winner))
 
-    def measure(hw, speed):
+    def measure(hw, speed, min_temp):
         values = dict(re.findall(r'FIELD=(\w+) VALUE=(\d+)', sent[-1]))
         measured.append(tmc.Chopper(*(int(values[name]) for name in ('tbl', 'toff', 'hstrt', 'hend'))))
         return edgy(measured[-1]), 0

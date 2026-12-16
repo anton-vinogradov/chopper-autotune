@@ -251,11 +251,17 @@ Parameters: `MIN_FREQ`, `MAX_FREQ`, `HZ_PER_SEC`, `TOLERANCE`.
 
 ## CHOPPER_EXTRUDER
 
-Tune the **extruder's** chopper. On a direct-drive head the E motor sits right next to the accelerometer, and its chopper matters exactly where the A/B motors' does: at the mid-band resonance (measured: filament 5 mm/s rang 3× above the neighbours and separated register configs by 27 %; off-resonance the field is flat). **Heats the hotend first** (default `TEMP=200` — right for PLA and its composites, workable for PETG; ABS owners pass `TEMP=240`) so the loaded filament can move — no unloading.
+`CHOPPER_EXTRUDER` tunes the extruder motor. **Both tuning and `DEMO=1` heat the hotend and move filament.** The default is `TEMP=200` °C. Choose a temperature suitable for the loaded filament and hotend. The motor feeds a few millimetres and retracts the same length.
 
-The extruder advances the filament a few millimetres and retracts the same length. The tool checks the temperature because `FORCE_MOVE` bypasses Klipper’s cold-extrusion guard. Flow: resonance scan over filament speeds on stock registers → the same multi-start register descent the axis tune uses, at the peak, over the same ranges as `CHOPPER_TUNE` except `TPFD` → top-3 validation → `SAVE=1` writes `[tmcXXXX extruder]` (backup first); the winner is also remembered, so `SAVE_LAST=1` saves it later **without re-running the heated tune**. `SAVE_LAST=1` does the same as `CHOPPER_SAVE MOTOR=E`.
+[`FORCE_MOVE`](https://www.klipper3d.org/G-Codes.html#force_move) bypasses Klipper’s normal extrusion checks. Before sending each series of moves, the tool checks the [temperature and `can_extrude`](https://www.klipper3d.org/Status_Reference.html#heater) of `[extruder]`. It stops if the reported temperature is below `min_extrude_temp`, Klipper refuses extrusion or either reading is unavailable.
 
-The tool requests heater shutoff on exit. If a run fails, verify that the heater is off. `DEMO=1` plays Klipper defaults against the saved registers so you can hear the difference (heats too).
+If sensor updates stop, Klipper can still show the last temperature. The tool also checks `T0` in the `M105` reply. Once the firmware marks the reading stale, it returns zero and the tool stops. A missing or ambiguous `T0` also stops the run. If you have a custom `M105` macro, check that it reports the temperature of `[extruder]` once as `T0`.
+
+These checks cannot interrupt moves already sent. The tool asks Klipper to turn the heater off on exit, even if it was on at the start. After a failure, verify that the heater target is zero. Check the sensor and temperature settings before retrying.
+
+Tuning scans filament speeds on stock registers, searches at the resonance peak and rechecks up to three finalists. The register ranges match `CHOPPER_TUNE` except for `TPFD`. `SAVE=1` backs up the config and writes the winner to the extruder’s TMC section. To save the last winner later without heating again, use `SAVE_LAST=1` or `CHOPPER_SAVE MOTOR=E`.
+
+`DEMO=1` compares Klipper defaults with the tuned registers so you can hear the difference.
 
 It plays at `SPEED=`, or at 5 mm/s of filament without it: the speed where the E motor of the reference rig vibrated most. To hear the resonance of your printer, pass the speed from the tune's `Resonant filament speed` line as `SPEED=`. The show plays 2 rounds and swaps the order as `CHOPPER_DEMO` does: DEFAULTS and TUNED, then TUNED and DEFAULTS. At the end, `DEMO=1` prints the mean vibration on both and the gain, as `CHOPPER_DEMO` does: `Extruder, defaults 1040 -> tuned 1000: 1.04x less vibration`.
 

@@ -356,6 +356,7 @@ HOTEND = ('[extruder]\nstep_pin: P60\ndir_pin: P61\nenable_pin: !P62\nmicrosteps
           'min_temp: 0\nmax_temp: 300\ncontrol: pid\npid_Kp: 22\npid_Ki: 1\npid_Kd: 100\n'
           'nozzle_diameter: 0.4\nfilament_diameter: 1.75\n\n'
           '[tmc2209 extruder]\nuart_pin: P65\nrun_current: 0.5\nsense_resistor: 0.110\n\n')
+TUNED_HOTEND = HOTEND.replace('uart_pin: P65', 'uart_pin: P65\ndriver_TOFF: 4')
 
 
 @pytest.mark.parametrize('source', SOURCES)
@@ -376,6 +377,121 @@ def test_the_extruder_tune_heats_its_own_hotend_and_leaves_it_off(source):
     assert (210., 210.) in temperatures and {move['stepper'] for move in front.moves} == {'extruder'}
     assert heater.target_temp == 0 and chip.chopper() == stock
     assert front.status({'stepper_enable': None})['stepper_enable']['steppers']['extruder'] is False
+
+
+@pytest.mark.parametrize('source', SOURCES)
+@pytest.mark.parametrize('mode', [[], ['--demo']], ids=['tune', 'demo'])
+def test_extruder_stops_if_the_heat_up_ends_below_min_extrude_temp(source, mode):
+    from chopper_autotune import extruder
+    require(source)
+    hotend = TUNED_HOTEND.replace('min_temp: 0', 'min_temp: 0\nmin_extrude_temp: 200')
+    front = klipper_front.Front(source, printer_cfg(extra=hotend))
+    heater = front.printer.objects['extruder']
+    if source.startswith('kalico'):
+        # Kalico can report can_extrude even below the configured minimum.
+        heater.set_cold_extrude(True, None)
+    front.heat = lambda eventtime: front.sensors[0].callback(eventtime, 198.)
+
+    argv = ['extruder', '--temp', '200', '--speed', '5', '--yes'] + mode
+    with pytest.raises(collect.RunStopped, match='min_extrude_temp'):
+        run_tool(front, extruder.extruder_tune, argv)
+
+    assert_clean(front)
+    assert heater.smoothed_temp == 198. and heater.target_temp == 0
+    assert not front.moves
+    assert extruder.load_winner_state() is None
+
+
+@pytest.mark.parametrize('source', SOURCES)
+@pytest.mark.parametrize('mode', [['--save'], ['--demo']], ids=['tune', 'demo'])
+def test_extruder_checks_again_after_the_previous_moves_finish(source, mode, monkeypatch):
+    from chopper_autotune import extruder
+    require(source)
+    front = klipper_front.Front(source, printer_cfg(extra=TUNED_HOTEND))
+    chip, heater = front.chips['tmc2209 extruder'], front.printer.objects['extruder']
+    stock = chip.chopper()
+    run = front.run
+
+    def cool_during_wait(script):
+        error = run(script)
+        if script == 'M400' and front.moves:
+            front.sensors[0].callback(front.printer.reactor.monotonic(), 160.)
+        return error
+
+    monkeypatch.setattr(front, 'run', cool_during_wait)
+    monkeypatch.setattr('chopper_autotune.analyze._persist', lambda *args: pytest.fail('saved'))
+    with pytest.raises(collect.RunStopped, match='min_extrude_temp'):
+        run_tool(front, extruder.extruder_tune, ['extruder', '--yes'] + mode)
+
+    assert_clean(front)
+    assert sum('FORCE_MOVE STEPPER=extruder' in script for script in front.scripts) == 1
+    assert not heater.can_extrude and heater.target_temp == 0
+    assert chip.chopper() == stock
+    assert front.status({'stepper_enable': None})['stepper_enable']['steppers']['extruder'] is False
+    assert extruder.load_winner_state() is None
+
+
+@pytest.mark.parametrize('source', SOURCES)
+def test_extruder_stops_when_the_last_hot_reading_goes_stale(source, monkeypatch):
+    from chopper_autotune import extruder
+    require(source)
+    front = klipper_front.Front(source, printer_cfg(extra=TUNED_HOTEND))
+    heater = front.printer.objects['extruder']
+    mcu = heater.mcu_pwm.get_mcu()
+    run = front.run
+
+    def lose_sensor(script):
+        error = run(script)
+        if 'FORCE_MOVE STEPPER=extruder' in script:
+            # The MCU clock advances for 30 s without another sensor callback.
+            mcu.estimated_print_time = lambda eventtime: heater.last_temp_time + 30.
+        return error
+
+    monkeypatch.setattr(front, 'run', lose_sensor)
+    with pytest.raises(collect.RunStopped, match='M105'):
+        run_tool(front, extruder.extruder_tune, ['extruder', '--demo', '--yes'])
+
+    assert_clean(front)
+    assert heater.can_extrude and heater.get_status(0.)['temperature'] == 200.
+    assert heater.get_temp(0.) == (0., 0.)
+    assert sum('FORCE_MOVE STEPPER=extruder' in script for script in front.scripts) == 1
+
+
+@pytest.mark.parametrize('reply, error, message', [
+    ({'temperature': 200., 'can_extrude': False}, collect.RunStopped, 'can_extrude=False'),
+    ({'temperature': 200., 'can_extrude': 1}, collect.RunStopped, 'can_extrude=1'),
+    ({'temperature': 200.}, collect.RunStopped, 'can_extrude'),
+    ({'temperature': None, 'can_extrude': True}, collect.RunStopped, 'temperature=None'),
+    ({'temperature': float('nan'), 'can_extrude': True}, collect.RunStopped, 'temperature=nan'),
+    (OSError('query failed'), collect.RunStopped, 'query failed'),
+    (KeyboardInterrupt(), KeyboardInterrupt, None),
+])
+def test_extruder_requires_live_readiness_before_moving(reply, error, message, monkeypatch):
+    from chopper_autotune import extruder
+    require(SOURCES[-1])
+    front = klipper_front.Front(SOURCES[-1], printer_cfg(extra=HOTEND))
+    heater = front.printer.objects['extruder']
+    kl = front.connect()
+    request = kl.request
+
+    def interrupt_query(method, params=None, **kwargs):
+        if method == 'objects/query' and 'extruder' in params['objects']:
+            if isinstance(reply, BaseException):
+                raise reply
+            return {'status': {'extruder': reply}}
+        return request(method, params, **kwargs)
+
+    monkeypatch.setattr(kl, 'request', interrupt_query)
+    args = build_parser().parse_args(['extruder', '--yes', '--speed', '5'])
+    try:
+        with pytest.raises(error, match=message):
+            extruder.extruder_tune(kl, args)
+    finally:
+        kl.close()
+
+    assert_clean(front)
+    assert heater.can_extrude and heater.target_temp == 0
+    assert not front.moves
 
 
 @pytest.mark.parametrize('source', SOURCES)

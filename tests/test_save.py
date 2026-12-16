@@ -1263,7 +1263,7 @@ def test_an_extruder_tune_that_saves_is_rolled_back_too(monkeypatch):
                        ('detect_hardware', lambda kl, axis: SimpleNamespace(accel_chip='adxl345',
                                                                            display=False)),
                        ('resolve_extruder_stealth', lambda kl, driver, stealth: None),
-                       ('measure', lambda hw, speed: (100.0, 0))):
+                       ('measure', lambda hw, speed, min_temp: (100.0, 0))):
         monkeypatch.setattr(extruder, name, stub)
     parser = build_parser()
     extruder.extruder_tune(kl, parser.parse_args(_gcode_args(['extruder', 'SPEED=5', 'YES=1', 'SAVE=1'],

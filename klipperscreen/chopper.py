@@ -115,7 +115,7 @@ class Panel(ScreenPanel):
             ("settings", _("3 Current"), "color3", "CHOPPER_CURRENT SAVE=1",
              _("Step 3 — estimate run current from free-air stress at 100–200 mm/s belt speed and WRITE it into the config. Nozzle contact and higher speeds are not tested. Afterwards step 4 = Tune again, then verify with representative prints. If steps are lost, restore the previous working run_current and tune again.")),
             ("extrude", _("5 Extruder"), "color4", "CHOPPER_EXTRUDER SAVE=1",
-             _("Step 5 — tune the extruder chopper, SAVE the winner and restart Klipper. The hotend will HEAT to 200C (filament stays in), ~10 minutes; the heater turns off when done. Restore undoes.")),
+             _("Step 5 heats the hotend to 200°C and moves the loaded filament for about 10 minutes. Cancel if 200°C is unsuitable for your filament or hotend. The tool tunes the extruder, requests heater shutoff, saves the winner and restarts Klipper.")),
             # row 2 — the optional check + supporting actions
             ("increase", _("Envelope"), "color1", "CHOPPER_ENVELOPE",
              _("Optional check — verify the speed/acceleration headroom: worst-case stress with the endstop referee, ~7 minutes. Finish the plan with Klipper's Input Shaper panel.")),

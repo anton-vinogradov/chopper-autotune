@@ -437,7 +437,7 @@ def test_a_tmc2240_without_hold_current_is_named(capsys):
     assert 'cool the drivers' in note[0] and 'not below' not in note[0]   # not "lower hold_current"
 
 
-def test_a_dwell_capture_checks_the_guard_every_second():
+def test_capture_checks_before_a_move_script_and_each_second_of_a_dwell():
     from chopper_autotune.collect import capture_stream
     calls = []
     kl = SimpleNamespace(gcode=lambda script: calls.append(script), print_time=lambda: 10.0,
@@ -447,11 +447,10 @@ def test_a_dwell_capture_checks_the_guard_every_second():
     capture_stream(hw, 'G4 P2500', 2.3, lambda: calls.append('check'))
     assert calls == ['M400', 'check', 'G4 P1000\nM400', 'check', 'G4 P1000\nM400',
                      'check', 'G4 P500\nM400']
-    # without a guard, or for a move, the script runs as one
     calls.clear()
     capture_stream(hw, 'FORCE_MOVE STEPPER=stepper_x DISTANCE=10 VELOCITY=50', 0.2,
                    lambda: calls.append('check'))
-    assert calls == ['M400', 'FORCE_MOVE STEPPER=stepper_x DISTANCE=10 VELOCITY=50\nM400']
+    assert calls == ['M400', 'check', 'FORCE_MOVE STEPPER=stepper_x DISTANCE=10 VELOCITY=50\nM400']
 
 
 def test_a_run_stops_at_the_first_move_after_klipper_shut_down():

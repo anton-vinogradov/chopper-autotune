@@ -911,6 +911,9 @@ class Front:
             if obj is None or not hasattr(obj, 'get_status'):
                 continue
             status = obj.get_status(0.)
+            if name == 'extruder':
+                # PrinterExtruder adds this field to its heater's status.
+                status['can_extrude'] = obj.can_extrude
             out[name] = {field: value for field, value in status.items()
                          if fields is None or field in fields}
         return out

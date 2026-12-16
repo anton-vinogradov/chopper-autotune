@@ -403,7 +403,7 @@ def test_the_extruder_tune_remembers_its_hearing_and_save_last_uses_it(monkeypat
     monkeypatch.setattr(extruder, 'refuse_if_printing', lambda kl: None)
     monkeypatch.setattr(extruder, 'Screen', lambda kl, display: SimpleNamespace(
         update=lambda *a, **k: None, final=lambda *a: None))
-    monkeypatch.setattr(extruder, 'measure', lambda hw, speed: (100.0, 0))
+    monkeypatch.setattr(extruder, 'measure', lambda hw, speed, min_temp: (100.0, 0))
     edge = tmc.Chopper(0, 5, 0, 0)                  # 30.0 kHz: heard under 31, not under 30
     monkeypatch.setattr(extruder, 'descent', lambda *args, **kwargs: (edge, {edge: 100.0}))
     extruder.extruder_tune(kl, build_parser().parse_args(

@@ -522,8 +522,8 @@ def build_parser() -> argparse.ArgumentParser:
     e = sub.add_parser('extruder', help='tune the extruder chopper (HEATS the hotend; '
                                         'filament stays loaded)')
     e.add_argument('--temp', type=float, default=200.0,
-                   help='hotend temperature in C, default 200 (PLA and composites; '
-                        'PETG ok; ABS owners: 240)')
+                   help='hotend temperature in C, default 200. Choose a temperature suitable '
+                        'for the loaded filament and hotend')
     e.add_argument('--speed', type=float, default=None,
                    help='skip the resonance scan and descend at this filament speed (mm/s)')
     e.add_argument('--min-speed', type=int, default=1, help='scan start, filament mm/s')
