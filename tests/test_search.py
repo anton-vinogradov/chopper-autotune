@@ -170,33 +170,92 @@ def test_descent_stops_when_stable():
     assert len(calls) == len(set(calls))  # cache wrapper: every combo evaluated once
 
 
-def make_grid_dataset(tmp_path):
+def make_grid_dataset(tmp_path, omit=None):
     ds = Dataset.create(tmp_path / 'grid', {
         'driver': '2209', 'stepper': 'stepper_x',
         'baseline_registers': {'tbl': 2, 'toff': 3, 'hstrt': 5, 'hend': 0},
     })
     for t, o, hs, he in itertools.product(range(0, 4), range(1, 9), range(0, 8), range(0, 16)):
         combo = tmc.Chopper(t, o, hs, he)
-        if tmc.validate(combo) is not None:
+        if tmc.validate(combo) is not None or combo == omit:
             continue
-        for direction in ('fwd', 'rev'):
-            ds.append({'id': '%s_v58_i0_%s' % (combo.label(), direction), 'kind': 'move',
+        for direction in (1, -1):
+            ds.append({'id': measurement_id(combo, 58, 0, direction), 'kind': 'move',
+                       'direction': direction, 'speed': 58, 'iteration': 0,
                        'status': 'ok', 'tbl': t, 'toff': o, 'hstrt': hs, 'hend': he,
                        'score': {'median_magnitude': surface(combo)}})
     return ds
 
 
-def test_simulate_on_synthetic_grid(tmp_path, capsys):
+def test_simulate_legacy_grid_does_not_infer_coverage_from_observed_bounds(tmp_path, capsys):
     ds = make_grid_dataset(tmp_path)
     args = argparse.Namespace(dataset=str(ds.root), audible_weight=0.25)
     assert run_simulate(args) == 0
     out = capsys.readouterr().out
     assert 'Descent best: tbl1_toff6_hstrt4_hend7' in out
+    assert 'Grid coverage: unknown' in out
+    assert 'Best recorded: tbl1_toff6_hstrt4_hend7' in out
+    assert 'global' not in out.lower()
+
+
+def test_simulate_never_rounds_a_grid_with_one_hole_up_to_full_coverage(tmp_path, capsys):
+    ds = make_grid_dataset(tmp_path, omit=tmc.Chopper(2, 4, 3, 5))
+    ds.update_manifest(speeds=[58], iterations=1, **FULL.manifest_fields())
+    assert run_simulate(argparse.Namespace(dataset=ds.root)) == 0
+    out = capsys.readouterr().out
+    assert 'Grid coverage: 3539/3540 combinations (>99.9%)' in out
+    assert 'global' not in out.lower()
+
+
+@pytest.mark.parametrize('search', ['descent', 'grid'])
+def test_simulate_distinguishes_visited_points_from_the_whole_grid(motor_b_2240, capsys, search):
+    # Rows are HEND 2..4, columns TPFD 4..6. At 108, changing either field alone
+    # looks worse. Descent never requests the four missing combinations.
+    levels = ((108, 115, 144), (115, 102, 111), (144, 111, 100))
+    motor_b_2240.magnitude = lambda c, i: levels[c.hend - 2][c.tpfd - 4]
+    args = build_parser().parse_args(['collect', '--axis', 'y', '--speed', '104',
+                                      '--search', search, '--tbl', '2', '--toff', '3',
+                                      '--hstrt', '5', '--hend', '2:4', '--tpfd', '4:6',
+                                      '--validate', '0', '--yes'])
+    code, root = collect(motor_b_2240.kl(), args)
+    assert code == 0
+    capsys.readouterr()
+    assert run_simulate(argparse.Namespace(dataset=root)) == 0
+    out = capsys.readouterr().out
+    assert 'Descent evaluated 5/9 combinations (55.6% of the grid)' in out
+    if search == 'descent':
+        assert 'Grid coverage: 5/9 combinations (55.6%)' in out
+        assert 'Best recorded: tbl2_toff3_hstrt5_hend2_tpfd4' in out
+        assert 'global' not in out.lower()
+    else:
+        assert 'Grid coverage: 9/9 combinations (100.0%)' in out
+        assert 'Gap to global optimum: 7.3%' in out
+
+
+def test_simulate_obeys_recorded_limits_even_after_a_wider_grid(motor_b_2240, capsys):
+    # TPFD stays at its configured value. The new ranges skip TOFF 5 as audible
+    # and exclude HEND 13 by the hysteresis cap.
+    motor_b_2240.magnitude = lambda c, i: 10 if c.hend == 13 else 100
+    argv = ['collect', '--axis', 'y', '--speed', '104', '--tbl', '2', '--toff', '4:5',
+            '--hstrt', '5', '--hend', '12:13', '--validate', '0', '--yes']
+    first = build_parser().parse_args(argv + ['--max-hysteresis', '16'])
+    code, root = collect(motor_b_2240.kl(), first)
+    assert code == 0 and len(set(motor_b_2240.measured)) == 4
+    resume = build_parser().parse_args(argv + ['--dataset', str(root), '--skip-audible',
+                                               '--max-hysteresis', '15'])
+    assert collect(motor_b_2240.kl(), resume)[0] == 0
+    capsys.readouterr()
+    assert run_simulate(argparse.Namespace(dataset=root)) == 0
+    out = capsys.readouterr().out
+    assert 'Grid coverage: 1/1 combinations (100.0%)' in out
+    assert 'Descent best: tbl2_toff4_hstrt5_hend12 ->' in out
     assert 'Gap to global optimum: 0.0%' in out
 
 
 def grid_with_one_click(tmp_path, clean_magnitude):
-    ds = Dataset.create(tmp_path / 'grid', {'driver': '2209', 'search': 'grid',
+    space = tmc.Space(Range(2, 2), Range(1, 1), Range(0, 1), Range(0, 0))
+    ds = Dataset.create(tmp_path / 'grid', {'driver': '2209', 'search': 'grid', 'iterations': 1,
+                                            'speeds': [58], **space.manifest_fields(),
                                             **tmc.Hearing().manifest_fields()})
     for combo, magnitude in ((tmc.Chopper(2, 1, 0, 0), 100),
                              (tmc.Chopper(2, 1, 1, 0), clean_magnitude)):
@@ -229,6 +288,77 @@ def test_simulate_counts_clicks_per_move_like_a_resumed_descent(
     assert collect(stub_printer.kl(), args)[0] == 0
     assert not stub_printer.measured
     assert 'Descent best ' + winner in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('problem', ['failed', 'overflow'])
+def test_simulate_requires_both_directions_at_every_speed_and_iteration(tmp_path, capsys, problem):
+    ds = grid_with_one_click(tmp_path, 125)
+    ds.update_manifest(speeds=[58, 59], iterations=2)
+    incomplete = tmc.Chopper(2, 1, 1, 0)
+    for combo in (tmc.Chopper(2, 1, 0, 0), incomplete):
+        for speed, iteration, direction in itertools.product((58, 59), range(2), (1, -1)):
+            if speed == 58 and iteration == 0:
+                continue
+            move = {'id': measurement_id(combo, speed, iteration, direction), 'kind': 'move',
+                    'status': 'ok', 'direction': direction, 'speed': speed, 'iteration': iteration,
+                    **combo.fields(), 'score': {'median_magnitude': 10 if combo == incomplete else 100}}
+            if combo == incomplete and (speed, iteration, direction) == (59, 1, -1):
+                if problem == 'failed':
+                    move['status'] = 'failed'
+                else:
+                    move['score']['overflows'] = 1
+            ds.append(move)
+    # A later return stroke cannot fill in the missing move.
+    ds.append({'id': measurement_id(incomplete, 59, 2, -1), 'kind': 'move', 'status': 'ok',
+               'direction': -1, 'speed': 59, 'iteration': 2, **incomplete.fields(),
+               'score': {'median_magnitude': 10}})
+    assert run_simulate(argparse.Namespace(dataset=ds.root)) == 0
+    out = capsys.readouterr().out
+    assert 'Grid coverage: 1/2 combinations (50.0%)' in out
+    assert 'Best recorded: tbl2_toff1_hstrt0_hend0' in out
+    assert 'global' not in out.lower()
+
+
+def test_simulate_rejects_duplicate_strokes(tmp_path):
+    ds = grid_with_one_click(tmp_path, 125)
+    ds.append(ds.moves()[0])
+    with pytest.raises(SystemExit, match='duplicate move'):
+        run_simulate(argparse.Namespace(dataset=ds.root))
+
+
+def test_simulate_rejects_a_demo_with_register_measurements(tmp_path):
+    ds = grid_with_one_click(tmp_path, 125)
+    ds.update_manifest(mode='demo')
+    with pytest.raises(SystemExit, match='register search dataset'):
+        run_simulate(argparse.Namespace(dataset=ds.root))
+
+
+@pytest.mark.parametrize('missing', ['speeds', 'iterations', 'hend', 'ranges', 'bounds'])
+def test_simulate_marks_a_partially_recorded_plan_as_unknown(tmp_path, capsys, missing):
+    ds = grid_with_one_click(tmp_path, 125)
+    if missing in ('hend', 'bounds'):
+        ranges = ds.manifest()['ranges']
+        ranges['hend'] = None if missing == 'hend' else [0]
+        ds.update_manifest(ranges=ranges)
+    elif missing == 'ranges':
+        ds.update_manifest(ranges='unknown')
+    else:
+        ds.update_manifest(**{missing: None})
+    assert run_simulate(argparse.Namespace(dataset=ds.root)) == 0
+    out = capsys.readouterr().out
+    assert 'Grid coverage: unknown' in out
+    assert 'global' not in out.lower()
+
+
+def test_simulate_ignores_extra_measurements_of_the_leaders(tmp_path, capsys):
+    ds = grid_with_one_click(tmp_path, 125)
+    combo = tmc.Chopper(2, 1, 1, 0)
+    for direction in (1, -1):
+        ds.append({'id': measurement_id(combo, 58, 1, direction), 'kind': 'move', 'status': 'ok',
+                   'direction': direction, 'speed': 58, 'iteration': 1, **combo.fields(),
+                   'score': {'median_magnitude': 400}})
+    assert run_simulate(argparse.Namespace(dataset=ds.root)) == 0
+    assert 'Global best:  tbl2_toff1_hstrt1_hend0 -> 125.0' in capsys.readouterr().out
 
 
 def test_clicks_can_change_the_start_for_the_next_motor(tmp_path):
