@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import stat
@@ -12,8 +13,9 @@ from pathlib import Path
 
 from . import tmc
 from .check_host import motor_values
-from .dataset import scan_id, valid_magnitude, validation_incomplete
+from .dataset import measurement_id, scan_id, valid_magnitude, validation_incomplete
 from .peaks import find_peaks, recommend, smooth
+from .review import REFERENCES, change_percent
 
 
 MANIFEST_BYTES = 128 * 1024
@@ -53,6 +55,8 @@ def read_manifest(root: Path) -> dict:
 
 
 def _registers(row: dict, driver: tmc.Driver) -> tmc.Chopper:
+    if not isinstance(row, dict):
+        raise ValueError
     fields = [row.get(key) for key in ('tbl', 'toff', 'hstrt', 'hend')]
     if 'tpfd' in row:
         if not driver.has_tpfd:
@@ -105,11 +109,15 @@ def _moves(root, driver, scan, quality):
                 overflow = score.get('overflows', 0)
                 if type(overflow) is not int or overflow < 0:
                     raise ValueError
+                clicks = score.get('clicks')
+                if clicks is not None and (type(clicks) is not int or not 0 <= clicks <= 1e9):
+                    raise ValueError
                 key = combo, speed, iteration, direction
-                if identifier is not None and not isinstance(identifier, str):
-                    raise ValueError
-                if scan and identifier is not None and identifier != scan_id(speed, iteration, direction):
-                    raise ValueError
+                if identifier is not None:
+                    expected = (scan_id(speed, iteration, direction) if scan else
+                                measurement_id(combo, speed, iteration, direction))
+                    if identifier != expected:
+                        raise ValueError
                 if key in seen or identifier in ids:
                     quality['duplicates'] += 1
                     continue
@@ -123,7 +131,7 @@ def _moves(root, driver, scan, quality):
             except (KeyError, TypeError, ValueError, RecursionError):
                 quality['invalid'] += 1
                 continue
-            yield combo, speed, iteration, direction, magnitude
+            yield combo, speed, iteration, direction, magnitude, clicks
     if scan and quality['failed'] and not failed_ids:
         quality['all_failures_retried'] = True
 
@@ -142,7 +150,7 @@ def _scan(report, manifest, moves):
     plan = set(speeds) if planned else set()
     observed = 0
     values = defaultdict(list)
-    for _, speed, iteration, _, magnitude in moves:
+    for _, speed, iteration, _, magnitude, _ in moves:
         if speed in plan and iteration < iterations:
             observed += 1
         values[speed].append(magnitude)
@@ -179,9 +187,60 @@ def _demo_move(name, iteration, direction, rounds, repeats, report_mode):
             and direction == (1 if position % 2 == 0 else -1))
 
 
+def _final_plan(manifest, driver, winner):
+    marker = manifest['final_rounds']
+    first, count = marker['first'], marker['count']
+    speeds = manifest['speeds']
+    references = marker['references']
+    if (type(first) is not int or type(count) is not int or first < 1 or count <= 0
+            or first + count > MAX_RECORDS or manifest.get('cleanup_complete') is not True
+            or not isinstance(speeds, list) or not 0 < len(speeds) <= MAX_SPEEDS
+            or not all(map(_speed, speeds)) or sorted(set(speeds)) != speeds
+            or not isinstance(references, dict) or not references
+            or not references.keys() <= REFERENCES):
+        raise ValueError
+    sets = {tmc.Chopper(**winner): 'winner'}
+    for label, registers in references.items():
+        combo = _registers(registers, driver)
+        if combo in sets:
+            raise ValueError
+        sets[combo] = label
+    return sets, range(first, first + count)
+
+
+def _comparisons(groups, selected, references, speeds, rounds, repeats):
+    def samples(name, speed, direction):
+        values, clicks = [], []
+        for index in rounds:
+            rows = groups.get((name, speed, direction, index), ())
+            if len(rows) != repeats:
+                raise ValueError
+            values.append(statistics.mean(m for m, _ in rows))
+            clicks.extend(c for _, c in rows)
+        return values, None if None in clicks else sum(clicks)
+
+    comparisons = []
+    for speed in speeds:
+        for side, direction in (('forward', 1), ('reverse', -1)):
+            measured, clicks = samples(selected, speed, direction)
+            for name in references:
+                baseline, other_clicks = samples(name, speed, direction)
+                changes = [change_percent(a, b) for a, b in zip(measured, baseline)]
+                change = change_percent(statistics.mean(measured), statistics.mean(baseline))
+                if not all(map(math.isfinite, [change, *changes])):
+                    raise ValueError
+                comparisons.append(dict(speed=speed, direction=side, reference=name,
+                                        pairs=len(rounds) * repeats, change_pct=change,
+                                        round_pct=changes,
+                                        clicks=dict(selected=clicks, reference=other_clicks)))
+    return comparisons
+
+
 def _register_moves(report, manifest, moves, driver):
-    # Older runs do not mark the final rounds. Pooling every move cannot establish a gain.
     groups = defaultdict(list)
+    final = defaultdict(list)
+    sets = {}
+    report['final_comparisons'] = []
     speeds = set()
     demo = report['mode'] == 'demo'
     unpaired = set()
@@ -207,7 +266,12 @@ def _register_moves(report, manifest, moves, driver):
         if not report['winner'] and 'cleanup_incomplete' not in report['issues']:
             report['issues'].append('validation_incomplete' if validation_incomplete(manifest)
                                     else 'unknown_winner')
-    for combo, speed, iteration, direction, magnitude in moves:
+        if report['winner'] and manifest.get('final_rounds') is not None:
+            try:
+                sets, rounds = _final_plan(manifest, driver, report['winner'])
+            except (KeyError, TypeError, ValueError):
+                report['issues'].append('invalid_final_plan')
+    for combo, speed, iteration, direction, magnitude, clicks in moves:
         speeds.add(speed)
         if len(speeds) > MAX_SPEEDS:
             raise ValueError('too many speeds for a report')
@@ -224,12 +288,19 @@ def _register_moves(report, manifest, moves, driver):
                         report['issues'].append('outside_plan')
                     continue
                 report['quality']['missing'] -= 1
+                index = iteration if report_mode else iteration // (4 * repeats)
+                final[name, speed, direction, index].append((magnitude, clicks))
             report['compared'][name] = combo.fields()
-        elif combo.fields() == report['winner']:
+        else:
+            if combo in sets:
+                if iteration in rounds:
+                    final[sets[combo], speed, direction, iteration].append((magnitude, clicks))
+                elif iteration >= rounds.stop and 'invalid_final_plan' not in report['issues']:
+                    report['issues'].append('invalid_final_plan')
+            if combo.fields() != report['winner']:
+                continue
             name = 'winner'
             unpaired.symmetric_difference_update({(speed, iteration)})
-        else:
-            continue
         groups[name, direction].append(magnitude)
     _quality_issues(report)
     report['speeds'] = sorted(speeds)
@@ -241,6 +312,28 @@ def _register_moves(report, manifest, moves, driver):
             sides[side] = {'count': len(data), 'mean': statistics.mean(data) if data else None}
         if unpaired or not groups[name, 1] or len(groups[name, 1]) != len(groups[name, -1]):
             report['issues'].append(name + '_incomplete_directions')
+    if report['issues']:
+        return
+    try:
+        if demo:
+            report['final_comparisons'] = _comparisons(
+                final, 'tuned', ['default'], [manifest['speed']], range(rounds), repeats)
+        elif sets:
+            if report['speeds'] != manifest['speeds']:
+                raise ValueError
+            report['final_comparisons'] = _comparisons(
+                final, 'winner', [s for s in sets.values() if s != 'winner'],
+                report['speeds'], rounds, 1)
+    except ValueError:
+        report['issues'].append('incomplete_final_rounds')
+        return
+    if sets:
+        report['final_sets'] = {name: combo.fields() for combo, name in sets.items()}
+        limit = manifest.get('audible_khz')
+        if type(limit) in (float, int) and 0 <= limit <= 1e9:
+            hearing = tmc.Hearing(limit_hz=limit * 1000)
+            report['whine_risk'] = {name: hearing.audible(combo, driver)
+                                    for combo, name in sets.items()}
 
 
 def _recorded(manifest, driver):

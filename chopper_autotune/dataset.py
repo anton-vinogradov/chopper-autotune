@@ -10,6 +10,8 @@ from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
 
+from .tmc import Chopper
+
 RESULTS_HOME = Path('~/printer_data/config/chopper-autotune').expanduser()
 RAW_DB = 'raw.sqlite3'
 NON_TUNING_MODES = ('find-speed', 'demo', 'resonance-map')
@@ -17,6 +19,10 @@ NON_TUNING_MODES = ('find-speed', 'demo', 'resonance-map')
 
 def scan_id(speed: int, iteration: int, direction: int) -> str:
     return 'v%03d_i%d_%s' % (speed, iteration, 'fwd' if direction > 0 else 'rev')
+
+
+def measurement_id(combo: Chopper, speed: int, iteration: int, direction: int) -> str:
+    return '%s_v%d_i%d_%s' % (combo.label(), speed, iteration, 'fwd' if direction > 0 else 'rev')
 
 
 def valid_magnitude(value) -> bool:

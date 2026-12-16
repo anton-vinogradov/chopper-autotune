@@ -97,6 +97,15 @@ def show_run(run):
         for label, sides in run['directions'].items():
             print('  %s moves: %d forward, %d reverse' %
                   (label, sides['forward']['count'], sides['reverse']['count']))
+        if not run['final_comparisons']:
+            print('  No verified final pairs by speed and direction.')
+        for row in run['final_comparisons']:
+            reference = 'DEMO reference' if row['reference'] == 'default' else row['reference']
+            print('  %(speed)d mm/s %(direction)s vs %(reference)s: %(change_pct)+.1f%% mean '
+                  '(%(pairs)d pairs)' % dict(row, reference=reference))
+        if run.get('whine_risk'):
+            print('  Estimated whine risk:', ', '.join(
+                name for name, risk in run['whine_risk'].items() if risk) or 'none flagged')
 
 
 def main(argv=None):

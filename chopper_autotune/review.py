@@ -10,6 +10,38 @@ from statistics import mean
 
 from . import dataset, tmc
 
+FIXED_TPFD = 'defaults (TPFD unchanged)'
+REFERENCES = {'yours', 'defaults', FIXED_TPFD, 'candidate'}
+
+
+def change_percent(selected: float, reference: float) -> float:
+    return round(100 * (selected / reference - 1), 1)
+
+
+def direction_changes(selected, reference, speed_index):
+    """back_to_back records a forward and a reverse move at each speed, in order."""
+    offset = 2 * speed_index
+    return [change_percent(mean(row['magnitudes'][i] for row in selected),
+                           mean(row['magnitudes'][i] for row in reference))
+            for i in (offset, offset + 1)]
+
+
+def report_directions(rounds, speeds, chosen, current, stock, candidate, custom_tpfd):
+    """Keep the iteration range so offline reports never pair search moves with final moves."""
+    references = {}
+    defaults = FIXED_TPFD if custom_tpfd else 'defaults'
+    seen = {chosen}
+    for name, combo in (('yours', current), (defaults, stock), ('candidate', candidate)):
+        if combo in rounds and combo not in seen:
+            seen.add(combo)
+            references[name] = combo.fields()
+            for index, speed in enumerate(speeds):
+                changes = direction_changes(rounds[chosen], rounds[combo], index)
+                print('Final mean at %d mm/s vs %s: forward %+.1f%%, reverse %+.1f%%'
+                      % (speed, name, *changes))
+    return dict(first=rounds[chosen][0]['iteration'], count=len(rounds[chosen]),
+                references=references)
+
 
 def comparison(rounds, chosen, current, stock) -> dict:
     """Keep the paired vibration measurements separate from the scores used to pick a motor's
@@ -19,9 +51,12 @@ def comparison(rounds, chosen, current, stock) -> dict:
 
     # When the search picked the loaded registers and there is no other
     # candidate, validation needs no paired moves. Nothing would change.
-    return {'current': current.fields() if current == chosen or current in rounds else None,
-            'yours': magnitudes(current), 'defaults': magnitudes(stock),
-            'selected': magnitudes(chosen)}
+    result = {'current': current.fields() if current == chosen or current in rounds else None,
+              'yours': magnitudes(current), 'defaults': magnitudes(stock),
+              'selected': magnitudes(chosen)}
+    if current in rounds and chosen != current:
+        result['directions'] = direction_changes(rounds[chosen], rounds[current], 0)
+    return result
 
 
 def compared(manifest: dict) -> bool:
@@ -60,6 +95,9 @@ def result_line(manifest: dict, motor: str, managed: bool) -> str:
         line += 'vs yours (Klipper defaults) ' + yours
     else:
         line += 'vs yours %s, vs Klipper %s' % (yours, defaults)
+    if 'directions' in result:
+        line += '. Mean vs yours by direction: forward %+.1f%%, reverse %+.1f%%' % tuple(
+            result['directions'])
     if managed:
         line += '. Managed by klipper_tmc_autotune'
     elif not ours:

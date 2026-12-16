@@ -235,3 +235,96 @@ def test_manifest_and_log_reads_have_size_limits(tmp_path, monkeypatch):
     monkeypatch.setattr(check_results, 'MANIFEST_BYTES', 1)
     with pytest.raises(ValueError, match='manifest.json'):
         read_manifest(tmp_path)
+
+
+def final_moves():
+    # Earlier search results point the other way. The last two rounds also
+    # differ in magnitude, so averaging their percentages gives a wrong answer.
+    manifest = dict(search='grid', winner=TUNED.fields(), cleanup_complete=True,
+                    speeds=[60, 61], audible_khz=30,
+                    final_rounds=dict(first=3, count=2, references={'yours': STOCK.fields()}))
+    rows = []
+    for speed in (60, 61):
+        for direction in (1, -1):
+            for combo in (STOCK, TUNED):
+                values = [10, 100, 300] if combo == STOCK else [500, 60, 180]
+                if combo == TUNED and (speed, direction) == (60, -1):
+                    values = [10, 100, 700]
+                for i, value in zip([0, 3, 4], values):
+                    rows.append(dict(kind='move', status='ok', speed=speed, iteration=i,
+                                     direction=direction, **combo.fields(),
+                                     score=dict(median_magnitude=value, clicks=int(i == 3))))
+    return manifest, rows
+
+
+def test_final_comparison_separates_speeds_directions_and_rounds(tmp_path):
+    manifest, rows = final_moves()
+    write_run(tmp_path, manifest, rows[::-1])
+    run = summarize(tmp_path)
+    assert not run['issues']
+    comparisons = run['final_comparisons']
+    assert [(row['speed'], row['direction'], row['change_pct']) for row in comparisons] == [
+        (60, 'forward', -40), (60, 'reverse', 100), (61, 'forward', -40), (61, 'reverse', -40)]
+    assert comparisons[1]['round_pct'] == [0, 133.3]
+    assert comparisons[1]['pairs'] == 2
+    assert comparisons[1]['reference'] == 'yours'
+    assert comparisons[1]['clicks'] == {'selected': 1, 'reference': 1}
+
+
+def test_whine_risk_uses_the_threshold_recorded_by_the_run(tmp_path):
+    manifest, rows = final_moves()
+    manifest['audible_khz'] = 42
+    write_run(tmp_path, manifest, rows)
+    assert summarize(tmp_path)['whine_risk'] == {'winner': False, 'yours': True}
+
+
+@pytest.mark.parametrize('bad', ['one move', 'whole round', 'duplicate', 'overflow', 'marker',
+                                 'unknown label', 'invalid reference', 'stale marker',
+                                 'wrong direction', 'old run'])
+def test_unreliable_final_comparison_has_no_percentages(tmp_path, bad):
+    manifest, rows = final_moves()
+    if bad == 'one move':
+        rows.pop()
+    elif bad == 'whole round':
+        rows = [r for r in rows if r['iteration'] != 4]
+    elif bad == 'duplicate':
+        rows.append(rows[-1])
+    elif bad == 'overflow':
+        rows[-1]['score']['overflows'] = 1
+    elif bad == 'marker':
+        manifest['final_rounds']['first'] = 'private'
+    elif bad == 'unknown label':
+        manifest['final_rounds']['references'] = {'private': STOCK.fields()}
+    elif bad == 'invalid reference':
+        manifest['final_rounds']['references'] = {'yours': 'private'}
+    elif bad == 'stale marker':
+        manifest['final_rounds']['count'] = 1
+    elif bad == 'wrong direction':
+        rows[-1]['id'] = TUNED.label() + '_v61_i4_fwd'
+    else:
+        del manifest['final_rounds']
+    write_run(tmp_path, manifest, rows)
+    run = summarize(tmp_path)
+    assert not run['final_comparisons']
+    assert 'private' not in json.dumps(run)
+    if bad != 'old run':
+        assert run['issues']
+
+
+@pytest.mark.parametrize('report', [True, False])
+def test_demo_pairs_by_round_even_when_the_tuned_motor_goes_first(tmp_path, report):
+    repeats = 1 if report else 2
+    rows = []
+    for i, order in enumerate([(STOCK, TUNED), (TUNED, STOCK)]):
+        for combo in order:
+            for _ in range(repeats):
+                for direction in (1, -1):
+                    value = 100 if combo == STOCK else (80, 120)[i] + 10 * direction
+                    rows.append(dict(kind='move', status='ok', speed=104, **combo.fields(),
+                                     direction=direction, iteration=i if report else len(rows),
+                                     score=dict(median_magnitude=value)))
+    write_run(tmp_path, dict(mode='demo', default=STOCK.label(), tuned=TUNED.label(),
+                             speed=104, rounds=2, repeats=repeats, report=report), rows[::-1])
+    forward, reverse = summarize(tmp_path)['final_comparisons']
+    assert forward['round_pct'] == [-10, 30] and reverse['round_pct'] == [-30, 10]
+    assert forward['pairs'] == 2 * repeats and forward['clicks']['selected'] is None
