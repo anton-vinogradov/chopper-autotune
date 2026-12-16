@@ -66,9 +66,10 @@ class BulkSensor(threading.Thread):
                 self.clients.setdefault(sensor, []).append(request['params']['response_template'])
                 send(self.server_sock, {'id': request['id'], 'result': {}})
 
-    def push(self, sensor, data):
+    def push(self, sensor, data, overflows=0, errors=0):
+        params = {'data': data, 'overflows': overflows, 'errors': errors}
         for template in self.clients.get(sensor, []):
-            send(self.server_sock, dict(template, params={'data': data, 'overflows': 0}))
+            send(self.server_sock, dict(template, params=params))
 
 
 def test_request_response_roundtrip():
@@ -180,6 +181,60 @@ def test_batches_and_sample_window():
     kl.close()
 
 
+@pytest.mark.parametrize('counter', ['overflows', 'errors'])
+def test_stream_counts_new_losses_once_across_subscriptions(counter):
+    kl, server = make_pair()
+    klipper = BulkSensor(server)
+    klipper.start()
+    try:
+        kl.subscribe_accel('adxl345')
+        for t, total in enumerate([0, 2, 2, 3], 1):
+            if t == 3:
+                kl.subscribe_accel('adxl345')   # Tune switches from scan to search
+            klipper.push('adxl345', [[t, 1, 2, 3]], **{counter: total})
+            kl.wait_for_sample(t)
+            assert kl.overflows == total
+    finally:
+        kl.close()
+
+
+def test_counter_reset_keeps_losses_in_the_first_new_batch():
+    kl, server = make_pair()
+    batches = [
+        {'data': [[1, 1, 2, 3]], 'overflows': 2, 'errors': 1},
+        {'data': [[2, 1, 2, 3]], 'overflows': 1, 'errors': 0},
+        {'data': [[3, 1, 2, 3]], 'overflows': 1, 'errors': 1},
+    ]
+    try:
+        Responder(server, {}, batches).start()
+        kl.subscribe_accel('adxl345')
+        kl.wait_for_sample(3)
+        assert kl.overflows == 5
+    finally:
+        kl.close()
+
+
+def test_switching_back_to_a_sensor_ignores_losses_while_it_was_inactive():
+    kl, server = make_pair()
+    klipper = BulkSensor(server)
+    klipper.start()
+    try:
+        kl.subscribe_accel('adxl345 head')
+        klipper.push('head', [[1, 1, 2, 3]], overflows=1)
+        kl.wait_for_sample(1)
+        kl.subscribe_accel('adxl345 bed')
+        klipper.push('head', [[2, 1, 2, 3]], overflows=2)
+        klipper.push('bed', [[2, 1, 2, 3]], overflows=1)
+        kl.wait_for_sample(2)
+        assert kl.overflows == 2
+        kl.subscribe_accel('adxl345 head')
+        klipper.push('head', [[3, 1, 2, 3]], overflows=2)
+        kl.wait_for_sample(3)
+        assert kl.overflows == 2
+    finally:
+        kl.close()
+
+
 def test_a_chip_is_subscribed_once_per_connection():
     # tune scans and then descends on one connection, both subscribing: Klipper sent
     # every batch once per request, so each sample reached the buffer twice
@@ -231,7 +286,7 @@ def test_beacon_batches_are_bare_sample_lists():
         template = request['params']['response_template']
         send(server_sock, {'header': ['time', 'x', 'y', 'z']})
         send(server_sock, {'id': request['id'], 'result': {}})
-        send(server_sock, dict(template, params=[[1.0, 1, 2, 3], [1.5, 4, 5, 6]]))
+        send(server_sock, dict(template, params=[[1.0, 1, 2, 3], None, [1.5, 4, 5, 6]]))
         send(server_sock, dict(template, params=[[2.0, 7, 8, 9], None, [2.5, 1, 1, 1]]))
     threading.Thread(target=serve, daemon=True).start()
     kl.subscribe_accel('beacon')
@@ -239,7 +294,7 @@ def test_beacon_batches_are_bare_sample_lists():
 
     assert 'sensor' not in requests[0]['params']        # Beacon refuses 'beacon'
     assert [s[0] for s in kl.samples_between(1.2, 2.2)] == [1.5, 2.0]
-    assert kl.overflows == 1                 # the sample Beacon could not decode
+    assert kl.overflows == 2                 # one undecodable sample in each batch
     kl.close()
 
 
