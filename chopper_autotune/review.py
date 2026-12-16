@@ -1,9 +1,10 @@
-"""One Tune result for the console, the touchscreen and the subsequent save."""
+"""One result for the console, the touchscreen and the subsequent save."""
 from __future__ import annotations
 
 import configparser
 import hashlib
 import json
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from statistics import mean
@@ -118,7 +119,7 @@ def invalidate():
 
 
 def review_id(lines: list, runs: list) -> str:
-    """Bind the displayed summary to the exact manifests eligible for this write."""
+    """Bind the displayed summary to the exact measurements eligible for this write."""
     encoded = json.dumps([lines, runs], sort_keys=True).encode()
     return hashlib.sha256(encoded).hexdigest()[:16]
 
@@ -127,11 +128,22 @@ def publish(lines: list, runs: list) -> str:
     from .collect import run_motors
     token = review_id(lines, runs)
     record = {'id': token, 'motors': run_motors(runs), 'lines': lines}
+    store(record)
+    return token
+
+
+def store(record: dict):
     dataset.save_json(path(), record)
     if dataset.load_json(path()) != record:
-        raise SystemExit('could not store the Tune review. Check disk space and permissions. '
+        raise SystemExit('could not store the review. Check disk space and permissions. '
                          'No settings saved.')
-    return token
+
+
+def motor_value(key: str, value):
+    if key == 'interpolate':
+        return True if value is None else configparser.ConfigParser.BOOLEAN_STATES.get(
+            str(value).lower())
+    return float(value) if value is not None else None
 
 
 def check_config(manifest: dict, settings: dict):
@@ -150,13 +162,7 @@ def check_config(manifest: dict, settings: dict):
             raise SystemExit('Tune review expired. Check the driver settings for ' + stepper)
         actual = driver_config(settings, stepper)
         for key, old in manifest['motor_settings'][stepper].items():
-            value = actual[key]
-            if key == 'interpolate':
-                value = True if value is None else configparser.ConfigParser.BOOLEAN_STATES.get(
-                    str(value).lower())
-            elif value is not None:
-                value = float(value)
-            if value != old:
+            if motor_value(key, actual[key]) != old:
                 raise SystemExit('Tune review expired. Check %s on %s' % (key, stepper))
 
 
@@ -178,13 +184,19 @@ class ReviewedSave:
         if self.record is None:
             invalidate()
             return
-        # A second tap or a new Tune while the confirmation was open cancels the write.
-        if dataset.load_json(path()) != self.record:
-            raise SystemExit(STALE)
-        try:
-            path().unlink()
-        except FileNotFoundError:
-            raise SystemExit(STALE) from None
+        consume_record(self.record, STALE)
+
+
+def consume_record(record: dict, stale: str, file: Path | None = None):
+    # A second tap or a new result while confirmation was open cancels the write.
+    if file is None:
+        file = path()
+    if dataset.load_json(file) != record:
+        raise SystemExit(stale)
+    try:
+        file.unlink()
+    except FileNotFoundError:
+        raise SystemExit(stale) from None
 
 
 def confirm(token: str | None, motors: str, items: list) -> ReviewedSave:
@@ -201,3 +213,139 @@ def confirm(token: str | None, motors: str, items: list) -> ReviewedSave:
             or token != review_id(record.get('lines'), runs)):
         raise SystemExit(STALE)
     return ReviewedSave(runs, record)
+
+
+EXPIRED = 'Measurement review expired. Repeat the measurement. Nothing saved.'
+
+
+def measurement_settings(settings: dict, motor: str) -> dict:
+    """Compare Klipper's typed settings and the values in the config files on equal terms."""
+    from .analyze import MOTOR_AXES
+    from .collect import driver_config
+    stepper = 'extruder' if motor == 'E' else 'stepper_' + MOTOR_AXES[motor]
+    drive = driver_config(settings, stepper)
+    driver = drive['driver']
+    section = settings['tmc%s %s' % (driver.name, stepper)]
+    motion = settings.get(stepper, {})
+    values = {key: motor_value(key, drive[key]) for key in ('run_current', 'microsteps', 'interpolate')}
+    return dict(values, driver=driver.name, autotune=drive['autotune'],
+                kinematics=settings.get('printer', {}).get('kinematics'),
+                rotation_distance=motor_value('rotation_distance', motion.get('rotation_distance')),
+                stealthchop_threshold=float(section.get('stealthchop_threshold') or 0),
+                registers=tmc.baseline_chopper(drive['baseline'], default=driver.default).fields())
+
+
+def measurement_result(record: dict) -> dict:
+    from . import current, extruder
+    if record['kind'] == 'extruder':
+        return dataset.load_json(extruder.STATE)
+    # current.json also keeps motors from older runs. Only this run's motors count.
+    state = dataset.load_json(current.STATE)
+    return {motor: state.get(motor) for motor in record['settings']} if isinstance(state, dict) else {}
+
+
+def measurement_id(record: dict, result: dict) -> str:
+    fields = dict(record)
+    fields.pop('id', None)
+    lines = fields.pop('lines')
+    return review_id(lines, [fields, result])
+
+
+def publish_measurement(kind: str, settings: dict, motors: str,
+                        result: dict, lines: list) -> str:
+    """Bind the command to this attempt even if two successive runs agree exactly."""
+    from .cli import command_line
+    # A coupled motor can set the common current even if its own setting stays unchanged.
+    measured = 'E' if kind == 'extruder' else result.keys()
+    record = dict(kind=kind, measured_at=time.time_ns(), motors=motors, lines=lines,
+                  settings={motor: measurement_settings(settings, motor) for motor in measured})
+    if not result or measurement_result(record) != result:
+        raise SystemExit('could not verify the measurement on disk. Check disk space and permissions. '
+                         'No settings saved.')
+    record['id'] = measurement_id(record, result)
+    store(record)
+    return command_line('save', motor=motors, review=record['id']) if motors else ''
+
+
+@dataclass
+class MeasurementSave:
+    record: dict
+    result: dict
+
+    def check(self, settings: dict):
+        from .analyze import MOTOR_AXES, save_refusal
+        from .collect import refuse_multi_motor
+        measured = self.record['settings']
+        if self.record['kind'] == 'current':
+            refuse_multi_motor(settings, ''.join(MOTOR_AXES[m] for m in measured))
+        else:
+            reason = save_refusal(settings, self.result['driver'], 'extruder',
+                                  fields=self.result['fields'], autotune=self.result.get('autotune'))
+            if reason:
+                raise SystemExit(reason)
+        for motor, before in measured.items():
+            try:
+                after = measurement_settings(settings, motor)
+            except (TypeError, ValueError):
+                raise SystemExit('Check the settings for motor %s. Nothing saved.' % motor) from None
+            for key, value in after.items():
+                if value != before.get(key):
+                    raise SystemExit('Measurement review expired. Check %s on motor %s. Nothing saved.'
+                                     % (key, motor))
+
+    def consume(self):
+        if measurement_result(self.record) != self.result:
+            raise SystemExit(EXPIRED)
+        consume_record(self.record, EXPIRED)
+
+
+def save_measurement(mk, args, loaded: dict) -> int:
+    """Use only the displayed result, never a fallback to a motor's latest Tune."""
+    from . import analyze
+    from .cli import command_line
+    record = dataset.load_json(path())
+    if (not isinstance(record, dict) or record.get('kind') not in ('current', 'extruder')
+            or not args.review or record.get('id') != args.review
+            or not args.motor or args.motor != record.get('motors')
+            or not isinstance(record.get('settings'), dict) or not record.get('lines')):
+        raise SystemExit(EXPIRED)
+    result = measurement_result(record)
+    if (not result or args.review != measurement_id(record, result)
+            or any(analyze.last_restore(m) > record['measured_at'] / 1e9 for m in record['settings'])):
+        raise SystemExit(EXPIRED)
+    if any(getattr(args, key, None) is not None for key in tmc.Hearing().manifest_fields()):
+        raise SystemExit('Use the reviewed CHOPPER_SAVE command without hearing overrides. Nothing saved.')
+
+    checked = MeasurementSave(record, result)
+    checked.check(loaded)
+    checked.check(analyze.restart_settings(mk))
+    lines = list(record['lines'])
+    if record['kind'] == 'extruder':
+        reason = analyze.inaudible_refusal(result, tmc.Hearing.of(recorded=result))
+        if reason:
+            raise SystemExit(reason)
+        combo = tmc.Chopper(**result['fields'])
+        lines.append(analyze.save_line('motor E', combo, 'the reviewed CHOPPER_EXTRUDER run',
+                                       args.dry_run, command_line('extruder')))
+        writes = [('tmc%s extruder' % result['driver'], analyze.register_options(result['fields']))]
+        what = 'the extruder registers'
+    else:
+        from .current import amps_text
+        writes, retune = [], ''
+        for motor in args.motor:
+            drive = record['settings'][motor]
+            amps = result[motor]['recommended']
+            if not 0 < result[motor]['threshold'] <= amps < drive['run_current']:
+                raise SystemExit(EXPIRED)
+            axis = analyze.MOTOR_AXES[motor]
+            writes.append(('tmc%s stepper_%s' % (drive['driver'], axis), {'run_current': amps_text(amps)}))
+            if not drive['autotune']:
+                retune += axis
+        if retune:
+            lines.append('After saving the new current, tune again with ' + command_line('tune', axis=retune))
+        what = 'the new run currents'
+    if args.dry_run:
+        analyze.tell(mk, lines + ['DRY_RUN=1: nothing written, Klipper keeps running'])
+    else:
+        analyze._persist(mk, writes, what, lines, checked)
+    return 0

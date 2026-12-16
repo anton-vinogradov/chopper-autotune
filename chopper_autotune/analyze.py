@@ -579,7 +579,7 @@ def move_old_copies(mk, dry_run: bool = False) -> dict:
 
 
 def _persist(mk, writes: 'list[tuple[str, dict[str, str]]]', what: str, lines: 'list[str]' = (),
-             checked: review.ReviewedSave | None = None):
+             checked: review.ReviewedSave | review.MeasurementSave | None = None):
     """Write options (driver_*, run_current) into config sections through the Moonraker
     files API: the old copies are moved first (move_old_copies), then all edits are made in
     memory, every touched file is backed up and the record of the save (LAST_SAVE)
@@ -819,7 +819,8 @@ def run_save(mk, items: 'list[tuple[dict, tmc.Chopper]]', extruder_state: 'dict 
 def run_save_currents(mk, items: 'list[tuple[str, str, float]]', lines: 'list[str]' = ()):
     """Persist (driver, stepper, amps) run currents, one restart for the batch. lines:
     what the console gets before the write (see _persist)."""
-    _persist(mk, [('tmc%s %s' % (driver, stepper), {'run_current': '%.2f' % amps})
+    from .current import amps_text
+    _persist(mk, [('tmc%s %s' % (driver, stepper), {'run_current': amps_text(amps)})
                   for driver, stepper, amps in items], 'the new run currents', lines)
 
 
@@ -1233,6 +1234,10 @@ def run_save_latest(args, motors: 'str | None' = None, runs: 'list[Path] | None'
     # Klipper read the old copies at its last start: each motor is weighed against the
     # config as Klipper reads it once they are gone
     token = getattr(args, 'review', None)
+    if token is not None:
+        pending = load_json(review.path())
+        if isinstance(pending, dict) and pending.get('kind') in ('current', 'extruder'):
+            return review.save_measurement(mk, args, loaded)
     # A rejected confirmation must leave even old backup files in place.
     # A successful write moves them in _persist.
     from_tune = token is not None or runs is not None

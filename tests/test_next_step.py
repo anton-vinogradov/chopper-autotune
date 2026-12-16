@@ -378,8 +378,8 @@ class Config:
     def list_config_files(self):
         return list(self.files)
 
-    def download_config(self, name):
-        return self.files[name]
+    def download_config(self, name, missing_ok=False):
+        return self.files.get(name) if missing_ok else self.files[name]
 
     def upload_config(self, name, content):
         self.events.append('upload ' + name)
@@ -452,6 +452,21 @@ def test_a_saved_current_names_the_tune_again_once_it_writes(monkeypatch, capsys
     assert mk.console()[-1].endswith(': CHOPPER_TUNE MOTOR=A SAVE=1')
 
 
+@pytest.mark.parametrize('immediate', [False, True])
+def test_common_current_cannot_round_past_the_other_motors_rating(monkeypatch, immediate):
+    from chopper_autotune import analyze
+    argv = ['current', '--min-current', '0.2']
+    if immediate:
+        argv.append('--save')
+    final, _, mk = run_current(monkeypatch, argv, configured=(0.836, 0.838))
+    if not immediate:
+        mk.settings = lambda: analyze.file_settings(mk.list_config_files(), mk.download_config)
+        monkeypatch.setattr(analyze, 'Moonraker', lambda url: mk)
+        analyze.run_save_latest(pasted(reviewed_save('B')))
+    assert mk.files['printer.cfg'].count('run_current: 0.836\n') == 2
+    assert 'B run_current 0.838 A -> 0.836 A' in final
+
+
 def test_a_current_the_config_cannot_take_names_no_tune(monkeypatch):
     # Klipper merges a section declared in two files; the tool refuses to guess which to edit
     twice = Config((1.2, 1.2))
@@ -473,21 +488,19 @@ def test_a_current_under_autotune_names_no_tune_of_its_motor(monkeypatch):
     assert mk.files['printer.cfg'].count('run_current: 0.82') == 2 and mk.console() == []
 
 
-@pytest.mark.parametrize('argv, command', [
-    (['current'], 'CHOPPER_CURRENT SAVE=1'),
+@pytest.mark.parametrize('argv, motors', [
+    (['current'], 'AB'),
     (['current', '--motor', 'b', '--margin', '2.5', '--min-current', '0.35', '--resolution',
-      '0.02', '--accel', '2500'],
-     'CHOPPER_CURRENT MOTOR=B MARGIN=2.5 MIN_CURRENT=0.35 RESOLUTION=0.02 ACCEL=2500 SAVE=1'),
-    (['current', '--motor', 'ab', '--per-motor'], 'CHOPPER_CURRENT PER_MOTOR=1 SAVE=1'),
+      '0.02', '--accel', '2500'], 'B'),
+    (['current', '--motor', 'ab', '--per-motor'], 'AB'),
 ])
-def test_a_current_not_saved_names_the_same_run_with_save(monkeypatch, capsys, argv, command):
+def test_current_offers_to_save_this_measurement(monkeypatch, capsys, argv, motors):
     final, _, mk = run_current(monkeypatch, argv)
-    # it measures again: the command runs the whole pattern, not a write of this result
-    assert final.endswith(' — to measure again and save: ' + command)
+    command = reviewed_save(motors)
+    assert final.endswith(' — to save: ' + command)
     assert mk.events == []
-    assert capsys.readouterr().out.splitlines()[-1] == 'To save, measure again: ' + command
-    # pasted into the console, it is this very run with SAVE=1
-    assert vars(pasted(command)) == dict(vars(build_parser().parse_args(argv)), save=True)
+    assert capsys.readouterr().out.splitlines()[-1] == 'To save: ' + command
+    assert pasted(command).command == 'save'
 
 
 def test_a_current_that_stays_names_no_next_step(monkeypatch, capsys):

@@ -14,7 +14,8 @@ import os
 import re
 import sys
 
-from .collect import (Screen, ThermalGuard, autotune_goal, confirmed, coupled_xy, detect_hardware,
+from . import review
+from .collect import (LCD_WIDTH, Screen, ThermalGuard, autotune_goal, confirmed, coupled_xy, detect_hardware,
                       home_xy, motor_label, refuse_blind_z_hop, refuse_if_printing,
                       refuse_multi_motor, run_restore)
 from .dataset import save_json
@@ -49,6 +50,9 @@ def bisect_threshold(holds, lo: float, hi: float, resolution: float) -> float:
     """Smallest verified holding current: hi is known to hold, lo known to slip."""
     while hi - lo > resolution:
         mid = round((lo + hi) / 2, 3)
+        # 0.301 - 0.300 can exceed 0.001 even though no milliamps remain between them.
+        if not lo < mid < hi:
+            break
         if holds(mid):
             hi = mid
         else:
@@ -328,6 +332,12 @@ def unify_recommendation(recommended: 'dict[str, float]', configured: 'dict[str,
     return {m: min(top, configured[m]) for m in recommended}
 
 
+def amps_text(amps: float) -> str:
+    """A coupled motor can inherit a three-decimal current limit. Never round it up."""
+    fixed = '%.2f' % amps
+    return fixed if float(fixed) == amps else str(amps)
+
+
 def run_current_tune(args) -> int:
     kl = Klippy(find_socket(args.socket)).connect()
     try:
@@ -337,6 +347,12 @@ def run_current_tune(args) -> int:
 
 
 def current_tune(kl: Klippy, args) -> int:
+    if not args.dry_run:
+        review.invalidate()
+    if not math.isfinite(args.margin) or args.margin < 1:
+        raise SystemExit('Use MARGIN=1 or higher to cover the measured threshold. Nothing moved.')
+    if not math.isfinite(args.resolution) or args.resolution < 0.001:
+        raise SystemExit('Use RESOLUTION=0.001 or higher. Nothing moved.')
     motors = ['x', 'y'] if args.axis == 'xy' else [args.axis]
     settings = kl.settings()
     refuse_multi_motor(settings, ''.join(motors))
@@ -344,6 +360,9 @@ def current_tune(kl: Klippy, args) -> int:
     board = hw[motors[0]]
     configured = {m: float(settings['tmc%s stepper_%s' % (hw[m].driver.name, m)]['run_current'])
                   for m in motors}
+    if not 0 < args.min_current <= min(configured.values()):
+        raise SystemExit('Use MIN_CURRENT above zero and no higher than the lowest run_current '
+                         'of the selected motors (%g A). Nothing moved.' % min(configured.values()))
     span = min(25.0, board.axis_span / 8)
     limits = live_limits(kl)
     per_axis = axis_limits(kl, board.kinematics)
@@ -432,8 +451,8 @@ def current_tune(kl: Klippy, args) -> int:
                                              args.resolution)
             thresholds[m] = threshold
             recommended[m] = min(configured[m], round(threshold * args.margin, 2))
-            print('  skip threshold ~%.2f A -> recommended run_current %.2f A (%.1fx margin)'
-                  % (threshold, recommended[m], args.margin))
+            print('  skip threshold ~%s A -> recommended run_current %s A (%.1fx margin)'
+                  % (amps_text(threshold), amps_text(recommended[m]), args.margin))
             screen.update('Chopper: %s current %.2fA' % (label, recommended[m]), force=True,
                           short='%s run %.2fA' % (label, recommended[m]))
     finally:
@@ -447,26 +466,36 @@ def current_tune(kl: Klippy, args) -> int:
                                    args.per_motor)
     if unified != recommended:
         print('\nCoupled-XY drive: both motors get the max of the recommendations '
-              '(%.2f A, capped by each motor\'s configured current) — shared '
+              '(%s A, capped by each motor\'s configured current) — shared '
               'kinematics, and the threshold gap is mechanical drag that drifts. '
-              'PER_MOTOR=1 keeps the measured split.' % max(unified.values()))
+              'PER_MOTOR=1 keeps the measured split.' % amps_text(max(unified.values())))
         recommended = unified
-    save_json(STATE, {motor_label(m): {'threshold': thresholds[m], 'recommended': recommended[m],
-                                       'margin': args.margin} for m in motors},
-              merge=True)                              # the panel's Results shows these
     from .cli import command_line
     changed = [m for m in motors if recommended[m] != configured[m]]
-    remeasure = command_line('current', args, save=True)
-    # the tune to run next reaches the console with the write (_persist), not before it
-    tail = ('' if not changed else ' \u2014 saving' if args.save
-            else ' \u2014 to measure again and save: ' + remeasure)
-    screen.final('Current: ' + ' \u00b7 '.join(
-        '%s skip %.2fA -> run %.2fA' % (motor_label(m), thresholds[m], recommended[m])
-        for m in motors) + ' (free-air test only; verify in prints)' + tail,
-        ' '.join('%s %.2fA' % (motor_label(m), recommended[m]) for m in motors))
+    if any(not 0 < thresholds[m] <= recommended[m] < configured[m] for m in changed):
+        raise SystemExit('Check MARGIN and MIN_CURRENT. The rounded current must cover the measured '
+                         'threshold. Nothing saved.')
+    result = {motor_label(m): {'threshold': thresholds[m], 'recommended': recommended[m],
+                               'margin': args.margin} for m in motors}
+    save_json(STATE, result, merge=True)
+    lines = []
+    for m in motors:
+        change = '-> %s A' % amps_text(recommended[m]) if m in changed else 'unchanged'
+        lines.append('%s run_current %s A %s (held at %s A)' %
+                     (motor_label(m), configured[m], change, thresholds[m]))
+    lines.append('This free-air test cannot predict lost steps during printing. Verify with a print.')
+    if args.save:
+        tail = ' — saving' if changed else ''
+    else:
+        motors_to_save = ''.join(map(motor_label, changed))
+        command = review.publish_measurement('current', settings, motors_to_save, result, lines)
+        tail = ' — to save: ' + command if command else ''
+    short = ' '.join('%s %sA' % (motor_label(m), amps_text(recommended[m])) for m in motors)
+    screen.final('Current: ' + ' · '.join(lines) + tail,
+                 short if len(short) <= LCD_WIDTH else 'See current.log')
     print('\n=== Summary ===')
     for m in motors:
-        print('[tmc%s stepper_%s]\nrun_current: %.2f' % (hw[m].driver.name, m, recommended[m]))
+        print('[tmc%s stepper_%s]\nrun_current: %s' % (hw[m].driver.name, m, amps_text(recommended[m])))
     if not changed:
         print('Nothing to save: recommended current equals the configured one')
     elif args.save:
@@ -479,5 +508,5 @@ def current_tune(kl: Klippy, args) -> int:
                           ['The chopper optimum depends on the run current, so tune again: '
                            + command_line('tune', axis=retune, save=True)] if retune else [])
     else:
-        print('To save, measure again: ' + remeasure)
+        print('To save: ' + command)
     return 0
