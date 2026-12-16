@@ -1,5 +1,5 @@
-"""KlipperScreen panel for chopper-autotune: a one-tap app to tune the motors, save the
-result, and play the audible before/after show from the touchscreen.
+"""KlipperScreen panel for chopper-autotune. Tune the motors, review the results,
+save them if wanted, and play the audible before/after show from the touchscreen.
 
 Buttons send the CHOPPER_* macros over the Klippy websocket; those macros launch the tool
 detached, so the screen stays responsive. Progress comes back on display_status.message
@@ -8,6 +8,7 @@ motor's default vs currently-saved registers.
 """
 import json
 import os
+import re
 
 import gi
 
@@ -25,6 +26,7 @@ DEFAULTS = {
     "tmc2130": (1, 4, 0, 7), "tmc2660": (2, 4, 3, 3),
 }
 STATE = os.path.expanduser("~/printer_data/config/chopper-autotune/state.json")
+REVIEW = os.path.expanduser("~/printer_data/config/chopper-autotune/review.json")
 BELTS_STATE = os.path.expanduser("~/printer_data/config/chopper-autotune/belts.json")
 ENVELOPE_STATE = os.path.expanduser("~/printer_data/config/chopper-autotune/envelope.json")
 MAP_STATE = os.path.expanduser("~/printer_data/config/chopper-autotune/map.json")
@@ -86,6 +88,8 @@ class Panel(ScreenPanel):
     def activate(self):
         """Called whenever the panel is (re)shown — recompute the marks and the idle
         table from the live config, not from whatever was true when it was built."""
+        if self.results_open:
+            self.hide_results()
         self.show_status(self.printer.get_stat("display_status", "message"))
 
     def __init__(self, screen, title):
@@ -96,18 +100,18 @@ class Panel(ScreenPanel):
         # the extruder's TMC section is "tmcXXXX extruder", so the same lookup works
         self.motors = (("stepper_x", "A"), ("stepper_y", "B"), ("extruder", "E"))
 
-        # the top rows ARE the plan: mechanics first (belts), tune the gantry motors,
-        # spend the bought torque margin on a cooler current (then Tune AGAIN — the
-        # chopper optimum depends on the current; that sandwich is measured, see the
-        # README plan), then the extruder; Envelope is the optional headroom check, and
-        # acceleration ringing belongs to Klipper's own Input Shaper panel afterwards
+        unavailable = self.unavailable()
+        tune_prompt = _("Tune A and B without saving? Clear the bed and stay with the printer. "
+                        "The printer will home and move. When Tune finishes, open Results "
+                        "to save or keep your settings.")
+        if _("3 Current") in unavailable:
+            tune_prompt += " " + _("Tune once, then continue with 5 Extruder.")
+        else:
+            tune_prompt += " " + _("If you change the current with 3 Current, repeat Tune.")
         actions = [
             ("move", _("1 Belts"), "color1", "CHOPPER_BELTS",
              _("Step 1 — mechanics first. Measure belt tension: follow the display and pluck the longest free span of each belt hard, like a guitar string, twice per belt. That is a side span on a small printer and the front span on a big one.")),
-            ("fine-tune", _("2,4 Tune"), "color2", "CHOPPER_TUNE MOTOR=AB SAVE=1",
-             _("Step 2 — tune both gantry motors' choppers at their resonances (~20 minutes of movement), SAVE the winners and restart Klipper. Run it once. Step 4 re-tunes for a new current from 3 Current, which does not work yet on an axis with two motors. Then continue with 5 Extruder. Restore undoes.")
-             if self.two_motors("stepper_x", "stepper_y") else
-             _("Steps 2 AND 4 — tune both gantry motors' choppers at their resonances (~20 minutes of movement), SAVE the winners and restart Klipper. First pass: continue with 3 Current; after Current, come back here for the second pass — the chopper optimum depends on the current. Restore undoes.")),
+            ("fine-tune", _("2,4 Tune"), "color2", "CHOPPER_TUNE MOTOR=AB", tune_prompt),
             ("settings", _("3 Current"), "color3", "CHOPPER_CURRENT SAVE=1",
              _("Step 3 — estimate run current from free-air stress at 100–200 mm/s belt speed and WRITE it into the config. Nozzle contact and higher speeds are not tested. Afterwards step 4 = Tune again, then verify with representative prints. If steps are lost, restore the previous working run_current and tune again.")),
             ("extrude", _("5 Extruder"), "color4", "CHOPPER_EXTRUDER SAVE=1",
@@ -125,7 +129,6 @@ class Panel(ScreenPanel):
              _("Map vibration vs speed on the current registers (~2 min, motor A)? Shows which speeds ring (VFAs) and which stay quiet; the peaks land in Results.")),
         ]
 
-        unavailable = self.unavailable()
         grid = Gtk.Grid(column_homogeneous=True, row_homogeneous=True, vexpand=False)
         self.buttons = {}
         self.commands = {}
@@ -153,6 +156,16 @@ class Panel(ScreenPanel):
         self.buttons[_("Stop")], self.commands[_("Stop")] = stop, "CHOPPER_STOP"
         # 4 columns keep the buttons to three rows, leaving the status area its height
         grid.attach(stop, (len(actions) + 2) % 4, (len(actions) + 2) // 4, 1, 1)
+
+        self.results_open = False
+        self.review = None
+        self.review_menu = Gtk.Grid(column_homogeneous=True, vexpand=False, no_show_all=True)
+        self.save_button = self._gtk.Button("complete", _("Save"), "color3")
+        self.save_button.connect("clicked", self.save_review)
+        self.review_menu.attach(self.save_button, 0, 0, 1, 1)
+        keep = self._gtk.Button("back", _("Keep settings"), "color1")
+        keep.connect("clicked", self.close_results)
+        self.review_menu.attach(keep, 1, 0, 1, 1)
 
         # the Restore chooser: swapped in instead of the buttons, like Results
         self.restore_menu = Gtk.Grid(column_homogeneous=True, row_homogeneous=True,
@@ -184,6 +197,7 @@ class Panel(ScreenPanel):
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
         page.add(grid)
         page.add(self.restore_menu)
+        page.add(self.review_menu)
         page.pack_start(tappable, True, True, 0)
         scroll = Gtk.ScrolledWindow(vexpand=True)
         scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
@@ -287,12 +301,10 @@ class Panel(ScreenPanel):
 
     def show_status(self, message):
         self.mark_done_steps()                      # a finished run may have advanced the plan
-        if getattr(self, "results_open", False):
+        if self.results_open:
             if not (message and message.strip()):
                 return                              # stay on the results page while idle
-            self.results_open = False
-            self.status.set_valign(Gtk.Align.CENTER)
-            self.grid.show()
+            self.hide_results()
         if message and message.strip():
             self.status.set_markup(f"<span size='large'>{GLib.markup_escape_text(message.strip())}</span>")
         else:
@@ -319,16 +331,60 @@ class Panel(ScreenPanel):
             self.run(widget, command, confirm)
 
     def show_results(self, widget=None):
-        """Full-screen summary of everything measured so far: the report has outgrown
-        the strip under the buttons (registers + currents + skip thresholds + belts +
-        envelope + map), so hide the button grid and give the text the whole panel;
-        tapping the summary (or a fresh status update) brings the buttons back."""
+        """Show the last Tune separately from the settings Klipper has loaded."""
+        review = self.load_review()
+        text = self.results_text()
+        if review:
+            text = (_("Last Tune") + "\n" + "\n".join(review["lines"])
+                    + "\n\n" + _("Loaded settings") + "\n" + text)
         self.grid.hide()
         self.results_open = True
         self.status.set_valign(Gtk.Align.START)
         self.status.set_markup(
-            f"<span font_family='monospace' size='medium'>{GLib.markup_escape_text(self.results_text())}</span>"
+            f"<span font_family='monospace' size='medium'>{GLib.markup_escape_text(text)}</span>"
             + "\n<span size='small'>" + _("tap to close") + "</span>")
+        self.review = review
+        if review and review["motors"]:
+            warning = "\u26a0 " if self.replaced("CHOPPER_SAVE") else ""
+            self.relabel(self.save_button, warning + _("Save %s") % review["motors"])
+            self.review_menu.show()
+            for child in self.review_menu.get_children():
+                child.show_all()
+        else:
+            self.review_menu.hide()
+
+    def load_review(self):
+        review = self.load_json(REVIEW)
+        if not isinstance(review, dict) or review.get("motors") not in ("", "A", "B", "AB"):
+            return None
+        # Only the motor letters and a run identifier may cross from this file into G-code.
+        token, lines = review.get("id"), review.get("lines")
+        if (isinstance(token, str) and re.fullmatch("[0-9a-f]{16}", token)
+                and isinstance(lines, list) and lines
+                and all(isinstance(line, str) and line.strip() for line in lines)):
+            return review
+        return None
+
+    def save_review(self, widget):
+        review = self.review
+        if not review or not review["motors"]:
+            return
+        if self.load_review() != review:
+            self.show_status(_("Tune result changed. Reopen Results to review it."))
+            return
+        self.close_results()
+        # A new run can also finish while the confirmation is open. The command checks
+        # the same identifier again before writing.
+        self.run(widget, "CHOPPER_SAVE MOTOR=%s REVIEW=%s" % (review["motors"], review["id"]),
+                 _("Save the reviewed settings for %s to the config and restart Klipper?")
+                 % review["motors"])
+
+    def hide_results(self):
+        self.results_open = False
+        self.review = None
+        self.review_menu.hide()
+        self.status.set_valign(Gtk.Align.CENTER)
+        self.grid.show()
 
     def remember_press(self, _widget, event):
         self.press_at = (event.x_root, event.y_root)
@@ -339,10 +395,8 @@ class Panel(ScreenPanel):
             moved = abs(event.x_root - self.press_at[0]) + abs(event.y_root - self.press_at[1])
             if moved > 10:                          # a drag = scrolling, not a close tap
                 return False
-        if getattr(self, "results_open", False):
-            self.results_open = False
-            self.status.set_valign(Gtk.Align.CENTER)
-            self.grid.show()
+        if self.results_open:
+            self.hide_results()
             self.show_status(self.printer.get_stat("display_status", "message"))
         return False
 
@@ -403,7 +457,7 @@ class Panel(ScreenPanel):
 
     def register_table(self):
         state = self.load_state()
-        rows = ["%-3s %9s   %-10s %s" % ("", _("default"), _("tuned"), _("vibration"))]
+        rows = ["%-3s %9s   %-10s %s" % ("", _("default"), _("tuned"), _("last vibration"))]
         for stepper, name in self.motors:
             default = self.default_registers(stepper)
             tuned = self.tuned_registers(stepper)
@@ -448,18 +502,23 @@ class Panel(ScreenPanel):
 
     def noise_change(self, axis, tuned, state):
         entry = state.get(axis)
-        # on motor A or B, a figure without "own" may be the gain of both motors together
-        # (write_state); the extruder never got one
-        if not tuned or not entry or not entry.get("quieter") or (
-                axis in ("x", "y") and not entry.get("own")):
+        if not tuned or not entry or not entry.get("quieter"):
             return ""
         saved = str(entry.get("regs", ""))
-        # a state.json written before the fifth (TPFD) register was recorded carries four
-        if saved != tuned and saved.split("/") != tuned.split("/")[:4]:
+        at_speed = ""
+        if axis in ("x", "y"):
+            # Identical registers can win at one speed and lose at another (#180).
+            # The column compares one motor against its defaults, never a custom reference.
+            speed = entry.get("speed")
+            if (not entry.get("own") or entry.get("custom") or type(speed) is not int
+                    or speed <= 0 or saved != tuned):
+                return ""
+            at_speed = " @%d mm/s" % speed
+        elif saved != tuned and saved.split("/") != tuned.split("/")[:4]:
+            # Older extruder results have no fifth (TPFD) register.
             return ""
-        pct = round((1 - 1 / entry["quieter"]) * 100)
-        # quieter < 1 means the demo measured MORE vibration: show +N%, not "--N%"
-        return "-%d%%" % pct if pct >= 0 else "+%d%%" % -pct
+        pct = round((1 / entry["quieter"] - 1) * 100)
+        return ("%+d%%" % pct if pct else "0%") + at_speed
 
     @staticmethod
     def load_json(path):

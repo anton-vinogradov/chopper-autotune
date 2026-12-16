@@ -158,15 +158,10 @@ def rail_registers(hw: Hardware) -> tmc.Chopper:
                          '%s. The demo plays one set against the defaults'
                          % (' and '.join(stepper for stepper, _ in sets),
                             ', '.join('%s runs %s' % pair for pair in sets)))
-    from .cli import command_line
     raise SystemExit('give every driver of motor %s the same registers, then retry: the config '
                      'Klipper loaded gives %s. The demo plays one set against the defaults. '
-                     'Copy the driver_* lines of one section into the others and restart Klipper. '
-                     'Or run %s: it writes the latest tuning result of motor %s into the section '
-                     'of each driver. It does not save a result older than the last '
-                     'CHOPPER_RESTORE that rolled this motor back. Nothing was moved'
-                     % (hw.motor, ', '.join('%s %s' % pair for pair in sets),
-                        command_line('save', motor=hw.motor), hw.motor))
+                     'Check the driver_* lines for each driver and restart Klipper after edits. '
+                     'Nothing was moved' % (hw.motor, ', '.join('%s %s' % pair for pair in sets)))
 
 
 def plays_same(hw: Hardware, default: tmc.Chopper) -> bool:
@@ -625,24 +620,24 @@ def demo(kl: Klippy, args) -> int:
         print('  %s above the %.0f noise floor' % (gain(d - noise, t - noise), noise))
     screen.final('Chopper demo: motor %s, %s' % (hw.motor, gain(d, t)),
                  '%s %s' % (hw.motor, gain(d, t, short=True)))
-    write_state(args.axis, tuned, d / t)
+    write_state(args.axis, tuned, d / t, speed, default != hw.driver.default)
     return 0
 
 
-def write_state(axis: str, tuned: tmc.Chopper, quieter: 'float | None'):
-    """Record the last measured improvement so the KlipperScreen panel can show how much
-    quieter tuning made the motor: RESULTS_HOME/state.json -> {"x": {"regs": "2/1/4/14",
-    "quieter": 2.38, "own": true}, ...}. Keyed by the tuned registers so the panel can drop it
-    as stale once the motor is retuned; None when a run measured no gain, so the panel shows
-    none. own: a run that measured only this motor wrote it. The show of both motors of an
-    older version wrote their gain together to each motor, which the panel must not show as
-    the gain of one."""
+def write_state(axis: str, tuned: tmc.Chopper, quieter: 'float | None',
+                speed: 'int | None' = None, custom: bool = False):
+    """The panel matches an individual result to its registers. A custom DEMO
+    reference cannot supply the panel's comparison against Klipper defaults."""
     from .dataset import RESULTS_HOME, save_json
-    shown = round(quieter, 2) if quieter else None
-    save_json(RESULTS_HOME / 'state.json',
-              {axis: {'regs': '/'.join(str(v) for v in tuned.fields().values()),
-                      'quieter': None if shown == 1 else shown, 'own': True}},
-              merge=True)
+    # Keep the ratio until the panel converts it to a percentage. Rounding
+    # 1173/3428 to 0.34 first turns a 192% increase into 194% (#180).
+    entry = {'regs': '/'.join(str(v) for v in tuned.fields().values()), 'own': True,
+             'quieter': quieter if quieter and round(quieter, 2) != 1 else None}
+    if speed is not None:
+        entry['speed'] = speed
+    if custom:
+        entry['custom'] = True
+    save_json(RESULTS_HOME / 'state.json', {axis: entry}, merge=True)
 
 
 def _showcase(kl, hw, args, ds, configs, speed, travel, accel, motion, screen):

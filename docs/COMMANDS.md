@@ -11,9 +11,11 @@ At the start of a speed scan, register search, map or demo, the log shows the `r
 
 ## CHOPPER_TUNE
 
-> **Before saving** check `tune.log` for a completed comparison against your registers. If the speed scan or register search reports a measurement error, or final validation is incomplete, `CHOPPER_TUNE SAVE=1` skips automatic saving for all motors in the run. [Review the result](../README.md#review).
+> **First run.** Leave `SAVE=1` out so you can [review the result](../README.md#review) first. If the speed scan or search fails, or final validation is incomplete, `CHOPPER_TUNE SAVE=1` saves no motors from that run.
 
-Scan for a resonance speed and tune the registers of both motors by default.
+By default the command finds a resonance speed and tunes the registers for each motor. The summary shows the motor, speed and configured current when known. Each result applies only to the speed shown.
+
+Read `vs yours` for the change from your settings and `vs Klipper` for the change from Klipper defaults. If you use the defaults, the two share one result. For example, `-16.7% (4/4)` means 16.7% less vibration on average, lower in all four rounds. With `inconclusive` or `no clear change`, there is no clear vibration gain. A candidate may still win on clicks or the risk of a whine. `not compared` means that reference was missing.
 
 **How many moves to expect.** `about` in the plan marks an estimate. The move count includes multiple starting points, rechecks and the final comparison. On the display, `est` gives the expected number of candidates. Searches that reach the same settings reuse measurements. Tied scores can send searches down different paths and push the count past the estimate. On resume, the plan covers the full run. The display counts only candidates measured in this session.
 
@@ -23,17 +25,19 @@ The final comparison measures the candidate, Klipper defaults and your current r
 
 The run claims a gain over Klipper defaults only when its recommendation vibrates less than them in each round, with the penalties left out. The gain, printed with two decimals, must also be 1.01x or more, for example `1.04x less vibration`. Otherwise the run claims no gain and says why.
 
-A failed move in these rounds leaves the comparison incomplete. Check the log and repeat the run. There is a separate reason a comparison may be missing even if all moves succeeded. If your registers are outside the ranges below, `SKIP_AUDIBLE` skips them or the driver cannot take them, the run can recommend and save a winner without comparing it to your settings.
+If a final move fails, check `tune.log` and repeat the run. Even with all moves complete, the tuner can skip your original registers. They may fall outside the search ranges, fail a driver limit or be excluded by `SKIP_AUDIBLE`. On an axis with two drivers, their original registers can differ. In these cases `CHOPPER_TUNE SAVE=1` and `CHOPPER_SAVE` skip that motor and explain why. Another motor that passed its comparison can still be saved.
 
 The run tries and recommends only registers inside the ranges of the table below. By default the ranges leave out `TBL` 0 and effective hysteresis 16 ([why](METHOD.md#datasheet-driven-scoring-not-just-measurement)). To let the run try `TBL` 0 or effective hysteresis 16, widen the `TBL` range or raise `MAX_HYSTERESIS`, for example `CHOPPER_TUNE MOTOR=A TBL=0:3 MAX_HYSTERESIS=16`. When your registers are outside the ranges, the register search starts from the nearest combination inside them. When Klipper defaults are outside the ranges or `SKIP_AUDIBLE` skips them, the run leaves them out of the rounds. So the run prints no line about a gain over Klipper defaults.
 
-When a run without `SAVE=1` has registers to write, its final message and `tune.log` name the command that saves them, for example `CHOPPER_SAVE MOTOR=AB`. When the speed scan finds no clear resonance peak on a motor, the run leaves that motor untuned and goes on to the next one. After the final message, the console names the command that tunes the untuned motor at the speed where it vibrates most, for example `CHOPPER_TUNE MOTOR=A SPEED=64`. When the run then fails on another motor, the console still names this command, before the error. The final message, the save command it names and `SAVE=1` cover only the motors the run tuned. When no motor has a clear peak, the run ends with an error, and the console names such a command for each motor.
+If you ran without `SAVE=1` and there is a change to save, copy the [`CHOPPER_SAVE`](#chopper_save) command from the final message or `tune.log`. Keep both `MOTOR` and `REVIEW`.
+
+If a motor has no clear peak, tuning skips it and continues with the next motor. The console suggests a command for the speed with the highest vibration, for example `CHOPPER_TUNE MOTOR=A SPEED=64`. It shows this after the result or before an error on the next motor. If neither motor has a clear peak, the run ends with an error and suggests a command for each motor.
 
 | parameter | default | meaning |
 |---|---|---|
 | `MOTOR` | `AB` | `A`, `B`, or `AB` = both (A = `stepper_x`, B = `stepper_y`), the second seeded with the first one's winner; `x`/`y`/`xy` also accepted |
 | `SPEED` | auto | skip the resonance scan and tune at this speed, mm/s. Needs `MOTOR=A` or `MOTOR=B`, since each motor has its own resonance speed |
-| `SAVE` | `0` | save this run's results as `CHOPPER_SAVE MOTOR=…` does (backup first) and restart Klipper |
+| `SAVE` | `0` | `1` saves eligible results automatically, with a backup and a Klipper restart if the config changes |
 | `ITERATIONS` | `1` | repeats per candidate — raise on noisy mechanics |
 | `TBL` / `TOFF` / `HSTRT` / `HEND` | `1:3` / `1:8` / `0:7` / `0:15` | register ranges (`lo:hi` or a single value) |
 | `TPFD` | `0:15` | TPFD range, TMC2240/5160 only |
@@ -144,17 +148,26 @@ The show of both motors refuses only when the config gives both motors the same 
 
 ## CHOPPER_SAVE
 
-Write the latest result of each motor into the config (backup first) and restart Klipper once. `MOTOR=A` saves motor A only; `B`, `E` (the extruder) and combinations like `AB` work the same way. Without `MOTOR` the command saves A, B and E. For an axis with two motors, see [Two motors on one axis](AWD.md#two-motors-on-one-axis-awd). Before the restart the console shows one line per motor: the registers and the run they come from, or why the motor is not saved. `DRY_RUN=1` shows the same lines, writes nothing and does not restart Klipper. A motor is not saved when:
+**After Tune**, use the command in the result. Its `REVIEW` value identifies the results you saw for exactly the motors listed in `MOTOR`. Copy the whole command, including all 16 characters of `REVIEW`. For a preview, add `DRY_RUN=1`. The console lists the registers and run for each motor without writing or restarting Klipper. Send the original command to save.
 
-- Klipper runs the registers of the motor's last run and reads them again from the config files at its next start. Then there is nothing to write. This covers a run that kept your registers, and a run whose winner is already in the config. If the config files give other registers now, for example after an edit without a restart, the save writes the registers and restarts Klipper;
-- the run recorded no winner. The command skips this motor and checks the rest. See [incomplete validation and grid searches](#chopper_analyze).
-- its last run is older than the last `CHOPPER_RESTORE` that rolled this motor back: otherwise the next save would undo the rollback. For motors A and B the line names the run and the command that saves it anyway: `CHOPPER_ANALYZE DATASET=… SAVE=1`;
-- klipper_tmc_autotune manages it, or its result was measured under autotune (see [With klipper_tmc_autotune](SETUP.md#with-klipper_tmc_autotune));
-- its last run measured other drivers than the axis has now (see [Two motors on one axis](AWD.md#two-motors-on-one-axis-awd)).
+`REVIEW` works for one save. A preview keeps it valid. Starting another `CHOPPER_TUNE` or `CHOPPER_COLLECT` without `DRY_RUN=1` cancels the previous review, even on another motor. The command also checks the results, driver registers, `run_current`, `microsteps` and `interpolate`. If they no longer match, it refuses the whole save. Check the latest result or repeat the tune.
 
-A run stopped before its first measurement does not count: the command takes the motor's previous run instead. When nothing is left to save, the command says so and Klipper keeps running. The panel's numbered buttons pass `SAVE=1` themselves, so `CHOPPER_SAVE` is a console command.
+**Without `REVIEW`**, the command selects the latest result for each requested motor. `MOTOR=A` saves A, `MOTOR=AB` saves both gantry motors and `MOTOR=E` saves the extruder. Omitting `MOTOR` selects A, B and E. A run interrupted before its first measurement can leave an older run selected. Check the run names with `DRY_RUN=1`, especially for older datasets without a record of the comparison.
 
-Parameters: `MOTOR`, `DRY_RUN`, and `AUDIBLE_KHZ`, `AUDIBLE_WEIGHT`, `SKIP_AUDIBLE` (by default, the values each motor's run used).
+When saving changes, the command backs up the config and restarts Klipper once. The console lists the saved registers and runs and explains any skipped motors.
+
+**When a motor is skipped**
+
+- The Tune result says the comparison with your original registers was skipped. This check applies to `CHOPPER_TUNE` results. A separate `CHOPPER_COLLECT` run and an explicit `CHOPPER_ANALYZE SAVE=1` do not require this comparison.
+- Klipper already uses the selected registers and will load them again at its next start. If you have edited the files without restarting, the files may differ. In that case a save without `REVIEW` can still write the registers.
+- The run recorded no winner. See [incomplete validation and grid searches](#chopper_analyze).
+- The run predates the last `CHOPPER_RESTORE` for this motor. Saving it would undo the rollback. For A and B the console names the run and the override command `CHOPPER_ANALYZE DATASET=… SAVE=1`.
+- [klipper_tmc_autotune](SETUP.md#with-klipper_tmc_autotune) manages the motor or was active during the run.
+- [The drivers on the axis](AWD.md#two-motors-on-one-axis-awd) have changed since the run.
+
+Without `REVIEW`, other eligible motors can still be saved. If there is nothing to write, Klipper keeps running.
+
+The hearing options `AUDIBLE_KHZ`, `AUDIBLE_WEIGHT` and `SKIP_AUDIBLE` default to the values used in each run.
 
 A run of an older version of the tool, or one with `TBL=0:3` or `MAX_HYSTERESIS=16`, can record a winner with `TBL` 0 or effective hysteresis 16. By default the search leaves out these edges ([why](METHOD.md#datasheet-driven-scoring-not-just-measurement)). When `CHOPPER_SAVE` saves such registers, the motor's line in the console warns about it. The line also names the command that searches again without these edges, for example `CHOPPER_TUNE MOTOR=A`, or `CHOPPER_EXTRUDER` for the extruder. The save still goes ahead. `CHOPPER_TUNE SAVE=1` and `CHOPPER_ANALYZE SAVE=1` warn the same way.
 

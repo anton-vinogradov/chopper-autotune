@@ -285,7 +285,7 @@ def build_parser() -> argparse.ArgumentParser:
     u.add_argument('--speed', type=_speed, default=None,
                    help='skip the resonance scan and tune at this speed (mm/s); needs --motor a or b')
     u.add_argument('--save', action='store_true',
-                   help='write the winners into the Klipper config (with backups) and restart')
+                   help='save only motors compared with your settings, then restart Klipper')
     u.add_argument('--iterations', type=int, default=1)
     add_ranges(u)
     u.add_argument('--tpfd', type=_tpfd, default=tmc.SEARCH_SPACE.tpfd,
@@ -474,6 +474,7 @@ def build_parser() -> argparse.ArgumentParser:
     sv.add_argument('--motor', type=_save_motors, default='ABE',
                     help='the motors to save: a, b, e (the extruder) or several, e.g. ab; '
                          'default all three')
+    sv.add_argument('--review', help='use the exact motors and results shown by CHOPPER_TUNE')
     add_hearing(sv, recorded=True)
     sv.add_argument('--url', default='http://127.0.0.1:7125')
     sv.add_argument('--dry-run', action='store_true',

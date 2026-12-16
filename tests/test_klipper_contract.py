@@ -1474,6 +1474,8 @@ def macro_printer(source: str, *configs: str, ours: str = CFG):
 
 MACRO_LINES = [
     # what the user types, and what the tool gets
+    ('CHOPPER_SAVE MOTOR=AB REVIEW=0123456789abcdef DRY_RUN=1',
+     ['MOTOR=AB', 'REVIEW=0123456789abcdef', 'DRY_RUN=1']),
     ('CHOPPER_COLLECT SPEED=55 DRY_RUN=1 ; my note', ['SPEED=55', 'DRY_RUN=1']),
     ('chopper_collect speed=55 dry_run=1', ['SPEED=55', 'DRY_RUN=1']),
     ("CHOPPER_ANALYZE DATASET='/home/pi/my set'", ['DATASET=/home/pi/my set']),

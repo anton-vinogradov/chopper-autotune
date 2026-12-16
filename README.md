@@ -54,12 +54,12 @@ If a run fails, check the log and driver state (`DUMP_TMC STEPPER=stepper_x` for
 
 ## Check the result before saving
 
-Read `tune.log`. Over SSH, [check the saved runs](docs/CHECK.md) with `python3 ~/chopper-autotune/check.py --offline`. Match the directory to the one in the log. The check summarizes recorded moves. Print quality needs a test print.
+Check the motor and speed in the final message. Look at **`vs yours`** first. A minus sign means less vibration than with your settings. A plus sign means more. If you use Klipper defaults, one result covers both comparisons. Other speeds remain untested. [How the four rounds work](docs/COMMANDS.md#chopper_tune)
 
-If there was no clear peak, a move failed or the comparison against your current settings was skipped, leave the config as it is. The KlipperScreen Tune button uses `SAVE=1`, so use the console to review results before saving. [How the four rounds work](docs/COMMANDS.md#chopper_tune)
-
-- If the result warrants a change, run `CHOPPER_SAVE MOTOR=A DRY_RUN=1` for a preview. Check the run and registers shown. An interrupted run with no measurements can leave an older result selected.
-- If they match, run `CHOPPER_SAVE MOTOR=A`. When it changes the config, it makes a backup and restarts Klipper. Home again after the restart. Check a typical print. Repeat for B with `MOTOR=B`.
+- **Keep your settings** if the scan found no clear peak, a move failed or the tuner skipped the comparison with your settings. For details, read `tune.log` or [check the saved run](docs/CHECK.md) over SSH with `python3 ~/chopper-autotune/check.py --offline`. Match the run directory to the log.
+- **To check print quality**, first print a familiar model that shows the defect. Record the original settings. Change the registers of one motor at a time and keep the current unchanged.
+- **To save**, copy the complete `CHOPPER_SAVE` command from the result, including `MOTOR` and `REVIEW`. Add `DRY_RUN=1` to preview the run and registers. If they match, send the original command. If the review has expired, check the latest result or repeat the tune. Removing `REVIEW` could save a different run. On [KlipperScreen](docs/WORKFLOW.md#from-the-touchscreen--klipperscreen), use **Results** after **2,4 Tune**.
+- A save backs up the config and restarts Klipper. Home all axes with `G28`. Print the same G-code and compare the parts under the same light with their labels hidden. If the result is worse, undo the change before saving anything else. Repeat the tuning steps for B with `MOTOR=B`.
 - To undo the **last save** use `CHOPPER_RESTORE BACKUP=1`. It covers every motor in that save. Older backups can replace entire files and discard later edits. Read the [restore instructions](docs/COMMANDS.md#chopper_restore) first.
 
 ## Contents

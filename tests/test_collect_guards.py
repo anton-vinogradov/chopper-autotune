@@ -267,7 +267,7 @@ def test_report_winner_reports_improvement_vs_defaults(tmp_path, monkeypatch, ca
     assert ds.manifest()['improvement'] == 2.0
     assert 'less vibration' in finals[0]                 # the display says what it bought
     state = json.loads((tmp_path / 'state.json').read_text())
-    assert state['x'] == {'regs': '0/2/4/7', 'quieter': 2.0, 'own': True}   # the panel column fills
+    assert state['x'] == {'regs': '0/2/4/7', 'quieter': 2.0, 'own': True, 'speed': 58}
 
 
 def test_resolve_accel_chip_never_guesses_a_name():
@@ -393,7 +393,8 @@ def test_capture_csv_names_the_chip_as_klipper_registered_it(tmp_path, monkeypat
     assert told == [[str(csv)]]                     # the file the console named
 
 
-def test_report_winner_finds_the_stock_reference_when_tpfd_is_not_swept(tmp_path, monkeypatch):
+@pytest.mark.parametrize('tpfd', [4, 9])
+def test_report_winner_marks_a_nonstandard_fixed_tpfd(tmp_path, monkeypatch, tpfd):
     import json
     from types import SimpleNamespace
 
@@ -410,8 +411,9 @@ def test_report_winner_finds_the_stock_reference_when_tpfd_is_not_swept(tmp_path
             ds.append({'id': '%s_%d' % (combo.label(), direction), 'kind': 'move',
                        'status': 'ok', **combo.fields(), 'tpfd': None,
                        'score': {'median_magnitude': magnitude, 'clicks': 0}})
-    hw = SimpleNamespace(driver=tmc.DRIVERS['2240'], stepper='stepper_x', baseline={}, autotune=None,
-                         motor='A', rail=[SimpleNamespace(stepper='stepper_x')])
+    hw = SimpleNamespace(driver=tmc.DRIVERS['2240'], stepper='stepper_x', baseline={'tpfd': tpfd},
+                         autotune=None, motor='A')
+    hw.rail = [hw]
     args = build_parser().parse_args(['collect', '--speed', '58', '--tbl', '0:3'])
     args.trim = 0.1
     rounds = {tmc.Chopper(2, 3, 5, 2): [{'magnitude': 2000.0, 'score': 2000.0}] * 4,
@@ -421,7 +423,8 @@ def test_report_winner_finds_the_stock_reference_when_tpfd_is_not_swept(tmp_path
     assert ds.manifest()['improvement'] == 2.0
     # the panel reads the fifth (TPFD) register from the config or Klipper's stock value
     state = json.loads((tmp_path / 'state.json').read_text())
-    assert state['x']['regs'] == '0/2/4/7/4'
+    assert state['x']['regs'] == '0/2/4/7/%d' % tpfd
+    assert state['x'].get('custom', False) == (tpfd != 4)
 
 
 def test_shown_registers_carry_the_configs_tpfd():

@@ -5,6 +5,7 @@ self-check names such macros; the KlipperScreen panel marks their buttons and se
 nothing to them."""
 import builtins
 import importlib.util
+import json
 import os
 import sys
 import types
@@ -13,11 +14,12 @@ from types import SimpleNamespace
 import pytest
 
 import klipper_front
-from chopper_autotune import belts, current, demo, envelope, extruder, resonance_map, tmc, tune
-from chopper_autotune.cli import _gcode_args, boolean_flags, build_parser, dispatch
+from chopper_autotune import belts, current, dataset, demo, envelope, extruder, resonance_map, tmc, tune
+from chopper_autotune.cli import _gcode_args, boolean_flags, build_parser, dispatch, main
 from klipper_config import CFG, named, our_macros, read_like_klipper, run_selfcheck, selfcheck, settings_of
 from test_klipper_front import SOURCES, awd_cfg, require
-from test_rail import dual_y
+from test_rail import dual_y, tune_through
+from test_tune_review import printer as review_printer
 
 PANEL = os.path.join(os.path.dirname(CFG), 'klipperscreen', 'chopper.py')
 
@@ -112,6 +114,13 @@ class Widget:
 
     def __init__(self, *args, **kwargs):
         self.children, self.tap = [], None
+        self.visible = not kwargs.get('no_show_all', False)
+
+    def show(self):
+        self.visible = True
+
+    def hide(self):
+        self.visible = False
 
     def add(self, child, *place):
         self.children.append(child)
@@ -191,7 +200,7 @@ def panel_on(module, *paths):
 
 def test_the_panel_sends_nothing_to_a_replaced_macro(tmp_path, panel_module):
     panel = panel_on(panel_module, CFG, another_tool(tmp_path))
-    panel.run(None, 'CHOPPER_TUNE MOTOR=AB SAVE=1', 'Tune?')
+    panel.run(None, 'CHOPPER_TUNE MOTOR=AB', 'Tune?')
     assert panel.sent == []
     assert 'CHOPPER_TUNE here runs another tool' in panel.shown[-1]
 
@@ -204,8 +213,8 @@ def test_the_panel_sends_nothing_to_our_name_running_another_script(tmp_path, pa
 
 def test_the_panel_sends_a_wrapper_of_your_own(tmp_path, panel_module):
     panel = panel_on(panel_module, CFG, wrapper(tmp_path))
-    panel.run(None, 'CHOPPER_TUNE MOTOR=AB SAVE=1', 'Tune?')
-    assert panel.sent == ['CHOPPER_TUNE MOTOR=AB SAVE=1']
+    panel.run(None, 'CHOPPER_TUNE MOTOR=AB', 'Tune?')
+    assert panel.sent == ['CHOPPER_TUNE MOTOR=AB']
 
 
 def test_the_panel_sends_stop(panel_module):
@@ -226,14 +235,14 @@ def test_the_panel_checks_stop_too(tmp_path, panel_module):
 def test_the_panel_sends_our_macros_and_leaves_an_unknown_one_to_klipper(panel_module, paths):
     # no config yet (Klipper not connected): Klipper itself answers an unknown command
     panel = panel_on(panel_module, *paths)
-    panel.run(None, 'CHOPPER_TUNE MOTOR=AB SAVE=1', 'Tune?')
-    assert panel.sent == ['CHOPPER_TUNE MOTOR=AB SAVE=1']
+    panel.run(None, 'CHOPPER_TUNE MOTOR=AB', 'Tune?')
+    assert panel.sent == ['CHOPPER_TUNE MOTOR=AB']
 
 
 def test_the_panel_marks_a_replaced_button(tmp_path, panel_module):
     panel = panel_on(panel_module, CFG, another_tool(tmp_path), another_tool(tmp_path, 'CHOPPER_STOP'))
     panel.buttons = {'1 Belts': Label(), '2,4 Tune': Label(), 'Map': Label(), 'Stop': Label()}
-    panel.commands = {'1 Belts': 'CHOPPER_BELTS', '2,4 Tune': 'CHOPPER_TUNE MOTOR=AB SAVE=1',
+    panel.commands = {'1 Belts': 'CHOPPER_BELTS', '2,4 Tune': 'CHOPPER_TUNE MOTOR=AB',
                       'Map': 'CHOPPER_MAP', 'Stop': 'CHOPPER_STOP'}
     panel.step_states = lambda: {'1 Belts': True, '2,4 Tune': True}
     panel.mark_done_steps()
@@ -258,7 +267,6 @@ def test_the_panel_does_not_show_autotunes_motor_as_tuned(tmp_path, panel_module
 def test_the_results_say_tested_where_the_envelope_ran_short(tmp_path, panel_module, monkeypatch,
                                                             untested, prefix):
     # no skip and a ladder the test stopped short of: the velocity is tested, not a limit
-    import json
     recommend = {'max_velocity': 176, 'max_accel': 3000, 'print_accel': 2500}
     if untested:
         recommend['untested'] = untested
@@ -275,7 +283,6 @@ def test_the_results_say_tested_where_the_envelope_ran_short(tmp_path, panel_mod
 
 def test_the_results_name_each_axis_on_limited_cartesian(tmp_path, panel_module, monkeypatch):
     # the head limits alone: Kalico refused a max_x_velocity left above them
-    import json
     recommend = {'max_velocity': 471, 'max_accel': 11100, 'print_accel': None,
                  'per_axis': {'max_x_velocity': 400, 'max_y_velocity': 250,
                               'max_x_accel': 10000, 'max_y_accel': 5000}}
@@ -310,7 +317,6 @@ def test_the_panel_shows_only_a_figure_that_a_run_of_that_motor_alone_wrote(tmp_
                                                                           monkeypatch):
     # an older show of both motors wrote their gain together to each motor: motor A, which
     # gained nothing, would read -3%. That show never wrote the extruder's figure
-    import json
     printer = tmp_path / 'printer.cfg'
     printer.write_text('[tmc2209 stepper_x]\ndriver_tbl: 1\ndriver_toff: 3\ndriver_hstrt: 4\n'
                        'driver_hend: 3\n[tmc2209 stepper_y]\ndriver_tbl: 2\ndriver_toff: 1\n'
@@ -319,12 +325,36 @@ def test_the_panel_shows_only_a_figure_that_a_run_of_that_motor_alone_wrote(tmp_
     monkeypatch.setattr('chopper_autotune.dataset.RESULTS_HOME', tmp_path)
     (tmp_path / 'state.json').write_text(json.dumps({'x': {'regs': '1/3/4/3', 'quieter': 1.03},
                                                      'extruder': {'regs': '1/4/5/2', 'quieter': 1.25}}))
-    demo.write_state('y', tmc.Chopper(2, 1, 4, 14), 1.06)
+    demo.write_state('y', tmc.Chopper(2, 1, 4, 14), 1.06, speed=60)
     monkeypatch.setattr(panel_module, 'STATE', str(tmp_path / 'state.json'))
     panel = panel_on(panel_module, str(printer))
     panel.motors = (('stepper_x', 'A'), ('stepper_y', 'B'), ('extruder', 'E'))
     assert [row.rstrip() for row in panel.register_table().splitlines()[1:]] == [
-        'A     2/3/5/0 → 1/3/4/3', 'B     2/3/5/0 → 2/1/4/14   -6%', 'E     2/3/5/0 → 1/4/5/2    -20%']
+        'A     2/3/5/0 → 1/3/4/3', 'B     2/3/5/0 → 2/1/4/14   -6% @60 mm/s',
+        'E     2/3/5/0 → 1/4/5/2    -20%']
+
+
+def test_the_panel_shows_the_speed_of_the_last_demo_for_the_same_registers(tmp_path, panel_module,
+                                                                          monkeypatch):
+    # Motor B from #180. The same registers made vibration worse at 52 and better at 104.
+    printer = tmp_path / 'printer.cfg'
+    printer.write_text('[tmc2240 stepper_y]\ndriver_tbl: 3\ndriver_toff: 4\ndriver_hstrt: 1\n'
+                       'driver_hend: 0\ndriver_tpfd: 3\n')
+    monkeypatch.setattr('chopper_autotune.dataset.RESULTS_HOME', tmp_path)
+    monkeypatch.setattr(panel_module, 'STATE', str(tmp_path / 'state.json'))
+    panel = panel_on(panel_module, str(printer))
+    panel.motors = (('stepper_y', 'B'),)
+    tuned = tmc.Chopper(3, 4, 1, 0, 3)
+    demo.write_state('y', tuned, 4837 / 4006, speed=104)
+    assert panel.register_table().endswith('-17% @104 mm/s')
+    demo.write_state('y', tuned, 1173 / 3428, speed=52)
+    assert panel.register_table().endswith('+192% @52 mm/s')
+
+
+@pytest.mark.parametrize('context', [{}, {'speed': 52, 'custom': True}, {'speed': 52, 'own': False}])
+def test_the_panel_needs_a_speed_and_a_single_motor_stock_comparison(panel_module, context):
+    state = {'x': {'regs': '2/1/4/14', 'quieter': 1.08, 'own': True, **context}}
+    assert panel_on(panel_module).noise_change('x', '2/1/4/14', state) == ''
 
 
 @pytest.fixture
@@ -334,6 +364,7 @@ def built_panel(panel_module, tmp_path, monkeypatch):
     question asked first."""
     for name in ('STATE', 'BELTS_STATE', 'ENVELOPE_STATE', 'MAP_STATE', 'CURRENT_STATE'):
         monkeypatch.setattr(panel_module, name, str(tmp_path / 'none.json'))
+    monkeypatch.setattr(panel_module, 'REVIEW', str(tmp_path / 'review.json'))
 
     def button(icon, label, style):
         widget, text = Widget(), Label()
@@ -361,7 +392,113 @@ def built_panel(panel_module, tmp_path, monkeypatch):
 
 def buttons_of(panel):
     """Each button of the panel by the text on it."""
-    return {button.children[0].text: button for button in panel.grid.children}
+    return {button.children[0].text: button for menu in (panel.grid, panel.review_menu)
+            if menu.visible for button in menu.children}
+
+
+REVIEW = {'id': 'a37c008411adfb53', 'motors': 'B',
+          'lines': ['A skipped', 'B 104 mm/s only, 1.7 A, -17% vs yours and Klipper']}
+
+
+def test_the_panel_saves_the_tune_it_showed_and_displays_the_loaded_result_after_restart(
+        built_panel, review_printer, panel_module, monkeypatch):
+    monkeypatch.setattr(panel_module, 'REVIEW', dataset.RESULTS_HOME / 'review.json')
+    monkeypatch.setattr(panel_module, 'STATE', dataset.RESULTS_HOME / 'state.json')
+    panel = built_panel(review_printer.files['printer.cfg'])
+    buttons_of(panel)['2,4 Tune'].tap()
+    command, *params = panel.sent[-1][0].split()
+    assert command == 'CHOPPER_TUNE'
+    tune_through(review_printer, monkeypatch, _gcode_args(params, boolean_flags(build_parser())))
+    buttons_of(panel)['Results'].tap()
+    assert panel.status.markup.count('60 mm/s') == 2 and '4/4' in panel.status.markup
+    buttons_of(panel)['Keep settings'].tap()
+    assert len(panel.sent) == 1 and not review_printer.uploads and not review_printer.restarts
+    buttons_of(panel)['Results'].tap()
+    buttons_of(panel)['Save AB'].tap()
+    command, *params = panel.sent[-1][0].split()
+    assert command == 'CHOPPER_SAVE' and any(param.startswith('REVIEW=') for param in params)
+    assert main(['save', *params]) == 0 and review_printer.restarts == 1
+    reloaded = built_panel(review_printer.files['printer.cfg'])
+    buttons_of(reloaded)['Results'].tap()
+    assert 'Save AB' not in buttons_of(reloaded)
+    assert reloaded.status.markup.count('-20% @60 mm/s') == 2
+
+
+def test_tune_leaves_the_choice_to_save_the_reviewed_motor_to_the_user(built_panel, tmp_path):
+    panel = built_panel(awd_cfg('voron-2209', twins=False))
+    buttons_of(panel)['2,4 Tune'].tap()
+    (command, confirm), = panel.sent
+    assert command == 'CHOPPER_TUNE MOTOR=AB'
+    assert 'without saving' in confirm and 'Results' in confirm
+    (tmp_path / 'review.json').write_text(json.dumps(REVIEW))
+    panel.sent.clear()
+    buttons_of(panel)['Results'].tap()
+    assert '\n'.join(REVIEW['lines']) in panel.status.markup
+    buttons_of(panel)['Keep settings'].tap()
+    assert panel.sent == []
+    buttons_of(panel)['Results'].tap()
+    buttons_of(panel)['Save B'].tap()
+    assert panel.sent == [('CHOPPER_SAVE MOTOR=B REVIEW=' + REVIEW['id'],
+                           'Save the reviewed settings for B to the config and restart Klipper?')]
+
+
+def test_a_review_without_eligible_motors_explains_why_with_no_save_button(built_panel, tmp_path):
+    panel = built_panel('')
+    (tmp_path / 'review.json').write_text(json.dumps(
+        dict(REVIEW, motors='', lines=['A kept', 'B skipped'])))
+    buttons_of(panel)['Results'].tap()
+    assert 'A kept\nB skipped' in panel.status.markup
+    assert not any(key.startswith('Save') for key in buttons_of(panel))
+    panel.close_results()
+    assert panel.sent == [] and 'Stop' in buttons_of(panel)
+
+
+@pytest.mark.parametrize('bad', [None, [], {'motors': 'B'}, dict(REVIEW, motors='E'),
+                                 dict(REVIEW, motors='AB\nCHOPPER_STOP'),
+                                 dict(REVIEW, id=REVIEW['id'] + '\nCHOPPER_STOP'),
+                                 dict(REVIEW, lines=[]), dict(REVIEW, lines=[None])])
+def test_invalid_reviews_never_offer_save(built_panel, tmp_path, bad):
+    panel = built_panel('')
+    if bad is not None:
+        (tmp_path / 'review.json').write_text(json.dumps(bad))
+    buttons_of(panel)['Results'].tap()
+    assert not any(key.startswith('Save') for key in buttons_of(panel))
+
+
+def test_a_new_run_cannot_replace_the_result_the_user_read(built_panel, tmp_path):
+    panel = built_panel('')
+    review = tmp_path / 'review.json'
+    review.write_text(json.dumps(REVIEW))
+    buttons_of(panel)['Results'].tap()
+    review.write_text(json.dumps(dict(REVIEW, id='cba08890df730acd')))
+    buttons_of(panel)['Save B'].tap()
+    assert panel.sent == [] and 'Reopen Results' in panel.status.markup
+
+
+@pytest.mark.parametrize('event', ['progress', 'reopen'])
+def test_leaving_the_review_hides_save_and_puts_stop_back(built_panel, tmp_path, event):
+    panel = built_panel('')
+    (tmp_path / 'review.json').write_text(json.dumps(
+        dict(REVIEW, motors='AB', lines=['A 60 mm/s', 'B 104 mm/s'])))
+    buttons_of(panel)['Results'].tap()
+    save = buttons_of(panel)['Save AB']
+    if event == 'progress':
+        panel.process_update('notify_status_update', {'display_status': {'message': 'Measuring'}})
+    else:
+        panel.activate()  # KlipperScreen can reuse the panel after reconnecting
+    assert 'Stop' in buttons_of(panel) and 'Save AB' not in buttons_of(panel)
+    save.tap()  # a queued tap must not apply the old review
+    assert panel.sent == []
+
+
+def test_the_panel_will_not_save_through_a_replaced_macro(built_panel, tmp_path, panel_module):
+    panel = built_panel('')
+    (tmp_path / 'review.json').write_text(json.dumps(REVIEW))
+    replaced = panel_on(panel_module, CFG, another_tool(tmp_path, 'CHOPPER_SAVE'))
+    panel.printer.get_config_section = replaced.printer.get_config_section
+    buttons_of(panel)['Results'].tap()
+    buttons_of(panel)['⚠ Save B'].tap()
+    assert panel.sent == [] and 'CHOPPER_SAVE here runs another tool' in panel.status.markup
 
 
 PLAN = ('The plan here is 1 Belts, one Tune, then 5 Extruder: without Current there is no '
@@ -371,7 +508,7 @@ ENDSTOP = ('%s needs a physical endstop — this machine homes sensorless (Stall
 RAIL = '%s does not work yet on an axis with two motors (chopper-autotune issue #129 on GitHub). '
 CURRENT_ON_A_RAIL = RAIL % '3 Current' + PLAN
 MAP_ON_A_RAIL = RAIL % 'Map' + 'It maps motor A (stepper_x), and stepper_x1 here drives the same axis.'
-COMMANDS = {'2,4 Tune': 'CHOPPER_TUNE MOTOR=AB SAVE=1', '3 Current': 'CHOPPER_CURRENT SAVE=1',
+COMMANDS = {'2,4 Tune': 'CHOPPER_TUNE MOTOR=AB', '3 Current': 'CHOPPER_CURRENT SAVE=1',
             'Envelope': 'CHOPPER_ENVELOPE', 'Map': 'CHOPPER_MAP'}
 
 
@@ -403,16 +540,14 @@ def test_a_two_motor_axis_marks_the_buttons_that_refuse_it_and_a_tap_says_why(bu
 def test_a_tune_on_a_two_motor_axis_runs_once_then_goes_to_the_extruder(built_panel, cfg):
     panel = built_panel(cfg)
     buttons_of(panel)['2,4 Tune'].tap()
-    assert panel.sent == [(
-        'CHOPPER_TUNE MOTOR=AB SAVE=1',
-        "Step 2 — tune both gantry motors' choppers at their resonances (~20 minutes of movement), "
-        "SAVE the winners and restart Klipper. Run it once. Step 4 re-tunes for a new current from "
-        "3 Current, which does not work yet on an axis with two motors. Then continue with 5 "
-        "Extruder. Restore undoes.")]
+    (command, confirm), = panel.sent
+    assert command == 'CHOPPER_TUNE MOTOR=AB'
+    assert 'Results' in confirm and '5 Extruder' in confirm and '3 Current' not in confirm
 
 
 @pytest.mark.parametrize('printer, refused', [('voron-2209', set()), ('meijjaa', {'3 Current', 'Envelope'})])
-def test_one_motor_per_axis_gets_the_panel_it_had(built_panel, printer, refused):
+def test_one_motor_per_axis_offers_a_second_tune_only_when_current_is_available(
+        built_panel, printer, refused):
     panel = built_panel(awd_cfg(printer, twins=False))
     buttons = buttons_of(panel)
     assert {text[:-len(' ✗')] for text in buttons if text.endswith(' ✗')} == refused
@@ -424,8 +559,7 @@ def test_one_motor_per_axis_gets_the_panel_it_had(built_panel, printer, refused)
         buttons[label].tap()
     sent = dict(panel.sent)
     assert set(sent) == {COMMANDS[label] for label in tapped}
-    assert ('First pass: continue with 3 Current; after Current, come back here for the second '
-            'pass') in sent['CHOPPER_TUNE MOTOR=AB SAVE=1']
+    assert ('3 Current' in sent['CHOPPER_TUNE MOTOR=AB']) == ('3 Current' not in refused)
 
 
 def refuses_two_motors(source: str, cfg: str, command: str, monkeypatch) -> bool:

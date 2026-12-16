@@ -628,9 +628,9 @@ def test_a_steady_drift_over_the_show_leaves_two_like_sets_at_1_00x(show, rounds
     gains = []
     write_state, verdict = demo_module.write_state, demo_module._verdict
 
-    def own_gain(axis, tuned, quieter):
+    def own_gain(axis, tuned, quieter, *details):
         gains.append(quieter)
-        write_state(axis, tuned, quieter)
+        write_state(axis, tuned, quieter, *details)
 
     def gain_of_both(kl, args, results, *rest):
         gains.append(statistics_mean(results['default']) / statistics_mean(results['tuned']))
@@ -677,7 +677,7 @@ def test_write_state_merges_per_motor(tmp_path, monkeypatch):
     monkeypatch.setattr('chopper_autotune.dataset.RESULTS_HOME', tmp_path)
     demo_module.write_state('x', tmc.Chopper(2, 1, 4, 14), 2.375)
     assert json.loads((tmp_path / 'state.json').read_text()) == {
-        'x': {'regs': '2/1/4/14', 'quieter': 2.38, 'own': True}}
+        'x': {'regs': '2/1/4/14', 'quieter': 2.375, 'own': True}}
     demo_module.write_state('y', tmc.Chopper(0, 2, 7, 9), 1.9)          # merged, not overwritten
     state = json.loads((tmp_path / 'state.json').read_text())
     assert set(state) == {'x', 'y'} and state['y'] == {'regs': '0/2/7/9', 'quieter': 1.9,
