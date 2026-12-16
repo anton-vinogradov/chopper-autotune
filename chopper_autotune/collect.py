@@ -1248,9 +1248,9 @@ def exit_spreadcycle(kl: Klippy, hw: Hardware):
 
 def capture_stream(hw: Hardware, script: str, duration: float,
                    check=None) -> 'tuple[float, np.ndarray]':
-    """Run script and return the samples of its last `duration` seconds. With check, a
-    plain dwell (G4 P<ms>) runs in 1 s pieces with check() before each: a standstill
-    window holds the motors under current too (#133). M400 makes each piece real time."""
+    """Run script and return the samples of its last `duration` seconds. Call check()
+    after the queue drains, just before sending the script. Check a plain dwell (G4 P<ms>)
+    in 1 s pieces because the motors still draw current at standstill (#133)."""
     hw.kl.gcode('M400')
     dwell = re.fullmatch(r'G4 P(\d+)', script)
     if check is not None and dwell:
@@ -1260,6 +1260,8 @@ def capture_stream(hw: Hardware, script: str, duration: float,
             hw.kl.gcode('G4 P%d\nM400' % min(1000, left))
             left -= 1000
     else:
+        if check is not None:
+            check()
         hw.kl.gcode(script + '\nM400')
     t_end = hw.kl.print_time()
     try:

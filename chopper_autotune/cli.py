@@ -489,12 +489,11 @@ def build_parser() -> argparse.ArgumentParser:
                          'e.g. ab; default all three. On an axis with two or more motors, a or b '
                          'resets every driver of the axis')
     rs.add_argument('--backup', action='store_true',
-                    help='undo the last save: the driver_* and run_current lines it wrote get '
-                         'back the values they had before it. The rest of the config stays. '
-                         'Some older versions of the tool keep no record of the lines they save. '
-                         'If one of them made the last save, whole files go back from the copies '
-                         'in chopper-autotune/backups. This also undoes what SAVE_CONFIG wrote '
-                         'after that save')
+                    help='undo the last recorded changes to driver_* and run_current. If the '
+                         'record is missing, preview whole-file recovery without writing')
+    rs.add_argument('--whole-files', metavar='CODE',
+                    help='with --backup and no record, use the code from the preview to replace '
+                         'entire files. This discards later edits, including SAVE_CONFIG')
     rs.add_argument('--url', default='http://127.0.0.1:7125')
 
     cur = sub.add_parser('current', help='estimate run current per motor from free-air stress '
@@ -523,8 +522,8 @@ def build_parser() -> argparse.ArgumentParser:
     e = sub.add_parser('extruder', help='tune the extruder chopper (HEATS the hotend; '
                                         'filament stays loaded)')
     e.add_argument('--temp', type=float, default=200.0,
-                   help='hotend temperature in C, default 200 (PLA and composites; '
-                        'PETG ok; ABS owners: 240)')
+                   help='hotend temperature in C, default 200. Choose a temperature suitable '
+                        'for the loaded filament and hotend')
     e.add_argument('--speed', type=float, default=None,
                    help='skip the resonance scan and descend at this filament speed (mm/s)')
     e.add_argument('--min-speed', type=int, default=1, help='scan start, filament mm/s')

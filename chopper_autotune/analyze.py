@@ -468,10 +468,13 @@ def restart_settings(mk) -> dict:
                          functools.lru_cache(maxsize=None)(mk.download_config))
 
 
+def has_section(text: str, section: str) -> bool:
+    return re.search(r'^\[%s\]' % re.escape(section), text, re.MULTILINE) is not None
+
+
 def section_file(files: 'dict[str, str]', section: str) -> 'str | None':
     """The file that holds the section, None when none does."""
-    matches = [name for name in files
-               if re.search(r'^\[%s\]' % re.escape(section), files[name], re.MULTILINE)]
+    matches = [name for name, text in files.items() if has_section(text, section)]
     if len(matches) > 1:
         raise SystemExit('section [%s] found in several files: %s' % (section, ', '.join(matches)))
     return matches[0] if matches else None
@@ -498,32 +501,80 @@ def copies_digest(copies: 'dict[str, str]') -> str:
     return digest.hexdigest()
 
 
+def matching_record(mk, copies: dict) -> dict | None:
+    """Only a missing file permits a preview of whole-file recovery."""
+    try:
+        text = mk.download_config(LAST_SAVE, missing_ok=True)
+        if text is None:
+            return None
+        record = json.loads(text)
+        if not copies or record['copies'] != copies_digest(copies):
+            raise SystemExit('%s does not match the backup copies. A save may have been '
+                             'interrupted. Compare the config with the copies before editing '
+                             'or restarting Klipper.' % LAST_SAVE)
+        datetime.fromtimestamp(record['time'])
+        sections = record['sections']
+        if not isinstance(sections, dict) or not sections:
+            raise ValueError
+        for section, options in sections.items():
+            if not TMC_SECTION_RE.fullmatch('[%s]' % section):
+                raise ValueError
+            if not isinstance(options, dict) or not options:
+                raise ValueError
+            for option, entry in options.items():
+                if option != 'run_current' and not TUNED_FIELD_RE.fullmatch(option + ':'):
+                    raise ValueError
+                if not isinstance(entry['saved'], str):
+                    raise ValueError
+            # The digest covers the copies alone. Check the lines we would insert too.
+            before = {option: entry['before'] for option, entry in options.items()}
+            if not any(option_lines(text, section, options) == before
+                       for text in copies.values() if has_section(text, section)):
+                raise ValueError
+        return record
+    except (ValueError, KeyError, TypeError, OverflowError, OSError):
+        raise SystemExit('%s is invalid. Check the record and the copies '
+                         'before editing the config or restarting Klipper.' % LAST_SAVE) from None
+
+
+def checked_copies(mk, moves: dict) -> tuple[dict | None, dict]:
+    # Older records used the original names. Verify them before moving any copy.
+    copies = backup_copies(mk)
+    old = {name: text for name, (_, text) in moves.items()}
+    record = matching_record(mk, {**copies, **old})
+    for name, (new, text) in moves.items():
+        if new in copies and copies[new] != text:
+            raise SystemExit('Conflicting copies. Compare %s and %s before restoring.' % (name, new))
+        copies[new] = text
+    return record, copies
+
+
+def migrate_copies(mk, moves: dict, lines: list, record: dict | None):
+    """Keep a matching record usable under the new backup names."""
+    if not moves:
+        return
+    from .collect import refuse_if_printing
+    refuse_if_printing(mk, 'not touching the config')
+    tell(mk, lines)
+    for name, (new, text) in moves.items():
+        # Upload first so a failed delete leaves both copies.
+        mk.upload_config(new, text)
+        mk.delete_config(name)
+    if record:
+        record['copies'] = copies_digest(backup_copies(mk))
+        mk.upload_config(LAST_SAVE, json.dumps(record, indent=1))
+
+
 def move_old_copies(mk, dry_run: bool = False) -> dict:
     """Move the copies older versions left beside their files into BACKUPS, after the
     console line about them (old_copies); dry_run: the line alone. Returns the sections
     Klipper reads otherwise once the copies are gone (old_copies)."""
     moves, line, stale = old_copies(mk, dry_run)
-    if moves and not dry_run:
-        from .collect import refuse_if_printing
-        refuse_if_printing(mk, 'not touching the config')
-    tell(mk, line)
     if dry_run or not moves:
+        tell(mk, line)
         return stale
-    record = json.loads(mk.download_config(LAST_SAVE, missing_ok=True) or 'null')
-    # an older version that writes a record takes its digest over these copies in their
-    # old place. Each save and restore of this version moves them: a record with another
-    # digest is older than the copies, so not of the last save
-    current = record and record['copies'] == copies_digest({name: text for name, (_, text)
-                                                            in moves.items()})
-    if record and not current:
-        mk.delete_config(LAST_SAVE)
-    for name, (new, text) in moves.items():
-        # the upload first: a failed delete leaves a copy in both places, never in none
-        mk.upload_config(new, text)
-        mk.delete_config(name)
-    if current:
-        record['copies'] = copies_digest(backup_copies(mk))
-        mk.upload_config(LAST_SAVE, json.dumps(record, indent=1))
+    record, _ = checked_copies(mk, moves)
+    migrate_copies(mk, moves, line, record)
     return stale
 
 
@@ -841,6 +892,7 @@ def restore_last_save(mk, record: dict) -> int:
     """BACKUP=1 by the record of the last save: the lines it wrote go back to what they
     were before it, everything else stays. A line changed since the save goes back too,
     and the console says so."""
+    from .collect import refuse_if_printing
     files = active_config_files(mk)
     when = datetime.fromtimestamp(record['time']).strftime('%Y-%m-%d %H:%M')
     lines, edited, gone = [], [], []
@@ -879,6 +931,7 @@ def restore_last_save(mk, record: dict) -> int:
                         'already have the values they had before it. Klipper keeps running')
         tell(mk, lines + [nothing % when])
         return 0
+    refuse_if_printing(mk, 'not touching the config')
     tell(mk, ['Rolling back the last save, made %s:' % when] + lines
          + ['The rest of the config stays as it is, including what SAVE_CONFIG wrote. '
             'Klipper restarts now'])
@@ -900,7 +953,8 @@ def rails_apart(mk, copies: 'dict[str, str]') -> 'list[str]':
         return []
     back = {backed_up(copy): text for copy, text in copies.items()}
     read = functools.lru_cache(maxsize=None)(mk.download_config)
-    after = file_settings(sorted(set(mk.list_config_files()) | set(back)),
+    listing = {name for name in mk.list_config_files() if not name.endswith(OLD_BACKUP_SUFFIX)}
+    after = file_settings(sorted(listing | set(back)),
                           lambda name: back[name] if name in back else read(name))
     lines = []
     for steppers in rails:
@@ -920,20 +974,57 @@ def rails_apart(mk, copies: 'dict[str, str]') -> 'list[str]':
     return lines
 
 
-def restore_whole_files(mk) -> int:
-    """BACKUP=1 without a record of the last save (some older versions keep none): the
-    copies go back over their files whole. Each copy is of its file before the last save
-    that changed it, so the sections of a rail in two files may get registers of different
-    saves: the console names such a motor."""
-    copies = backup_copies(mk)
+def confirm_replacement(mk, copies: dict, moves: dict, confirmation: str | None, warnings: list):
+    # A calibration or another save after the preview must invalidate the confirmation.
+    targets = [backed_up(copy) for copy in copies]
+    snapshot = dict(copies)
+    snapshot.update({name: text for name, (_, text) in moves.items()})
+    for name in targets:
+        current = mk.download_config(name, missing_ok=True)
+        if current is not None:
+            snapshot[name] = current
+    code = copies_digest(snapshot)[:16]
+    if confirmation is None:
+        preview = ['No files changed. Whole-file recovery would replace ' + ', '.join(targets),
+                   'This would discard later edits, including SAVE_CONFIG calibrations. '
+                   'Keep a copy of the current files and compare them with the backups first.']
+        if moves:
+            preview.append('Recovery would also move these copies into %s: %s'
+                           % (BACKUPS[:-1], ', '.join(moves)))
+        tell(mk, preview + warnings)
+        raise SystemExit('%s is missing. To replace all listed files, discard later edits and '
+                         'restart Klipper, run CHOPPER_RESTORE BACKUP=1 WHOLE_FILES=%s'
+                         % (LAST_SAVE, code))
+    if confirmation != code:
+        raise SystemExit('The code does not match the current files. Run CHOPPER_RESTORE '
+                         'BACKUP=1 again for a new preview.')
+
+
+def restore_backup(mk, confirmation: str | None) -> int:
+    from .collect import refuse_if_printing
+    moves, lines, _ = old_copies(mk)
+    record, copies = checked_copies(mk, moves)
+    if record:
+        if confirmation is not None:
+            raise SystemExit('WHOLE_FILES requires a missing record. Check the last save '
+                             'and use CHOPPER_RESTORE BACKUP=1 to undo it.')
+        review.invalidate()
+        migrate_copies(mk, moves, lines, record)
+        return restore_last_save(mk, record)
+
     if not copies:
         raise SystemExit('no copies in %s: this tool has not saved anything yet, or someone '
                          'deleted the copies' % BACKUPS[:-1])
-    tell(mk, ['The last save left no record of the lines it changed, so whole files go back: '
+    warnings = rails_apart(mk, copies)
+    confirm_replacement(mk, copies, moves, confirmation, warnings)
+    refuse_if_printing(mk, 'not touching the config')
+    review.invalidate()
+    migrate_copies(mk, moves, lines, None)
+    tell(mk, ['Replacing whole files: '
               + ', '.join('%s from %s' % (backed_up(copy), copy) for copy in copies),
               'This also undoes anything written to these files after the tool copied them, such '
               'as the input shaper, bed mesh and Z offset from SAVE_CONFIG. Klipper restarts now']
-         + rails_apart(mk, copies))
+         + warnings)
     for copy, text in copies.items():
         mk.upload_config(backed_up(copy), text)
     _record_restore([match.group(1) for text in copies.values()
@@ -956,14 +1047,12 @@ def run_restore_config(args) -> int:
                          'DEFAULTS=1 MOTOR=%s' % (motors_text(args.motor), args.motor))
     from .collect import refuse_if_printing
     refuse_if_printing(mk, 'not touching the config')
+    if args.backup:
+        return restore_backup(mk, args.whole_files)
+    if args.whole_files is not None:
+        raise SystemExit('WHOLE_FILES requires BACKUP=1')
     review.invalidate()
     move_old_copies(mk)
-    if args.backup:
-        record = json.loads(mk.download_config(LAST_SAVE, missing_ok=True) or 'null')
-        if record and record['copies'] == copies_digest(backup_copies(mk)):
-            return restore_last_save(mk, record)
-        return restore_whole_files(mk)
-
     motors = args.motor or 'ABE'
     files = active_config_files(mk)
     sections = [section for section in tuned_tmc_sections(files) if section_motor(section) in motors]

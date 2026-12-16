@@ -60,7 +60,7 @@ Check the motor and speed in the final message. Start with **`vs yours`**. A min
 - **To check print quality**, first print a familiar model that shows the defect. Record the original settings. Change the registers of one motor at a time and keep the current unchanged.
 - **To save**, copy the complete `CHOPPER_SAVE` command from the result, including `MOTOR` and `REVIEW`. Add `DRY_RUN=1` to preview the run and registers. If they match, send the original command. If the review has expired, check the latest result or repeat the tune. Removing `REVIEW` could save a different run. On [KlipperScreen](docs/WORKFLOW.md#from-the-touchscreen--klipperscreen), use **Results** after **2,4 Tune**.
 - A save backs up the config and restarts Klipper. Home all axes with `G28`. Print the same G-code and compare the parts under the same light with their labels hidden. If the result is worse, undo the change before saving anything else. Repeat the tuning steps for B with `MOTOR=B`.
-- To undo the **last save** use `CHOPPER_RESTORE BACKUP=1`. It covers every motor in that save. Older backups can replace entire files and discard later edits. Read the [restore instructions](docs/COMMANDS.md#chopper_restore) first.
+- To undo the **last save** use `CHOPPER_RESTORE BACKUP=1`. It covers every motor in that save. If the save record is missing or disagrees with the copies, the config stays unchanged. See [recovery steps](docs/COMMANDS.md#chopper_restore).
 
 ## Contents
 

@@ -185,9 +185,17 @@ When `DEFAULTS=1` or `BACKUP=1` rolls back motor A or B, the command clears the 
 
 Each save writes the lines it changes to `chopper-autotune/last-save.json` in the config folder. Before it writes, each save also copies every file it changes into `chopper-autotune/backups`: `printer.cfg` to `chopper-autotune/backups/printer.cfg.bak`, `config/steppers.cfg` to `chopper-autotune/backups/config/steppers.cfg.bak`. The names of the copies do not end in `.cfg`, so Klipper does not read them through any `[include]` whose pattern ends in `.cfg`, not even `[include **/*.cfg]`.
 
-Some older versions of the tool write no `last-save.json`. When a save by such a version is the last one, `BACKUP=1` puts back whole files from the copies. This also undoes anything written to these files after the tool copied them, including what `SAVE_CONFIG` wrote. The console says so as the files go back. `BACKUP=1` takes no `MOTOR`: it always puts back the whole last save. Each mode restarts Klipper once when it changes the config; both refuse while printing.
+`BACKUP=1` covers every motor in the last save. Omit `MOTOR`. Both modes refuse to run while printing and restart Klipper after writing the config.
 
-Older versions of the tool copy each file they change next to it: `config/steppers.cfg` to `config/steppers.chopper-backup.cfg`. Through `[include config/*.cfg]`, Klipper reads such a copy too, after the file, and uses the old values from it. Each save moves such copies into `chopper-autotune/backups` before it writes. `CHOPPER_SAVE` and `CHOPPER_RESTORE` move them even when they have nothing to write. `CHOPPER_SAVE DRY_RUN=1` only names them. If Klipper reads one of them through an `[include]`, the console names the sections where Klipper uses old values from it. After the copies move, Klipper stops using their old values at its next restart.
+**If a save or restore was interrupted**, check which files changed before you retry. Keep a separate copy of the current config, the backups and `last-save.json` if present.
+
+- **The record matches the copies.** To undo the save, run `CHOPPER_RESTORE BACKUP=1`. It skips lines that already have their original values. If the files are correct but you lost the restart confirmation, check which settings Klipper loaded. Restart Klipper while idle if it still uses the previous settings.
+- **The record is damaged or disagrees with the copies.** Restore stops before moving copies, editing files or restarting Klipper. Compare the affected TMC sections with the backups. Recover only the values you can verify. Keep the record even if it is damaged. Deleting it would hide the conflict.
+- **There is no record.** This can happen with older versions or after an interrupted first save. With copies available, `CHOPPER_RESTORE BACKUP=1` lists the files it would replace and stops. Check the list against the backups. To keep later edits, copy only the needed lines by hand.
+
+**Replacing whole files discards all later changes, including `SAVE_CONFIG` calibrations.** Only if you want to replace every listed file, copy the full command with `WHOLE_FILES` from the preview. Over SSH use `chopper-autotune restore --backup --whole-files CODE` with the displayed code. A change to a file or its copy invalidates the code. Review a new preview before trying again. The touchscreen never confirms replacement for you.
+
+Older versions may leave `config/steppers.chopper-backup.cfg` beside `config/steppers.cfg`. An `[include config/*.cfg]` can load the copy and override your settings. Save and restore move these copies into `chopper-autotune/backups` after checking them. The console lists affected sections. Klipper stops reading those copies after the next restart. A preview or a conflict leaves the copies in place.
 
 ## CHOPPER_CURRENT
 
@@ -243,11 +251,17 @@ Parameters: `MIN_FREQ`, `MAX_FREQ`, `HZ_PER_SEC`, `TOLERANCE`.
 
 ## CHOPPER_EXTRUDER
 
-Tune the **extruder's** chopper. On a direct-drive head the E motor sits right next to the accelerometer, and its chopper matters exactly where the A/B motors' does: at the mid-band resonance (measured: filament 5 mm/s rang 3× above the neighbours and separated register configs by 27 %; off-resonance the field is flat). **Heats the hotend first** (default `TEMP=200` — right for PLA and its composites, workable for PETG; ABS owners pass `TEMP=240`) so the loaded filament can move — no unloading.
+`CHOPPER_EXTRUDER` tunes the extruder motor. **Both tuning and `DEMO=1` heat the hotend and move filament.** The default is `TEMP=200` °C. Choose a temperature suitable for the loaded filament and hotend. The motor feeds a few millimetres and retracts the same length.
 
-The extruder advances the filament a few millimetres and retracts the same length. The tool checks the temperature because `FORCE_MOVE` bypasses Klipper’s cold-extrusion guard. Flow: resonance scan over filament speeds on stock registers → the same multi-start register descent the axis tune uses, at the peak, over the same ranges as `CHOPPER_TUNE` except `TPFD` → top-3 validation → `SAVE=1` writes `[tmcXXXX extruder]` (backup first); the winner is also remembered, so `SAVE_LAST=1` saves it later **without re-running the heated tune**. `SAVE_LAST=1` does the same as `CHOPPER_SAVE MOTOR=E`.
+[`FORCE_MOVE`](https://www.klipper3d.org/G-Codes.html#force_move) bypasses Klipper’s normal extrusion checks. Before sending each series of moves, the tool checks the [temperature and `can_extrude`](https://www.klipper3d.org/Status_Reference.html#heater) of `[extruder]`. It stops if the reported temperature is below `min_extrude_temp`, Klipper refuses extrusion or either reading is unavailable.
 
-The tool requests heater shutoff on exit. If a run fails, verify that the heater is off. `DEMO=1` plays Klipper defaults against the saved registers so you can hear the difference (heats too).
+If sensor updates stop, Klipper can still show the last temperature. The tool also checks `T0` in the `M105` reply. Once the firmware marks the reading stale, it returns zero and the tool stops. A missing or ambiguous `T0` also stops the run. If you have a custom `M105` macro, check that it reports the temperature of `[extruder]` once as `T0`.
+
+These checks cannot interrupt moves already sent. The tool asks Klipper to turn the heater off on exit, even if it was on at the start. After a failure, verify that the heater target is zero. Check the sensor and temperature settings before retrying.
+
+Tuning scans filament speeds on stock registers, searches at the resonance peak and rechecks up to three finalists. The register ranges match `CHOPPER_TUNE` except for `TPFD`. `SAVE=1` backs up the config and writes the winner to the extruder’s TMC section. To save the last winner later without heating again, use `SAVE_LAST=1` or `CHOPPER_SAVE MOTOR=E`.
+
+`DEMO=1` compares Klipper defaults with the tuned registers so you can hear the difference.
 
 It plays at `SPEED=`, or at 5 mm/s of filament without it: the speed where the E motor of the reference rig vibrated most. To hear the resonance of your printer, pass the speed from the tune's `Resonant filament speed` line as `SPEED=`. The show plays 2 rounds and swaps the order as `CHOPPER_DEMO` does: DEFAULTS and TUNED, then TUNED and DEFAULTS. At the end, `DEMO=1` prints the mean vibration on both and the gain, as `CHOPPER_DEMO` does: `Extruder, defaults 1040 -> tuned 1000: 1.04x less vibration`.
 
