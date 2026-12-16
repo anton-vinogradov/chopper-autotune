@@ -27,6 +27,9 @@ DEFAULTS = {
 }
 STATE = os.path.expanduser("~/printer_data/config/chopper-autotune/state.json")
 REVIEW = os.path.expanduser("~/printer_data/config/chopper-autotune/review.json")
+RESTORE_PREVIEW = os.path.expanduser("~/printer_data/config/chopper-autotune/restore-preview.json")
+UNDO_ALL = "CHOPPER_RESTORE ALL=1"
+UNDO_READY = "Undo all ready"
 BELTS_STATE = os.path.expanduser("~/printer_data/config/chopper-autotune/belts.json")
 ENVELOPE_STATE = os.path.expanduser("~/printer_data/config/chopper-autotune/envelope.json")
 MAP_STATE = os.path.expanduser("~/printer_data/config/chopper-autotune/map.json")
@@ -38,7 +41,7 @@ class Panel(ScreenPanel):
     @property
     def printer(self):
         """Always the CURRENT printer object: the panel is cached across Klipper
-        restarts (every Save/Restore ends in one), and KlipperScreen may rebuild its
+        restarts, and KlipperScreen may rebuild its
         printer state on reconnect — the constructor-captured reference then shows the
         pre-restart config (measured: a Restore left the old registers on screen until
         KlipperScreen itself was restarted)."""
@@ -112,10 +115,15 @@ class Panel(ScreenPanel):
             ("move", _("1 Belts"), "color1", "CHOPPER_BELTS",
              _("Step 1 — mechanics first. Measure belt tension: follow the display and pluck the longest free span of each belt hard, like a guitar string, twice per belt. That is a side span on a small printer and the front span on a big one.")),
             ("fine-tune", _("2,4 Tune"), "color2", "CHOPPER_TUNE MOTOR=AB", tune_prompt),
-            ("settings", _("3 Current"), "color3", "CHOPPER_CURRENT SAVE=1",
-             _("Step 3 — estimate run current from free-air stress at 100–200 mm/s belt speed and WRITE it into the config. Nozzle contact and higher speeds are not tested. Afterwards step 4 = Tune again, then verify with representative prints. If steps are lost, restore the previous working run_current and tune again.")),
-            ("extrude", _("5 Extruder"), "color4", "CHOPPER_EXTRUDER SAVE=1",
-             _("Step 5 heats the hotend to 200°C and moves the loaded filament for about 10 minutes. Cancel if 200°C is unsuitable for your filament or hotend. The tool tunes the extruder, requests heater shutoff, saves the winner and restarts Klipper.")),
+            ("settings", _("3 Current"), "color3", "CHOPPER_CURRENT",
+             _("Estimate run current without saving? Clear the bed and stay with the printer. "
+               "This test runs in free air at 100–200 mm/s belt speed. It does not test nozzle "
+               "contact or higher speeds. Open Results to save or keep your settings.")),
+            ("extrude", _("5 Extruder"), "color4", "CHOPPER_EXTRUDER",
+             _("Tune the extruder without saving? The hotend heats to 200°C and the extruder "
+               "moves loaded filament back and forth for about 10 minutes. Cancel if 200°C is "
+               "unsuitable for your filament or hotend. Stay and check the heater turns off. "
+               "Open Results to save or keep your settings.")),
             # row 2 — the optional check + supporting actions
             ("increase", _("Envelope"), "color1", "CHOPPER_ENVELOPE",
              _("Optional check — verify the speed/acceleration headroom: worst-case stress with the endstop referee, ~7 minutes. Finish the plan with Klipper's Input Shaper panel.")),
@@ -159,6 +167,7 @@ class Panel(ScreenPanel):
 
         self.results_open = False
         self.review = None
+        self.undo_request = None
         self.review_menu = Gtk.Grid(column_homogeneous=True, vexpand=False, no_show_all=True)
         self.save_button = self._gtk.Button("complete", _("Save"), "color3")
         self.save_button.connect("clicked", self.save_review)
@@ -175,6 +184,7 @@ class Panel(ScreenPanel):
                  _("Write each driver's stock chopper registers into every tuned motor and restart Klipper? run_current stays as saved.")),
                 ("complete", _("Backup"), "color3", "CHOPPER_RESTORE BACKUP=1",
                  _("Undo the last save and restart Klipper? Only the registers and currents from that save change. If the record is missing, damaged or disagrees with the copies, the config stays as it is. Check the console for details.")),
+                ("refresh", _("Undo all"), "color2", UNDO_ALL, None),
                 ("stop", _("Cancel"), "color4", None, None))):
             button = self._gtk.Button(icon, label, style)
             button.connect("clicked", self.pick_restore, command, confirm)
@@ -237,12 +247,14 @@ class Panel(ScreenPanel):
         return True
 
     def run(self, widget, command, confirm):
+        self.undo_request = None
         if self.refuse_replaced(command):
             return
         self._screen._confirm_send_action(widget, confirm, "printer.gcode.script",
                                           {"script": command})
 
     def stop(self, widget):
+        self.undo_request = None
         if self.refuse_replaced("CHOPPER_STOP"):
             return
         # no widget: Stop never waits busy for the answer, a second tap still goes out
@@ -255,10 +267,23 @@ class Panel(ScreenPanel):
         # fire whenever the message field is in the update (progress-only updates omit it),
         # including a clear back to None/"" so the panel returns to the register table
         if action == "notify_status_update" and "message" in data.get("display_status", {}):
-            self.show_status(data["display_status"]["message"])
+            message = data["display_status"]["message"]
+            if message == UNDO_READY:
+                self.show_undo()
+                return
+            if message and (message.startswith("FAIL ") or message == "Already restored"):
+                self.undo_request = None
+            self.show_status(message)
         elif action == "notify_gcode_response" and "ERROR: chopper-autotune" in data:
             # run.sh failures (not installed, start-up crash) print to the console only
+            self.undo_request = None
             self.show_status("ERROR:" + data.split("ERROR:", 1)[1].split("\n")[0])
+        elif action == "notify_gcode_response" and self.undo_request is not None:
+            if "restore FAILED:" in data or "The series has already been restored" in data:
+                self.undo_request = None
+                self.show_status(data)
+            elif UNDO_READY in data:
+                self.show_undo()
 
     def complete_maps(self):
         # Older versions recorded peaks even when a move failed.
@@ -300,6 +325,8 @@ class Panel(ScreenPanel):
                 self.relabel(button, ("\u2713 " + label) if done.get(label) else label)
 
     def show_status(self, message):
+        if message == UNDO_READY:  # Klipper keeps this message after the preview closes.
+            message = None
         self.mark_done_steps()                      # a finished run may have advanced the plan
         if self.results_open:
             if not (message and message.strip()):
@@ -313,30 +340,72 @@ class Panel(ScreenPanel):
 
     def show_restore(self, widget=None):
         """What exactly to roll back to is a real choice — swap the button grid for it."""
+        if self.show_undo():  # Also works when the printer has no display or console response.
+            return
         self.grid.hide()
         self.restore_menu.show()
         for child in self.restore_menu.get_children():
             child.show()
         self.status.set_markup(
             "<span size='large'>" + GLib.markup_escape_text(_(
-                "Restore what? Klipper defaults = stock chopper registers, tuning off "
-                "(run_current stays). Backup = the old values of the registers and currents "
-                "that the last save changed.")) + "</span>")
+                "Choose Klipper defaults for stock registers with run_current unchanged. "
+                "Backup undoes the last save. Undo all previews the settings from before "
+                "the first save in this series.")) + "</span>")
 
     def pick_restore(self, widget, command, confirm):
         self.restore_menu.hide()
         self.grid.show()
+        self.undo_request = None
+        if command == UNDO_ALL:
+            if self.refuse_replaced(command):
+                return
+            self.undo_request = self.preview_stamp()
+            self.show_status(_("Preparing the preview. If it does not open, tap Restore again "
+                               "or check the console."))
+            self._screen._send_action(None, "printer.gcode.script", {"script": command})
+            return
         self.show_status(self.printer.get_stat("display_status", "message"))
         if command:
             self.run(widget, command, confirm)
 
+    @staticmethod
+    def preview_stamp():
+        # A new preview of the same settings can have the same identifier.
+        try:
+            stat = os.stat(RESTORE_PREVIEW)
+            return stat.st_ino, stat.st_mtime_ns
+        except OSError:
+            return ()
+
+    def show_undo(self):
+        if self.undo_request is None:
+            return False
+        stamp = self.preview_stamp()
+        if not stamp or stamp == self.undo_request:
+            return False
+        self.undo_request = None
+        self.restore_menu.hide()
+        preview = self.load_review(RESTORE_PREVIEW)
+        if not preview:
+            self.grid.show()
+            self.show_status(_("Cannot read the preview. Open Restore and try Undo all again."))
+        else:
+            text = _("Undo all preview") + "\n" + "\n".join(preview["lines"])
+            self.show_summary(text, preview, undo=True)
+        return True
+
     def show_results(self, widget=None):
-        """Show the last Tune separately from the settings Klipper has loaded."""
-        review = self.load_review()
+        """Show the last recommendation separately from the settings Klipper has loaded."""
+        self.undo_request = None
+        review = self.load_review(REVIEW)
         text = self.results_text()
         if review:
-            text = (_("Last Tune") + "\n" + "\n".join(review["lines"])
+            titles = {None: _("Last Tune"), "current": _("Last Current"), "extruder": _("Last Extruder")}
+            text = (titles[review.get("kind")] + "\n" + "\n".join(review["lines"])
                     + "\n\n" + _("Loaded settings") + "\n" + text)
+        self.show_summary(text, review if review and review["motors"] else None)
+
+    def show_summary(self, text, review, undo=False):
         self.grid.hide()
         self.results_open = True
         self.status.set_valign(Gtk.Align.START)
@@ -344,20 +413,28 @@ class Panel(ScreenPanel):
             f"<span font_family='monospace' size='medium'>{GLib.markup_escape_text(text)}</span>"
             + "\n<span size='small'>" + _("tap to close") + "</span>")
         self.review = review
-        if review and review["motors"]:
-            warning = "\u26a0 " if self.replaced("CHOPPER_SAVE") else ""
-            self.relabel(self.save_button, warning + _("Save %s") % review["motors"])
+        self.undo = undo
+        if review:
+            warning = "\u26a0 " if self.replaced("CHOPPER_RESTORE" if undo else "CHOPPER_SAVE") else ""
+            label = _("Undo all") if undo else _("Save %s") % review["motors"]
+            self.relabel(self.save_button, warning + label)
             self.review_menu.show()
             for child in self.review_menu.get_children():
                 child.show_all()
         else:
             self.review_menu.hide()
 
-    def load_review(self):
-        review = self.load_json(REVIEW)
-        if not isinstance(review, dict) or review.get("motors") not in ("", "A", "B", "AB"):
+    def load_review(self, path):
+        review = self.load_json(path)
+        if not isinstance(review, dict):
             return None
         # Only the motor letters and a run identifier may cross from this file into G-code.
+        if path == REVIEW:
+            if "kind" in review and review["kind"] not in ("current", "extruder"):
+                return None
+            motors = ("", "E") if review.get("kind") == "extruder" else ("", "A", "B", "AB")
+            if review.get("motors") not in motors:
+                return None
         token, lines = review.get("id"), review.get("lines")
         if (isinstance(token, str) and re.fullmatch("[0-9a-f]{16}", token)
                 and isinstance(lines, list) and lines
@@ -367,17 +444,32 @@ class Panel(ScreenPanel):
 
     def save_review(self, widget):
         review = self.review
-        if not review or not review["motors"]:
+        if not review:
             return
-        if self.load_review() != review:
-            self.show_status(_("Tune result changed. Reopen Results to review it."))
+        path = RESTORE_PREVIEW if self.undo else REVIEW
+        if self.load_json(path) != review:
+            self.show_status(_("Preview changed. Open Restore and request Undo all again.") if self.undo
+                             else _("Result changed. Reopen Results to review it."))
             return
+        if self.undo:
+            command = UNDO_ALL + " REVIEW=" + review["id"]
+            confirm = _("Apply this preview and close the series? This will restart Klipper "
+                        "only if the preview says so.")
+        else:
+            motors = review["motors"]
+            command = "CHOPPER_SAVE MOTOR=%s REVIEW=%s" % (motors, review["id"])
+            if review.get("kind") == "current":
+                confirm = _("Save run_current for %s and restart Klipper? Repeat Tune, then check "
+                            "a typical print. If you lose steps, restore the previous current and "
+                            "tune again.") % motors
+            elif review.get("kind") == "extruder":
+                confirm = _("Save the reviewed extruder registers and restart Klipper?")
+            else:
+                confirm = _("Save the reviewed settings for %s to the config and restart Klipper?") % motors
         self.close_results()
         # A new run can also finish while the confirmation is open. The command checks
         # the same identifier again before writing.
-        self.run(widget, "CHOPPER_SAVE MOTOR=%s REVIEW=%s" % (review["motors"], review["id"]),
-                 _("Save the reviewed settings for %s to the config and restart Klipper?")
-                 % review["motors"])
+        self.run(widget, command, confirm)
 
     def hide_results(self):
         self.results_open = False
@@ -411,9 +503,8 @@ class Panel(ScreenPanel):
             lines.append(_("run_current: ") + "  ".join(currents))
         skip = self.load_json(CURRENT_STATE)
         if skip:
-            # the measured skip threshold behind the configured current (margin = ratio)
             lines.append(_("skip threshold: ") + "  ".join(
-                "%s %.2fA (run %.2fA)" % (name, values["threshold"], values["recommended"])
+                _("%s %sA (suggested %sA)") % (name, values["threshold"], values["recommended"])
                 for name, values in skip.items() if "threshold" in values))
         belts = self.load_json(BELTS_STATE)
         if belts.get("A") and belts.get("B"):
