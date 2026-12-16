@@ -6,6 +6,7 @@ detached, so the screen stays responsive. Progress comes back on display_status.
 (the tool's M117) and is shown live under the buttons; when idle the same area shows each
 motor's default vs currently-saved registers.
 """
+import hashlib
 import json
 import os
 import re
@@ -403,7 +404,19 @@ class Panel(ScreenPanel):
             titles = {None: _("Last Tune"), "current": _("Last Current"), "extruder": _("Last Extruder")}
             text = (titles[review.get("kind")] + "\n" + "\n".join(review["lines"])
                     + "\n\n" + _("Loaded settings") + "\n" + text)
+            if review.get("verify_warnings"):
+                text = self.verify_warnings(review) + "\n\n" + text
+            if review.get("verify_unfinished"):
+                advice = _("Verify has not finished for %s. If it stopped, check verify.log "
+                           "before repeating CHOPPER_VERIFY.") % review["verify_unfinished"]
+                text = advice + "\n\n" + text
+                review = None
         self.show_summary(text, review if review and review["motors"] else None)
+
+    @staticmethod
+    def verify_warnings(review):
+        warnings = review["verify_warnings"]
+        return "\n".join(warnings[m] for m in review["motors"] if m in warnings)
 
     def show_summary(self, text, review, undo=False):
         self.grid.hide()
@@ -424,23 +437,46 @@ class Panel(ScreenPanel):
         else:
             self.review_menu.hide()
 
+    @staticmethod
+    def valid_code(value):
+        return isinstance(value, str) and re.fullmatch("[0-9a-f]{16}", value)
+
     def load_review(self, path):
         review = self.load_json(path)
         if not isinstance(review, dict):
             return None
-        # Only the motor letters and a run identifier may cross from this file into G-code.
+        # Only motor letters and a confirmation code may cross from this file into G-code.
         if path == REVIEW:
             if "kind" in review and review["kind"] not in ("current", "extruder"):
                 return None
             motors = ("", "E") if review.get("kind") == "extruder" else ("", "A", "B", "AB")
             if review.get("motors") not in motors:
                 return None
+            if "verify_revision" in review and not self.valid_code(review["verify_revision"]):
+                return None
+            if review.get("verify_unfinished", "") not in ("", "A", "B", "AB"):
+                return None
+            if "verify_warnings" in review:
+                warnings = review["verify_warnings"]
+                if ("kind" in review or not isinstance(warnings, dict)
+                        or not warnings.keys() <= set(review["motors"])
+                        or not all(isinstance(line, str) and line.strip() and line.isprintable()
+                                   for line in warnings.values())):
+                    return None
         token, lines = review.get("id"), review.get("lines")
-        if (isinstance(token, str) and re.fullmatch("[0-9a-f]{16}", token)
-                and isinstance(lines, list) and lines
+        if (self.valid_code(token) and isinstance(lines, list) and lines
                 and all(isinstance(line, str) and line.strip() for line in lines)):
             return review
         return None
+
+    @staticmethod
+    def save_code(review):
+        # Match review.warning_id. A further Verify can finish while the dialog
+        # is open and find another increase without changing the worst one.
+        if "verify_warnings" not in review:
+            return review["id"]
+        displayed = [review["id"], review["verify_warnings"], review.get("verify_revision")]
+        return hashlib.sha256(json.dumps(displayed, sort_keys=True).encode()).hexdigest()[:16]
 
     def save_review(self, widget):
         review = self.review
@@ -457,13 +493,18 @@ class Panel(ScreenPanel):
                         "only if the preview says so.")
         else:
             motors = review["motors"]
-            command = "CHOPPER_SAVE MOTOR=%s REVIEW=%s" % (motors, review["id"])
+            command = "CHOPPER_SAVE MOTOR=%s REVIEW=%s" % (motors, self.save_code(review))
             if review.get("kind") == "current":
                 confirm = _("Save run_current for %s and restart Klipper? Repeat Tune, then check "
                             "a typical print. If you lose steps, restore the previous current and "
                             "tune again.") % motors
             elif review.get("kind") == "extruder":
                 confirm = _("Save the reviewed extruder registers and restart Klipper?")
+            elif review.get("verify_warnings"):
+                # KlipperScreen renders the question as a Jinja template, then as Pango markup.
+                warnings = GLib.markup_escape_text(self.verify_warnings(review)).replace("{", "&#123;")
+                question = _("Save the Tune result for %s anyway and restart Klipper?") % motors
+                confirm = warnings + "\n\n" + question
             else:
                 confirm = _("Save the reviewed settings for %s to the config and restart Klipper?") % motors
         self.close_results()

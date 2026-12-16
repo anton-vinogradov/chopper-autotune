@@ -483,7 +483,8 @@ def build_parser() -> argparse.ArgumentParser:
     sv.add_argument('--motor', type=_save_motors, default='ABE',
                     help='the motors to save: a, b, e (the extruder) or several, e.g. ab; '
                          'default all three')
-    sv.add_argument('--review', help='save only the result shown by Tune, Current or Extruder')
+    sv.add_argument('--review', help='confirm the reviewed result. Use the new code if Verify '
+                                     'found higher vibration')
     add_hearing(sv, recorded=True)
     sv.add_argument('--url', default='http://127.0.0.1:7125')
     sv.add_argument('--dry-run', action='store_true',

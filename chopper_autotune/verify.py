@@ -7,7 +7,7 @@ import re
 import time
 from types import SimpleNamespace
 
-from . import analyze, check_results, collect, dataset, peaks, review, tmc, verification_report
+from . import analyze, check_results, collect, dataset, peaks, review, tmc, verification_report, verify_save
 from .cli import command_line
 from .klippy import Klippy, KlippyError, find_socket
 
@@ -159,7 +159,8 @@ def _plan(hw, settings, args):
     # Keep even the longest single-motor move inside the parker's headroom.
     limit = min(motion.limit, hw.axis_span / 2 - 10.0)
     cruise = collect.fit_measure_time(speeds, accel, limit, run['measure_time'], keep_limit=True)
-    plan = dict(tune=token, motor=hw.motor, driver=hw.driver.name, sensor=hw.accel_chip,
+    plan = dict(tune=token, run=verify_save.run_id(run),
+                motor=hw.motor, driver=hw.driver.name, sensor=hw.accel_chip,
                 motor_settings=run['motor_settings'][hw.stepper], setup=source['setup'],
                 live_run_current=source['run_current'], edges=source['edges'],
                 original=original.fields(), candidate=candidate.fields(), primary=primary,
@@ -188,7 +189,7 @@ def _show(plan, original, candidate):
                                      ' (uncertain)' if point['uncertain'] else ''))
     print('%d measurement moves (%d rounds, both directions), plus XY homing and parking. '
           'Temporary registers only. No config write or restart.' % (plan['moves'], plan['rounds']))
-    print('Save still refers to the original Tune result, even if vibration increases.')
+    print('If vibration rises, Save will require a new confirmation. Preview Save with DRY_RUN=1.')
     print('Check the %s mounting and clear the bed. Stop with CHOPPER_STOP.' % plan['sensor'])
     print('If a speed matters to you, make sure it is listed. Add it with SPEEDS= before starting.')
 
@@ -326,6 +327,7 @@ def run_verify(args):
             raise SystemExit(STALE)
         collect.refuse_if_printing(kl)
         review.consume_record(preview, STALE, path)
+        previous = verify_save.begin(plan, args.review)
         report = dataset.RESULTS_HOME / 'verification.json'
         report.unlink(missing_ok=True)
         screen = collect.Screen(kl, hw.display)
@@ -335,12 +337,13 @@ def run_verify(args):
             print(line)
             screen.tell(line)
         print(result['verdict'])
-        screen.final('Verify %s. %s' % (hw.motor, result['verdict']),
-                     'Verify %s done' % hw.motor)
         public = {key: value for key, value in plan.items() if key not in ('socket', 'klipper_pid')}
         dataset.save_json(report, dict(public, mode='verify', **result, records=records,
                                        created=collect.now(), id=args.review))
         print('Report saved to %s' % report if report.exists() else 'Could not save verification.json')
+        verify_save.finish(plan, result, previous)
+        screen.final('Verify %s. %s' % (hw.motor, result['verdict']),
+                     'Verify %s done' % hw.motor)
         return 0 if 'incomplete' not in result['issues'] else 2
     finally:
         kl.close()

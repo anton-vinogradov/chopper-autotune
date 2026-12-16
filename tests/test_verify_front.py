@@ -119,6 +119,184 @@ def test_verification_leaves_the_reviewed_save_and_panel_result_intact(printer):
     assert not printer.uploads and not printer.restarts
 
 
+def save_from_tune(printer):
+    line, = [line for line in printer.front.console if 'CHOPPER_SAVE MOTOR=AB REVIEW=' in line]
+    return ['save', *line.partition('CHOPPER_SAVE ')[2].split()]
+
+
+def verify_worse_return(printer, capsys):
+    save = save_from_tune(printer)
+    vibration = printer.front.vibration
+
+    def louder_return(move):
+        if move['stepper'] == 'stepper_x' and move['speed'] == 50 and move['distance'] < 0:
+            return 150 if move['chips'][SECTION]['toff'] == 4 else 100
+        return vibration(move)
+
+    printer.front.vibration = louder_return
+    assert main(preview(PLAN)) == 0
+    output = capsys.readouterr().out
+    assert 'Keep your settings' in output
+    line, = [line for line in output.splitlines() if line.startswith('50 mm/s reverse ')]
+    assert 'higher in all rounds' in line
+    return save, line.split()[3]
+
+
+@pytest.mark.parametrize('next_check', ['verify B', 'preview A', 'omit 50'])
+def test_save_preview_keeps_the_warning_for_motor_a(printer, capsys, next_check):
+    save, change = verify_worse_return(printer, capsys)
+    if next_check == 'verify B':
+        assert main(preview(['verify', 'MOTOR=B', 'SPEEDS=25,50'])) == 0
+        assert 'Lower vibration' in capsys.readouterr().out
+    elif next_check == 'omit 50':
+        assert main(preview(['verify', 'MOTOR=A', 'SPEEDS=25'])) == 0
+        assert 'Lower vibration' in capsys.readouterr().out
+    else:
+        preview(['verify', 'MOTOR=A', 'SPEEDS=25'])
+        capsys.readouterr()
+
+    assert main(save + ['DRY_RUN=1']) == 0
+    output = capsys.readouterr().out
+    assert any('Verify A' in line and '50 mm/s reverse' in line and change in line
+               for line in output.splitlines()), output
+    assert not printer.uploads and not printer.restarts
+
+
+def test_saving_b_does_not_remove_the_warning_for_a(printer, capsys):
+    _, change = verify_worse_return(printer, capsys)
+    assert main(['save', 'MOTOR=B']) == 0
+    assert 'Verify A' not in capsys.readouterr().out
+    assert printer.restarts == 1
+    assert main(['save', 'MOTOR=A', 'DRY_RUN=1']) == 0
+    output = capsys.readouterr().out
+    assert 'Verify A' in output and change in output
+
+
+def test_rechecking_all_speeds_can_clear_a_warning(printer, capsys):
+    original = printer.front.vibration
+    save, _ = verify_worse_return(printer, capsys)
+    printer.front.vibration = original
+    assert main(preview(PLAN)) == 0
+    assert 'Lower vibration' in capsys.readouterr().out
+    assert main(save + ['DRY_RUN=1']) == 0
+    assert 'Verify A' not in capsys.readouterr().out
+    assert not dataset.load_json(dataset.RESULTS_HOME / 'review.json').get('verify_warnings')
+
+
+def test_a_new_tune_with_the_same_winner_does_not_inherit_the_warning(printer, monkeypatch, capsys):
+    verify_worse_return(printer, capsys)
+    _, first = next(analyze.motor_runs('x'))
+    tune_through(printer, monkeypatch, [
+        '--motor', 'A', '--speed', '60', '--no-raw', '--tbl', '2', '--toff', '3:6',
+        '--hstrt', '5', '--hend', '0:3'])
+    _, second = next(analyze.motor_runs('x'))
+    assert first['winner'] == second['winner']
+    capsys.readouterr()
+    assert main(['save', 'MOTOR=A', 'DRY_RUN=1']) == 0
+    output = capsys.readouterr().out
+    assert 'would save' in output and 'Verify A' not in output
+
+
+@pytest.mark.parametrize('command', ['review', 'manual', 'analyze'])
+def test_a_verified_increase_stops_the_whole_write(printer, capsys, command):
+    save, change = verify_worse_return(printer, capsys)
+    if command == 'manual':
+        save = ['save', 'MOTOR=AB']
+    elif command == 'analyze':
+        save = ['analyze', 'MOTOR=A', 'SAVE=1', '--no-html']
+    printer.front.console.clear()
+    before = dict(printer.files)
+    with pytest.raises(SystemExit, match='Nothing saved') as stop:
+        main(save)
+    assert 'Verify A' in str(stop.value) and change in str(stop.value)
+    assert any('Verify A' in line and change in line for line in printer.front.console)
+    assert printer.files == before and not printer.uploads and not printer.restarts
+
+
+def test_analyze_on_a_second_machine_checks_the_warning_on_the_printer(
+        printer, capsys, tmp_path, monkeypatch):
+    _, change = verify_worse_return(printer, capsys)
+    root, _ = next(analyze.motor_runs('x'))
+    for path in (dataset.RESULTS_HOME / 'verify').glob('*.json'):
+        printer.files['chopper-autotune/verify/' + path.name] = path.read_text()
+    monkeypatch.setattr(dataset, 'RESULTS_HOME', tmp_path / 'second-machine')
+    with pytest.raises(SystemExit, match='Nothing saved') as stop:
+        main(['analyze', str(root), 'SAVE=1', '--no-html'])
+    assert 'Verify A' in str(stop.value) and change in str(stop.value)
+    assert not printer.uploads and not printer.restarts
+
+
+def confirm_after_warning(printer, save):
+    printer.front.console.clear()
+    with pytest.raises(SystemExit, match='Nothing saved'):
+        main(save)
+    command = save_from_tune(printer)
+    assert command != save
+    return command
+
+
+def test_the_new_confirmation_saves_the_reviewed_pair_once(printer, capsys):
+    save, change = verify_worse_return(printer, capsys)
+    confirm = confirm_after_warning(printer, save)
+    assert main(confirm + ['DRY_RUN=1']) == 0
+    assert not printer.uploads and not printer.restarts
+    console = printer.front.console
+    console.clear()
+    assert main(confirm) == 0
+    assert any('Verify A' in line and change in line for line in console)
+    assert printer.restarts == 1
+    with pytest.raises(SystemExit, match='review expired'):
+        main(confirm)
+    assert printer.restarts == 1
+
+
+@pytest.mark.parametrize('repeat', ['lower', 'same increase'])
+def test_the_new_confirmation_expires_after_another_verify(printer, capsys, repeat):
+    original = printer.front.vibration
+    save, _ = verify_worse_return(printer, capsys)
+    confirm = confirm_after_warning(printer, save)
+    if repeat == 'lower':
+        printer.front.vibration = original
+    assert main(preview(PLAN)) == 0
+    expected = 'Lower vibration' if repeat == 'lower' else 'Keep your settings'
+    assert expected in capsys.readouterr().out
+    with pytest.raises(SystemExit, match='review expired'):
+        main(confirm)
+    assert not printer.uploads and not printer.restarts
+
+
+def test_save_preview_warns_about_a_lost_verify_capture(printer, monkeypatch, capsys):
+    save = save_from_tune(printer)
+    command = preview(PLAN)
+    client = running_client(printer.front, failing={4})
+    monkeypatch.setattr(printer.front, 'connect', lambda: client)
+    assert main(command) == 2
+    assert 'Insufficient data' in capsys.readouterr().out
+
+    assert main(save + ['DRY_RUN=1']) == 0
+    output = capsys.readouterr().out
+    assert any('Verify A' in line and 'inconclusive' in line.lower()
+               for line in output.splitlines()), output
+    assert not printer.uploads and not printer.restarts
+    console = printer.front.console
+    console.clear()
+    assert main(save) == 0
+    assert any('Verify A was inconclusive' in line for line in console)
+    assert printer.restarts == 1
+
+
+def test_a_failed_repeat_does_not_replace_an_observed_increase(printer, monkeypatch, capsys):
+    save, change = verify_worse_return(printer, capsys)
+    command = preview(PLAN)
+    client = running_client(printer.front, failing={4})
+    monkeypatch.setattr(printer.front, 'connect', lambda: client)
+    assert main(command) == 2
+    assert 'Insufficient data' in capsys.readouterr().out
+    assert main(save + ['DRY_RUN=1']) == 0
+    output = capsys.readouterr().out
+    assert 'Verify A' in output and change in output
+
+
 @pytest.mark.parametrize('stepper, field, value', [
     ('stepper_x', 'toff', 7), ('stepper_x', 'toff', 0),
     ('stepper_x', 'mres', 5), ('stepper_x', 'intpol', 0),

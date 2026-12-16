@@ -118,21 +118,30 @@ def invalidate():
     path().unlink(missing_ok=True)
 
 
+def _code(parts: list) -> str:
+    encoded = json.dumps(parts, sort_keys=True).encode()
+    return hashlib.sha256(encoded).hexdigest()[:16]
+
+
 def review_id(lines: list, runs: list) -> str:
     """Bind the displayed summary to the exact measurements eligible for this write."""
-    encoded = json.dumps([lines, runs], sort_keys=True).encode()
-    return hashlib.sha256(encoded).hexdigest()[:16]
+    return _code([lines, runs])
 
 
 def publish(lines: list, runs: list, unchanged: dict | None = None) -> str:
     from .collect import run_motors
     token = review_id(lines, runs)
-    record = {'id': token, 'motors': run_motors(runs), 'lines': lines}
+    record = {'id': token, 'motors': run_motors(runs), 'lines': lines, 'verify_warnings': {}}
     if unchanged:
         # Verify can explain these results without adding them to the Save command.
         record['unchanged'] = unchanged
     store(record)
     return token
+
+
+def warning_id(record: dict) -> str:
+    """KlipperScreen computes the same code from the warnings in its open dialog."""
+    return _code([record.get('id'), record.get('verify_warnings', {}), record.get('verify_revision')])
 
 
 def store(record: dict):
@@ -192,6 +201,7 @@ class ReviewedSave:
     match the settings that produced the comparison."""
     runs: list
     record: dict | None = None
+    warnings_confirmed: bool = False
 
     def check(self, settings: dict):
         for run in self.runs:
@@ -225,11 +235,14 @@ def confirm(token: str | None, motors: str, items: list) -> ReviewedSave:
     if token is None:
         return ReviewedSave(runs)
     record = dataset.load_json(path())
-    if (not isinstance(record, dict) or not token or token != record.get('id')
-            or motors != record.get('motors') or motors != run_motors(runs)
-            or token != review_id(record.get('lines'), runs)):
+    if not isinstance(record, dict) or not token:
         raise SystemExit(STALE)
-    return ReviewedSave(runs, record)
+    confirmed = token == warning_id(record)
+    if (not confirmed and token != record.get('id')
+            or motors != record.get('motors') or motors != run_motors(runs)
+            or record.get('id') != review_id(record.get('lines'), runs)):
+        raise SystemExit(STALE)
+    return ReviewedSave(runs, record, warnings_confirmed=confirmed)
 
 
 EXPIRED = 'Measurement review expired. Repeat the measurement. Nothing saved.'

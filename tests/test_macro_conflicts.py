@@ -4,6 +4,7 @@ replaces our macro without a word, and CHOPPER_TUNE runs that tool (#132). The s
 self-check names such macros; the KlipperScreen panel marks their buttons and sends
 nothing to them."""
 import builtins
+import html
 import importlib.util
 import json
 import os
@@ -15,11 +16,13 @@ import pytest
 
 import klipper_front
 from chopper_autotune import belts, current, dataset, demo, envelope, extruder, resonance_map, tmc, tune
+from chopper_autotune import review as tune_review
 from chopper_autotune.cli import _gcode_args, boolean_flags, build_parser, dispatch, main
 from klipper_config import CFG, named, our_macros, read_like_klipper, run_selfcheck, selfcheck, settings_of
 from test_klipper_front import SOURCES, awd_cfg, require
 from test_rail import dual_y, tune_through
 from test_tune_review import printer as review_printer
+from test_verify_front import printer as verify_printer, verify_worse_return
 
 PANEL = os.path.join(os.path.dirname(CFG), 'klipperscreen', 'chopper.py')
 
@@ -444,6 +447,121 @@ def test_tune_leaves_the_choice_to_save_the_reviewed_motor_to_the_user(built_pan
                            'Save the reviewed settings for B to the config and restart Klipper?')]
 
 
+def test_verify_warnings_precede_tune_in_results_and_the_save_question(built_panel, tmp_path):
+    panel = built_panel('')
+    a = 'Verify A. Vibration rose at 50 mm/s reverse (+32.4%). Keep your settings.'
+    b = 'Verify B was inconclusive. Keep your settings for now.'
+    review = dict(REVIEW, motors='AB', lines=['A 98 mm/s', 'B 104 mm/s'],
+                  verify_warnings={'B': b, 'A': a})
+    (tmp_path / 'review.json').write_text(json.dumps(review))
+    buttons_of(panel)['Results'].tap()
+    warnings = a + '\n' + b
+    assert warnings + '\n\nLast Tune' in panel.status.markup
+    buttons_of(panel)['Keep settings'].tap()
+    assert not panel.sent
+    buttons_of(panel)['Results'].tap()
+    buttons_of(panel)['Save AB'].tap()
+    (command, confirm), = panel.sent
+    assert confirm.startswith(warnings) and 'anyway' in confirm and 'restart Klipper' in confirm
+    assert command == 'CHOPPER_SAVE MOTOR=AB REVIEW=' + tune_review.warning_id(review)
+
+
+def test_a_repeat_with_the_same_warning_uses_a_new_confirmation_code(built_panel, tmp_path):
+    panel = built_panel('')
+    warnings = {'B': 'Verify B. Vibration rose at 50 mm/s reverse (+32.4%). Keep your settings.'}
+    for revision in ('fefb116cced90057', 'dcdf12bbcce3a49b'):
+        review = dict(REVIEW, verify_warnings=warnings, verify_revision=revision, verify_unfinished='')
+        (tmp_path / 'review.json').write_text(json.dumps(review))
+        buttons_of(panel)['Results'].tap()
+        buttons_of(panel)['Save B'].tap()
+        assert panel.sent[-1][0] == 'CHOPPER_SAVE MOTOR=B REVIEW=' + tune_review.warning_id(review)
+    (first, question), (second, repeated) = panel.sent
+    assert question == repeated and first != second
+
+
+@pytest.mark.parametrize('unfinished', ['A', 'B', 'AB'])
+def test_an_unfinished_verify_replaces_save_with_recovery_advice(built_panel, tmp_path, unfinished):
+    panel = built_panel('')
+    review = dict(REVIEW, motors='AB', lines=['A 98 mm/s', 'B 104 mm/s'],
+                  verify_warnings={}, verify_unfinished=unfinished)
+    (tmp_path / 'review.json').write_text(json.dumps(review))
+    buttons_of(panel)['Results'].tap()
+    assert 'verify.log' in panel.status.markup and 'CHOPPER_VERIFY' in panel.status.markup
+    assert 'Save AB' not in buttons_of(panel)
+    panel.save_button.tap()
+    assert not panel.sent
+
+
+@pytest.fixture
+def tune_panel(built_panel, verify_printer, panel_module, monkeypatch):
+    monkeypatch.setattr(panel_module, 'REVIEW', tune_review.path())
+    return built_panel(verify_printer.files['printer.cfg'])
+
+
+def test_verify_after_opening_results_requires_reading_the_warning_before_save(
+        tune_panel, verify_printer, capsys):
+    buttons_of(tune_panel)['Results'].tap()
+    _, change = verify_worse_return(verify_printer, capsys)
+    buttons_of(tune_panel)['Save AB'].tap()
+    assert not tune_panel.sent and 'Reopen Results' in tune_panel.status.markup
+    buttons_of(tune_panel)['Results'].tap()
+    assert '50 mm/s reverse' in tune_panel.status.markup and change in tune_panel.status.markup
+    buttons_of(tune_panel)['Save AB'].tap()
+    (command, confirm), = tune_panel.sent
+    assert '50 mm/s reverse' in confirm and change in confirm
+    assert main(['save', *command.split()[1:]]) == 0
+    assert verify_printer.restarts == 1
+
+
+def test_a_save_dialog_opened_before_verify_cannot_confirm_without_the_warning(
+        tune_panel, verify_printer, capsys):
+    buttons_of(tune_panel)['Results'].tap()
+    buttons_of(tune_panel)['Save AB'].tap()
+    (command, question), = tune_panel.sent
+    assert 'Verify A' not in question
+    before = dataset.load_json(tune_review.path())
+    assert before['verify_warnings'] == {}
+    assert command == 'CHOPPER_SAVE MOTOR=AB REVIEW=' + tune_review.warning_id(before)
+    verify_worse_return(verify_printer, capsys)
+    with pytest.raises(SystemExit, match='review expired'):
+        main(['save', *command.split()[1:]])
+    assert not verify_printer.uploads and not verify_printer.restarts
+
+
+@pytest.mark.parametrize('restore_before_accept, reason', [(False, 'Verify results changed'),
+                                                          (True, 'review expired')])
+def test_the_dialog_cannot_confirm_a_warning_for_the_wrong_motor(
+        tune_panel, verify_printer, capsys, restore_before_accept, reason):
+    path = tune_review.path()
+    verify_worse_return(verify_printer, capsys)
+    actual = dataset.load_json(path)
+    dataset.save_json(path, dict(actual, verify_warnings={'B': 'Verify B was inconclusive.'}))
+    buttons_of(tune_panel)['Results'].tap()
+    buttons_of(tune_panel)['Save AB'].tap()
+    (command, question), = tune_panel.sent
+    assert 'Verify B' in question and 'Verify A' not in question
+    if restore_before_accept:
+        dataset.save_json(path, actual)
+    with pytest.raises(SystemExit, match=reason):
+        main(['save', *command.split()[1:]])
+    assert not verify_printer.uploads and not verify_printer.restarts
+
+
+def test_verify_text_is_never_markup_a_template_or_a_command(built_panel, tmp_path, panel_module,
+                                                            monkeypatch):
+    monkeypatch.setattr(panel_module.GLib, 'markup_escape_text', html.escape)
+    panel = built_panel('')
+    line = 'Verify B. <b>{{2+2}}</b> & CHOPPER_STOP'
+    review = dict(REVIEW, verify_warnings={'B': line})
+    (tmp_path / 'review.json').write_text(json.dumps(review))
+    buttons_of(panel)['Results'].tap()
+    assert html.escape(line) in panel.status.markup
+    buttons_of(panel)['Save B'].tap()
+    (command, confirm), = panel.sent
+    assert '<b>' not in confirm and '{{' not in confirm and line in html.unescape(confirm)
+    assert command == 'CHOPPER_SAVE MOTOR=B REVIEW=' + tune_review.warning_id(review)
+
+
 @pytest.mark.parametrize('label, motors, warning, setting', [
     ('3 Current', 'A', '100–200 mm/s', 'run_current'),
     ('3 Current', 'B', 'nozzle contact', 'run_current'),
@@ -500,6 +618,15 @@ def test_a_review_without_eligible_motors_explains_why_with_no_save_button(built
                                  dict(REVIEW, kind=[]), dict(REVIEW, kind=None), dict(REVIEW, kind='tune'),
                                  dict(REVIEW, motors='AB\nCHOPPER_STOP'),
                                  dict(REVIEW, id=REVIEW['id'] + '\nCHOPPER_STOP'),
+                                 dict(REVIEW, verify_warnings={}, verify_revision=None),
+                                 dict(REVIEW, verify_warnings={}, verify_revision='bad'),
+                                 dict(REVIEW, verify_warnings={}, verify_revision='z' * 16),
+                                 dict(REVIEW, verify_warnings=[]),
+                                 dict(REVIEW, verify_warnings={'A': 'Verify A'}),
+                                 dict(REVIEW, verify_warnings={'B': 1}),
+                                 dict(REVIEW, verify_warnings={'B': ' '}),
+                                 dict(REVIEW, verify_warnings={'B': 'Verify B\nCHOPPER_STOP'}),
+                                 dict(REVIEW, kind='current', verify_warnings={'B': 'Verify B'}),
                                  dict(REVIEW, lines=[]), dict(REVIEW, lines=[None])])
 def test_invalid_reviews_never_offer_save(built_panel, tmp_path, bad):
     panel = built_panel('')

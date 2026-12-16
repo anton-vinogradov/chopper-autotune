@@ -18,7 +18,7 @@ from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
-from . import review, tmc
+from . import review, tmc, verify_save
 from .dataset import (NON_TUNING_MODES, Dataset, RESULTS_HOME, load_json, measured_steppers,
                       move_combo, save_json, valid_magnitude, valid_move, validation_incomplete, written)
 from .moonraker import Moonraker, MoonrakerError
@@ -866,7 +866,8 @@ def run_save(mk, items: 'list[tuple[dict, tmc.Chopper]]', extruder_state: 'dict 
     if extruder_state:
         writes.append(('tmc%s extruder' % extruder_state['driver'],
                        register_options(extruder_state['fields'])))
-    _persist(mk, writes, 'the new registers', lines, checked)
+    warnings = verify_save.warnings_for(items, checked, mk=mk)
+    _persist(mk, writes, 'the new registers', warnings + list(lines), checked)
 
 
 def run_save_currents(mk, items: 'list[tuple[str, str, float]]', lines: 'list[str]' = ()):
@@ -1309,7 +1310,7 @@ def run_save_latest(args, motors: 'str | None' = None, runs: 'list[Path] | None'
     # A rejected confirmation must leave even old backup files in place.
     # A successful write moves them in _persist.
     from_tune = token is not None or runs is not None
-    stale = old_copies(mk, True)[2] if from_tune else move_old_copies(mk, args.dry_run)
+    stale = old_copies(mk, True)[2]
     settings = settings_without(loaded, stale)
     lines, refusals, items, extruder_state = [], [], [], None
     for motor in motors or args.motor:
@@ -1328,6 +1329,8 @@ def run_save_latest(args, motors: 'str | None' = None, runs: 'list[Path] | None'
     if checked and items:
         checked.check(loaded)
         checked.check(restart_settings(mk))
+    if not from_tune and (args.dry_run or (not items and not extruder_state)):
+        move_old_copies(mk, args.dry_run)
     if not items and not extruder_state and refusals:
         # the refusal is the failure: the display shows what to change, and the console
         # gets it once, as the failure (M118 from a detached run, stderr from a dry run)
@@ -1336,7 +1339,8 @@ def run_save_latest(args, motors: 'str | None' = None, runs: 'list[Path] | None'
     if not items and not extruder_state:
         tell(mk, lines + ['Nothing to save, Klipper keeps running'])
     elif args.dry_run:
-        tell(mk, lines + ['DRY_RUN=1: nothing written, Klipper keeps running'])
+        warnings = verify_save.warnings_for(items, checked, preview=True, mk=mk)
+        tell(mk, warnings + lines + ['DRY_RUN=1: nothing written, Klipper keeps running'])
     elif checked:
         run_save(mk, items, extruder_state, lines, checked)
     else:
@@ -1579,6 +1583,8 @@ def run_analyze(args) -> int:
         print('\nBest measured (not for saving: %s):\n' % AUTOTUNE_MEASURED)
     elif manifest.get('tune_comparison') is not None and not review.compared(manifest):
         print('\nBest measured. Not compared with your registers. Keep your settings.\n')
+    elif args.save and manifest.get('verification'):
+        print('\nTune candidate. Checking Verify before saving.\n')
     else:
         print('\nRecommended for printer.cfg:\n')
     print(rail_snippet(driver, steppers, best['chopper']))
