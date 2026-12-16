@@ -143,6 +143,13 @@ def store(record: dict):
 
 
 def motor_value(key: str, value):
+    if key == 'slope_control':
+        if isinstance(value, str):
+            try:
+                value = int(value)
+            except ValueError:
+                return None
+        return value if tmc.valid_slope_control(value) else None
     if key == 'interpolate':
         return True if value is None else configparser.ConfigParser.BOOLEAN_STATES.get(
             str(value).lower())
@@ -159,12 +166,19 @@ def check_config(manifest: dict, settings: dict):
     reason = save_refusal(settings, driver, *steppers, fields=manifest['winner'])
     if reason:
         raise SystemExit(reason)
+    recorded = dataset.recorded_motor_settings(manifest)
     for stepper in steppers:
         if driver_of(settings, stepper) != driver or not configured(
                 settings, driver, stepper, manifest['tune_comparison']['current']):
             raise SystemExit('Tune review expired. Check the driver settings for ' + stepper)
+        measured = recorded.get(stepper)
+        if not isinstance(measured, dict):
+            raise SystemExit(STALE)
+        if driver == '2240' and not tmc.valid_slope_control(measured.get('slope_control')):
+            raise SystemExit('Missing slope_control for %s. Repeat CHOPPER_TUNE. Nothing saved.'
+                             % stepper)
         actual = driver_config(settings, stepper)
-        for key, old in manifest['motor_settings'][stepper].items():
+        for key, old in measured.items():
             if motor_value(key, actual[key]) != old:
                 raise SystemExit('Tune review expired. Check %s on %s' % (key, stepper))
 
@@ -231,6 +245,8 @@ def measurement_settings(settings: dict, motor: str) -> dict:
     section = settings['tmc%s %s' % (driver.name, stepper)]
     motion = settings.get(stepper, {})
     values = {key: motor_value(key, drive[key]) for key in ('run_current', 'microsteps', 'interpolate')}
+    if driver.name == '2240':
+        values['slope_control'] = motor_value('slope_control', drive['slope_control'])
     return dict(values, driver=driver.name, autotune=drive['autotune'],
                 kinematics=settings.get('printer', {}).get('kinematics'),
                 rotation_distance=motor_value('rotation_distance', motion.get('rotation_distance')),

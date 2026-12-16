@@ -7,7 +7,7 @@
 - [`CHOPPER_ENVELOPE`](#chopper_envelope) · [`CHOPPER_MAP`](#chopper_map) · [`CHOPPER_BELTS`](#chopper_belts) · [`CHOPPER_EXTRUDER`](#chopper_extruder)
 - [`CHOPPER_STOP`](#chopper_stop) · [`CHOPPER_STATUS`](#chopper_status)
 
-At the start of a speed scan, register search, map or demo, the log shows the `run_current`, `microsteps` and `interpolate` settings Klipper loaded for each motor involved. If a recorded value has changed since a run you want to resume, start a new run without `DATASET=`. For older runs without these fields, check the conditions yourself. [Check the settings in a report](CHECK.md).
+At the start of a speed scan, register search, map or demo, the log shows the `run_current`, `microsteps` and `interpolate` settings Klipper loaded for each motor involved. For TMC2240 drivers it also shows the configured `slope_control` (SC). If a recorded value has changed since a run you want to resume, start a new run without `DATASET=`. For older runs without these fields, check the conditions yourself. [Check the settings in a report](CHECK.md).
 
 ## CHOPPER_TUNE
 
@@ -179,7 +179,7 @@ The show of both motors refuses only when the config gives both motors the same 
 
 **After Tune, Current or Extruder**, copy the complete `CHOPPER_SAVE` command from the result. Keep `MOTOR` and all 16 characters of `REVIEW`. Add `DRY_RUN=1` to preview the proposed currents or registers. Send the original command to save exactly that result without another measurement, move or heating cycle.
 
-`REVIEW` works once. A preview keeps it valid. A new measurement with Tune, Collect, Current or Extruder cancels the previous review, even on another motor. The command checks the results, driver registers, `run_current`, `microsteps` and `interpolate` against both the loaded settings and the files for the next restart. A mismatch stops the entire save. Check the latest result or repeat the test. For Current and Extruder, leave hearing options out of the save command.
+`REVIEW` works once. A preview keeps it valid. A new measurement with Tune, Collect, Current or Extruder cancels the previous review, even on another motor. The command checks the results, driver registers, `run_current`, `microsteps` and `interpolate` against both the loaded settings and the files for the next restart. On TMC2240 it also checks `driver_SLOPE_CONTROL`. Omitting the option is equivalent to setting it to zero. A mismatch stops the entire save. If an older Tune did not record SC, repeat Tune for a new confirmation. Check the latest result or repeat the test. For Current and Extruder, leave hearing options out of the save command.
 
 **Without `REVIEW`**, the command selects the latest **registers** for each requested motor. Saving a current from an earlier measurement requires `REVIEW`. `MOTOR=A` saves A, `MOTOR=AB` saves both gantry motors and `MOTOR=E` saves the extruder. Omitting `MOTOR` selects A, B and E. A run interrupted before its first measurement can leave an older run selected. Check the run names with `DRY_RUN=1`, especially for older datasets without a record of the comparison.
 
@@ -194,7 +194,7 @@ When saving changes, the command backs up the config and restarts Klipper once. 
 - [klipper_tmc_autotune](SETUP.md#with-klipper_tmc_autotune) manages the motor or was active during the run.
 - [The drivers on the axis](AWD.md#two-motors-on-one-axis-awd) have changed since the run.
 
-Without `REVIEW`, other eligible motors can still be saved. If there is nothing to write, Klipper keeps running.
+Manual `CHOPPER_SAVE` without `REVIEW` and `CHOPPER_ANALYZE SAVE=1` skip the SC check. Repeat Tune if SC has changed. Without `REVIEW`, other eligible motors can still be saved. If there is nothing to write, Klipper keeps running.
 
 The hearing options `AUDIBLE_KHZ`, `AUDIBLE_WEIGHT` and `SKIP_AUDIBLE` default to the values used in each run.
 

@@ -77,6 +77,22 @@ def measured_steppers(manifest: dict) -> 'list[str]':
     return manifest.get('steppers') or [manifest['stepper']]
 
 
+def recorded_motor_settings(manifest: dict) -> dict:
+    """Some older single-motor Tune runs recorded slope_control only for Verify."""
+    settings = manifest.get('motor_settings')
+    if not isinstance(settings, dict):
+        return {}
+    source = manifest.get('verification')
+    if manifest.get('driver') != '2240' or not isinstance(source, dict):
+        return settings
+    setup = source.get('setup')
+    stepper = manifest.get('stepper')
+    if (isinstance(setup, dict) and 'slope_control' in setup and isinstance(stepper, str)
+            and isinstance(settings.get(stepper), dict) and 'slope_control' not in settings[stepper]):
+        return {**settings, stepper: dict(settings[stepper], slope_control=setup['slope_control'])}
+    return settings
+
+
 class Dataset:
     def __init__(self, root):
         self.root = Path(root)

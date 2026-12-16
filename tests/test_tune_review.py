@@ -132,6 +132,56 @@ def test_one_excluded_motor_does_not_prevent_saving_the_checked_one(monkeypatch,
     assert new_x == old_x and new_y != old_y and 'driver_TOFF' in new_y
 
 
+TUNE_B_2240 = ['--motor', 'b', '--speed', '60', '--tbl', '2', '--toff', '3:4', '--hstrt', '5',
+               '--hend', '2:3', '--tpfd', '4', '--no-raw']
+
+
+def printer_2240(monkeypatch, cfg):
+    require(SOURCES[-1])
+    monkeypatch.setattr(collect, 'time', klipper_front.Clock())
+    return klipper_front.FrontMoonraker(SOURCES[-1], cfg)
+
+
+@pytest.mark.parametrize('change', ['loaded config', 'edited file'])
+def test_save_refuses_a_different_slope_control_after_tune(monkeypatch, change):
+    cfg = printer_cfg(driver='2240').replace(
+        'uart_pin: P31', 'uart_pin: P31\ndriver_SLOPE_CONTROL: 2')
+    mk = printer_2240(monkeypatch, cfg)
+    assert_clean(tune_through(mk, monkeypatch, TUNE_B_2240))
+    assert result()['motors'] == 'B'
+    if change == 'loaded config':
+        loaded = mk.settings()
+        loaded['tmc2240 stepper_y']['driver_slope_control'] = 3
+        monkeypatch.setattr(mk, 'settings', lambda: loaded)
+    else:
+        mk.files['printer.cfg'] = cfg.replace('driver_SLOPE_CONTROL: 2', 'driver_SLOPE_CONTROL: 3')
+    original = dict(mk.files)
+    with pytest.raises(SystemExit, match='slope_control on stepper_y'):
+        save(result())
+    assert not mk.uploads and not mk.restarts and mk.files == original
+
+
+def test_automatic_save_refuses_a_pending_slope_change(monkeypatch):
+    cfg = printer_cfg(driver='2240')
+    mk = printer_2240(monkeypatch, cfg)
+    mk.files['printer.cfg'] = cfg.replace('uart_pin: P31', 'uart_pin: P31\ndriver_SLOPE_CONTROL: 2')
+    with pytest.raises(SystemExit, match='slope_control on stepper_y'):
+        tune_through(mk, monkeypatch, TUNE_B_2240 + ['--save'])
+    assert not mk.uploads and not mk.restarts
+
+
+@pytest.mark.parametrize('add_line', [True, False])
+def test_save_treats_the_implicit_and_explicit_slope_default_as_equal(monkeypatch, add_line):
+    cfg = printer_cfg(driver='2240')
+    explicit = cfg.replace('uart_pin: P31', 'uart_pin: P31\ndriver_SLOPE_CONTROL: 0')
+    mk = printer_2240(monkeypatch, cfg if add_line else explicit)
+    assert_clean(tune_through(mk, monkeypatch, TUNE_B_2240))
+    mk.files['printer.cfg'] = explicit if add_line else cfg
+    assert save(result()) == 0
+    assert mk.restarts == 1
+    assert ('driver_SLOPE_CONTROL: 0' in mk.files['printer.cfg']) is add_line
+
+
 def test_the_owners_result_is_distinct_from_the_gain_over_defaults(printer, monkeypatch):
     cfg = printer_cfg().replace('uart_pin: P30', 'uart_pin: P30\ndriver_TOFF: 6')
     mk = klipper_front.FrontMoonraker(printer.source, cfg)

@@ -110,6 +110,23 @@ def test_a_single_current_review_ignores_the_previous_motor(printer):
     assert printer.settings()['tmc2209 stepper_y']['run_current'] == .8
 
 
+@pytest.mark.parametrize('kind, pin, motor', [('current', 'P31', 'B'), ('extruder', 'P65', 'E')])
+def test_measurement_review_expires_after_a_slope_change(monkeypatch, kind, pin, motor):
+    require(SOURCES[-1])
+    monkeypatch.setattr(collect, 'time', klipper_front.Clock())
+    monkeypatch.setenv('CHOPPER_SYNC', '1')
+    hotend = HOTEND.replace('tmc2209', 'tmc2240').replace('sense_resistor: 0.110', 'rref: 12000')
+    cfg = printer_cfg(driver='2240', extra=hotend)
+    mk = klipper_front.FrontMoonraker(SOURCES[-1], cfg)
+    monkeypatch.setattr(analyze, 'Moonraker', lambda url: mk)
+    record = measure(mk, kind)
+    option = 'uart_pin: ' + pin
+    mk.files['printer.cfg'] = cfg.replace(option, option + '\ndriver_SLOPE_CONTROL: 3')
+    with pytest.raises(SystemExit, match='slope_control on motor ' + motor):
+        save(record)
+    assert not mk.uploads and not mk.restarts
+
+
 @pytest.mark.parametrize('kind', ['current', 'extruder'])
 def test_failed_measurement_cancels_the_previous_save(printer, monkeypatch, kind):
     record = measure(printer, 'current')

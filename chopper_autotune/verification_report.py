@@ -180,6 +180,6 @@ def replay(path: Path) -> dict:
     setup = run.get('setup')
     if driver.name == '2240' and isinstance(setup, dict):
         slope = setup.get('slope_control')
-        if type(slope) is int and 0 <= slope <= 3:
+        if tmc.valid_slope_control(slope):
             report['setup'] = {'slope_control': slope}
     return report

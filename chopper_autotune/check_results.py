@@ -12,8 +12,9 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from . import tmc
-from .check_host import motor_values
-from .dataset import measurement_id, scan_id, valid_magnitude, validation_incomplete
+from .check_host import UNKNOWN, motor_values
+from .dataset import (measurement_id, recorded_motor_settings, scan_id, valid_magnitude,
+                      validation_incomplete)
 from .peaks import checkpoints, find_peaks, recommend, smooth
 from .review import REFERENCES, change_percent
 
@@ -345,15 +346,19 @@ def _register_moves(report, manifest, moves, driver):
 def _recorded(manifest, driver):
     """Keep the original plan separate from the machine that reads it."""
     data = {}
-    settings = manifest.get('motor_settings')
-    if isinstance(settings, dict):
+    settings = recorded_motor_settings(manifest)
+    if settings:
         pattern = r'stepper_%s(?:[1-9][0-9]?)?' % manifest['axis']
-        data['motor_settings'] = {
-            stepper: motor_values(values.get('microsteps'), values.get('interpolate'),
-                                  values.get('run_current'))
-            for stepper, values in settings.items()
-            if re.fullmatch(pattern, stepper) and isinstance(values, dict)
-        }
+        data['motor_settings'] = {}
+        for stepper, values in settings.items():
+            if not re.fullmatch(pattern, stepper) or not isinstance(values, dict):
+                continue
+            motor = motor_values(values.get('microsteps'), values.get('interpolate'),
+                                 values.get('run_current'))
+            if driver.name == '2240':
+                slope = values.get('slope_control')
+                motor['slope_control'] = slope if tmc.valid_slope_control(slope) else UNKNOWN
+            data['motor_settings'][stepper] = motor
     version = manifest.get('version')
     if isinstance(version, str) and re.fullmatch(r'[0-9]{1,4}(?:\.[0-9]{1,3}){2}', version):
         data['version'] = version

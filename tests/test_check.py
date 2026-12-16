@@ -43,6 +43,7 @@ def test_report_distinguishes_explicit_defaults_without_sending_commands(
     cfg = printer_cfg(driver='2240').replace('[tmc2240 stepper_x]\n', '''[tmc2240 stepper_x]
 driver_TBL: 2
 driver_TOFF: 5
+driver_SLOPE_CONTROL: 2
 interpolate: False
 ''')
     printer = klipper_front.FrontMoonraker(source, cfg)
@@ -66,11 +67,14 @@ interpolate: False
     report = json.loads(path.read_text())
     assert report['printer'] == 2
     x, y = report['host']['motors']
-    assert {'tbl', 'toff', 'interpolate'} <= set(x['explicit'])
+    assert {'tbl', 'toff', 'interpolate', 'slope_control'} <= set(x['explicit'])
     assert x['settings']['toff'] == 5
-    assert x['different_from_tuner_defaults'] == {'toff': 3, 'interpolate': True}
+    assert x['settings']['slope_control'] == 2
+    assert x['different_from_tuner_defaults'] == {'toff': 3, 'interpolate': True, 'slope_control': 0}
+    assert y['settings']['slope_control'] == 0 and 'slope_control' not in y['explicit']
     assert 'toff' not in y['explicit']
-    assert 'toff=5*' in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert 'toff=5*' in output and 'slope_control=2*' in output
 
 
 def scan(directory, axis):
@@ -156,6 +160,18 @@ def test_offline_check_warns_when_the_scan_only_yields_one_speed(check, tmp_path
     save_speed_scan(tmp_path, values, values)
     assert check(['--dataset', str(tmp_path)]) == 0
     assert 'One speed cannot show' in capsys.readouterr().out
+
+
+def test_offline_check_shows_the_slope_recorded_during_the_scan(check, tmp_path, capsys):
+    values = [100, 200, 300, 200, 100]
+    save_speed_scan(tmp_path, values, values)
+    ds = dataset.Dataset.open(tmp_path)
+    ds.update_manifest(motor_settings={'stepper_y': {'slope_control': 2}})
+    assert check(['--dataset', str(tmp_path), '--report']) == 0
+    path, = tmp_path.glob('chopper-check-*.json')
+    run, = json.loads(path.read_text())['runs']
+    assert run['recorded']['motor_settings']['stepper_y']['slope_control'] == 2
+    assert 'slope_control=2' in capsys.readouterr().out
 
 
 def test_offline_report_replays_a_real_collect_final_by_speed(

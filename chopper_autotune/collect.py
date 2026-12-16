@@ -22,7 +22,7 @@ import numpy as np
 
 from . import __version__, tmc
 from .dataset import (NON_TUNING_MODES, Dataset, RESULTS_HOME, measured_steppers, measurement_id,
-                      save_json, valid_magnitude, validation_incomplete)
+                      recorded_motor_settings, save_json, valid_magnitude, validation_incomplete)
 from .klippy import ACCEL_SECTIONS, ConsoleFenceLost, Klippy, KlippyError, find_socket
 from .metrics import parse_accel_csv, transients, vibration_score, window
 
@@ -85,6 +85,7 @@ class Hardware:
     run_current: 'float | None' = None
     microsteps: 'int | None' = None
     interpolate: 'bool | None' = None
+    slope_control: 'int | None' = None
 
     @property
     def motor(self) -> str:
@@ -730,10 +731,14 @@ def driver_config(settings: dict, stepper: str) -> dict:
     stealth = None
     if driver.spreadcycle_switch and float(section.get('stealthchop_threshold') or 0) > 0:
         stealth = driver.spreadcycle_switch
+    slope = None
+    if name == '2240':
+        slope = section.get('driver_slope_control', tmc.KLIPPER_DEFAULT_SLOPE_CONTROL)
     return {'stepper': stepper, 'driver': driver, 'baseline': baseline, 'stealth': stealth,
             'run_current': section.get('run_current'),
             'microsteps': (settings.get(stepper) or {}).get('microsteps'),
             'interpolate': section.get('interpolate'),
+            'slope_control': slope,
             'autotune': autotune_goal(settings, stepper)}
 
 
@@ -786,6 +791,8 @@ def report_motor_settings(hw: Hardware) -> dict:
     for drive in hw.rail:
         values = {'run_current': drive.run_current, 'microsteps': drive.microsteps,
                   'interpolate': drive.interpolate}
+        if drive.slope_control is not None:
+            values['slope_control'] = drive.slope_control
         settings[drive.stepper] = values
         print('Klipper settings for %s: %s' % (drive.stepper, ', '.join(
             '%s=%s' % (key, value if value is not None else 'unknown')
@@ -795,10 +802,17 @@ def report_motor_settings(hw: Hardware) -> dict:
 
 def check_motor_settings(stored: dict, settings: dict):
     """Compare only settings the original run recorded. Never backfill older datasets."""
-    recorded = stored.get('motor_settings', {})
+    recorded = recorded_motor_settings(stored)
+    for stepper, old in recorded.items():
+        if 'slope_control' in old and 'slope_control' not in settings.get(stepper, {}):
+            raise SystemExit('start a new dataset (no DATASET=). Cannot confirm slope_control '
+                             'for %s with the current drivers.' % stepper)
     for stepper, values in settings.items():
         for key, value in values.items():
             previous = recorded.get(stepper, {}).get(key)
+            if key == 'slope_control' and previous is None:
+                print('Warning: cannot check the original slope_control for %s. '
+                      'If unsure, start a new dataset without DATASET=.' % stepper)
             if previous is not None and value is not None and previous != value:
                 raise SystemExit('start a new dataset (no DATASET=): %s %s was %s, now %s'
                                  % (stepper, key, previous, value))

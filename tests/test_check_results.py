@@ -127,13 +127,15 @@ def test_saved_motor_settings_include_only_the_recorded_fields_for_that_axis(tmp
     manifest, rows = scan()
     motor = dict(microsteps=32, interpolate=True, run_current=1.7)
     manifest['motor_settings'] = {'stepper_y': dict(motor, motor_name='secret'),
-                                  'stepper_y1': dict(motor, run_current=0.85),
+                                  'stepper_y1': dict(motor, run_current=0.85, slope_control=2),
                                   'stepper_x': motor, 'stepper_y_secret': motor,
                                   'stepper_y2': dict(interpolate='secret', microsteps='secret',
-                                                     run_current='secret')}
+                                                     run_current='secret', slope_control='secret')}
     write_run(tmp_path, manifest, rows)
     reported = summarize(tmp_path)['recorded']['motor_settings']
-    assert reported['stepper_y'] == motor and reported['stepper_y1']['run_current'] == 0.85
+    assert reported['stepper_y'] == dict(motor, slope_control='unknown')
+    assert reported['stepper_y1'] == dict(motor, run_current=0.85, slope_control=2)
+    assert reported['stepper_y2']['slope_control'] == 'unknown'
     assert 'stepper_x' not in reported and 'secret' not in json.dumps(reported)
 
 

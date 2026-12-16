@@ -25,7 +25,7 @@ def _setup(settings, axis):
              for key in ('rotation_distance', 'gear_ratio', 'full_steps_per_rotation')}
     setup['stealthchop_threshold'] = section.get('stealthchop_threshold')
     if driver == '2240':
-        setup['slope_control'] = section.get('driver_slope_control', 0)
+        setup['slope_control'] = section.get('driver_slope_control', tmc.KLIPPER_DEFAULT_SLOPE_CONTROL)
     return setup
 
 
