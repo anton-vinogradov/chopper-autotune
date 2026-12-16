@@ -25,6 +25,7 @@ def no_poll_wait(monkeypatch):
 class StatusKl:
     """Keeps the pushed driver status (status_map) and records G-code."""
     path = '<sock>'
+    overflows = 0
 
     def __init__(self, status=None, settings=SETTINGS):
         self.status_map = status or {}

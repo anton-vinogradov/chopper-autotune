@@ -14,7 +14,7 @@ from .collect import (OVERHEAD_CSV_SEC, OVERHEAD_STREAM_SEC, ForceMove, RunStopp
                       rail_of, refuse_if_printing,
                       refuse_multi_motor, refuse_other_motion, report_motor_settings,
                       set_rail_fields, tell_next, travel_for)
-from .dataset import Dataset, scan_id
+from .dataset import Dataset, scan_id, valid_move
 from .klippy import Klippy, find_socket
 from .peaks import find_peaks, find_valleys, recommend, smooth
 from .rail import motion_for
@@ -80,10 +80,11 @@ def refuse_a_failed_scan(ds: Dataset, motor: str, planned: 'set[str]'):
     for record in ds.records():
         if record.get('kind') == 'speed' and record['id'] in planned:
             last[record['id']] = record                 # a resumed move: its latest try
-    failures = [record for record in last.values() if record.get('status') != 'ok']
+    failures = [record for record in last.values() if not valid_move(record)]
     if not failures:
         return
-    first = 'the first error: %s' % failures[0].get('error', 'unknown')
+    first = 'the first error: %s' % failures[0].get(
+        'error', 'invalid reading on %s. Check sensor data and overflows' % failures[0]['id'])
     if len(failures) > MAX_FAILED_SHARE * len(last):
         raise RunStopped('motor %s: the speed scan failed on %d of %d moves; %s'
                          % (motor, len(failures), len(last), first))
@@ -109,7 +110,7 @@ def run_sweep(hw, ds: Dataset, args, plan: 'list[tuple[int, float]]', accel: flo
                           'iteration': iteration, 'ts': now()}
                 measure_move(hw, ds, args, record, speed, cruise, travel, direction, accel,
                              motion)
-                if record['status'] == 'ok':
+                if valid_move(record):
                     magnitudes.append(record['score']['median_magnitude'])
                 else:
                     failed += 1
@@ -124,7 +125,7 @@ def run_sweep(hw, ds: Dataset, args, plan: 'list[tuple[int, float]]', accel: flo
 def scan_magnitudes(ds: Dataset) -> dict:
     by_speed = defaultdict(list)
     for record in ds.records():
-        if record.get('kind') == 'speed' and record.get('status') == 'ok':
+        if record.get('kind') == 'speed' and valid_move(record):
             by_speed[record['speed']].append(record['score']['median_magnitude'])
     return by_speed
 

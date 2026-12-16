@@ -24,7 +24,7 @@ from .collect import (MOVE_MARGIN, Hardware, RunStopped, Screen, ThermalGuard, c
                       run_measurement, set_rail_fields, tell_next, travel_for,
                       untouched_autotune)
 from .current import live_limits, velocity_caps
-from .dataset import Dataset
+from .dataset import Dataset, valid_move
 from .klippy import Klippy, KlippyError, find_socket
 from .metrics import vibration_score
 from .rail import RailMove, motion_for, rails_first, refuse_cut, refuse_rail_run
@@ -449,6 +449,15 @@ def head_velocity(kinematics, motor_a, motor_b):
     return float(motor_a), float(motor_b)
 
 
+def _measure_stroke(board, move, duration, magnitudes):
+    overflows = board.kl.overflows
+    _, data = capture_stream(board, move, duration)
+    if board.kl.overflows != overflows:
+        print('  sweep failed: lost accelerometer samples')
+        return
+    magnitudes.append(vibration_score(data, 0.25)['median_magnitude'])
+
+
 def _sweep(board, speed, accel, span, args, check=lambda: None):
     """One pass per config: a back-and-forth that runs each motor at its own resonance speed at
     the same time. On CoreXY that means a diagonal (stepper_x at speed['x'], stepper_y at
@@ -469,8 +478,7 @@ def _sweep(board, speed, accel, span, args, check=lambda: None):
             check()
             move = 'G1 X%.2f Y%.2f F%.0f' % (hx, hy, feed * 60)
             try:
-                _, data = capture_stream(board, move, stroke / feed + feed / accel)
-                mags.append(vibration_score(data, 0.25)['median_magnitude'])
+                _measure_stroke(board, move, stroke / feed + feed / accel, mags)
             except (KlippyError, ValueError, TimeoutError, OSError) as failure:
                 refuse_after_shutdown(failure)
                 print('  sweep failed: %s' % failure)
@@ -486,9 +494,8 @@ def _rail_sweep(board, motion, feed, accel, stroke, args):
         for direction in (1, -1):
             try:
                 motion(direction, stroke)
-                _, data = capture_stream(board, motion.script(direction * stroke, feed, accel),
-                                         stroke / feed + feed / accel)
-                mags.append(vibration_score(data, 0.25)['median_magnitude'])
+                move = motion.script(direction * stroke, feed, accel)
+                _measure_stroke(board, move, stroke / feed + feed / accel, mags)
             except (KlippyError, ValueError, TimeoutError, OSError) as failure:
                 refuse_after_shutdown(failure)
                 motion.failed(failure)
@@ -597,7 +604,7 @@ def demo(kl: Klippy, args) -> int:
                     for direction in (1, -1):
                         record = run_measurement(hw, ds, args, combo, speed, iteration, direction,
                                                  travel, accel, motion)
-                        if record['status'] == 'ok':
+                        if valid_move(record):
                             results[name].append(record['score']['median_magnitude'])
                     screen.update('Chopper demo %s %d/%d' % (name, iteration + 1, args.iterations),
                                   short='%s %s %d/%d' % (hw.motor, name, iteration + 1,
@@ -607,7 +614,7 @@ def demo(kl: Klippy, args) -> int:
 
     d, t = _overall(results, 2 * rounds * repeats, args.axis, tuned)
     records = ds.records()
-    noise = records[0]['score']['median_magnitude'] if records else 0.0
+    noise = records[0]['score']['median_magnitude'] if records and valid_move(records[0]) else 0.0
     scale = max(d, t)
     print('\nmotor %s at %d mm/s (mean vibration, lower is better):\n' % (hw.motor, speed))
     print('  defaults %-10s %6.0f  %s' % (default.label(), d, bar(d, scale)))
@@ -661,7 +668,7 @@ def _showcase(kl, hw, args, ds, configs, speed, travel, accel, motion, screen):
                     record = run_measurement(hw, ds, args, combo, speed, it, direction,
                                              travel, accel, motion)
                     it += 1
-                    if record['status'] == 'ok':
+                    if valid_move(record):
                         mags.append(record['score']['median_magnitude'])
             samples[name] = mags
             results[name].extend(mags)

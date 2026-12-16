@@ -259,7 +259,7 @@ def test_failures_of_a_range_this_run_does_not_measure_do_not_count(tmp_path):
     for speed, status in ((20, 'ok'), (22, 'ok'), (160, 'failed'), (180, 'failed'), (200, 'failed')):
         for direction in (1, -1):
             ds.append({'id': scan_id(speed, 0, direction), 'kind': 'speed', 'status': status,
-                       'error': 'drv_err=1'})
+                       'error': 'drv_err=1', 'score': {'median_magnitude': 100}})
     refuse_a_failed_scan(ds, 'A', planned_ids(plan, 1))
     with pytest.raises(SystemExit, match='failed on 6 of 10 moves'):
         refuse_a_failed_scan(ds, 'A', planned_ids(plan + [(160, 1.0), (180, 1.0), (200, 1.0)], 1))

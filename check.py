@@ -84,8 +84,9 @@ def show_run(run):
     q = run['quality']
     for stepper, settings in run['recorded'].get('motor_settings', {}).items():
         print('  %s at the time of this run: ' % stepper +
-              'run_current=%(run_current)s microsteps=%(microsteps)s interpolate=%(interpolate)s'
-              % settings)
+              ' '.join('%s=%s' % (key, settings[key])
+                       for key in ('run_current', 'microsteps', 'interpolate', 'slope_control')
+                       if key in settings))
     print('  %(ok)d recorded, %(failed)d failed, %(invalid)d invalid, %(duplicates)d duplicate, '
           '%(overflow_flags)d with overflow flags' % q)
     if q['missing'] is not None:

@@ -75,6 +75,12 @@ KLIPPER_DEFAULT = Chopper(2, 3, 5, 0)                 # tmc2208 / tmc2209
 KLIPPER_DEFAULT_2130 = Chopper(1, 4, 0, 7)
 KLIPPER_DEFAULT_2660 = Chopper(2, 4, 3, 3)
 KLIPPER_DEFAULT_TPFD = Chopper(2, 3, 5, 2, 4)          # tmc2240 / tmc5160
+KLIPPER_DEFAULT_SLOPE_CONTROL = 0                     # tmc2240 DRV_CONF
+SLOPE_CONTROL_MAX = 3
+
+
+def valid_slope_control(value) -> bool:
+    return type(value) is int and 0 <= value <= SLOPE_CONTROL_MAX
 
 
 @dataclass(frozen=True)

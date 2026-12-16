@@ -19,6 +19,7 @@ ENABLE = re.compile(r'SET_STEPPER_ENABLE STEPPER="?stepper_x"? ENABLE=([01])')
 class MotorKl:
     """Records G-code and follows whether stepper_x is energized, the way Klipper does."""
     path = '<sock>'
+    overflows = 0
 
     def __init__(self):
         self.scripts = []

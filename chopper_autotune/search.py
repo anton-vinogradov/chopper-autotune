@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, replace
 from itertools import product
 
 from . import tmc
-from .dataset import NON_TUNING_MODES, Dataset, valid_magnitude
+from .dataset import NON_TUNING_MODES, Dataset, move_combo
 from .tmc import Range
 
 DESCENT_ROUNDS = 2
@@ -123,8 +123,7 @@ def dataset_history(ds: Dataset, driver: 'tmc.Driver | None' = None) -> 'dict[tm
     """With a driver, include only combinations its config can hold."""
     history = defaultdict(Measurements)
     for record in ds.ranking_moves():
-        combo = tmc.Chopper(record['tbl'], record['toff'], record['hstrt'], record['hend'],
-                            record.get('tpfd'))
+        combo = move_combo(record)
         if driver is not None and tmc.validate(combo, driver) is not None:
             continue
         history[combo].add(record['score'])
@@ -177,27 +176,12 @@ def _grid_history(ds: Dataset, driver: tmc.Driver, speeds: set[int],
     """Compare combinations over the same initial moves. Rechecks and final rounds
     are available for only a few combinations and cannot replace a missing move."""
     history = defaultdict(Measurements)
-    seen = set()
-    for move in ds.moves():
-        speed, i, direction = move.get('speed'), move.get('iteration'), move.get('direction')
-        if (type(speed) is not int or speed not in speeds or type(i) is not int
-                or not 0 <= i < iterations or type(direction) is not int or direction not in (1, -1)):
+    for move in ds.ranking_moves():
+        if move.get('speed') not in speeds or move['iteration'] >= iterations:
             continue
-        combo = tmc.Chopper(*(move.get(name) for name in tmc.RANGED))
-        if any(type(n) is not int for n in combo.fields().values()) or tmc.validate(combo, driver):
-            continue
-        score = move.get('score')
-        if not isinstance(score, dict) or not valid_magnitude(score.get('median_magnitude')):
-            continue
-        clicks = score.get('clicks', 0)
-        if type(clicks) is not int or clicks < 0 or score.get('overflows', 0) != 0:
-            continue
-        key = combo, speed, i, direction
-        if key in seen:
-            raise SystemExit('duplicate move for %s at %s mm/s, iteration %d, direction %d'
-                             % (combo.label(), speed, i, direction))
-        seen.add(key)
-        history[combo].add(score)
+        combo = move_combo(move)
+        if not tmc.validate(combo, driver):
+            history[combo].add(move['score'])
     required = len(speeds) * iterations * 2
     return {c: data for c, data in history.items() if len(data.magnitudes) == required}
 

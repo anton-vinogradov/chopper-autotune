@@ -6,7 +6,7 @@ import os
 import socket
 import threading
 import time
-from collections import deque
+from collections import defaultdict, deque
 
 SOCKET_CANDIDATES = ('~/printer_data/comms/klippy.sock', '/tmp/klippy_uds')
 SEPARATOR = b'\x03'
@@ -77,12 +77,22 @@ def fence_markers(token: str) -> 'tuple[str, str]':
     return 'ECHO %s=BEGIN' % token, 'ECHO %s=END' % token
 
 
-def accel_batch(params) -> 'tuple[list, int]':
-    """One streamed batch as (samples, samples lost). Klipper's chips send
-    {'data': [[t, x, y, z], ...], 'overflows': n}; Beacon sends the bare sample list,
-    with None in place of a sample it could not decode."""
+def accel_batch(params, counters: 'dict | None' = None) -> 'tuple[list, int]':
+    """Return samples and new loss reports. Pass the same counters for each
+    batch from one chip. Klipper and Kalico count possible overflows and
+    discarded samples since the chip started measuring. Beacon puts None in
+    the batch for each sample it could not decode."""
     if isinstance(params, dict):
-        return params.get('data') or [], params.get('overflows', 0)
+        if counters is None:
+            counters = {}
+        lost = 0
+        for name in ('overflows', 'errors'):
+            if name in params:
+                previous = counters.get(name, 0)
+                current = params[name]
+                lost += current - previous if current >= previous else current
+                counters[name] = current
+        return params.get('data') or [], lost
     samples = [sample for sample in params if sample is not None]
     return samples, len(params) - len(samples)
 
@@ -116,6 +126,7 @@ class Klippy:
         self._samples = deque()
         self._accel_chip = None
         self._accel_chips = set()
+        self._accel_counts = defaultdict(dict)
         self._output = deque(maxlen=OUTPUT_MAX)
         self._output_subscribed = False
         self._status = {}
@@ -167,10 +178,13 @@ class Klippy:
 
     def _dispatch(self, message: dict):
         if message.get('key') == ACCEL_KEY:
-            data, lost = accel_batch(message['params'])
+            chip = message.get('chip')
             with self._wakeup:
-                if message.get('chip') != self._accel_chip:
-                    return              # a chip subscribed earlier: it streams until we close
+                # Other chips keep streaming. Update their counters so switching
+                # back to one of them does not count earlier losses again.
+                data, lost = accel_batch(message['params'], self._accel_counts[chip])
+                if chip != self._accel_chip:
+                    return
                 self.overflows += lost
                 if data:
                     self._samples.extend(data)

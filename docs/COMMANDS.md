@@ -7,7 +7,7 @@
 - [`CHOPPER_ENVELOPE`](#chopper_envelope) · [`CHOPPER_MAP`](#chopper_map) · [`CHOPPER_BELTS`](#chopper_belts) · [`CHOPPER_EXTRUDER`](#chopper_extruder)
 - [`CHOPPER_STOP`](#chopper_stop) · [`CHOPPER_STATUS`](#chopper_status)
 
-At the start of a speed scan, register search, map or demo, the log shows the `run_current`, `microsteps` and `interpolate` settings Klipper loaded for each motor involved. If a recorded value has changed since a run you want to resume, start a new run without `DATASET=`. For older runs without these fields, check the conditions yourself. [Check the settings in a report](CHECK.md).
+At the start of a speed scan, register search, map or demo, the log shows the `run_current`, `microsteps` and `interpolate` settings Klipper loaded for each motor involved. For TMC2240 drivers it also shows the configured `slope_control` (SC). If a recorded value has changed since a run you want to resume, start a new run without `DATASET=`. For older runs without these fields, check the conditions yourself. [Check the settings in a report](CHECK.md).
 
 ## CHOPPER_TUNE
 
@@ -19,7 +19,7 @@ Read `vs yours` for the change from your settings and `vs Klipper` for the chang
 
 The four wins refer to the mean of both directions in each round. With different registers, `Mean vs yours by direction` compares each direction to the same direction on your original settings. For example, `forward -40.0%, reverse +100.0%` means vibration doubled on the return stroke. [Check the rounds](CHECK.md) if the signs differ. This breakdown does not affect the ranking or veto an explicit `SAVE=1`.
 
-`Invalid final measurement` means a final move had an invalid vibration reading or the sensor lost samples. Tune and Collect with validation withhold the result. Check the sensor and its connection before repeating the run.
+`Invalid measurement` or `Invalid final measurement` means the sensor lost samples or reported an invalid vibration reading. Tune and Collect with validation withhold the result. Check the sensor and its connection before repeating the run.
 
 **How many moves to expect.** `about` in the plan marks an estimate. The move count includes multiple starting points, rechecks and the final comparison. On the display, `est` gives the expected number of candidates. Searches that reach the same settings reuse measurements. Tied scores can send searches down different paths and push the count past the estimate. On resume, the plan covers the full run. The display counts only candidates measured in this session.
 
@@ -61,7 +61,7 @@ The scan finds peaks on a three-point moving average. Their prominence must reac
 
 The scan uses Klipper defaults and attempts to restore the previous registers afterwards. If it fails, [check the drivers](SETUP.md#homing-and-driver-temperature).
 
-If even one move still lacks a measurement after retrying, the scan offers no speed. Check the first error in the log.
+The scan offers no speed if a move lacks a measurement or the sensor reports lost samples. Check the first error in the log.
 
 After a successful scan, the console and `find-speed.log` show the command that tunes the motor at the speed found, for example `CHOPPER_TUNE MOTOR=A SPEED=58`. Without a clear resonance peak, that speed is the one where the motor vibrates most.
 
@@ -79,7 +79,9 @@ After a successful scan, the console and `find-speed.log` show the command that 
 
 ## CHOPPER_COLLECT
 
-Register search at a given speed.
+Search for registers at a given speed. The ranking uses pairs of forward and return moves with the same registers, speed and iteration. If the sensor loses samples, the log keeps the reading and the ranking excludes the whole pair.
+
+To resume under the same conditions, repeat the command with the run directory in `DATASET=`. The search repeats only the missing or invalid stroke of an incomplete pair. The final comparison always uses fresh moves.
 
 After a successful search with a new result to save, the console and `collect.log` suggest two commands. `CHOPPER_ANALYZE MOTOR=A APPLY=1` sets the registers this run found, so you can hear them. `CHOPPER_SAVE MOTOR=A` saves them. After a run on motor B, both commands have `MOTOR=B`. `CHOPPER_ANALYZE` needs it: without `MOTOR`, it takes the newest run of any motor. The commands are missing when the run's winner matches the registers that Klipper runs now and reads again at its next start. Then there is nothing to hear or save, and `CHOPPER_SAVE` skips this motor. When klipper_tmc_autotune manages the motor, the commands are missing too, and `collect.log` ends with the steps to switch autotune off for this motor.
 
@@ -104,6 +106,8 @@ After a successful search with a new result to save, the console and `collect.lo
 | `DRY_RUN` | `0` | plan, its ranges and ETA only |
 
 ## CHOPPER_ANALYZE
+
+Register searches use the same pairs as [Collect](#chopper_collect). Recomputing from raw data cannot recover lost samples. If the dataset contains two successful readings for the same move, start a new run without `DATASET=`. When the dataset records a final comparison plan, confirming the winner requires every move in that plan.
 
 If `manifest.json` specifies a positive `validate` and has no `winner`, validation is incomplete. You can inspect the ranking. The tool blocks `APPLY=1` and `SAVE=1`. Resume the register search with a positive `VALIDATE` value or start a new run. Older datasets without `validate` and grid searches with `VALIDATE=0` still allow saving from the ranking. Check the original log first. An older version could record a winner even when the final comparison failed.
 
@@ -179,7 +183,7 @@ The show of both motors refuses only when the config gives both motors the same 
 
 **After Tune, Current or Extruder**, copy the complete `CHOPPER_SAVE` command from the result. Keep `MOTOR` and all 16 characters of `REVIEW`. Add `DRY_RUN=1` to preview the proposed currents or registers. Send the original command to save exactly that result without another measurement, move or heating cycle.
 
-`REVIEW` works once. A preview keeps it valid. A new measurement with Tune, Collect, Current or Extruder cancels the previous review, even on another motor. The command checks the results, driver registers, `run_current`, `microsteps` and `interpolate` against both the loaded settings and the files for the next restart. A mismatch stops the entire save. Check the latest result or repeat the test. For Current and Extruder, leave hearing options out of the save command.
+`REVIEW` works once. A preview keeps it valid. A new measurement with Tune, Collect, Current or Extruder cancels the previous review, even on another motor. The command checks the results, driver registers, `run_current`, `microsteps` and `interpolate` against both the loaded settings and the files for the next restart. On TMC2240 it also checks `driver_SLOPE_CONTROL`. Omitting the option is equivalent to setting it to zero. A mismatch stops the entire save. If an older Tune did not record SC, repeat Tune for a new confirmation. Check the latest result or repeat the test. For Current and Extruder, leave hearing options out of the save command.
 
 **Without `REVIEW`**, the command selects the latest **registers** for each requested motor. Saving a current from an earlier measurement requires `REVIEW`. `MOTOR=A` saves A, `MOTOR=AB` saves both gantry motors and `MOTOR=E` saves the extruder. Omitting `MOTOR` selects A, B and E. A run interrupted before its first measurement can leave an older run selected. Check the run names with `DRY_RUN=1`, especially for older datasets without a record of the comparison.
 
@@ -194,7 +198,7 @@ When saving changes, the command backs up the config and restarts Klipper once. 
 - [klipper_tmc_autotune](SETUP.md#with-klipper_tmc_autotune) manages the motor or was active during the run.
 - [The drivers on the axis](AWD.md#two-motors-on-one-axis-awd) have changed since the run.
 
-Without `REVIEW`, other eligible motors can still be saved. If there is nothing to write, Klipper keeps running.
+Manual `CHOPPER_SAVE` without `REVIEW` and `CHOPPER_ANALYZE SAVE=1` skip the SC check. Repeat Tune if SC has changed. Without `REVIEW`, other eligible motors can still be saved. If there is nothing to write, Klipper keeps running.
 
 The hearing options `AUDIBLE_KHZ`, `AUDIBLE_WEIGHT` and `SKIP_AUDIBLE` default to the values used in each run.
 

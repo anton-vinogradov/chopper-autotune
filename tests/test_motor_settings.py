@@ -59,6 +59,27 @@ def test_resume_refuses_changed_settings_before_homing(source, tmp_path, case, s
 
 
 @pytest.mark.parametrize('case', ['collect', 'find-speed', 'map'])
+def test_slope_change_stops_resume_before_homing(source, tmp_path, capsys, case):
+    cfg = printer_cfg(driver='2240').replace(
+        'uart_pin: P30', 'uart_pin: P30\ndriver_SLOPE_CONTROL: 2')
+    tool, argv = RUNS[case]
+    argv = argv + ['--dataset', str(tmp_path)]
+    front = klipper_front.Front(source, cfg)
+    run_tool(front, tool, argv)
+    assert_clean(front)
+    ds = Dataset.open(tmp_path)
+    before = ds.manifest()
+    assert before['motor_settings']['stepper_x']['slope_control'] == 2
+    assert 'slope_control=2' in capsys.readouterr().out
+    changed = cfg.replace('driver_SLOPE_CONTROL: 2', 'driver_SLOPE_CONTROL: 3')
+    other = klipper_front.Front(source, changed)
+    with pytest.raises(SystemExit, match='stepper_x slope_control was 2, now 3'):
+        run_tool(other, tool, argv)
+    assert not (other.homings or other.moves or other.head_moves)
+    assert ds.manifest() == before
+
+
+@pytest.mark.parametrize('case', ['collect', 'find-speed', 'map'])
 def test_a_resume_does_not_assign_current_settings_to_old_measurements(source, tmp_path, case):
     tool, argv = RUNS[case]
     mode = {'find-speed': 'find-speed', 'map': 'resonance-map'}.get(case)
@@ -67,3 +88,29 @@ def test_a_resume_does_not_assign_current_settings_to_old_measurements(source, t
     run_tool(front, tool, argv + ['--dataset', str(tmp_path)])
     assert_clean(front)
     assert front.moves and 'motor_settings' not in ds.manifest()
+
+
+def test_missing_slope_is_not_replaced_by_the_default_on_resume(capsys):
+    old = {'motor_settings': {'stepper_x': {'microsteps': 16}}}
+    collect.check_motor_settings(old, {'stepper_x': {'slope_control': 0}})
+    assert 'slope_control' in capsys.readouterr().out
+    assert 'slope_control' not in old['motor_settings']['stepper_x']
+
+
+def test_a_driver_without_slope_control_cannot_resume_a_tmc2240_run():
+    old = {'motor_settings': {'stepper_x': {'slope_control': 2}}}
+    with pytest.raises(SystemExit, match='Cannot confirm slope_control for stepper_x'):
+        collect.check_motor_settings(old, {'stepper_x': {'microsteps': 16}})
+
+
+def test_slope_is_recorded_separately_for_each_driver_on_a_rail(source, tmp_path):
+    cfg = awd_cfg('voron-2209').replace('tmc2209', 'tmc2240').replace(
+        'sense_resistor: 0.110', 'rref: 12000')
+    cfg = cfg.replace('[tmc2240 stepper_x1]', '[tmc2240 stepper_x1]\ndriver_SLOPE_CONTROL: 3')
+    tool, argv = RUNS['find-speed']
+    front = klipper_front.Front(source, cfg)
+    run_tool(front, tool, argv + ['--dataset', str(tmp_path)])
+    assert_clean(front)
+    recorded = Dataset.open(tmp_path).manifest()['motor_settings']
+    assert recorded['stepper_x']['slope_control'] == 0
+    assert recorded['stepper_x1']['slope_control'] == 3

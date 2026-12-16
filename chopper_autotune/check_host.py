@@ -91,12 +91,15 @@ def _motor(stepper, driver, settings, config, status):
     values = motor_values(steps, interpolate, loaded.get('run_current'))
     # Required fields like run_current have no default.
     defaults = tmc.driver_default(driver).fields() if driver != UNKNOWN else {}
+    if driver == 'tmc2240':
+        defaults['slope_control'] = tmc.KLIPPER_DEFAULT_SLOPE_CONTROL
     differences = {}
     if interpolate is False:
         differences['interpolate'] = True
+    limits = {'tbl': 3, 'hstrt': 7, 'slope_control': tmc.SLOPE_CONTROL_MAX}
     for field, default in defaults.items():
         value = loaded.get('driver_' + field)
-        if type(value) is int and 0 <= value <= {'tbl': 3, 'hstrt': 7}.get(field, 15):
+        if type(value) is int and 0 <= value <= limits.get(field, 15):
             values[field] = value
             if value != default:
                 differences[field] = default

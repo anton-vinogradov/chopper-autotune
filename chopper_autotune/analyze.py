@@ -19,8 +19,8 @@ from datetime import datetime
 from pathlib import Path
 
 from . import review, tmc
-from .dataset import (NON_TUNING_MODES, Dataset, RESULTS_HOME, load_json, measured_steppers, save_json,
-                      validation_incomplete, written)
+from .dataset import (NON_TUNING_MODES, Dataset, RESULTS_HOME, load_json, measured_steppers,
+                      move_combo, save_json, valid_magnitude, valid_move, validation_incomplete, written)
 from .moonraker import Moonraker, MoonrakerError
 
 DEMO_ADVICE = ('DEMO measurements are for inspection only. Use CHOPPER_TUNE '
@@ -47,6 +47,33 @@ def validation_advice(path: Path, manifest: dict) -> str:
                 'homing or repeating the run' % path.name)
     return ('validation incomplete for run %s. Check the measurements and repeat CHOPPER_TUNE MOTOR=%s'
             % (path.name, motor_label(manifest['axis'])))
+
+
+def require_winner_data(ds: Dataset, manifest: dict):
+    """A stored winner bypasses ranking. Check that the measurements still support it."""
+    from .check_results import final_plan
+
+    speeds = manifest.get('speeds')
+    final = manifest.get('final_rounds') is not None
+    if not final and (not speeds or 'iterations' not in manifest):
+        return  # Older archives can lack a measurement plan.
+    winner = manifest['winner']
+    # Each forward stroke in ranking_moves already has a usable return stroke.
+    pairs = {(move_combo(move), move['speed'], move['iteration'])
+             for move in ds.ranking_moves() if move.get('direction') == 1}
+    if final:
+        try:
+            sets, rounds = final_plan(manifest, tmc.DRIVERS[manifest['driver']], winner)
+        except (KeyError, TypeError, ValueError):
+            raise SystemExit('Invalid final plan. Check the dataset and repeat the run.') from None
+        if any((combo, speed, i) not in pairs for combo in sets for speed in speeds for i in rounds):
+            raise SystemExit('Final comparison incomplete. Check the measurements and repeat the run.')
+    else:
+        chosen = tmc.Chopper(**winner)
+        measured = {speed for combo, speed, _ in pairs if combo == chosen}
+        if not measured.issuperset(speeds):
+            raise SystemExit('The recorded winner has no complete pair at one or more speeds. '
+                             'Check the measurements and repeat the run.')
 
 
 def motor_runs(axis: str, runs: 'list[Path] | None' = None):
@@ -89,24 +116,35 @@ def latest_dataset(bases=None, axis: 'str | None' = None) -> str:
     raise SystemExit('no chopper datasets found, pass the dataset directory explicitly')
 
 
+def _recomputed_magnitude(ds: Dataset, record: dict, trim_fraction: float) -> float:
+    from .metrics import parse_accel_csv, trim, vibration_score, window
+    if 'raw' not in record:
+        raise SystemExit('--recompute needs raw csv, dataset was collected with --no-raw')
+    try:
+        with ds.open_raw(record) as f:
+            data = parse_accel_csv(f)
+        steady = window(data, *record['steady']) if 'steady' in record else trim(data, trim_fraction)
+        if not len(steady):
+            raise ValueError('empty steady window')
+        magnitude = vibration_score(steady, 0.0)['median_magnitude']
+        if not valid_magnitude(magnitude):
+            raise ValueError('invalid magnitude')
+        return magnitude
+    except (ValueError, EOFError, OSError) as error:
+        raise SystemExit('Cannot recompute %s (%s). Check the raw capture and trim setting.'
+                         % (record.get('id', record['raw']), error)) from None
+
+
 def aggregate(ds: Dataset, recompute: bool, trim_fraction: float) -> 'list[dict]':
     groups = defaultdict(list)
     clicks = defaultdict(int)
-    for record in ds.ranking_moves():
+    for record in ds.ranking_moves(recompute=recompute):
         if recompute:
-            if 'raw' not in record:
-                raise SystemExit('--recompute needs raw csv, dataset was collected with --no-raw')
-            from .metrics import parse_accel_csv, vibration_score, window
-            with ds.open_raw(record) as f:
-                data = parse_accel_csv(f)
-            if 'steady' in record:
-                score = vibration_score(window(data, *record['steady']), 0.0)
-            else:
-                score = vibration_score(data, trim_fraction)
+            magnitude = _recomputed_magnitude(ds, record, trim_fraction)
         else:
-            score = record['score']
+            magnitude = record['score']['median_magnitude']
         key = (record['tbl'], record['toff'], record['hstrt'], record['hend'], record.get('tpfd'))
-        groups[key].append(score['median_magnitude'])
+        groups[key].append(magnitude)
         clicks[key] += record['score'].get('clicks', 0)
     # mean across moves, not median: the fwd/rev (and iteration) difference is real
     # signal — a config that is quiet one way and loud the other should not win on
@@ -1412,7 +1450,7 @@ def run_status(args) -> int:
     manifest = ds.manifest()
     records = ds.records()
     moves = [r for r in records if r.get('kind') in ('move', 'speed')]
-    ok = sum(1 for r in moves if r.get('status') == 'ok')
+    ok = sum(valid_move(r) for r in moves)
 
     print('%s: %s %s, capture %s' % (path, manifest.get('search', manifest.get('mode', 'grid')),
                                      manifest.get('stepper', ''), manifest.get('capture', '?')))
@@ -1520,6 +1558,7 @@ def run_analyze(args) -> int:
         return 0
     best = ranked[0]
     if recorded:
+        require_winner_data(ds, manifest)
         validated = recorded
         if tmc.validate(validated, driver) is not None:
             print('\nThe winner recorded by the run, %s, is past the tmc%s limits: '

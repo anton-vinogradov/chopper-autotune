@@ -24,7 +24,7 @@ from .collect import (OVERHEAD_CSV_SEC, OVERHEAD_STREAM_SEC, ForceMove, Screen, 
                       confirmed, default_dataset_root, detect_hardware, enter_spreadcycle,
                       exit_spreadcycle, fit_row, live_chopper, measure_baseline, now, refuse_if_printing,
                       refuse_multi_motor, report_motor_settings, run_restore)
-from .dataset import Dataset, load_json, save_json, scan_id, valid_magnitude
+from .dataset import Dataset, load_json, save_json, scan_id, valid_move
 from .find_speed import (build_curve, build_speed_plan, find_peaks, find_valleys, planned_ids,
                          refuse_a_failed_scan, run_sweep, smooth, write_report)
 from .klippy import Klippy, find_socket
@@ -64,20 +64,22 @@ def complete_map(ds: Dataset, planned: 'set[str]') -> bool:
             return False
         if move['status'] == 'failed' and move['id'] in planned:
             continue
-        if (move['status'] != 'ok' or not valid_magnitude(move['score'].get('median_magnitude'))):
-            print('Invalid reading for %s. Start a new dataset without DATASET=.' % move['id'])
+        if not valid_move(move):
+            print('Invalid reading or sensor overflow for %s. Start a new dataset without DATASET=.'
+                  % move['id'])
             return False
         if (any(type(move.get(key)) is not int for key in ('speed', 'iteration', 'direction'))
                 or move['direction'] not in (1, -1)
                 or move['id'] != scan_id(move['speed'], move['iteration'], move['direction'])):
             print('Incorrect move ID %s. Start a new dataset without DATASET=.' % move['id'])
             return False
-        if move['score'].get('overflows'):
-            print('Accelerometer overflow on %s. Start a new dataset without DATASET=.' % move['id'])
-            return False
         seen.add(move['id'])
-    if seen != planned:
+    if seen - planned:
         print('The recorded moves do not match the map plan. Start a new dataset without DATASET=.')
+        return False
+    if planned - seen:
+        print('Missing map moves. Check the sensor and resume with the same DATASET= '
+              'if the registers and settings are unchanged.')
         return False
     return True
 
@@ -182,6 +184,10 @@ def resonance_map(kl: Klippy, args) -> int:
                 'accel', 'measure_time', 'trim', 'capture', 'iterations', 'speeds'):
         if (key == 'mode' or key in stored) and stored.get(key) != manifest[key]:
             raise SystemExit('start a new dataset (no DATASET=): different %s for this map' % key)
+    for row in ds.records():
+        if row.get('kind') == 'speed' and row.get('status') == 'ok' and not valid_move(row):
+            raise SystemExit('start a new dataset without DATASET=. Invalid map reading for '
+                             + row['id'])
     done = ds.done_ids()
     planned = planned_ids(plan, args.iterations)
     resume = bool(done & planned)
@@ -220,7 +226,7 @@ def resonance_map(kl: Klippy, args) -> int:
 
     path = str(root / 'report.html')
     title = 'resonance map: motor %s (%s), current registers %s' % (hw.motor, hw.stepper, live or 'unknown')
-    if failed or not complete_map(ds, planned):
+    if not complete_map(ds, planned) or failed:
         write_report(curve, [], 'incomplete ' + title, path)
         print('Report for incomplete map: %s' % path)
         screen.final('Motor %s: incomplete resonance map. Check the log and repeat the map.'

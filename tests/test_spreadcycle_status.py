@@ -112,6 +112,13 @@ def test_status_reports_pace_and_eta(tmp_path, capsys):
     assert 'Progress: 20/60 (33%)' in out
 
 
+def test_status_counts_a_stored_overflow_as_a_failed_move(tmp_path, capsys):
+    ds = Dataset.create(tmp_path, {})
+    ds.append(dict(kind='move', status='ok', score={'median_magnitude': 100, 'overflows': 1}))
+    run_status(argparse.Namespace(dataset=ds.root))
+    assert 'Measurements: 0 ok, 1 failed' in capsys.readouterr().out
+
+
 def test_last_grid_move_still_has_time_left(tmp_path, capsys):
     ds = make_running_dataset(tmp_path, n=659, total_moves=660, validate=0)
     run_status(argparse.Namespace(dataset=str(ds.root)))

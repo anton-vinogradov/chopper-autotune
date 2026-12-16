@@ -43,6 +43,30 @@ def command(record):
     return ['verify', 'MOTOR=A', 'SPEEDS=25,50', 'REVIEW=' + record['id']]
 
 
+def test_legacy_tune_uses_the_slope_recorded_for_verify(pending):
+    kl, ds = pending
+    run = ds.manifest()
+    assert 'slope_control' not in run['motor_settings']['stepper_x']
+    review.check_config(run, kl.settings())
+    kl.settings()['tmc2240 stepper_x']['driver_slope_control'] = 3
+    with pytest.raises(SystemExit, match='slope_control on stepper_x'):
+        review.check_config(run, kl.settings())
+
+
+def test_legacy_tune_cannot_resume_with_a_different_slope(pending):
+    _, ds = pending
+    with pytest.raises(SystemExit, match='slope_control was 2, now 3'):
+        collect.check_motor_settings(ds.manifest(), {'stepper_x': {'slope_control': 3}})
+
+
+def test_legacy_review_cannot_confirm_an_unknown_slope(pending):
+    kl, ds = pending
+    run = ds.manifest()
+    del run['verification']
+    with pytest.raises(SystemExit, match='slope_control'):
+        review.check_config(run, kl.settings())
+
+
 def test_preview_shows_fixed_speed_and_cost_with_a_pasteable_confirmation(pending, capsys):
     assert not preview('SPEEDS=25,50', 'DRY_RUN=1')
     assert 'REVIEW=' not in capsys.readouterr().out

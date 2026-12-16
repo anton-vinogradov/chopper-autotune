@@ -226,8 +226,9 @@ def test_zero_iterations_are_rejected_before_the_speed_scan(stub_printer):
 
 
 @pytest.mark.parametrize('stage', ['search', 'validation', 'back-to-back', 'scan'])
+@pytest.mark.parametrize('loss', ['failed', 'overflow'])
 def test_one_failed_move_on_b_prevents_the_whole_automatic_save(stub_printer, monkeypatch,
-                                                               capsys, stage):
+                                                               capsys, stage, loss):
     from chopper_autotune import analyze, collect
 
     stub_printer.settings = {'tmc2209 stepper_' + axis: {} for axis in 'xy'}
@@ -235,30 +236,24 @@ def test_one_failed_move_on_b_prevents_the_whole_automatic_save(stub_printer, mo
     monkeypatch.setattr(tune, 'Moonraker', lambda url: mk)
     monkeypatch.setattr(analyze, 'Moonraker', lambda url: mk)
     monkeypatch.setattr(analyze, 'run_save', lambda *args: pytest.fail('saved a partial tune'))
-    scan, measure = tune.scan, collect.run_measurement
+    append = Dataset.append
     missed = []
 
-    def scan_axis(kl, args, popup):
-        code, speed, loudest = scan(kl, args, popup)
-        if stage == 'scan' and args.axis == 'y':
-            assert speed
-            return 2, speed, loudest
-        return code, speed, loudest
-
-    def fail_one(hw, ds, args, combo, speed, iteration, direction, *rest):
-        phase = 'search' if iteration == 0 else 'validation' if iteration <= 2 else 'back-to-back'
-        if args.axis == 'y' and phase == stage and not missed:
-            record = {'id': collect.measurement_id(combo, speed, iteration, direction),
-                      'kind': 'move', **combo.fields(), 'speed': speed, 'iteration': iteration,
-                      'direction': direction, 'status': 'failed', 'error': 'not enough samples'}
+    def fail_one(ds, record):
+        iteration = record['iteration']
+        phase = ('scan' if record['kind'] == 'speed' else 'search' if iteration == 0
+                 else 'validation' if iteration <= 2 else 'back-to-back')
+        if phase == stage and not missed and ds.manifest()['axis'] == 'y':
+            if loss == 'failed':
+                record.update(status='failed', error='not enough samples')
+            else:
+                record['score']['overflows'] = 1
             missed.append(record)
-            ds.append(record)
-            return record
-        return measure(hw, ds, args, combo, speed, iteration, direction, *rest)
+        append(ds, record)
 
-    monkeypatch.setattr(tune, 'scan', scan_axis)
-    monkeypatch.setattr(collect, 'run_measurement', fail_one)
+    monkeypatch.setattr(Dataset, 'append', fail_one)
     assert tune.run_tune(tune_args(save=True)) == 2
+    assert len(missed) == 1
     out = capsys.readouterr().out
     assert 'Tune incomplete on motor B' in out and 'CHOPPER_SAVE' not in out
     assert 'M117 B incomplete' in stub_printer.log
@@ -267,7 +262,6 @@ def test_one_failed_move_on_b_prevents_the_whole_automatic_save(stub_printer, mo
     if stage == 'scan':
         assert len(stub_printer.roots) == 3
     else:
-        assert len(missed) == 1
         assert 'Recommended for printer.cfg' not in out.split('=== Motor B ===')[1]
         ds = Dataset.open(stub_printer.roots[-1])
         assert not ds.manifest().get('winner') and not ds.manifest().get('improvement')
@@ -283,6 +277,29 @@ def test_winner_of_prefers_the_recorded_winner(tmp_path):
     Dataset.open(root).update_manifest(winner={'tbl': 2, 'toff': 1, 'hstrt': 4, 'hend': 14})
     _, combo = tune.winner_of(root, 0.25)
     assert combo == tmc.Chopper(2, 1, 4, 14)
+
+
+def test_a_recorded_winner_without_a_valid_pair_cannot_override_the_ranking(tmp_path, capsys):
+    from chopper_autotune import analyze
+    from chopper_autotune.dataset import measurement_id
+
+    stock, rival = tmc.Chopper(2, 3, 5, 0), tmc.Chopper(2, 4, 5, 0)
+    ds = Dataset.create(tmp_path, {'driver': '2209', 'axis': 'x', 'stepper': 'stepper_x',
+                                   'iterations': 1, 'speeds': [60], 'winner': rival.fields(),
+                                   'search': 'descent', 'validate': 0})
+    for combo in (stock, rival):
+        for direction in (1, -1):
+            lost = combo == rival and direction == 1
+            ds.append(dict(id=measurement_id(combo, 60, 0, direction), kind='move', status='ok',
+                           **combo.fields(), speed=60, iteration=0, direction=direction,
+                           score={'median_magnitude': 100 if lost else 1000, 'overflows': int(lost)}))
+
+    with pytest.raises(SystemExit, match='no complete pair'):
+        tune.winner_of(str(ds.root))
+    args = build_parser().parse_args(['analyze', str(ds.root), '--no-html'])
+    with pytest.raises(SystemExit, match='no complete pair'):
+        analyze.run_analyze(args)
+    assert 'Recommended' not in capsys.readouterr().out
 
 
 def test_winner_of_falls_back_to_ranking(tmp_path):
