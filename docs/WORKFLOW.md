@@ -39,6 +39,8 @@ The [console example](../README.md#usage) uses automatic speed selection. To sup
 3. Check `tune.log` and the report from `CHOPPER_ANALYZE MOTOR=A`. See the [checks before saving](../README.md#review) and [limits of live changes](COMMANDS.md#chopper_analyze) if you use `APPLY=1`. After saving and homing, `CHOPPER_DEMO MOTOR=A` plays defaults and saved settings in turn.
 4. Repeat for `MOTOR=B` using its own resonance speed.
 
+To [check other speeds before saving](COMMANDS.md#chopper_verify), preview `CHOPPER_VERIFY MOTOR=A SPEEDS=25,50` with your own speeds. Over SSH use `chopper-autotune verify --motor a --speeds 25,50`. Add `--review` with the displayed code to start.
+
 ## From the touchscreen — KlipperScreen
 
 With [KlipperScreen](https://github.com/KlipperScreen/KlipperScreen) installed, `install.sh` adds **More → Chopper**. After an update, cancel if Tune, Current or Extruder still offers to save and restart Klipper. Restart KlipperScreen to load the updated panel.

@@ -39,6 +39,8 @@
 3. Изучите `tune.log` и отчёт `CHOPPER_ANALYZE MOTOR=A`. Перед сохранением [проверьте результат](../README_RU.md#review). Если используете `APPLY=1`, учтите [ограничения временных настроек](COMMANDS_RU.md#chopper_analyze). После сохранения и `G28` команда `CHOPPER_DEMO MOTOR=A` позволит сравнить на слух заводские и сохранённые настройки.
 4. Повторите шаги для `MOTOR=B` на его собственной резонансной скорости.
 
+Чтобы [проверить другие скорости до сохранения](COMMANDS_RU.md#chopper_verify), подставьте их в `CHOPPER_VERIFY MOTOR=A SPEEDS=25,50`. По SSH план покажет `chopper-autotune verify --motor a --speeds 25,50`. Для запуска добавьте `--review` с кодом из плана.
+
 ## С сенсорного экрана — KlipperScreen
 
 Если установлен [KlipperScreen](https://github.com/KlipperScreen/KlipperScreen), `install.sh` добавляет кнопку **Chopper** в меню **More**. Если после обновления панель при нажатии Tune, Current или Extruder всё ещё предлагает сохранить настройки и перезапустить Klipper, отмените запуск. Перезапустите KlipperScreen, чтобы он загрузил новую панель.

@@ -34,10 +34,13 @@ python3 ~/chopper-autotune/check.py --dataset ~/printer_data/config/chopper-auto
 
 `--dataset` always skips the printer connection. You can copy just these two files to a Linux or macOS computer running the check. It needs neither `raw.sqlite3` nor CSV files.
 
+The check also recalculates the most recent [Verify comparison](COMMANDS.md#chopper_verify) from the recorded moves. To inspect just that file offline, run `python3 ~/chopper-autotune/check.py --dataset ~/printer_data/config/chopper-autotune/verification.json`. The next confirmed verification replaces it. Use `--report` for a summary you can review before sharing.
+
 | Output | Meaning |
 | --- | --- |
 | `Replayed tuning speed: 104 mm/s` | The saved scores yield 104 as the speed to tune at. You can print at other speeds. |
-| `Peaks (mm/s): none` | No clear peak meets the [selection rules](COMMANDS.md#chopper_find_speed). |
+| `Peaks in the tuning filter (mm/s): none` | No clear peak meets the [selection rules](COMMANDS.md#chopper_find_speed). |
+| `Suggested verification speeds` | The tuning speed and peaks worth checking, including peaks that rise at least 15% of their own height above the higher surrounding valley. A coarse scan can miss a peak. No comparison runs here. |
 | `Incomplete scan` | Check for missing, failed, duplicate or invalid moves, overflow warnings and deviations from the plan. There is no recommendation. An extended scan may exceed its original plan. |
 | `Recorded winner` | The search recorded this combination. Check the comparison in `tune.log` before [saving](../README.md#review). |
 | `validation_incomplete` | The final check did not finish. [How to resume the search](COMMANDS.md#chopper_analyze). |
