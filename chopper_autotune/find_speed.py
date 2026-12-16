@@ -279,6 +279,11 @@ def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | 
             args.min_speed, args.max_speed = args.max_speed + args.step, new_max
             extension = build_speed_plan(args, accel, limit)
             planned |= planned_ids(extension, args.iterations)
+            # Keep the extra speeds in a fresh scan's plan so an offline replay
+            # can distinguish them from unexpected moves in a resumed dataset.
+            if not done:
+                manifest['speeds'].extend(speed for speed, _ in extension)
+                ds.update_manifest(speeds=manifest['speeds'])
             failed += run_sweep(hw, ds, args, extension, accel, screen, motion, done)
             curve = build_curve(ds)
             peaks = find_peaks(smooth([magnitude for _, magnitude in curve]))
@@ -311,4 +316,5 @@ def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | 
                      '%s peak %d mm/s' % (hw.motor, recommended))
     else:
         print('Highest magnitude %.0f at %d mm/s' % (top[1], top[0]))
+    args.completed_scan = root
     return 0, recommended, top[0]

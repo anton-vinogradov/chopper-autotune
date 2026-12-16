@@ -1047,7 +1047,7 @@ def run_restore(*steps, home: 'Klippy | None' = None, after=(), resync: str = ''
     # Keep the original failure or Stop, but never let DEMO skip to the next
     # motor after a per-motor refusal followed by a failed restore.
     if not failures or (flying is not None and not refused(flying)):
-        return
+        return not failures
     for failure in failures:
         if isinstance(failure, KeyboardInterrupt) or (
                 isinstance(failure, SystemExit) and not isinstance(failure.code, str)):
@@ -1062,9 +1062,9 @@ def run_restore(*steps, home: 'Klippy | None' = None, after=(), resync: str = ''
 
 
 def restore_drivers(kl: Klippy, drives, *limits, after=(), resync: str = ''):
-    run_restore(*[lambda drive=drive: restore_chopper(kl, drive) for drive in drives],
-                *[lambda drive=drive: exit_spreadcycle(kl, drive) for drive in drives],
-                *limits, home=kl, after=after, resync=resync)
+    return run_restore(*[lambda drive=drive: restore_chopper(kl, drive) for drive in drives],
+                       *[lambda drive=drive: exit_spreadcycle(kl, drive) for drive in drives],
+                       *limits, home=kl, after=after, resync=resync)
 
 
 def accepted_commands(kl: Klippy) -> 'set[str] | None':
@@ -1334,7 +1334,8 @@ def refuse_after_shutdown(error: Exception):
 
 
 def measure_move(hw: Hardware, ds: Dataset, args, record: dict, speed: float, cruise: float,
-                 travel: float, direction: int, accel: float, motion: 'ForceMove') -> dict:
+                 travel: float, direction: int, accel: float, motion: 'ForceMove',
+                 attempts: int = 2) -> dict:
     """One move of the run's motion with capture and scoring; cruise is the steady-window
     duration.
 
@@ -1342,7 +1343,7 @@ def measure_move(hw: Hardware, ds: Dataset, args, record: dict, speed: float, cr
     accounting must see it too; it hears of each failed attempt (motion.failed).
     """
     duration = travel / speed + speed / accel
-    for attempt in (1, 2):
+    for attempt in range(1, attempts + 1):
         try:
             motion(direction, travel)
             move = motion.script(travel * direction, speed, accel)
@@ -1370,7 +1371,7 @@ def measure_move(hw: Hardware, ds: Dataset, args, record: dict, speed: float, cr
         except (KlippyError, TimeoutError, ValueError, OSError) as e:
             refuse_after_shutdown(e)
             motion.failed(e)
-            if attempt == 2:
+            if attempt == attempts:
                 record['status'] = 'failed'
                 record['error'] = str(e)
                 print('  %s failed: %s' % (record['id'], e))
@@ -1380,12 +1381,12 @@ def measure_move(hw: Hardware, ds: Dataset, args, record: dict, speed: float, cr
 
 def run_measurement(hw: Hardware, ds: Dataset, args, combo: tmc.Chopper, speed: int,
                     iteration: int, direction: int, travel: float, accel: float,
-                    motion: 'ForceMove') -> dict:
+                    motion: 'ForceMove', attempts: int = 2) -> dict:
     record = {'id': measurement_id(combo, speed, iteration, direction), 'kind': 'move',
               'source': args.source, **combo.fields(), 'speed': speed,
               'direction': direction, 'iteration': iteration, 'ts': now()}
     return measure_move(hw, ds, args, record, speed, args.measure_time, travel, direction, accel,
-                        motion)
+                        motion, attempts)
 
 
 def make_parker(kl: Klippy, hw: Hardware, guard: 'ThermalGuard | None' = None):
@@ -2153,6 +2154,9 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
         'total_moves': n_moves,
         **motion.manifest_fields(),
     }
+    if hasattr(args, 'tune_scan') and not hw.twins and hw.autotune is None:
+        from .verify import tune_context
+        manifest['verification'] = tune_context(kl, kl.settings(), args.axis, args.tune_scan, speeds[0])
     ds = Dataset.create(root, manifest)
     done = set()
     if resuming:

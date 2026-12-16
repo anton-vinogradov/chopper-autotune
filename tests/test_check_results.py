@@ -53,6 +53,7 @@ def test_a_map_with_a_missing_return_has_no_peak_in_the_json_report(tmp_path):
     result = summarize(tmp_path)
     assert result['replay'] == 'incomplete' and result['quality']['missing'] == 1
     assert result['curve'][4] == [52, 100] and result['peaks'] == []
+    assert result['checkpoints'] == []
 
 
 def test_a_map_cannot_claim_a_peak_when_two_move_ids_are_swapped(tmp_path):
@@ -108,6 +109,7 @@ def test_an_incomplete_scan_cannot_confirm_the_speed(tmp_path, defect):
     result = summarize(tmp_path)
     assert result['recommended_speed'] is None and result['replay'] == 'incomplete'
     assert result['peaks'] == []
+    assert result['checkpoints'] == []
     assert defect in result['issues'] and 'private' not in json.dumps(result)
 
 

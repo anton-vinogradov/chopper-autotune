@@ -6,6 +6,7 @@ import os
 import re
 import signal
 import sys
+from contextlib import contextmanager
 
 from . import tmc
 from .tmc import Range                  # not from collect: parse before numpy loads
@@ -431,6 +432,14 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument('--socket', default=None)
     d.add_argument('--dry-run', action='store_true')
 
+    v = sub.add_parser('verify', allow_abbrev=False,
+                       help='preview or run a comparison of an unsaved Tune result at several speeds')
+    add_motor(v, False, 'one motor, a or b', optional=True)
+    v.add_argument('--speeds', help='additional motor speeds in whole mm/s, e.g. 25,50')
+    v.add_argument('--review', help='run the exact plan shown by the preview, once')
+    v.add_argument('--socket')
+    v.add_argument('--dry-run', action='store_true', help='show the plan without a confirmation code')
+
     s = sub.add_parser('simulate', help='replay the descent strategy against a recorded grid dataset')
     s.add_argument('dataset')
     add_hearing(s, recorded=True)
@@ -599,6 +608,30 @@ def announce_failure(args, message: str):
         pass
 
 
+@contextmanager
+def verification_guard(args):
+    """Keep other printer commands out of a comparison and its cleanup.
+    A preview and a confirmed run share one plan file. Stop uses its own script."""
+    from .dataset import RESULTS_HOME
+    verify = args.command == 'verify'
+    affects_printer = (hasattr(args, 'socket') or args.command in ('restore', 'save')
+                       or getattr(args, 'apply', False) or getattr(args, 'save', False))
+    if not affects_printer or not RESULTS_HOME.is_dir():
+        # No results directory means no pending Tune or verification plan.
+        yield
+        return
+    import fcntl
+    fd = os.open(RESULTS_HOME, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_NB | (fcntl.LOCK_EX if verify else fcntl.LOCK_SH))
+        except BlockingIOError:
+            raise SystemExit('Another chopper command is running. Wait for it to finish.') from None
+        yield
+    finally:
+        os.close(fd)
+
+
 def main(argv=None) -> int:
     if hasattr(sys.stdout, 'reconfigure'):
         sys.stdout.reconfigure(line_buffering=True)
@@ -621,7 +654,8 @@ def main(argv=None) -> int:
         args.dataset = args.dataset_opt
 
     try:
-        return dispatch(args)
+        with verification_guard(args):
+            return dispatch(args)
     except SystemExit as failure:
         if isinstance(failure.code, str):           # a refusal with a reason (not Stop's int)
             announce_failure(args, '%s FAILED: %s' % (args.command, failure.code))
@@ -665,6 +699,9 @@ def dispatch(args) -> int:
     if args.command == 'demo':
         from .demo import run_demo
         return run_demo(args)
+    if args.command == 'verify':
+        from .verify import run_verify
+        return run_verify(args)
     if args.command == 'simulate':
         from .search import run_simulate
         return run_simulate(args)

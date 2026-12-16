@@ -1,0 +1,301 @@
+"""Verify an unsaved Tune result through the Klipper socket and the macro's CLI."""
+import pytest
+
+import klipper_front
+from chopper_autotune import analyze, collect, dataset, klippy, verify
+from chopper_autotune.cli import main
+from chopper_autotune.klippy import Klippy, KlippyError
+from chopper_autotune.verification_report import replay
+from test_apply_demo import sent_since
+from test_klipper_front import SOURCES, assert_clean, printer_cfg, require
+from test_rail import chips, running_client, tune_through
+
+SECTION = 'tmc2209 stepper_x'
+PLAN = ['verify', 'MOTOR=A', 'SPEEDS=25,50']
+
+
+def connect_printer(monkeypatch, source, cfg):
+    require(source)
+    monkeypatch.setattr(collect, 'time', klipper_front.Clock())
+    mk = klipper_front.FrontMoonraker(source, cfg)
+    # CLI failures reconnect to show the reason on the printer's display.
+    for module in (verify, klippy):
+        monkeypatch.setattr(module, 'Klippy', lambda path: mk.front)
+        monkeypatch.setattr(module, 'find_socket', lambda explicit=None: '<front>')
+    return mk
+
+
+@pytest.fixture
+def printer(monkeypatch):
+    cfg = printer_cfg().replace('uart_pin: P30', 'uart_pin: P30\ndriver_TOFF: 6\n'
+                                'stealthchop_threshold: 999999')
+    mk = connect_printer(monkeypatch, SOURCES[-1], cfg)
+    front = tune_through(mk, monkeypatch, [
+        '--no-raw', '--tbl', '2', '--toff', '3:6', '--hstrt', '5', '--hend', '0:3'])
+    assert_clean(front)
+    front.moves.clear()
+    front.homings.clear()
+    front.scripts.clear()
+    return mk
+
+
+def preview(argv):
+    assert main(argv) == 0
+    plan = dataset.load_json(dataset.RESULTS_HOME / 'verify-plan.json')
+    return [*argv, 'REVIEW=' + plan['id']]
+
+
+def test_preview_never_issues_gcode(printer):
+    preview(PLAN)
+    assert printer.front.scripts == []
+
+
+def test_each_speed_gets_four_fresh_rounds_on_the_owners_registers_and_the_candidate(printer):
+    front = printer.front
+    original = chips(front)
+    _, tune = next(analyze.motor_runs('x'))
+    own = tune['tune_comparison']['current']
+    candidate = tune['winner']
+    assert own['toff'] == 6 and candidate != own
+    assert main(preview(PLAN)) == 0
+    assert_clean(front)
+    report = dataset.load_json(dataset.RESULTS_HOME / 'verification.json')
+    assert report['motor'] == 'A' and report['speeds'] == [25, 50, 60]
+    assert report['outcome'] == 'lower'
+    measured = [row for row in report['records'] if row['kind'] == 'move']
+    assert len(measured) == len(front.moves) == 48
+    rounds = [([25, 50, 60], own, candidate), ([60, 50, 25], candidate, own),
+              ([25, 50, 60], candidate, own), ([60, 50, 25], own, candidate)]
+    expected = [(i, speed, fields, direction) for i, (speeds, first, second) in enumerate(rounds)
+                for speed in speeds for fields in (first, second) for direction in (1, -1)]
+    for move, row, (i, speed, fields, direction) in zip(front.moves, measured, expected):
+        assert move['stepper'] == 'stepper_x'
+        assert move['speed'] == row['speed'] == speed
+        assert direction * move['distance'] > 0
+        assert row['iteration'] == i and row['direction'] == direction
+        assert move['chips'][SECTION]['en_spreadcycle'] == 1
+        for key, value in fields.items():
+            assert move['chips'][SECTION][key] == row[key] == value
+    assert chips(front) == original
+    assert len(front.homings) == 2 and front.homings[-1]['chips'] == original
+
+
+def test_verification_leaves_the_reviewed_save_and_panel_result_intact(printer):
+    review = dataset.load_json(dataset.RESULTS_HOME / 'review.json')
+    panel = dataset.load_json(dataset.RESULTS_HOME / 'state.json')
+    assert review['motors'] == 'AB' and panel['x']
+    assert main(preview(PLAN)) == 0
+    assert dataset.load_json(dataset.RESULTS_HOME / 'state.json') == panel
+    assert main(['save', 'MOTOR=AB', 'REVIEW=' + review['id'], 'DRY_RUN=1']) == 0
+    assert not printer.uploads and not printer.restarts
+
+
+@pytest.mark.parametrize('stepper, field, value', [
+    ('stepper_x', 'toff', 7), ('stepper_x', 'toff', 0),
+    ('stepper_x', 'mres', 5), ('stepper_x', 'intpol', 0),
+    ('stepper_x', 'dedge', 1), ('stepper_x', 'shaft', 1),
+    ('stepper_x', 'mstep_reg_select', 0),
+    # Homing and parking move B even when only A is being verified.
+    ('stepper_y', 'mres', 5), ('stepper_y', 'dedge', 1),
+])
+def test_live_register_change_after_preview_stops_before_homing(printer, stepper, field, value):
+    front = printer.front
+    command = preview(PLAN)
+    chip = front.chips['tmc2209 ' + stepper]
+    assert chip.field(field) != value
+    if value == 0 and field == 'toff':
+        # A separate enable pin means Klipper did not set TOFF=0 when switching off.
+        printer.gcode('SET_STEPPER_ENABLE STEPPER=stepper_x ENABLE=0')
+    printer.set_tmc_fields(stepper, {field: value})
+    before = len(front.scripts)
+    with pytest.raises(collect.RunStopped, match='live'):
+        main(command)
+    assert not front.moves and not front.homings and chip.field(field) == value
+    assert {line.split()[0] for line in sent_since(front, before)} <= {'DUMP_TMC', 'M117', 'M118'}
+
+
+def test_verify_requires_spreadcycle_on_a_tmc2240(monkeypatch):
+    mk = connect_printer(monkeypatch, SOURCES[-1], printer_cfg(driver='2240'))
+    front = tune_through(mk, monkeypatch, [
+        '--motor', 'a', '--speed', '60', '--no-raw', '--tbl', '2', '--toff', '3:4',
+        '--hstrt', '5', '--hend', '1:2', '--tpfd', '4'])
+    command = preview(PLAN)
+    start = len(front.homings), len(front.moves)
+    mk.set_tmc_fields('stepper_x', {'chm': 1})
+    with pytest.raises(collect.RunStopped, match='live'):
+        main(command)
+    assert (len(front.homings), len(front.moves)) == start
+    assert front.chips['tmc2240 stepper_x'].field('chm') == 1
+
+
+def test_changed_live_current_cancels_the_plan_even_if_the_config_matches(printer):
+    front = printer.front
+    command = preview(PLAN)
+    original = front.status({SECTION: ['run_current']})[SECTION]['run_current']
+    printer.gcode('SET_TMC_CURRENT STEPPER=stepper_x CURRENT=0.4')
+    current = front.status({SECTION: ['run_current']})[SECTION]['run_current']
+    assert current < original and printer.settings()[SECTION]['run_current'] == .8
+    with pytest.raises(SystemExit, match='live run_current'):
+        main(command)
+    assert not front.moves and not front.homings
+    assert front.status({SECTION: ['run_current']})[SECTION]['run_current'] == current
+
+
+def test_homing_that_leaves_the_motor_at_a_lower_current_cancels_the_comparison(
+        printer, monkeypatch):
+    front = printer.front
+    command = preview(PLAN)
+    original = front.status({SECTION: ['run_current']})[SECTION]['run_current']
+    send = Klippy.gcode
+
+    def home_at_low_current(client, script):
+        if script.startswith('G28 X Y'):
+            send(client, 'SET_TMC_CURRENT STEPPER=stepper_x CURRENT=0.4')
+        return send(client, script)
+
+    monkeypatch.setattr(Klippy, 'gcode', home_at_low_current)
+    with pytest.raises(SystemExit, match='current'):
+        main(command)
+    assert front.homings and not front.moves
+    assert front.status({SECTION: ['run_current']})[SECTION]['run_current'] < original
+    assert not (dataset.RESULTS_HOME / 'verification.json').exists()
+
+
+def test_klipper_can_disable_a_driver_without_an_enable_pin_between_tune_and_verify(monkeypatch):
+    cfg = printer_cfg().replace('enable_pin: !P20\n', '')
+    mk = connect_printer(monkeypatch, SOURCES[-1], cfg)
+    front = tune_through(mk, monkeypatch, [
+        '--motor', 'a', '--speed', '60', '--no-raw', '--tbl', '2', '--toff', '3:4',
+        '--hstrt', '5', '--hend', '0:3'])
+    original = chips(front)
+    mk.gcode('SET_STEPPER_ENABLE STEPPER=stepper_x ENABLE=0')
+    assert chips(front)[SECTION]['toff'] == 0
+    start = len(front.moves)
+    assert main(preview(PLAN)) == 0
+    assert len(front.moves) - start == 48 and chips(front) == original
+    assert_clean(front)
+
+
+def stop_on_first_candidate_move(front, monkeypatch):
+    wait = Klippy.wait_for_sample
+
+    def stop(client, *args, **kwargs):
+        if len(front.moves) == 3:
+            raise SystemExit(143)
+        return wait(client, *args, **kwargs)
+
+    monkeypatch.setattr(Klippy, 'wait_for_sample', stop)
+
+
+def test_stop_during_the_first_candidate_move_restores_the_original_before_homing(
+        printer, monkeypatch):
+    front = printer.front
+    original = chips(front)
+    stop_on_first_candidate_move(front, monkeypatch)
+    with pytest.raises(SystemExit) as stopped:
+        main(preview(PLAN))
+    assert stopped.value.code == 143
+    assert len(front.moves) == 3 and front.moves[-1]['chips'][SECTION]['toff'] != 6
+    assert chips(front) == original
+    assert len(front.homings) == 2 and front.homings[-1]['chips'] == original
+    assert not (dataset.RESULTS_HOME / 'verification.json').exists()
+    assert_clean(front)
+
+
+def test_failed_restore_after_stop_warns_the_owner_in_the_console(printer, monkeypatch):
+    front = printer.front
+    stop_on_first_candidate_move(front, monkeypatch)
+    send = Klippy.gcode
+
+    def fail_restore(client, script):
+        if len(front.moves) == 3 and script.startswith('SET_TMC_FIELD STEPPER=stepper_x FIELD=tbl'):
+            raise KlippyError('register timeout')
+        return send(client, script)
+
+    monkeypatch.setattr(Klippy, 'gcode', fail_restore)
+    with pytest.raises(SystemExit) as stopped:
+        main(preview(PLAN))
+    assert stopped.value.code == 143
+    assert len(front.moves) == 3 and len(front.homings) == 1
+    assert front.chips[SECTION].field('toff') != 6
+    assert any('restore unconfirmed' in line and 'DUMP_TMC' in line for line in front.console)
+
+
+def test_a_lost_capture_stops_without_an_extra_move_or_a_verdict(printer, monkeypatch):
+    front = printer.front
+    original = chips(front)
+    command = preview(PLAN)
+    # The noise floor is capture 1. Capture 4 is the first candidate stroke.
+    client = running_client(front, failing={4})
+    monkeypatch.setattr(front, 'connect', lambda: client)
+    assert main(command) == 2
+    assert len(front.moves) == 3 and chips(front) == original
+    report = dataset.load_json(dataset.RESULTS_HOME / 'verification.json')
+    assert report['outcome'] == 'inconclusive' and not report['comparisons']
+    assert report['records'][-1]['status'] == 'failed'
+    assert_clean(front)
+
+
+@pytest.mark.parametrize('failure', ['write', 'readback'])
+def test_a_failed_restore_prevents_final_homing_and_publication(printer, monkeypatch, failure):
+    front = printer.front
+    send = Klippy.gcode
+    chip = front.chips[SECTION]
+    read = chip.get_register
+
+    def fail_restore(client, script):
+        if len(front.moves) == 48 and script.startswith('SET_TMC_FIELD STEPPER=stepper_x FIELD=tbl'):
+            raise KlippyError('register timeout')
+        return send(client, script)
+
+    def wrong_value(register):
+        if len(front.moves) == 48 and register == 'CHOPCONF':
+            return read(register) & ~chip.fields.all_fields[register]['toff']
+        return read(register)
+
+    if failure == 'write':
+        monkeypatch.setattr(Klippy, 'gcode', fail_restore)
+    else:
+        monkeypatch.setattr(chip, 'get_register', wrong_value)
+    reason = 'register timeout' if failure == 'write' else 'DUMP_TMC'
+    with pytest.raises(collect.RegistersStuck, match=reason):
+        main(preview(PLAN))
+    assert len(front.moves) == 48 and len(front.homings) == 1
+    if failure == 'write':
+        candidate = front.moves[-1]['chips'][SECTION]
+        assert chip.field('toff') == candidate['toff'] != 6
+    assert front.status({'toolhead': ['homed_axes']})['toolhead']['homed_axes'] == ''
+    assert not (dataset.RESULTS_HOME / 'verification.json').exists()
+
+
+@pytest.mark.parametrize('source', SOURCES)
+def test_the_weak_peak_can_reverse_the_gain_at_the_tuning_speed(source, monkeypatch):
+    # Use the ratios from #180, with a smaller first peak to test automatic selection.
+    def vibration(move):
+        speed = move['speed']
+        candidate = move['chips']['tmc2240 stepper_y']['hend'] == 1
+        low = 100 * max(0, 1 - abs(speed - 52) / 6)
+        high = 1600 * max(0, 1 - abs(speed - 104) / 6)
+        stock = 100 + low + high
+        if not candidate:
+            return stock
+        return stock * (3428 / 1173 if low else 4006 / 4837)
+
+    mk = connect_printer(monkeypatch, source, printer_cfg(driver='2240'))
+    mk.front.vibration = vibration
+    original = chips(mk.front)
+    front = tune_through(mk, monkeypatch, [
+        '--motor', 'b', '--tbl', '2', '--toff', '3', '--hstrt', '5', '--hend', '1:2',
+        '--tpfd', '4', '--no-raw'])
+    _, tune = next(analyze.motor_runs('y'))
+    assert tune['speeds'] == [104] and tune['winner']['hend'] == 1
+    start = len(front.moves)
+    assert main(preview(['verify', 'MOTOR=B'])) == 0
+    assert_clean(front)
+    assert len(front.moves) - start == 32
+    report = replay(dataset.RESULTS_HOME / 'verification.json')
+    assert report['speeds'] == [52, 104] and report['outcome'] == 'keep'
+    # The simulated 400 Hz stream samples slightly different phases of each stroke.
+    assert [row['change_pct'] for row in report['comparisons']] == pytest.approx(
+        [192.2, 192.2, -17.2, -17.2], rel=.01)
+    assert chips(front) == original and not mk.uploads and not mk.restarts

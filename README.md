@@ -56,6 +56,8 @@ If a run fails, check the log and driver state (`DUMP_TMC STEPPER=stepper_x` for
 
 Check the motor and speed in the final message. Start with **`vs yours`**. A minus sign means less vibration than with your settings. A plus sign means more. Check `forward` and `reverse` before saving. Even four wins on average can hide a worse return stroke. If one direction got worse, keep your settings while you [check the individual rounds](docs/CHECK.md). Other speeds remain untested. [How the four rounds work](docs/COMMANDS.md#chopper_tune)
 
+Before saving, preview [a check at several speeds](docs/COMMANDS.md#chopper_verify) with `CHOPPER_VERIFY MOTOR=A`. Add `SPEEDS=25,50` if those motor speeds matter to you. Only the confirmation command starts motion.
+
 - **Keep your settings** if the scan found no clear peak, a move failed or the tuner skipped the comparison with your settings. For details, read `tune.log` or [check the saved run](docs/CHECK.md) over SSH with `python3 ~/chopper-autotune/check.py --offline`. Match the run directory to the log.
 - **To check print quality**, first print a familiar model that shows the defect. Record the original settings. Change the registers of one motor at a time and keep the current unchanged.
 - **To save**, copy the complete `CHOPPER_SAVE` command from the result, including `MOTOR` and `REVIEW`. Add `DRY_RUN=1` to preview the run and registers. If they match, send the original command. If the review has expired, check the latest result or repeat the tune. Removing `REVIEW` could save a different run. On [KlipperScreen](docs/WORKFLOW.md#from-the-touchscreen--klipperscreen), use **Results** after **2,4 Tune**, **3 Current** or **5 Extruder**.

@@ -128,6 +128,36 @@ def test_copied_dataset_excludes_local_host_paths_and_config(check, tmp_path, mo
         assert report['runs'][0]['motor'] == 'A'
 
 
+def save_speed_scan(directory, forward, reverse):
+    speeds = list(range(20, 20 + len(forward)))
+    ds = dataset.Dataset.create(directory, dict(axis='y', driver='2240', mode='find-speed',
+                                                speeds=speeds, iterations=1))
+    for speed, fwd, rev in zip(speeds, forward, reverse):
+        for direction, value in ((1, fwd), (-1, rev)):
+            ds.append(dict(kind='speed', status='ok', speed=speed, direction=direction,
+                           iteration=0, score={'median_magnitude': value}))
+
+
+def test_offline_scan_explains_the_extra_speed_in_the_console_and_report(check, tmp_path, capsys):
+    forward = [100, 100, 100, 100, 100, 100, 1400, 3200, 1400, 100]
+    reverse = [100, 240, 420, 240, 100, 100, 1400, 3200, 1400, 100]
+    save_speed_scan(tmp_path, forward, reverse)
+    assert check(['--dataset', str(tmp_path), '--report']) == 0
+    path, = tmp_path.glob('chopper-check-*.json')
+    run, = json.loads(path.read_text())['runs']
+    low, high = run['checkpoints']
+    assert low['speed'] == 22 and high['speed'] == run['recommended_speed'] == 27
+    output = capsys.readouterr().out
+    assert low['reason'] in output and 'reverse only' in output and 'uncertain' in output
+
+
+def test_offline_check_warns_when_the_scan_only_yields_one_speed(check, tmp_path, capsys):
+    values = [100, 200, 300, 200, 100]
+    save_speed_scan(tmp_path, values, values)
+    assert check(['--dataset', str(tmp_path)]) == 0
+    assert 'One speed cannot show' in capsys.readouterr().out
+
+
 def test_offline_report_replays_a_real_collect_final_by_speed(
         check, stub_printer, monkeypatch, tmp_path, capsys):
     from chopper_autotune import collect
@@ -161,3 +191,24 @@ def test_offline_report_replays_a_real_collect_final_by_speed(
     assert run['final_sets']['defaults']['toff'] == 3
     assert 'yours' not in run['final_sets']
     assert run['final_comparisons'][-1]['round_pct'] == [100] * 4
+
+
+@pytest.mark.parametrize('explicit', [True, False])
+def test_read_only_check_recalculates_verification_from_moves(check, tmp_path, capsys, explicit):
+    from test_verification_report import CANDIDATE, ORIGINAL, measurements
+    path = dataset.RESULTS_HOME / 'verification.json'
+    dataset.save_json(path, dict(mode='verify', motor='B', driver='2240', rounds=4, moves=32,
+                                 speeds=[25, 98], records=measurements(25, 98),
+                                 original=ORIGINAL.fields(), candidate=CANDIDATE.fields(),
+                                 motor_settings=dict(microsteps=16, interpolate=True, run_current=1.5),
+                                 setup=dict(slope_control=2), live_run_current=1.49,
+                                 outcome='keep', verdict='private text', sensor='private text'))
+    args = ['--dataset', str(path)] if explicit else ['--offline']
+    assert check(args + ['--report']) == 0
+    output = capsys.readouterr().out
+    assert 'Slope control: 2' in output and '25 mm/s reverse' in output
+    content = next(tmp_path.glob('chopper-check-*.json')).read_text()
+    assert 'private text' not in content + output
+    report, = json.loads(content)['runs']
+    assert report['outcome'] == 'lower' and report['motor'] == 'B'
+    assert len(report['comparisons']) == 4 and 'records' not in report

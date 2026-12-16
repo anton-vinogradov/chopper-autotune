@@ -3,7 +3,7 @@
 [Quick start](../README.md) · [Check](CHECK.md) · [Русский](COMMANDS_RU.md)
 
 - [`CHOPPER_TUNE`](#chopper_tune) · [`CHOPPER_FIND_SPEED`](#chopper_find_speed) · [`CHOPPER_COLLECT`](#chopper_collect) · [`CHOPPER_ANALYZE`](#chopper_analyze)
-- [`CHOPPER_DEMO`](#chopper_demo) · [`CHOPPER_SAVE`](#chopper_save) · [`CHOPPER_RESTORE`](#chopper_restore) · [`CHOPPER_CURRENT`](#chopper_current)
+- [`CHOPPER_VERIFY`](#chopper_verify) · [`CHOPPER_DEMO`](#chopper_demo) · [`CHOPPER_SAVE`](#chopper_save) · [`CHOPPER_RESTORE`](#chopper_restore) · [`CHOPPER_CURRENT`](#chopper_current)
 - [`CHOPPER_ENVELOPE`](#chopper_envelope) · [`CHOPPER_MAP`](#chopper_map) · [`CHOPPER_BELTS`](#chopper_belts) · [`CHOPPER_EXTRUDER`](#chopper_extruder)
 - [`CHOPPER_STOP`](#chopper_stop) · [`CHOPPER_STATUS`](#chopper_status)
 
@@ -121,6 +121,31 @@ Offline ranking of a dataset. It ranks only the combinations inside the ranges o
 | `HTML` / `NO_HTML` | `<dataset>/report.html` | report path / skip the report |
 | `APPLY` | `0` | apply the winner live via `SET_TMC_FIELD`, until Klipper restarts. The console names the command that saves the winner. It names none when Klipper loaded the winner from the config at its last start and reads it again at its next start. On a motor with klipper_tmc_autotune, the console names no such command (see [With klipper_tmc_autotune](SETUP.md#with-klipper_tmc_autotune)). On a motor without klipper_tmc_autotune, a later `CHOPPER_TUNE`, `CHOPPER_COLLECT` or `CHOPPER_FIND_SPEED` puts the config registers back when it ends, so the applied winner is lost. `CHOPPER_DEMO` refuses while the driver runs the applied winner (see `CHOPPER_DEMO`). On a motor without an enable pin of its own, toff returns to the config value at the next motors off and on |
 | `SAVE` | `0` | write the winner of the analyzed run into the config (backup first) and restart Klipper. Before the restart the console names the registers and the run, as with `CHOPPER_SAVE` |
+
+## CHOPPER_VERIFY
+
+Before saving, check whether Tune helped at other speeds. In [#180](https://github.com/anton-vinogradov/chopper-autotune/issues/180), tuning at 98–99 mm/s reduced vibration there but increased it by nearly 60% at 25 mm/s.
+
+1. After `CHOPPER_TUNE` without `SAVE=1`, enter `CHOPPER_VERIFY MOTOR=A`. Use `MOTOR=B` to check the second motor separately. You need a pending Tune result that differs from your settings and was compared with them.
+2. **While the printer is stationary**, check the registers, speeds and move count. The plan includes the tuning speed and peaks from this motor's Tune scan, including weak peaks. An `uncertain` peak lies near the scan edge, looks like a single spike or lacks support in one or both directions.
+3. If a speed you care about is missing, preview again with `CHOPPER_VERIFY MOTOR=A SPEEDS=25,50`, for example. In `SPEEDS`, list whole **motor speeds** in mm/s within the scan range. On CoreXY, motor speed matches toolhead speed along X or Y. It can differ on diagonals. If you specified `SPEED` in Tune, there was no scan. Add at least one other speed.
+4. Check that the sensor mount is unchanged, the printer is idle, the bed is clear and the nozzle has clearance. **Copy the entire command with `REVIEW` to start motion.** The code works once for this plan. Use `DRY_RUN=1` to preview without issuing a code.
+
+Tune reads the X and Y step modes before the register search so Verify can detect a change before homing. If you tuned with an older version, run Tune again. A new preview replaces the previous confirmation code. Finish other chopper commands first.
+
+At each speed Verify compares your registers with the Tune result in spreadCycle. Four rounds with two register sets in both directions take 16 moves per speed. Three speeds take 48 moves plus XY homing and parking. The limit is 25 speeds to avoid homing on the test registers. Your registers go first in rounds 1 and 4, the Tune result in rounds 2 and 3. Speed order reverses each round.
+
+**Read the result** in the console or `verify.log`. Positive values mean more vibration. Check each direction separately. Parentheses show changes by round.
+
+- `Keep your settings` means vibration rose in all four rounds in at least one direction at one speed.
+- `Inconclusive` or `Insufficient data` means the result is unclear. Check for missing moves, buffer overflows, clicks, mixed results or original readings close to the noise floor at rest.
+- `Lower vibration` means vibration fell in every round in both directions at every tested speed. Compare prints or sound separately. Other speeds remain untested.
+
+Verify flags a direction if any reading with your registers is at or below the 95th percentile of vibration at rest. This is a conservative check for a weak signal. Four rounds describe this run and cannot establish how often it will repeat.
+
+**Stopping and recovery.** Use [`CHOPPER_STOP`](#chopper_stop). Verify tries to restore your original registers and driver mode even on a stop. If it cannot confirm the restore, check the driver with `DUMP_TMC` and [recover axis positions](SETUP.md#homing-and-driver-temperature) before continuing. A mismatch with the loaded settings blocks motion before the test. This pilot supports a single motor on the axis and excludes TMC2660 and motors managed by klipper_tmc_autotune.
+
+Verify leaves the config untouched and Klipper running. [The read-only check](CHECK.md) can replay the latest `verification.json`. **Save and the panel still use the original Tune result**, even if Verify found a regression.
 
 ## CHOPPER_DEMO
 
