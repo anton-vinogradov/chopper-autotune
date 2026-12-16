@@ -370,7 +370,7 @@ def test_sweep_spans_the_full_allowed_zone(monkeypatch):
                         lambda board, move, dur: (captured.append(move), (0.0, None))[1])
     monkeypatch.setattr(demo_module, 'vibration_score', lambda data, trim: {'median_magnitude': 100.0})
     board = type('B', (), {'kinematics': 'corexy', 'center': (130, 130),
-                           'kl': type('K', (), {'gcode': lambda self, s: None})()})()
+                           'kl': type('K', (), {'overflows': 0, 'gcode': lambda self, s: None})()})()
     span = 260
     _sweep(board, {'x': 58, 'y': 34}, 1000, span, demo_args(repeats=1))
 
@@ -382,6 +382,26 @@ def test_sweep_spans_the_full_allowed_zone(monkeypatch):
     # endpoint-to-endpoint distance is the stroke, sized to the whole allowed zone
     # (abs_tol covers the 2-decimal rounding of the gcode coordinates)
     assert math.isclose(math.hypot(bx - ax, by - ay), span * MOVE_MARGIN, abs_tol=0.05)
+
+
+def test_joint_show_does_not_count_a_stroke_with_lost_samples(monkeypatch, capsys):
+    require(SOURCES[-1])
+    monkeypatch.setattr(collect, 'time', klipper_front.Clock())
+    front = klipper_front.Front(SOURCES[-1], tuned(printer_cfg(extra=HOTEND), **PLAYED))
+    capture = demo_module.capture_stream
+
+    def lose_samples(board, *args):
+        samples = capture(board, *args)
+        if not board.kl.overflows:
+            board.kl.overflows += 1
+        return samples
+
+    monkeypatch.setattr(demo_module, 'capture_stream', lose_samples)
+    with pytest.raises(collect.RunStopped, match='incomplete demo'):
+        run_demo(front, monkeypatch, ['--speed', '60', '--rounds', '1', '--repeats', '1'])
+    out = capsys.readouterr().out
+    assert 'lost accelerometer samples' in out and 'vibration overall' not in out
+    assert_clean(front)
 
 
 def test_showcase_alternates_and_announces(monkeypatch, capsys):
@@ -507,7 +527,8 @@ def test_an_incomplete_demo_names_the_motor_once_on_the_display(monkeypatch, sca
 
 
 @pytest.mark.parametrize('report', [True, False], ids=['report', 'live'])
-def test_lost_reverse_move_cannot_make_identical_sets_look_better(monkeypatch, capsys, report):
+@pytest.mark.parametrize('loss', ['timeout', 'overflow'])
+def test_lost_reverse_move_cannot_make_identical_sets_look_better(monkeypatch, capsys, report, loss):
     # Each set has four 1000/3000 pairs. Losing a single 3000 from TUNED gave
     # DEFAULTS 2000 / TUNED (13000 / 7) = 1.08x even on identical vibration.
     from chopper_autotune.dataset import Dataset, load_json
@@ -526,7 +547,9 @@ def test_lost_reverse_move_cannot_make_identical_sets_look_better(monkeypatch, c
         if script.startswith('FORCE_MOVE'):
             attempts += 1
             magnitude = 3000 if 'DISTANCE=-' in script else 1000
-            if attempts in (14, 15):  # TUNED goes first in the last round, retry fails too
+            if loss == 'overflow' and attempts == 14:
+                hw.kl.overflows += 1
+            if loss == 'timeout' and attempts in (14, 15):  # the retry also fails
                 raise TimeoutError('lost capture')
         return data
 
@@ -539,7 +562,8 @@ def test_lost_reverse_move_cannot_make_identical_sets_look_better(monkeypatch, c
     assert len(front.homings) >= 2
     dataset, = (collect.RESULTS_HOME / 'datasets').iterdir()
     ds = Dataset.open(dataset)
-    failed, = [row for row in ds.records() if row['status'] == 'failed']
+    failed, = [row for row in ds.records() if row['status'] == 'failed'
+               or row['score'].get('overflows')]
     assert failed['direction'] == -1 and failed['toff'] == PLAYED['stepper_x'].toff
     manifest = ds.manifest()
     assert manifest['rounds'] == 4 and manifest['repeats'] == 1

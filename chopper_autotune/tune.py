@@ -63,7 +63,7 @@ def winner_of(root: str, args=None) -> 'tuple[dict, tmc.Chopper]':
     """The motor's result in a dataset: the winner its run recorded, unless the hearing
     (the command line's, then the run's) skips it; else a re-rank with that hearing and
     the run's ranges."""
-    from .analyze import aggregate, rank, validation_advice
+    from .analyze import aggregate, rank, require_winner_data, validation_advice
     ds = Dataset.open(root)
     manifest = ds.manifest()
     if validation_incomplete(manifest):
@@ -77,6 +77,7 @@ def winner_of(root: str, args=None) -> 'tuple[dict, tmc.Chopper]':
         winner = tmc.Chopper(saved['tbl'], saved['toff'], saved['hstrt'], saved['hend'],
                              saved.get('tpfd'))
         if tmc.validate(winner, driver) is None:
+            require_winner_data(ds, manifest)
             if not hearing.skips(winner, driver):
                 return manifest, winner
             print('The winner recorded in %s, %s, runs below %g kHz (SKIP_AUDIBLE): '

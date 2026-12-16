@@ -97,6 +97,10 @@ def test_an_incomplete_map_has_a_diagnostic_plot_but_no_verdict(
     out = capsys.readouterr().out
     if defect == 'failed':
         assert '1 of 18 scan moves failed' in out and 'drv_err=1' in out
+    if defect == 'overflow':
+        assert 'Start a new dataset without DATASET=' in out
+    if defect in ('failed', 'missing'):
+        assert 'Start a new dataset' not in out
     assert 'Report for incomplete map:' in out and 'VFA' not in out and 'Your print speed' not in out
     assert 'M117 A map failed' in stub_printer.log
     assert [s for s in stub_printer.log if s.startswith('M118 ')] == [
@@ -211,6 +215,16 @@ def test_a_map_cannot_resume_after_registers_changed_live(source, tmp_path, monk
         run_tool(second, map_mod.resonance_map, args)
     assert not second.moves and 'v060_i0_rev' not in ds.done_ids()
     assert ds.manifest()['scan_registers']['toff'] == 4 and not load_json(map_mod.STATE)
+
+
+def test_a_map_with_lost_samples_refuses_resume_before_motion(stub_printer, tmp_path):
+    ds = Dataset.create(tmp_path, {'mode': 'resonance-map'})
+    ds.append(dict(kind='speed', id='v060_i0_rev', speed=60, status='ok', direction=-1,
+                   iteration=0, score={'median_magnitude': 100, 'overflows': 1}))
+    args = build_parser().parse_args(['map', '--yes', '--dataset', str(tmp_path)])
+    with pytest.raises(SystemExit, match='start a new dataset.*v060_i0_rev'):
+        map_mod.resonance_map(stub_printer.kl(), args)
+    assert not stub_printer.log
 
 
 def test_a_map_without_a_live_reading_cannot_mix_in_new_moves(stub_printer):

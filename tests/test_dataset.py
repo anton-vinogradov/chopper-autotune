@@ -39,6 +39,22 @@ def test_records_skip_corrupt_tail_line(tmp_path, capsys):
     assert 'corrupt line' in capsys.readouterr().out
 
 
+@pytest.mark.parametrize('tail, expected', [
+    (b'{"id": "b", "status"', ['a', 'c', 'd']),
+    (b'{"id": "b", "status": "ok"}', ['a', 'b', 'c', 'd']),
+])
+def test_a_resume_keeps_the_first_move_after_an_unterminated_line(tmp_path, tail, expected):
+    ds = Dataset.create(tmp_path, {})
+    ds.append({'id': 'a', 'status': 'ok'})
+    with ds.records_path.open('ab') as f:
+        f.write(tail)
+    resumed = Dataset.open(tmp_path)
+    resumed.append({'id': 'c', 'status': 'ok'})
+    resumed.append({'id': 'd', 'status': 'ok'})
+    assert resumed.records_path.read_bytes().splitlines()[1] == tail
+    assert [r['id'] for r in Dataset.open(tmp_path).records()] == expected
+
+
 def test_update_manifest_merges(tmp_path):
     ds = Dataset.create(tmp_path / 'ds', {'driver': '2209'})
     ds.update_manifest(winner={'tbl': 2, 'toff': 1, 'hstrt': 4, 'hend': 14})
@@ -110,6 +126,97 @@ def test_recompute_reads_old_and_new_captures_in_one_run(tmp_path):
     result, = aggregate(Dataset.open(ds.root), recompute=True, trim_fraction=0)
     assert result['n'] == 2
     assert result['magnitude'] == 2
+
+
+@pytest.mark.parametrize('recompute', [False, True])
+@pytest.mark.parametrize('bad_return', [
+    None,
+    dict(status='failed'),
+    dict(status='ok', score={'median_magnitude': 1, 'overflows': 1}),
+    dict(status='ok', score={'median_magnitude': 0}),
+], ids=['missing', 'failed', 'overflow', 'zero'])
+def test_only_the_complete_repeat_contributes_to_the_mean_and_clicks(tmp_path, recompute, bad_return):
+    from chopper_autotune import tmc
+    from chopper_autotune.dataset import measurement_id
+
+    ds = Dataset.create(tmp_path, dict(search='descent', speeds=[60], iterations=2, validate=3))
+    combo = tmc.DRIVERS['2209'].default
+
+    def move(iteration, direction, **fields):
+        return dict(id=measurement_id(combo, 60, iteration, direction), kind='move', **combo.fields(),
+                    speed=60, iteration=iteration, direction=direction, **fields)
+
+    ds.append(move(0, 1, status='ok', score=dict(median_magnitude=1, clicks=3)))
+    if bad_return:
+        ds.append(move(0, -1, **bad_return))
+    for direction in (1, -1):
+        row = move(1, direction, status='ok', score=dict(median_magnitude=7, clicks=1))
+        row['raw'] = ds.store_raw_samples(row['id'], [[i, 5 * (-1) ** i, 0, 0] for i in range(16)])
+        ds.append(row)
+    ds.flush_raw()
+    result, = aggregate(Dataset.open(tmp_path), recompute=recompute, trim_fraction=0)
+    assert (result['n'], result['magnitude'], result['clicks']) == (2, 5 if recompute else 7, 2)
+
+
+@pytest.mark.parametrize('remaining', [{}, {'speed': 60, 'iteration': 0}])
+def test_a_search_cannot_reuse_a_move_missing_its_direction(tmp_path, remaining):
+    from chopper_autotune import tmc
+    from chopper_autotune.dataset import measurement_id
+
+    ds = Dataset.create(tmp_path, dict(search='grid', speeds=[60], iterations=1))
+    combo = tmc.DRIVERS['2209'].default
+    common = dict(kind='move', status='ok', **combo.fields(), score={'median_magnitude': 42})
+    forward = measurement_id(combo, 60, 0, 1)
+    ds.append(dict(common, id=forward, speed=60, iteration=0, direction=1))
+    ds.append(dict(common, id=measurement_id(combo, 60, 0, -1), **remaining))
+    assert ds.done_ids() == {forward}
+    assert ds.ranking_moves() == []
+    assert set(ds.pending_moves()) == {forward}
+
+
+def test_resuming_a_labelled_move_without_an_id_reuses_its_coordinates(tmp_path):
+    from chopper_autotune import tmc
+    from chopper_autotune.dataset import measurement_id
+
+    ds = Dataset.create(tmp_path, dict(search='grid', speeds=[60], iterations=1))
+    combo = tmc.DRIVERS['2209'].default
+    ds.append(dict(kind='move', status='ok', **combo.fields(), speed=60, iteration=0,
+                   direction=1, score={'median_magnitude': 42}))
+    expected = measurement_id(combo, 60, 0, 1)
+    assert ds.done_ids() == set(ds.pending_moves()) == {expected}
+    assert 'id' not in ds.records()[0]
+
+
+@pytest.mark.parametrize('operation', ['resume', 'analysis'])
+def test_two_clean_identical_strokes_make_a_pair_ambiguous(tmp_path, operation):
+    from chopper_autotune import tmc
+    from chopper_autotune.dataset import measurement_id
+
+    ds = Dataset.create(tmp_path, dict(search='grid', speeds=[60], iterations=1))
+    combo = tmc.DRIVERS['2209'].default
+    for direction, magnitude in [(1, 200), (-1, 2000), (1, 200)]:
+        ds.append(dict(id=measurement_id(combo, 60, 0, direction), kind='move', status='ok',
+                       speed=60, direction=direction, iteration=0, **combo.fields(),
+                       score={'median_magnitude': magnitude}))
+    with pytest.raises(SystemExit, match='duplicate move .*_fwd.*new dataset'):
+        if operation == 'resume':
+            ds.done_ids()
+        else:
+            aggregate(ds, False, 0)
+
+
+@pytest.mark.parametrize('samples, extra, reason', [
+    (16, {}, 'invalid magnitude'),
+    (16, {'steady': [17, 18]}, 'empty steady window'),
+    (2, {}, 'unexpected accelerometer csv shape'),
+])
+def test_recompute_explains_which_capture_is_unusable(tmp_path, samples, extra, reason):
+    ds = Dataset.create(tmp_path, {})
+    raw = ds.store_raw_samples('m1', [[i, 0, 0, 0] for i in range(samples)])
+    ds.append(dict(kind='move', status='ok', id='m1', raw=raw, tbl=1, toff=2, hstrt=2, hend=3,
+                   score={'median_magnitude': 42}, **extra))
+    with pytest.raises(SystemExit, match='Cannot recompute m1.*' + reason):
+        aggregate(ds, recompute=True, trim_fraction=0)
 
 
 @pytest.mark.parametrize('raw', ['raw/old.csv.gz', 'raw.sqlite3'])

@@ -227,6 +227,15 @@ def test_a_tune_names_one_next_step_its_own(stock_printer, capsys):
         and said[0].endswith(' — to save: ' + reviewed_save('AB'))
 
 
+def test_a_failed_search_without_validation_does_not_offer_save(stub_printer, monkeypatch, capsys):
+    on_its_own(stub_printer, monkeypatch, collect)
+    stub_printer.magnitude = lambda combo, i: 0 if combo.toff == 4 else 1000
+    args = build_parser().parse_args(['collect', '--speed', '60', '--tbl', '2', '--toff', '3:4',
+                                      '--hstrt', '5', '--hend', '0', '--validate', '0', '--yes'])
+    assert collect.run_collect(args) == 2
+    assert 'CHOPPER_SAVE' not in capsys.readouterr().out
+
+
 @pytest.mark.parametrize('motor', ['a', 'b'])
 def test_a_register_search_names_how_to_hear_and_save_what_it_found(stub_printer, monkeypatch,
                                                                      capsys, motor):

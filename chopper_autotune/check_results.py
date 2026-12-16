@@ -79,6 +79,7 @@ def _moves(root, driver, scan, quality):
     seen = set()
     ids = set()
     failed_ids = set()
+    losses = set()
     with _source(root, 'measurements.jsonl', MEASUREMENT_BYTES) as source:
         for index, line in enumerate(iter(lambda: source.readline(32 * 1024), b'')):
             if index >= MAX_RECORDS or len(line) >= 32 * 1024 or source.tell() > MEASUREMENT_BYTES:
@@ -122,24 +123,32 @@ def _moves(root, driver, scan, quality):
                 if key in seen or identifier in ids:
                     quality['duplicates'] += 1
                     continue
+                if overflow:
+                    quality['overflow_flags'] += 1
+                    losses.add(key)
+                    continue
+                losses.discard(key)
                 seen.add(key)
                 if identifier is not None:
                     ids.add(identifier)
                     failed_ids.discard(identifier)
                 quality['ok'] += 1
                 quality['raw_references'] += int(bool(row.get('raw')))
-                quality['overflow_flags'] += int(overflow > 0)
             except (KeyError, TypeError, ValueError, RecursionError):
                 quality['invalid'] += 1
                 continue
             yield combo, speed, iteration, direction, magnitude, clicks
     if scan and quality['failed'] and not failed_ids:
         quality['all_failures_retried'] = True
+    if quality['overflow_flags'] and not losses:
+        quality['all_overflows_retried'] = True
 
 
 def _quality_issues(report):
-    report['issues'].extend(k for k in ('failed', 'duplicates', 'invalid', 'missing',
-                                        'overflow_flags') if report['quality'][k])
+    quality = report['quality']
+    report['issues'].extend(k for k in ('failed', 'duplicates', 'invalid', 'missing') if quality[k])
+    if quality['overflow_flags'] and not quality.get('all_overflows_retried'):
+        report['issues'].append('overflow_flags')
 
 
 def _scan(report, manifest, moves):
@@ -194,7 +203,7 @@ def _demo_move(name, iteration, direction, rounds, repeats, report_mode):
             and direction == (1 if position % 2 == 0 else -1))
 
 
-def _final_plan(manifest, driver, winner):
+def final_plan(manifest, driver, winner):
     marker = manifest['final_rounds']
     first, count = marker['first'], marker['count']
     speeds = manifest['speeds']
@@ -275,7 +284,7 @@ def _register_moves(report, manifest, moves, driver):
                                     else 'unknown_winner')
         if report['winner'] and manifest.get('final_rounds') is not None:
             try:
-                sets, rounds = _final_plan(manifest, driver, report['winner'])
+                sets, rounds = final_plan(manifest, driver, report['winner'])
             except (KeyError, TypeError, ValueError):
                 report['issues'].append('invalid_final_plan')
     for combo, speed, iteration, direction, magnitude, clicks in moves:

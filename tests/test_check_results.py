@@ -141,7 +141,7 @@ def test_saved_motor_settings_include_only_the_recorded_fields_for_that_axis(tmp
 
 def register_moves():
     return [dict(kind='move', status='ok', speed=104, iteration=0, direction=d, **combo.fields(),
-                 score=dict(median_magnitude=m, overflows=2 if m == 1300 else 0))
+                 score=dict(median_magnitude=m))
             for combo, magnitudes in [(STOCK, [900, 900]), (TUNED, [1300, 300])]
             for d, m in zip((1, -1), magnitudes)]
 
@@ -153,8 +153,17 @@ def test_tuning_reports_the_recorded_winner_and_keeps_directions_separate(tmp_pa
     assert report['winner'] == TUNED.fields() and 'improvement' not in report
     assert report['directions']['winner'] == {'forward': {'count': 1, 'mean': 1300},
                                                'reverse': {'count': 1, 'mean': 300}}
-    assert report['issues'] == ['overflow_flags'] and report['quality']['overflow_flags'] == 1
     assert 'private' not in json.dumps(report)
+
+
+def test_a_flagged_move_is_missing_from_the_direction_mean(tmp_path):
+    rows = register_moves()
+    rows[2]['score']['overflows'] = 2
+    write_run(tmp_path, dict(search='descent', winner=TUNED.fields()), rows)
+    report = summarize(tmp_path)
+    assert report['directions']['winner']['forward'] == {'count': 0, 'mean': None}
+    assert report['issues'] == ['overflow_flags', 'winner_incomplete_directions']
+    assert report['quality']['overflow_flags'] == 1
 
 
 def test_equal_direction_counts_can_still_hide_missing_tuning_moves(tmp_path):
@@ -273,6 +282,26 @@ def test_final_comparison_separates_speeds_directions_and_rounds(tmp_path):
     assert comparisons[1]['pairs'] == 2
     assert comparisons[1]['reference'] == 'yours'
     assert comparisons[1]['clicks'] == {'selected': 1, 'reference': 1}
+
+
+def test_a_valid_replacement_counts_once_and_preserves_the_overflow_warning(tmp_path):
+    manifest, rows = final_moves()
+    first = dict(rows[0], score={'median_magnitude': 5, 'overflows': 1})
+    write_run(tmp_path, manifest, [first] + rows)
+    run = summarize(tmp_path)
+    assert not run['issues'] and run['quality']['overflow_flags'] == 1
+    assert run['quality']['all_overflows_retried'] and run['quality']['ok'] == len(rows)
+    assert run['final_comparisons'][0]['change_pct'] == -40
+
+
+def test_a_missing_final_return_cannot_be_replaced_by_an_earlier_pair(tmp_path):
+    from chopper_autotune import tune
+
+    manifest, rows = final_moves()
+    rows[-1]['score']['overflows'] = 1
+    write_run(tmp_path, manifest, rows)
+    with pytest.raises(SystemExit, match='Final comparison incomplete'):
+        tune.winner_of(str(tmp_path))
 
 
 def test_whine_risk_uses_the_threshold_recorded_by_the_run(tmp_path):

@@ -730,6 +730,51 @@ def test_a_resume_completes_the_first_pair_after_a_stop(stub_printer, monkeypatc
     assert ds.manifest()['winner'] and not validation_incomplete(ds.manifest())
 
 
+@pytest.mark.parametrize('search', ['grid', 'descent'])
+@pytest.mark.parametrize('lost', [1, -1], ids=['forward', 'reverse'])
+def test_search_scores_a_pair_only_after_the_lost_move_is_replaced(
+        stub_printer, monkeypatch, tmp_path, capsys, search, lost):
+    from chopper_autotune.search import dataset_history
+
+    root = tmp_path / 'overflow'
+    args = build_parser().parse_args([
+        'collect', '--axis', 'x', '--dataset', str(root), '--search', search, '--speed', '60',
+        '--tbl', '2', '--toff', '3:4', '--hstrt', '5', '--hend', '0', '--validate', '0', '--yes'])
+    stock, rival = tmc.Chopper(2, 3, 5, 0), tmc.Chopper(2, 4, 5, 0)
+    stub_printer.magnitude = lambda combo, iteration: 1000 if combo == stock else 100
+    append = Dataset.append
+
+    def lose_one(ds, row):
+        if row['toff'] == rival.toff and row['direction'] == lost:
+            row['score']['overflows'] = 1
+        append(ds, row)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Dataset, 'append', lose_one)
+        assert collect_module.collect(stub_printer.kl(), args)[0] == 2
+    out = capsys.readouterr().out
+    assert 'overflows' in out and '3 ok, 1 failed' in out
+    if search == 'descent':
+        assert 'Descent best ' + stock.label() in out
+    else:
+        assert rival.label() + ' v60: median' not in out
+    ds = Dataset.open(root)
+    assert set(dataset_history(ds)) == {stock}
+
+    # The first good stroke was 100. Only its noisy counterpart (1500) needs a new move.
+    stub_printer.magnitude = lambda combo, iteration: 1500
+    before = len(ds.records())
+    assert collect_module.collect(stub_printer.kl(), args)[0] == 0
+    replacement, = ds.records()[before:]
+    assert replacement['id'] == measurement_id(rival, 60, 0, lost)
+    assert dataset_history(ds)[rival].magnitudes == [100, 1500]
+    out = capsys.readouterr().out
+    if search == 'descent':
+        assert 'Descent best ' + rival.label() in out
+    else:
+        assert rival.label() + ' v60: median 800.0' in out
+
+
 @pytest.mark.parametrize('iterations', [1, 2, 5, 7])
 def test_a_resume_drops_an_unpaired_move_from_an_earlier_comparison(
         tmp_path, monkeypatch, iterations):

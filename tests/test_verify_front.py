@@ -250,6 +250,27 @@ def test_failed_restore_after_stop_warns_the_owner_in_the_console(printer, monke
     assert any('restore unconfirmed' in line and 'DUMP_TMC' in line for line in front.console)
 
 
+@pytest.mark.parametrize('moves', [0, 3], ids=['at rest', 'candidate'])
+def test_sensor_loss_stops_verify_without_a_retry_or_a_verdict(printer, monkeypatch, moves):
+    front = printer.front
+    original = chips(front)
+    capture = collect.capture_stream
+
+    def lose_samples(hw, *args):
+        samples = capture(hw, *args)
+        if len(front.moves) == moves:
+            hw.kl.overflows += 1
+        return samples
+
+    monkeypatch.setattr(collect, 'capture_stream', lose_samples)
+    assert main(preview(PLAN)) == 2
+    assert len(front.moves) == moves and chips(front) == original
+    report = dataset.load_json(dataset.RESULTS_HOME / 'verification.json')
+    assert report['outcome'] == 'inconclusive' and not report['comparisons']
+    assert report['records'][-1]['score']['overflows'] == 1
+    assert_clean(front)
+
+
 def test_a_lost_capture_stops_without_an_extra_move_or_a_verdict(printer, monkeypatch):
     front = printer.front
     original = chips(front)

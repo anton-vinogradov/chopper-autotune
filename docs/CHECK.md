@@ -46,7 +46,11 @@ The check also recalculates the most recent [Verify comparison](COMMANDS.md#chop
 | `validation_incomplete` | The final check did not finish. [How to resume the search](COMMANDS.md#chopper_analyze). |
 | `cleanup_incomplete` | The run stopped before it could confirm cleanup. Check [the log and printer settings](SETUP.md#homing-and-driver-temperature) before homing. You can inspect the run. Saving and applying it are blocked. |
 
-In the JSON file, `host` describes the machine at check time and `runs[].recorded` describes each original plan. For new runs, `runs[].recorded.motor_settings` and the run log show the `run_current`, `microsteps` and `interpolate` settings Klipper had loaded. Older datasets lack this field. Do not fill the gap with today’s values from `host`. `curve` lists speed and median vibration pairs. `directions` gives counts and mean vibration for each direction. It pools repeats and speeds, so it cannot establish a gain in the final rounds.
+For TMC2240, `slope_control=2*` means the configuration explicitly sets `driver_SLOPE_CONTROL` to 2. Klipper defaults to 0. If this setting changed, repeat Tune before saving.
+
+In the JSON file, `host` describes the machine at check time and `runs[].recorded` describes the original run. Check `runs[].recorded.motor_settings` or the run log for the loaded `run_current`, `microsteps`, `interpolate` and, on TMC2240, `slope_control`. An older run may show `unknown` or omit a setting. Do not fill the gap with today’s values from `host`.
+
+`overflow_flags` counts moves with reported sensor losses, including buffer overflows and decoding errors. The check excludes these readings. If a valid retry replaced every flagged move, `all_overflows_retried` is true. `curve` lists speed and median vibration pairs. `directions` gives counts and mean vibration for each direction. It pools repeats and speeds, so it cannot establish a gain in the final rounds.
 
 ### Did one direction get worse?
 

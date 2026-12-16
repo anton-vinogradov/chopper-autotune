@@ -19,7 +19,7 @@ Read `vs yours` for the change from your settings and `vs Klipper` for the chang
 
 The four wins refer to the mean of both directions in each round. With different registers, `Mean vs yours by direction` compares each direction to the same direction on your original settings. For example, `forward -40.0%, reverse +100.0%` means vibration doubled on the return stroke. [Check the rounds](CHECK.md) if the signs differ. This breakdown does not affect the ranking or veto an explicit `SAVE=1`.
 
-`Invalid final measurement` means a final move had an invalid vibration reading or the sensor lost samples. Tune and Collect with validation withhold the result. Check the sensor and its connection before repeating the run.
+`Invalid measurement` or `Invalid final measurement` means the sensor lost samples or reported an invalid vibration reading. Tune and Collect with validation withhold the result. Check the sensor and its connection before repeating the run.
 
 **How many moves to expect.** `about` in the plan marks an estimate. The move count includes multiple starting points, rechecks and the final comparison. On the display, `est` gives the expected number of candidates. Searches that reach the same settings reuse measurements. Tied scores can send searches down different paths and push the count past the estimate. On resume, the plan covers the full run. The display counts only candidates measured in this session.
 
@@ -61,7 +61,7 @@ The scan finds peaks on a three-point moving average. Their prominence must reac
 
 The scan uses Klipper defaults and attempts to restore the previous registers afterwards. If it fails, [check the drivers](SETUP.md#homing-and-driver-temperature).
 
-If even one move still lacks a measurement after retrying, the scan offers no speed. Check the first error in the log.
+The scan offers no speed if a move lacks a measurement or the sensor reports lost samples. Check the first error in the log.
 
 After a successful scan, the console and `find-speed.log` show the command that tunes the motor at the speed found, for example `CHOPPER_TUNE MOTOR=A SPEED=58`. Without a clear resonance peak, that speed is the one where the motor vibrates most.
 
@@ -79,7 +79,9 @@ After a successful scan, the console and `find-speed.log` show the command that 
 
 ## CHOPPER_COLLECT
 
-Register search at a given speed.
+Search for registers at a given speed. The ranking uses pairs of forward and return moves with the same registers, speed and iteration. If the sensor loses samples, the log keeps the reading and the ranking excludes the whole pair.
+
+To resume under the same conditions, repeat the command with the run directory in `DATASET=`. The search repeats only the missing or invalid stroke of an incomplete pair. The final comparison always uses fresh moves.
 
 After a successful search with a new result to save, the console and `collect.log` suggest two commands. `CHOPPER_ANALYZE MOTOR=A APPLY=1` sets the registers this run found, so you can hear them. `CHOPPER_SAVE MOTOR=A` saves them. After a run on motor B, both commands have `MOTOR=B`. `CHOPPER_ANALYZE` needs it: without `MOTOR`, it takes the newest run of any motor. The commands are missing when the run's winner matches the registers that Klipper runs now and reads again at its next start. Then there is nothing to hear or save, and `CHOPPER_SAVE` skips this motor. When klipper_tmc_autotune manages the motor, the commands are missing too, and `collect.log` ends with the steps to switch autotune off for this motor.
 
@@ -104,6 +106,8 @@ After a successful search with a new result to save, the console and `collect.lo
 | `DRY_RUN` | `0` | plan, its ranges and ETA only |
 
 ## CHOPPER_ANALYZE
+
+Register searches use the same pairs as [Collect](#chopper_collect). Recomputing from raw data cannot recover lost samples. If the dataset contains two successful readings for the same move, start a new run without `DATASET=`. When the dataset records a final comparison plan, confirming the winner requires every move in that plan.
 
 If `manifest.json` specifies a positive `validate` and has no `winner`, validation is incomplete. You can inspect the ranking. The tool blocks `APPLY=1` and `SAVE=1`. Resume the register search with a positive `VALIDATE` value or start a new run. Older datasets without `validate` and grid searches with `VALIDATE=0` still allow saving from the ranking. Check the original log first. An older version could record a winner even when the final comparison failed.
 

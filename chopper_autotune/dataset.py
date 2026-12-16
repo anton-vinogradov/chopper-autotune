@@ -29,6 +29,35 @@ def valid_magnitude(value) -> bool:
     return type(value) in (float, int) and 0 < value <= 1e9
 
 
+def valid_score(score, *, recompute: bool = False) -> bool:
+    """Recomputation can supply a missing magnitude, but cannot recover lost samples."""
+    if not isinstance(score, dict):
+        return False
+    overflows = score.get('overflows', 0)
+    clicks = score.get('clicks', 0)
+    return (type(overflows) is int and overflows == 0 and type(clicks) is int and clicks >= 0
+            and (valid_magnitude(score.get('median_magnitude'))
+                 or recompute and 'median_magnitude' not in score))
+
+
+def valid_move(record: dict) -> bool:
+    return record.get('status') == 'ok' and valid_score(record.get('score'))
+
+
+def _valid_coordinates(move: dict, run: dict) -> bool:
+    """Unlabelled readings are only usable in archives without a measurement plan."""
+    if not any(k in move for k in ('speed', 'iteration', 'direction')):
+        return 'speeds' not in run or 'iterations' not in run
+    speed, iteration, direction = move.get('speed'), move.get('iteration'), move.get('direction')
+    return (type(speed) is int and speed > 0 and type(iteration) is int and iteration >= 0
+            and type(direction) is int and direction in (1, -1))
+
+
+def move_combo(move: dict) -> Chopper:
+    return Chopper(move.get('tbl'), move.get('toff'), move.get('hstrt'), move.get('hend'),
+                   move.get('tpfd'))
+
+
 def load_json(path) -> dict:
     """Best-effort read of a small instrument-state JSON; {} when absent or unreadable."""
     try:
@@ -98,6 +127,7 @@ class Dataset:
         self.root = Path(root)
         self.manifest_path = self.root / 'manifest.json'
         self.records_path = self.root / 'measurements.jsonl'
+        self._appended = False
         self._raw_writer = None
         self._raw_gate = None
         self._raw_errors = []
@@ -129,8 +159,14 @@ class Dataset:
         self.manifest_path.write_text(json.dumps(manifest, indent=2) + '\n')
 
     def append(self, record: dict):
-        with self.records_path.open('a') as f:
-            f.write(json.dumps(record) + '\n')
+        with self.records_path.open('ab+') as f:
+            # A crash can leave an unfinished line. Keep it separate from the first retry.
+            if not self._appended and f.tell():
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b'\n':
+                    f.write(b'\n')
+            f.write((json.dumps(record) + '\n').encode())
+        self._appended = True
 
     def records(self) -> 'list[dict]':
         if not self.records_path.exists():
@@ -153,31 +189,59 @@ class Dataset:
         return [record for record in self.records()
                 if record.get('kind') == 'move' and record.get('status') == 'ok']
 
-    def ranking_moves(self) -> 'list[dict]':
-        """A resumed search fills missing directions up to its current iteration
-        count. Later rounds of a past comparison may never be completed. Counting
-        just their quieter direction would bias the next choice of finalists."""
-        moves = self.moves()
+    def _usable_records(self, recompute: bool = False) -> 'tuple[list[dict], set[tuple]]':
         run = self.manifest()
-        iterations, validate = run.get('iterations'), run.get('validate')
-        if (run.get('search') not in ('grid', 'descent') or run.get('mode') in NON_TUNING_MODES
-                or type(iterations) is not int or iterations < 1
-                or type(validate) is not int or validate < 1):
-            return moves
+        tuning = run.get('mode') not in NON_TUNING_MODES
+        usable, seen = [], set()
+        for row in self.records():
+            if row.get('status') != 'ok':
+                continue
+            kind = row.get('kind')
+            if kind in ('move', 'speed') and not valid_score(row.get('score'), recompute=recompute):
+                continue
+            if tuning and kind == 'move':
+                if not _valid_coordinates(row, run):
+                    continue
+                if 'direction' in row:
+                    combo = move_combo(row)
+                    if any(type(n) is not int for n in combo.fields().values()):
+                        continue
+                    key = combo, row['speed'], row['iteration'], row['direction']
+                    expected = measurement_id(*key)
+                    if row.setdefault('id', expected) != expected:
+                        raise SystemExit('Move ID does not match the recorded settings for %s. '
+                                         'Start a new dataset without DATASET=.' % row['id'])
+                    if key in seen:
+                        raise SystemExit('duplicate move %s. Start a new dataset without DATASET=.'
+                                         % (row.get('id', key),))
+                    seen.add(key)
+            usable.append(row)
+        return usable, seen
 
-        def repeat(move):
-            return (move.get('iteration', -1) >= iterations and 'speed' in move
-                    and move.get('direction') in (1, -1))
+    def _split_moves(self, recompute: bool) -> 'tuple[list[dict], dict[str, dict]]':
+        records, seen = self._usable_records(recompute)
+        ranked, pending = [], {}
+        for move in records:
+            if move.get('kind') != 'move':
+                continue
+            if (not seen or 'direction' not in move or
+                    (move_combo(move), move['speed'], move['iteration'], -move['direction']) in seen):
+                ranked.append(move)
+            elif 'id' in move:
+                pending[move['id']] = move
+        return ranked, pending
 
-        def key(move, direction):
-            return (move['tbl'], move['toff'], move['hstrt'], move['hend'], move.get('tpfd'),
-                    move['speed'], move['iteration'], direction)
+    def ranking_moves(self, *, recompute: bool = False) -> 'list[dict]':
+        """Counting only the quieter direction would bias the choice of finalists."""
+        return self._split_moves(recompute)[0]
 
-        seen = {key(move, move['direction']) for move in moves if repeat(move)}
-        return [move for move in moves if not repeat(move) or key(move, -move['direction']) in seen]
+    def pending_moves(self) -> 'dict[str, dict]':
+        """A resume only needs the other direction to finish these pairs."""
+        return self._split_moves(False)[1]
 
     def done_ids(self) -> 'set[str]':
-        return {r['id'] for r in self.records() if r.get('status') == 'ok'}
+        usable, _ = self._usable_records()
+        return {row['id'] for row in usable if 'id' in row}
 
     def store_raw_samples(self, measurement_id: str, samples) -> str:
         """Queue the raw capture and return its file and row as raw.sqlite3#<capture_id>.

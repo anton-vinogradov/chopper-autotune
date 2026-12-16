@@ -22,7 +22,7 @@ import numpy as np
 
 from . import __version__, tmc
 from .dataset import (NON_TUNING_MODES, Dataset, RESULTS_HOME, measured_steppers, measurement_id,
-                      recorded_motor_settings, save_json, valid_magnitude, validation_incomplete)
+                      recorded_motor_settings, save_json, valid_move, valid_score, validation_incomplete)
 from .klippy import ACCEL_SECTIONS, ConsoleFenceLost, Klippy, KlippyError, find_socket
 from .metrics import parse_accel_csv, transients, vibration_score, window
 
@@ -1325,16 +1325,24 @@ def measure_baseline(hw: Hardware, ds: Dataset, args, done: set, *check):
         return
     record = {'id': 'baseline', 'kind': 'baseline', 'source': args.source, 'ts': now()}
     dwell = 'G4 P%d' % int(args.measure_time * 1000)
+    lost = 0
     if args.csv:
         data = capture_csv(hw, 'baseline', dwell, args.measure_time)
     else:
+        before = hw.kl.overflows
         _, data = capture_stream(hw, dwell, args.measure_time, *check)
+        lost = hw.kl.overflows - before
     record['score'] = vibration_score(data, args.trim if args.csv else 0.0)
+    if lost:
+        record['score']['overflows'] = lost
     if args.raw:
         record['raw'] = ds.store_raw_samples('baseline', data)
     record['status'] = 'ok'
     ds.append(record)
-    print('Baseline noise: median magnitude %.1f' % record['score']['median_magnitude'])
+    if lost:
+        print('Baseline unavailable. The accelerometer lost samples at rest.')
+    else:
+        print('Baseline noise: median magnitude %.1f' % record['score']['median_magnitude'])
 
 
 def refuse_after_shutdown(error: Exception):
@@ -1367,13 +1375,13 @@ def measure_move(hw: Hardware, ds: Dataset, args, record: dict, speed: float, cr
             else:
                 overflows = hw.kl.overflows
                 t_end, data = capture_stream(hw, move, duration)
+                lost = hw.kl.overflows - overflows
                 steady = steady_window(t_end, speed, accel, cruise, args.trim)
                 sliced = window(data, *steady)
                 if len(sliced) < MIN_STEADY_SAMPLES:
                     raise ValueError('only %d samples in the steady window' % len(sliced))
                 record['steady'] = [round(steady[0], 6), round(steady[1], 6)]
                 record['score'] = vibration_score(sliced, 0.0)
-                lost = hw.kl.overflows - overflows
                 if lost:
                     record['score']['overflows'] = lost
             # transients over the full capture: reversal clicks live outside the steady slice
@@ -1480,25 +1488,36 @@ class ForceMove:
 
 def measure_combo(hw: Hardware, ds: Dataset, args, combo: tmc.Chopper, speeds: 'list[int]',
                   iterations: int, first_iteration: int, travel: float, accel: float,
-                  done: set, motion: ForceMove) -> 'tuple[int, int, list[float], int]':
-    """The one measurement loop shared by grid, descent and validation: applies the
-    registers, measures every missing (speed, iteration, direction) and reports counts."""
+                  done: set, motion: ForceMove, pending: 'dict | None' = None
+                  ) -> 'tuple[int, int, list[float], int]':
+    """Count individual new moves, but score only complete forward/return pairs.
+    A resumed search can finish a pair whose first good move is in pending."""
     set_rail_fields(hw.kl, hw, combo.fields())
     ok = failed = clicks = 0
     magnitudes = []
     for speed in speeds:
         for iteration in range(first_iteration, first_iteration + iterations):
+            pair = []
             for direction in (1, -1):
-                if measurement_id(combo, speed, iteration, direction) in done:
+                mid = measurement_id(combo, speed, iteration, direction)
+                if mid in done:
+                    if pending and mid in pending:
+                        pair.append(pending[mid]['score'])
                     continue
                 record = run_measurement(hw, ds, args, combo, speed, iteration, direction,
                                          travel, accel, motion)
-                if record['status'] == 'ok':
-                    ok += 1
-                    magnitudes.append(record['score']['median_magnitude'])
-                    clicks += record['score'].get('clicks', 0)
-                else:
+                if record['status'] != 'ok':
                     failed += 1
+                elif not valid_score(record.get('score')):
+                    failed += 1
+                    print('Invalid measurement %s. Check sensor data and overflows.' % mid)
+                else:
+                    ok += 1
+                    pair.append(record['score'])
+            if len(pair) == 2:
+                for score in pair:
+                    magnitudes.append(score['median_magnitude'])
+                    clicks += score.get('clicks', 0)
     return ok, failed, magnitudes, clicks
 
 
@@ -1583,7 +1602,6 @@ def back_to_back(hw: Hardware, ds: Dataset, args, combos: 'list[tmc.Chopper]',
                 failed += combo_failed
     measured = {record['id']: record for record in ds.records() if record.get('kind') == 'move'}
     rounds = {}
-    invalid = 0
     for combo in combos:
         rounds[combo] = []
         for index in range(BACK_TO_BACK_ROUNDS):
@@ -1592,21 +1610,17 @@ def back_to_back(hw: Hardware, ds: Dataset, args, combos: 'list[tmc.Chopper]',
             if not all(move and move['status'] == 'ok' for move in moves):
                 print('The back-to-back comparison is missing one or more moves')
                 return {}, ok, failed
-            bad = [move for move in moves if move['score'].get('overflows')
-                   or not valid_magnitude(move['score'].get('median_magnitude'))]
+            bad = [move for move in moves if not valid_score(move.get('score'))]
             if bad:
-                invalid += len(bad)
                 print('Invalid final measurement %s: check sensor data and overflows'
                       % bad[0]['id'])
-                continue
+                return {}, ok, failed
             magnitudes = [move['score']['median_magnitude'] for move in moves]
             clicks = sum(move['score'].get('clicks', 0) for move in moves)
             rounds[combo].append({'iteration': first + index, 'magnitudes': magnitudes,
                                   'magnitude': statistics.mean(magnitudes), 'clicks': clicks,
                                   'score': heard_score(combo, magnitudes, hw.driver, hearing,
                                                        clicks / len(moves))})
-    if invalid:
-        return {}, ok - invalid, failed + invalid
     return rounds, ok, failed
 
 
@@ -1763,13 +1777,14 @@ def report_winner(hw: Hardware, ds: Dataset, args, screen: Screen, top: int,
 def run_grid(kl: Klippy, hw: Hardware, ds: Dataset, args, plan, travel: float, accel: float,
              done: set, motion: ForceMove, screen: Screen) -> 'tuple[int, int]':
     ok = failed = 0
+    pending = ds.pending_moves() if done else {}
     started = time.monotonic()
     for index, (combo, speed) in enumerate(plan, 1):
         if all(measurement_id(combo, speed, i, d) in done
                for i in range(args.iterations) for d in (1, -1)):
             continue
         combo_ok, combo_failed, magnitudes, clicks = measure_combo(
-            hw, ds, args, combo, [speed], args.iterations, 0, travel, accel, done, motion)
+            hw, ds, args, combo, [speed], args.iterations, 0, travel, accel, done, motion, pending)
         ok += combo_ok
         failed += combo_failed
         if magnitudes:
@@ -1806,7 +1821,6 @@ def validate_top(hw: Hardware, ds: Dataset, args, speeds: 'list[int]', travel: f
     space = tmc.Space.of(args, hw.driver)
     ok = failed = 0
     validated = set()
-    # A resumed search can put a combo with only one direction measured on the shortlist.
     # Include the search moves just taken, so only missing moves are repeated.
     done = done | ds.done_ids()
     for _ in range(MAX_VALIDATE_ROUNDS):
@@ -1871,6 +1885,7 @@ def run_descent(hw: Hardware, ds: Dataset, args, space: tmc.Space,
     hearing = tmc.Hearing.of(args)
     stock = tmc.stock_chopper(hw.driver, space.tpfd is not None)
     history = dataset_history(ds, hw.driver)
+    pending = ds.pending_moves() if done else {}
 
     cache = {combo: measured.score(combo, hw.driver, hearing) for combo, measured in history.items()
              if all(measurement_id(combo, speed, i, d) in done for speed in speeds
@@ -1885,7 +1900,7 @@ def run_descent(hw: Hardware, ds: Dataset, args, space: tmc.Space,
             cache[combo] = float('inf')
             return cache[combo]
         combo_ok, combo_failed, magnitudes, combo_clicks = measure_combo(
-            hw, ds, args, combo, speeds, args.iterations, 0, travel, accel, done, motion)
+            hw, ds, args, combo, speeds, args.iterations, 0, travel, accel, done, motion, pending)
         stats['ok'] += combo_ok
         stats['failed'] += combo_failed
         measured = history[combo]
@@ -1897,7 +1912,7 @@ def run_descent(hw: Hardware, ds: Dataset, args, space: tmc.Space,
             + (' clicks %d!' % measured.clicks if measured.clicks else '')
         print('  %s -> %s' % (combo.label(),
                               'failed' if score == float('inf') else '%.1f%s' % (score, note)))
-        if combo_ok:
+        if magnitudes:
             stats['candidates'] += 1
             show_candidate(screen, hw.motor, stats['candidates'], score, estimate)
         return score
@@ -1911,7 +1926,8 @@ def run_descent(hw: Hardware, ds: Dataset, args, space: tmc.Space,
         print('Seeded from %s: starting at %s' % (args.seed_from, start.label()))
 
     best = multi_start_descent(hw.driver, space, start, evaluate)
-    print('Descent best %s' % best.label())
+    if cache[best] != float('inf'):
+        print('Descent best %s' % best.label())
     return stats['ok'], stats['failed']
 
 
@@ -1973,7 +1989,7 @@ def run_collect(args) -> int:
     kl = Klippy(find_socket(args.socket)).connect()
     try:
         code, root = collect(kl, args)
-        if root:
+        if root and not code:
             what_next(kl, Dataset.open(root), Moonraker(args.url))
         return code
     finally:
@@ -1997,7 +2013,7 @@ def hear_and_save(settings: dict, ds: Dataset, mk) -> 'list[str]':
     """How to hear and keep what a run found; none when it measured nothing or has nothing
     to save (worth_saving)."""
     manifest = ds.manifest()
-    if validation_incomplete(manifest) or not ds.moves() or not worth_saving(settings, [manifest], mk):
+    if validation_incomplete(manifest) or not ds.ranking_moves() or not worth_saving(settings, [manifest], mk):
         return []
     from .cli import command_line
     # without MOTOR= ANALYZE takes the newest run of any motor
@@ -2068,7 +2084,7 @@ def extra_moves_on_resume(ds: Dataset, args, plan, done: set, space: tmc.Space) 
         reused = sum(measurement_id(combo, speed, i, d) in done
                      for combo, speed in plan for i in range(args.iterations) for d in (1, -1))
         return sum(1 for _ in old) - reused
-    return sum(1 for r in old if r.get('status') != 'ok' or space.outside(
+    return sum(1 for r in old if not valid_move(r) or space.outside(
         tmc.Chopper(r['tbl'], r['toff'], r['hstrt'], r['hend'], r.get('tpfd'))))
 
 

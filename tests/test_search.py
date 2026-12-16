@@ -318,6 +318,23 @@ def test_simulate_requires_both_directions_at_every_speed_and_iteration(tmp_path
     assert 'Best recorded: tbl2_toff1_hstrt0_hend0' in out
     assert 'global' not in out.lower()
 
+    ds.append(dict(id=measurement_id(incomplete, 59, 1, -1), kind='move', status='ok',
+                   direction=-1, speed=59, iteration=1, **incomplete.fields(),
+                   score={'median_magnitude': 10}))
+    assert run_simulate(argparse.Namespace(dataset=ds.root)) == 0
+    out = capsys.readouterr().out
+    assert 'Grid coverage: 2/2 combinations (100.0%)' in out
+    assert 'Global best:  ' + incomplete.label() in out
+
+
+def test_a_mismatched_speed_in_the_id_cannot_complete_a_pair(tmp_path):
+    ds = grid_with_one_click(tmp_path, 125)
+    ds.append(dict(ds.moves()[0], speed=59))
+    with pytest.raises(SystemExit, match='Move ID'):
+        ds.done_ids()
+    with pytest.raises(SystemExit, match='Move ID'):
+        run_simulate(argparse.Namespace(dataset=ds.root))
+
 
 def test_simulate_rejects_duplicate_strokes(tmp_path):
     ds = grid_with_one_click(tmp_path, 125)

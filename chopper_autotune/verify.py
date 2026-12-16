@@ -103,6 +103,7 @@ def _pending(hw, settings):
             combo = check_results._registers(run['winner'], tmc.DRIVERS[run['driver']])
         except (KeyError, ValueError, TypeError):
             raise SystemExit(NO_TUNE) from None
+        analyze.require_winner_data(dataset.Dataset.open(path), run)
         items.append((run, combo))
     review.confirm(record['id'], motors, items)
     run, candidate = items[motors.index(hw.motor)]
@@ -257,10 +258,8 @@ def _measure(hw, plan, motion, original, candidate, screen):
     _check_setup(hw, plan)
     _check_driver(hw, plan, original, stealth, before=True)
     try:
-        overflows = kl.overflows
         collect.measure_baseline(hw, records, args, set())
-        if kl.overflows != overflows:
-            records[0]['score']['overflows'] = kl.overflows - overflows
+        if records[0]['score'].get('overflows'):
             return records
         collect.enter_spreadcycle(kl, hw)
         # Reverse speeds on alternate rounds. Each set goes first twice,
@@ -276,7 +275,7 @@ def _measure(hw, plan, motion, original, candidate, screen):
                     for direction in (1, -1):
                         row = collect.run_measurement(hw, records, args, combo, speed, i, direction,
                                                       travel, accel, motion, attempts=1)
-                        if row['status'] != 'ok' or row['score'].get('overflows'):
+                        if not dataset.valid_move(row):
                             return records
                     screen.update('Verify %s at %d mm/s, round %d/%d'
                                   % (hw.motor, speed, i + 1, plan['rounds']),
