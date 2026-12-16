@@ -673,6 +673,7 @@ def test_a_failed_resume_forgets_the_old_winner_until_validation_finishes(
     assert run() == 0
     ds = Dataset.open(root)
     assert ds.manifest()['winner']
+    first = ds.manifest()['final_rounds']['first']
     state = collect_module.RESULTS_HOME / 'state.json'
     save_json(state, {'x': {'quieter': 1.4}, 'y': {'quieter': 1.2}})
     capsys.readouterr()
@@ -692,12 +693,14 @@ def test_a_failed_resume_forgets_the_old_winner_until_validation_finishes(
     assert 'M117 A incomplete' in stub_printer.log
     assert load_json(state) == {'x': {}, 'y': {'quieter': 1.2}}
     assert ds.manifest()['winner'] is None and not ds.manifest()['kept']
+    assert ds.manifest()['final_rounds'] is None
     with pytest.raises(SystemExit, match='incomplete'):
         tune.winner_of(root)
     with pytest.raises(SystemExit, match='VALIDATE'):
         run('--validate', '0')
     assert run() == 0
     assert tune.winner_of(root)[1].fields() == ds.manifest()['winner']
+    assert ds.manifest()['final_rounds']['first'] > first
 
 
 @pytest.mark.parametrize('search', ['grid', 'descent'])
@@ -814,3 +817,30 @@ def test_parker_parks_before_drift_reaches_rail():
         assert parks == [True]
     finally:
         cm.park = original
+
+
+@pytest.mark.parametrize('bad_score', [{'median_magnitude': 0},
+                                       {'median_magnitude': 1000, 'overflows': 1}])
+def test_bad_sensor_data_in_one_final_direction_prevents_a_recommendation(
+        stub_printer, monkeypatch, capsys, bad_score):
+    from chopper_autotune import tune
+
+    def signal(hw, ds, args, combo, speed, iteration, direction, *rest):
+        score = {'median_magnitude': 5000 if combo.toff == 3 else 2000}
+        if iteration >= 3 and combo.toff == 3 and direction == -1:
+            score = bad_score
+        row = dict(id=measurement_id(combo, speed, iteration, direction), kind='move',
+                   status='ok', **combo.fields(), speed=speed, iteration=iteration,
+                   direction=direction, score=score)
+        ds.append(row)
+        return row
+
+    monkeypatch.setattr(collect_module, 'run_measurement', signal)
+    args = build_parser().parse_args([
+        'collect', '--axis', 'x', '--speed', '60', '--search', 'grid', '--iterations', '1',
+        '--validate', '2', '--tbl', '2', '--toff', '3:4', '--hstrt', '5', '--hend', '0', '--yes'])
+    status, root = collect_module.collect(stub_printer.kl(), args)
+    assert status == 2 and 'Invalid final measurement' in capsys.readouterr().out
+    assert Dataset.open(root).manifest()['cleanup_complete']
+    with pytest.raises(SystemExit, match='incomplete'):
+        tune.winner_of(root)

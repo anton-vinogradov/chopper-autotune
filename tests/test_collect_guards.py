@@ -236,6 +236,11 @@ def test_a_file_older_than_the_capture_is_not_the_capture(tmp_path):
     assert await_flushed(str(csv), timeout=2.0, poll=0.05) == str(csv)
 
 
+def paired_rounds(magnitude):
+    return [dict(iteration=i, magnitudes=[magnitude, magnitude],
+                 magnitude=magnitude, score=magnitude) for i in range(4)]
+
+
 def test_report_winner_reports_improvement_vs_defaults(tmp_path, monkeypatch, capsys):
     import json
     from types import SimpleNamespace
@@ -259,8 +264,8 @@ def test_report_winner_reports_improvement_vs_defaults(tmp_path, monkeypatch, ca
     args = build_parser().parse_args(['collect', '--speed', '58', '--tbl', '0:3'])
     args.trim = 0.1
     screen = SimpleNamespace(final=lambda text, short=None: finals.append(text))
-    rounds = {tmc.KLIPPER_DEFAULT: [{'magnitude': 2000.0, 'score': 2000.0}] * 4,
-              tmc.Chopper(0, 2, 4, 7): [{'magnitude': 1000.0, 'score': 1000.0}] * 4}
+    rounds = {tmc.KLIPPER_DEFAULT: paired_rounds(2000),
+              tmc.Chopper(0, 2, 4, 7): paired_rounds(1000)}
     winner = report_winner(hw, ds, args, screen, 5, tmc.Chopper(0, 2, 4, 7), rounds)
 
     assert winner['chopper'] == tmc.Chopper(0, 2, 4, 7)
@@ -411,13 +416,14 @@ def test_report_winner_marks_a_nonstandard_fixed_tpfd(tmp_path, monkeypatch, tpf
             ds.append({'id': '%s_%d' % (combo.label(), direction), 'kind': 'move',
                        'status': 'ok', **combo.fields(), 'tpfd': None,
                        'score': {'median_magnitude': magnitude, 'clicks': 0}})
-    hw = SimpleNamespace(driver=tmc.DRIVERS['2240'], stepper='stepper_x', baseline={'tpfd': tpfd},
+    hw = SimpleNamespace(driver=tmc.DRIVERS['2240'], stepper='stepper_x',
+                         baseline={'tpfd': tpfd, 'toff': 5},
                          autotune=None, motor='A')
     hw.rail = [hw]
     args = build_parser().parse_args(['collect', '--speed', '58', '--tbl', '0:3'])
     args.trim = 0.1
-    rounds = {tmc.Chopper(2, 3, 5, 2): [{'magnitude': 2000.0, 'score': 2000.0}] * 4,
-              tmc.Chopper(0, 2, 4, 7): [{'magnitude': 1000.0, 'score': 1000.0}] * 4}
+    rounds = {tmc.Chopper(2, 3, 5, 2): paired_rounds(2000),
+              tmc.Chopper(0, 2, 4, 7): paired_rounds(1000)}
     report_winner(hw, ds, args, SimpleNamespace(final=lambda text, short=None: None), 5,
                   tmc.Chopper(0, 2, 4, 7), rounds)
     assert ds.manifest()['improvement'] == 2.0
@@ -425,6 +431,8 @@ def test_report_winner_marks_a_nonstandard_fixed_tpfd(tmp_path, monkeypatch, tpf
     state = json.loads((tmp_path / 'state.json').read_text())
     assert state['x']['regs'] == '0/2/4/7/%d' % tpfd
     assert state['x'].get('custom', False) == (tpfd != 4)
+    reference = 'defaults (TPFD unchanged)' if tpfd != 4 else 'defaults'
+    assert reference in ds.manifest()['final_rounds']['references']
 
 
 def test_shown_registers_carry_the_configs_tpfd():

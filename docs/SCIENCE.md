@@ -56,8 +56,7 @@ One spreadCycle chopper cycle **[datasheet]**:
 - Per-move score = **median** magnitude: robust against sample noise, but
   **blind to rare transients** — a config can win the median while producing
   audible clicks (see below) **[measured]**.
-- The forward/reverse difference is real signal, not noise: configs are ranked
-  by the **mean across directions**, so a config must be quiet both ways **[measured]**.
+- The search ranks settings by their **mean across directions**. A decrease in one direction can outweigh an increase in the other. [Check both directions](CHECK.md) before saving.
 
 ## Model vs measurement
 

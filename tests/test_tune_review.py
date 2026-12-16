@@ -5,7 +5,7 @@ import re
 import pytest
 
 import klipper_front
-from chopper_autotune import analyze, collect, dataset, review as tune_review, tune
+from chopper_autotune import analyze, check_results, collect, dataset, review as tune_review, tune
 from chopper_autotune.cli import build_parser, main
 from test_klipper_front import SOURCES, assert_clean, printer_cfg, require
 from test_rail import resonance_at, tune_through
@@ -139,6 +139,10 @@ def test_the_owners_result_is_distinct_from_the_gain_over_defaults(printer, monk
     line, = result()['lines']
     assert '104 mm/s only' in line
     assert 'vs yours -25.9% (4/4), vs Klipper -20.0% (4/4)' in line
+    folder, _ = next(analyze.motor_runs('x'))
+    comparisons = check_results.summarize(folder)['final_comparisons']
+    assert [row['reference'] for row in comparisons] == ['yours', 'defaults'] * 2
+    assert [row['change_pct'] for row in comparisons] == pytest.approx([-25.9, -20] * 2, abs=.11)
     assert save(result()) == 0
 
 
@@ -176,3 +180,20 @@ def test_busy_printer_can_retry_the_same_review_when_idle(printer, monkeypatch):
             save(reviewed)
     assert not printer.uploads and not printer.restarts
     assert save(reviewed) == 0 and printer.restarts == 1
+
+
+def test_save_review_shows_a_worse_direction_even_after_four_wins(printer, monkeypatch):
+    def vibration(move):
+        current = move['chips']['tmc2209 stepper_x']['toff'] == 3
+        if move['distance'] > 0:
+            return 5000 if current else 3000
+        return 1000 if current else 2000
+
+    monkeypatch.setattr(printer.front, 'vibration', vibration)
+    assert_clean(tune_through(printer, monkeypatch, [
+        '--motor', 'a', '--speed', '60', '--tbl', '2', '--toff', '3:4',
+        '--hstrt', '5', '--hend', '0', '--no-raw']))
+    line, = result()['lines']
+    assert '-16.7% (4/4)' in line
+    assert 'vs yours by direction' in line
+    assert 'forward -40.0%' in line and 'reverse +100.0%' in line

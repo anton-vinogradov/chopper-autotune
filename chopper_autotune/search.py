@@ -7,7 +7,7 @@ from dataclasses import dataclass, field, replace
 from itertools import product
 
 from . import tmc
-from .dataset import Dataset
+from .dataset import NON_TUNING_MODES, Dataset, valid_magnitude
 from .tmc import Range
 
 DESCENT_ROUNDS = 2
@@ -108,6 +108,10 @@ class Measurements:
     magnitudes: 'list[float]' = field(default_factory=list)
     clicks: int = 0
 
+    def add(self, score: dict):
+        self.magnitudes.append(score['median_magnitude'])
+        self.clicks += score.get('clicks', 0)
+
     def score(self, combo: tmc.Chopper, driver: tmc.Driver, hearing: tmc.Hearing) -> float:
         if not self.magnitudes:
             return float('inf')
@@ -123,9 +127,7 @@ def dataset_history(ds: Dataset, driver: 'tmc.Driver | None' = None) -> 'dict[tm
                             record.get('tpfd'))
         if driver is not None and tmc.validate(combo, driver) is not None:
             continue
-        measured = history[combo]
-        measured.magnitudes.append(record['score']['median_magnitude'])
-        measured.clicks += record['score'].get('clicks', 0)
+        history[combo].add(record['score'])
     return history
 
 
@@ -170,57 +172,148 @@ def seed_start(ds: Dataset, driver: tmc.Driver, hearing: tmc.Hearing) -> tmc.Cho
     return best
 
 
+def _grid_history(ds: Dataset, driver: tmc.Driver, speeds: set[int],
+                  iterations: int) -> dict[tmc.Chopper, Measurements]:
+    """Compare combinations over the same initial moves. Rechecks and final rounds
+    are available for only a few combinations and cannot replace a missing move."""
+    history = defaultdict(Measurements)
+    seen = set()
+    for move in ds.moves():
+        speed, i, direction = move.get('speed'), move.get('iteration'), move.get('direction')
+        if (type(speed) is not int or speed not in speeds or type(i) is not int
+                or not 0 <= i < iterations or type(direction) is not int or direction not in (1, -1)):
+            continue
+        combo = tmc.Chopper(*(move.get(name) for name in tmc.RANGED))
+        if any(type(n) is not int for n in combo.fields().values()) or tmc.validate(combo, driver):
+            continue
+        score = move.get('score')
+        if not isinstance(score, dict) or not valid_magnitude(score.get('median_magnitude')):
+            continue
+        clicks = score.get('clicks', 0)
+        if type(clicks) is not int or clicks < 0 or score.get('overflows', 0) != 0:
+            continue
+        key = combo, speed, i, direction
+        if key in seen:
+            raise SystemExit('duplicate move for %s at %s mm/s, iteration %d, direction %d'
+                             % (combo.label(), speed, i, direction))
+        seen.add(key)
+        history[combo].add(score)
+    required = len(speeds) * iterations * 2
+    return {c: data for c, data in history.items() if len(data.magnitudes) == required}
+
+
+def _observed_space(combos: 'list[tmc.Chopper]') -> tmc.Space:
+    """Bounds to run a descent on older data, never a measure of grid coverage."""
+    tpfd_values = [c.tpfd for c in combos if c.tpfd is not None]
+    return tmc.Space(*(Range(min(getattr(c, field) for c in combos),
+                             max(getattr(c, field) for c in combos))
+                       for field in ('tbl', 'toff', 'hstrt', 'hend')),
+                     Range(min(tpfd_values), max(tpfd_values)) if tpfd_values else None)
+
+
+def _recorded_space(manifest: dict, driver: tmc.Driver) -> tmc.Space | None:
+    """Treat incomplete bounds as unknown. An explicit null TPFD means no sweep."""
+    ranges = manifest.get('ranges')
+    if not isinstance(ranges, dict) or type(manifest.get('max_hysteresis', tmc.HYST_CAP)) is not int:
+        return None
+    for name in tmc.RANGED:
+        span = ranges.get(name)
+        if name == 'tpfd' and span is None and (not driver.has_tpfd or name in ranges):
+            continue
+        # All five registers use at most four bits. Check before expanding the product.
+        if (not isinstance(span, list) or len(span) != 2 or any(type(v) is not int for v in span)
+                or not 0 <= span[0] <= span[1] <= 15):
+            return None
+    return tmc.Space.recorded(manifest)
+
+
+def _replay_grid(ds: Dataset, manifest: dict, driver: tmc.Driver, hearing: tmc.Hearing
+                 ) -> tuple[tmc.Space, dict[tmc.Chopper, float], int | None]:
+    """Return the descent bounds, measured scores and grid size when known."""
+    from .collect import build_plan
+    speeds = manifest.get('speeds')
+    iterations = manifest.get('iterations')
+    planned = (isinstance(speeds, list) and len(speeds) > 0
+               and all(type(s) is int and s > 0 for s in speeds) and len(set(speeds)) == len(speeds)
+               and type(iterations) is int and iterations > 0)
+    if planned:
+        history = _grid_history(ds, driver, set(speeds), iterations)
+    else:
+        history = dataset_history(ds, driver)
+
+    space = _recorded_space(manifest, driver)
+    size = None
+    if space is not None:
+        # A resumed search can leave old measurements outside the latest ranges.
+        # One speed suffices to enumerate the allowed register combinations.
+        allowed = {c for c, _ in build_plan(driver, space, [1], hearing)}
+        if planned:
+            size = len(allowed)
+    else:
+        allowed = {c for c in history if not hearing.skips(c, driver)}
+    lookup = {c: data.score(c, driver, hearing) for c, data in history.items()
+              if c in allowed}
+    if not lookup:
+        raise SystemExit('no complete register measurements in %s for this search' % ds.root)
+    return space or _observed_space(list(lookup)), lookup, size
+
+
+def _coverage(count: int, total: int) -> str:
+    """Keep 100% for complete grids, even when only one combination is missing."""
+    percent = 100 * count / total
+    if count < total and percent > 99.9:
+        return '>99.9%'
+    if count and percent < 0.1:
+        return '<0.1%'
+    return '%.1f%%' % percent
+
+
 def run_simulate(args) -> int:
     """Replay the descent against a recorded grid dataset: no printer involved."""
     ds = Dataset.open(args.dataset)
     manifest = ds.manifest()
+    if manifest.get('mode') in NON_TUNING_MODES:
+        raise SystemExit('simulate needs a register search dataset')
     driver = tmc.DRIVERS[manifest['driver']]
     hearing = tmc.Hearing.of(args, manifest)
-    lookup = {combo: measured.score(combo, driver, hearing)
-              for combo, measured in dataset_history(ds, driver).items()
-              if not hearing.skips(combo, driver)}
-    if not lookup:
-        raise SystemExit('no register measurements in %s — simulate needs a grid dataset'
-                         % args.dataset)
+    space, lookup, size = _replay_grid(ds, manifest, driver, hearing)
+    registers = manifest.get('baseline_registers') or manifest.get('registers') or {}
+    start = tmc.baseline_chopper(registers, default=driver.default)
+    if space.tpfd is None:
+        start = replace(start, tpfd=None)
+    start = space.nearest(start, driver)
 
-    combos = list(lookup)
-    tpfd_values = [c.tpfd for c in combos if c.tpfd is not None]
-    space = tmc.Space(*(Range(min(getattr(c, field) for c in combos),
-                              max(getattr(c, field) for c in combos))
-                        for field in ('tbl', 'toff', 'hstrt', 'hend')),
-                      Range(min(tpfd_values), max(tpfd_values)) if tpfd_values else None)
-
-    registers = manifest.get('baseline_registers') or manifest.get('registers') \
-        or {'tbl': 2, 'toff': 3, 'hstrt': 5, 'hend': 0}
-    start = tmc.Chopper(registers['tbl'], registers['toff'], registers['hstrt'],
-                        registers['hend'], registers.get('tpfd'))
-
-    lookups = []
+    visited = set()
     missing = set()
 
     def evaluate(combo: tmc.Chopper) -> float:
         if hearing.skips(combo, driver):
             return float('inf')
         if combo not in lookup:
-            # a dataset collected under narrower ranges (or the old raw<=16 rule)
-            # cannot answer for this combo — steer the replay away from it
             missing.add(combo)
             return float('inf')
-        lookups.append(combo)
+        visited.add(combo)
         return lookup[combo]
 
     best = multi_start_descent(driver, space, start, evaluate)
-    if best not in lookup:
-        raise SystemExit('replay could not reach any measured combo from start %s' % start.label())
-    global_best = min(lookup, key=lookup.get)
-    gap = (lookup[best] / lookup[global_best] - 1) * 100
-
-    print('Dataset: %d combos; descent evaluated %d unique (%d lookups), %.1f%% of the grid'
-          % (len(lookup), len(set(lookups)), len(lookups), 100 * len(set(lookups)) / len(lookup)))
+    if size is not None:
+        print('Grid coverage: %d/%d combinations (%s)'
+              % (len(lookup), size, _coverage(len(lookup), size)))
+        print('Descent evaluated %d/%d combinations (%s of the grid)'
+              % (len(visited), size, _coverage(len(visited), size)))
+    else:
+        print('Grid coverage: unknown (missing ranges, speeds or iteration count)')
+        print('Descent evaluated %d of %d recorded combinations' % (len(visited), len(lookup)))
     if missing:
-        print('Warning: %d candidates were outside the dataset and treated as worst-case'
-              % len(missing))
-    print('Descent best: %s -> %.1f' % (best.label(), lookup[best]))
-    print('Global best:  %s -> %.1f' % (global_best.label(), lookup[global_best]))
-    print('Gap to global optimum: %.1f%%' % gap)
+        print('Warning: descent skipped %d combinations with missing moves' % len(missing))
+    if best in lookup:
+        print('Descent best: %s -> %.1f' % (best.label(), lookup[best]))
+    else:
+        print('Descent could not reach a measured combination')
+    recorded = min(lookup, key=lookup.get)
+    if len(lookup) == size and not missing:
+        print('Global best:  %s -> %.1f' % (recorded.label(), lookup[recorded]))
+        print('Gap to global optimum: %.1f%%' % ((lookup[best] / lookup[recorded] - 1) * 100))
+    else:
+        print('Best recorded: %s -> %.1f' % (recorded.label(), lookup[recorded]))
     return 0

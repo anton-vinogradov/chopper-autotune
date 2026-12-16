@@ -21,8 +21,8 @@ from typing import Optional
 import numpy as np
 
 from . import __version__, tmc
-from .dataset import (NON_TUNING_MODES, Dataset, RESULTS_HOME, measured_steppers, save_json,
-                      validation_incomplete)
+from .dataset import (NON_TUNING_MODES, Dataset, RESULTS_HOME, measured_steppers, measurement_id,
+                      save_json, valid_magnitude, validation_incomplete)
 from .klippy import ACCEL_SECTIONS, ConsoleFenceLost, Klippy, KlippyError, find_socket
 from .metrics import parse_accel_csv, transients, vibration_score, window
 
@@ -883,10 +883,6 @@ def default_dataset_root(stamp: str) -> Path:
     return base / stamp
 
 
-def measurement_id(combo: tmc.Chopper, speed: int, iteration: int, direction: int) -> str:
-    return '%s_v%d_i%d_%s' % (combo.label(), speed, iteration, 'fwd' if direction > 0 else 'rev')
-
-
 def capture_span(path: str) -> float:
     """Seconds of data in a Klipper raw-accel CSV, reading only the file's edges (the
     last line may still be mid-write — skipped defensively)."""
@@ -1570,18 +1566,30 @@ def back_to_back(hw: Hardware, ds: Dataset, args, combos: 'list[tmc.Chopper]',
                 failed += combo_failed
     measured = {record['id']: record for record in ds.records() if record.get('kind') == 'move'}
     rounds = {}
+    invalid = 0
     for combo in combos:
         rounds[combo] = []
         for index in range(BACK_TO_BACK_ROUNDS):
             moves = [measured.get(measurement_id(combo, speed, first + index, direction))
                      for speed in speeds for direction in (1, -1)]
             if not all(move and move['status'] == 'ok' for move in moves):
+                print('The back-to-back comparison is missing one or more moves')
                 return {}, ok, failed
+            bad = [move for move in moves if move['score'].get('overflows')
+                   or not valid_magnitude(move['score'].get('median_magnitude'))]
+            if bad:
+                invalid += len(bad)
+                print('Invalid final measurement %s: check sensor data and overflows'
+                      % bad[0]['id'])
+                continue
             magnitudes = [move['score']['median_magnitude'] for move in moves]
             clicks = sum(move['score'].get('clicks', 0) for move in moves)
-            rounds[combo].append({'magnitude': statistics.mean(magnitudes), 'clicks': clicks,
+            rounds[combo].append({'iteration': first + index, 'magnitudes': magnitudes,
+                                  'magnitude': statistics.mean(magnitudes), 'clicks': clicks,
                                   'score': heard_score(combo, magnitudes, hw.driver, hearing,
                                                        clicks / len(moves))})
+    if invalid:
+        return {}, ok - invalid, failed + invalid
     return rounds, ok, failed
 
 
@@ -1708,6 +1716,10 @@ def report_winner(hw: Hardware, ds: Dataset, args, screen: Screen, top: int,
     # record the recommendation: save/tune must persist THIS combo, not whatever
     # unvalidated one floats to the top of a later full re-rank
     result = dict(winner=chosen.fields(), kept=kept, improvement=improvement)
+    if rounds:
+        from .review import report_directions
+        result['final_rounds'] = report_directions(rounds, speeds, chosen, current, stock, best,
+                                                  custom)
     if getattr(args, 'for_tune', False):
         from .review import comparison
         comparison_data = comparison(rounds, chosen, current, stock)
@@ -1817,7 +1829,6 @@ def validate_top(hw: Hardware, ds: Dataset, args, speeds: 'list[int]', travel: f
             ok += block_ok
             failed += block_failed
             if not rounds:
-                print('The back-to-back comparison is missing one or more moves')
                 return ok, failed, None, {}
     return ok, failed, winner, rounds
 
@@ -2157,6 +2168,7 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
         n_moves += extra_moves_on_resume(ds, args, plan, done, space)
         # A stopped resume must not leave the previous winner available for saving.
         ds.update_manifest(total_moves=n_moves, winner=None, kept=False, tune_comparison=None,
+                           final_rounds=None,
                            improvement=None, validate=args.validate,
                            iterations=args.iterations, search=args.search,
                            **hearing.manifest_fields(), **space.manifest_fields())

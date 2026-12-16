@@ -126,3 +126,38 @@ def test_copied_dataset_excludes_local_host_paths_and_config(check, tmp_path, mo
         report = json.loads(content)
         assert report['printer'] == number and 'host' not in report
         assert report['runs'][0]['motor'] == 'A'
+
+
+def test_offline_report_replays_a_real_collect_final_by_speed(
+        check, stub_printer, monkeypatch, tmp_path, capsys):
+    from chopper_autotune import collect
+    from chopper_autotune.cli import build_parser
+
+    def signal(hw, ds, args, combo, speed, iteration, direction, *rest):
+        if speed == 60:
+            value = 5000 if combo.toff == 3 else 3000
+        else:
+            value = 1000 if combo.toff == 3 else 2000
+        row = dict(id=collect.measurement_id(combo, speed, iteration, direction), kind='move',
+                   status='ok', **combo.fields(), speed=speed, iteration=iteration,
+                   direction=direction, score={'median_magnitude': value})
+        ds.append(row)
+        return row
+
+    monkeypatch.setattr(collect, 'run_measurement', signal)
+    args = build_parser().parse_args([
+        'collect', '--axis', 'x', '--speed', '60:61', '--search', 'grid', '--iterations', '1',
+        '--validate', '3', '--tbl', '2', '--toff', '3:4', '--hstrt', '5', '--hend', '0', '--yes'])
+    status, root = collect.collect(stub_printer.kl(), args)
+    assert status == 0
+    assert dataset.Dataset.open(root).manifest()['improvement'] == 1.2
+    capsys.readouterr()
+    assert check(['--dataset', str(root), '--report']) == 0
+    output = capsys.readouterr().out
+    assert '60 mm/s forward vs defaults: -40.0% mean (4 pairs)' in output
+    assert '61 mm/s reverse vs defaults: +100.0% mean (4 pairs)' in output
+    path, = tmp_path.glob('chopper-check-*.json')
+    run, = json.loads(path.read_text())['runs']
+    assert run['final_sets']['defaults']['toff'] == 3
+    assert 'yours' not in run['final_sets']
+    assert run['final_comparisons'][-1]['round_pct'] == [100] * 4
