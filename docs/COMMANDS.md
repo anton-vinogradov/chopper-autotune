@@ -17,6 +17,10 @@ By default the command finds a resonance speed and tunes the registers for each 
 
 Read `vs yours` for the change from your settings and `vs Klipper` for the change from Klipper defaults. If you use the defaults, the two share one result. For example, `-16.7% (4/4)` means 16.7% less vibration on average, lower in all four rounds. With `inconclusive` or `no clear change`, there is no clear vibration gain. A candidate may still win on clicks or the risk of a whine. `not compared` means that reference was missing.
 
+The four wins refer to the mean of both directions in each round. With different registers, `Mean vs yours by direction` compares each direction to the same direction on your original settings. For example, `forward -40.0%, reverse +100.0%` means vibration doubled on the return stroke. [Check the rounds](CHECK.md) if the signs differ. This breakdown does not affect the ranking or veto an explicit `SAVE=1`.
+
+`Invalid final measurement` means a final move had an invalid vibration reading or the sensor lost samples. Tune and Collect with validation withhold the result. Check the sensor and its connection before repeating the run.
+
 **How many moves to expect.** `about` in the plan marks an estimate. The move count includes multiple starting points, rechecks and the final comparison. On the display, `est` gives the expected number of candidates. Searches that reach the same settings reuse measurements. Tied scores can send searches down different paths and push the count past the estimate. On resume, the plan covers the full run. The display counts only candidates measured in this session.
 
 **Why the first row can differ from the recommendation.** Look for `Selected rank` and the `n` column in `tune.log`. The best rechecked candidate enters the final comparison. The tuner then ranks all candidates again, including the extra moves. In [#180](https://github.com/anton-vinogradov/chopper-autotune/issues/180#issuecomment-7740991362) the first row had just two moves. The selected row at rank 55 had 14. Two came from the search, four from rechecks and eight from the final comparison.

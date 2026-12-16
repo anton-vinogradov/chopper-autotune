@@ -54,7 +54,7 @@ If a run fails, check the log and driver state (`DUMP_TMC STEPPER=stepper_x` for
 
 ## Check the result before saving
 
-Check the motor and speed in the final message. Look at **`vs yours`** first. A minus sign means less vibration than with your settings. A plus sign means more. If you use Klipper defaults, one result covers both comparisons. Other speeds remain untested. [How the four rounds work](docs/COMMANDS.md#chopper_tune)
+Check the motor and speed in the final message. Start with **`vs yours`**. A minus sign means less vibration than with your settings. A plus sign means more. Check `forward` and `reverse` before saving. Even four wins on average can hide a worse return stroke. If one direction got worse, keep your settings while you [check the individual rounds](docs/CHECK.md). Other speeds remain untested. [How the four rounds work](docs/COMMANDS.md#chopper_tune)
 
 - **Keep your settings** if the scan found no clear peak, a move failed or the tuner skipped the comparison with your settings. For details, read `tune.log` or [check the saved run](docs/CHECK.md) over SSH with `python3 ~/chopper-autotune/check.py --offline`. Match the run directory to the log.
 - **To check print quality**, first print a familiar model that shows the defect. Record the original settings. Change the registers of one motor at a time and keep the current unchanged.

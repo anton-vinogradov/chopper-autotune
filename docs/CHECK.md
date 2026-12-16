@@ -45,6 +45,16 @@ python3 ~/chopper-autotune/check.py --dataset ~/printer_data/config/chopper-auto
 
 In the JSON file, `host` describes the machine at check time and `runs[].recorded` describes each original plan. For new runs, `runs[].recorded.motor_settings` and the run log show the `run_current`, `microsteps` and `interpolate` settings Klipper had loaded. Older datasets lack this field. Do not fill the gap with today’s values from `host`. `curve` lists speed and median vibration pairs. `directions` gives counts and mean vibration for each direction. It pools repeats and speeds, so it cannot establish a gain in the final rounds.
 
+### Did one direction get worse?
+
+Look for a line like `60 mm/s reverse vs yours: +100.0% mean (4 pairs)`. At 60 mm/s the return stroke averaged twice the vibration on your original registers. A negative percentage means less vibration. These are measurements without scoring penalties. A lower mean can still include a round that got worse.
+
+The check pairs the selected settings with your original settings (`yours`), Klipper defaults (`defaults`) or the rechecked candidate (`candidate`) if it lost. Identical sets appear once. `defaults (TPFD unchanged)` keeps the configured TPFD. A single-motor DEMO compares the tuned settings with its own reference, which can come from `DEFAULT=`.
+
+In the JSON report, `final_comparisons` separates speeds and directions. Check `round_pct` for each round and `change_pct` for the percentage change between the two overall means. `pairs` counts matched moves. `clicks` gives counts for the two sets, or `null` if missing. For searches, `final_sets` identifies the registers. `whine_risk` flags a frequency estimate below the recorded threshold. The check cannot measure sound.
+
+`No verified final pairs` means the check cannot establish a full comparison. Look for issues above it. Older searches lack the final round markers. Keep the original result separate from the pooled averages.
+
 ## Share a report
 
 1. Run the command below on printer 1. On the second host replace `1` with `2`. This labels the file and never switches hosts. You can omit `--printer 1` for a single printer.

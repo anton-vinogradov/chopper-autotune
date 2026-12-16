@@ -35,7 +35,9 @@ By default `CHOPPER_COLLECT` measures a full grid. `CHOPPER_TUNE` uses multi-sta
 
 ### What simulation checks
 
-`simulate` compares the search with the best point in a recorded grid. The simulation, the live search and the starting point chosen by `SEED_FROM` all use the average number of clicks per move. An older move without a `clicks` field counts as zero. The simulation skips the final comparison rounds. Even a zero gap cannot guarantee that `CHOPPER_TUNE` will choose the same registers.
+Run `chopper-autotune simulate <dataset>` offline. `Grid coverage` counts the combinations with complete measurements in the allowed grid. `Descent evaluated` counts the ones the search visited. With a recorded plan, each combination needs both directions at every planned speed and iteration. Rechecks and final rounds cannot fill gaps. Clicks count per move. An old score without `clicks` counts as zero clicks.
+
+Only a complete grid gets a gap to its global minimum. With 5 of 9 combinations recorded, visiting all five establishes only the best recorded score. If ranges, speeds or iteration counts are missing, coverage is unknown. A zero gap on a full grid still says nothing about untested speeds or the outcome of fresh final rounds.
 
 In the [report from #180](https://github.com/anton-vinogradov/chopper-autotune/issues/180#issuecomment-7739020451), motor B has two visible rises. At 52 mm/s the smoothed peak has a prominence of 332 against a threshold of 626. At 104 mm/s it reaches 2662. These data let us verify the choice of tuning speed. Comparing print quality requires prints under matching conditions.
 
