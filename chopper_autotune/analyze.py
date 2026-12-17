@@ -234,41 +234,116 @@ def hyst_matrix(ranked: 'list[dict]', tbl: int, toff: int):
     return hstrts, hends, z
 
 
+def _registers(combo):
+    return '/'.join(map(str, combo.fields().values()))
+
+
+def _report_summary(manifest, selected, ranked):
+    from .collect import motor_label
+
+    combo = selected['chopper']
+    speeds = manifest.get('speeds') or []
+    comparison = manifest.get('tune_comparison') or {}
+    original = comparison.get('current')
+    order = 'TBL / TOFF / HSTRT / HEND' + (' / TPFD' if combo.tpfd is not None else '')
+    info = []
+    if manifest.get('axis'):
+        info.append('Motor ' + motor_label(manifest['axis']))
+    if speeds:
+        info.append(', '.join(map(str, speeds)) + ' mm/s')
+    if original:
+        info.append('Original ' + _registers(tmc.Chopper(**original)))
+    lines = [' · '.join(info + [order])]
+    prefix = 'Selected'
+    if manifest.get('autotune'):
+        prefix = 'Measured'
+        lines.append('Do not save this result. klipper_tmc_autotune controls the driver.')
+    elif 'current' in comparison and not original:
+        prefix = 'Measured'
+        lines.append('No comparison with your registers. Keep your settings.')
+    elif combo.fields() != manifest.get('winner'):
+        prefix = 'First by score'
+        lines.append('Analyze excluded the recorded winner. Check this replacement separately.'
+                     if manifest.get('winner') else 'This run has no recorded final selection.')
+    elif manifest.get('kept') or original == combo.fields():
+        prefix = 'Kept'
+        lines.append('The run kept your original registers.')
+    else:
+        if comparison.get('directions'):
+            change = review.vibration(comparison['selected'], comparison['yours'])
+            lines.append('Final vibration vs original %s. Mean change forward %+.1f%%, reverse %+.1f%%.'
+                         % (change, *comparison['directions']))
+            if review.autosave_reason(comparison):
+                lines.append('Keep your settings. Check the individual rounds before changing them.')
+        else:
+            lines.append('No separate comparison by direction in the Tune summary.')
+        context = manifest.get('verification') or {}
+        other = [str(p['speed']) for p in context.get('checkpoints', []) if p['speed'] not in speeds]
+        if context.get('incomplete'):
+            lines.append('The scan is incomplete. Check the log and repeat Tune.')
+        elif other:
+            lines.append('Tune did not compare registers at %s mm/s. Check Verify results for '
+                         'these speeds before saving.' % ', '.join(other))
+        elif context:
+            lines.append('Check any later Verify results before saving.')
+
+    if selected not in ranked:
+        lines.append('The recorded choice falls outside this ranking. Check the search ranges.')
+    elif selected != ranked[0]:
+        lines.append('Rank %d has %d moves. Rank 1 has %d. The ranking includes search moves '
+                     'and repeats. The run recorded its final choice separately.'
+                     % (ranked.index(selected) + 1, selected['n'], ranked[0]['n']))
+    return prefix + ' ' + _registers(combo), lines
+
+
 def write_report(ranked: 'list[dict]', driver: tmc.Driver, hearing: tmc.Hearing, title: str,
-                 path: str, top: int = 30):
+                 path: str, top: int = 30, *, selected=None, summary=('Measurements only', ())):
     import plotly.graph_objects as go
-    heat = {'colorscale': 'RdYlGn', 'reversescale': True, 'colorbar': {'title': 'magnitude'}}
+    from .html_report import write_page
+    heat = dict(colorscale=['#7bcec3', '#fff4d8', '#e07860'], colorbar=dict(thickness=10))
     figures = []
 
     tbls, toffs, z, text = tbl_toff_matrix(ranked, driver, hearing)
-    fig = go.Figure(go.Heatmap(x=['toff %d' % o for o in toffs], y=['tbl %d' % t for t in tbls],
-                               z=z, text=text, texttemplate='%{text}', **heat))
-    fig.update_layout(title='chopper frequency landscape: median magnitude per tbl/toff '
-                            '(! = audible, lower is better)', height=320)
-    figures.append(fig)
+    # More than eight columns leave too little room for numbers on a phone.
+    dense = len(toffs) > 8
+    if dense:
+        text = [['!' if label.endswith('!') else '' for label in row] for row in text]
+    fig = go.Figure(go.Heatmap(x=toffs, y=tbls, z=z, text=text, texttemplate='%{text}',
+                               textfont_size=10, showscale=dense, **heat))
+    fig.update_layout(xaxis=dict(title='TOFF', type='category', dtick=1),
+                      yaxis=dict(title='TBL', type='category', dtick=1), height=290)
+    figures.append(('chopper frequency landscape',
+                    'Median vibration by TBL and TOFF. Lower is better. '
+                    'An exclamation mark flags a possible whine.', fig))
 
-    best = ranked[0]['chopper']
+    best = (selected or ranked[0])['chopper']
     hstrts, hends, z = hyst_matrix(ranked, best.tbl, best.toff)
     if len(hstrts) > 1 or len(hends) > 1:
-        fig = go.Figure(go.Heatmap(x=['hend %d' % h for h in hends],
-                                   y=['hstrt %d' % h for h in hstrts], z=z, **heat))
-        fig.update_layout(title='hysteresis landscape at the best tbl=%d toff=%d'
-                                % (best.tbl, best.toff), height=380)
-        figures.append(fig)
+        fig = go.Figure(go.Heatmap(x=hends, y=hstrts, z=z, **heat))
+        fig.update_layout(xaxis=dict(title='HEND', type='category'),
+                          yaxis=dict(title='HSTRT', type='category'), height=340)
+        figures.append(('hysteresis landscape at TBL %d and TOFF %d' % (best.tbl, best.toff),
+                        'Median vibration at each measured combination. Blank cells have no data.', fig))
 
     leaders = ranked[:top][::-1]
+    extra = selected and selected not in leaders and selected in ranked
+    if extra:
+        leaders.insert(0, selected)
     fig = go.Figure(go.Bar(
         x=[a['magnitude'] for a in leaders],
-        y=[a['chopper'].label() for a in leaders],
+        y=[('● ' if a == selected else '') + _registers(a['chopper']) for a in leaders],
         orientation='h',
         marker_color=['#d62728' if a['audible'] else '#1D9E75' for a in leaders],
         hovertext=['magnitude %.1f, spread %.1f, n=%d, f_chop %.1f kHz%s'
                    % (a['magnitude'], a['spread'], a['n'], a['chopper_freq_hz'] / 1000,
-                      ', audible' if a['audible'] else '') for a in leaders],
+                      ', possible whine' if a['audible'] else '') for a in leaders],
     ))
-    fig.update_layout(title='top %d configurations (red = audible chopper)' % len(leaders),
-                      xaxis_title='median magnitude', height=max(400, 60 + 18 * len(leaders)))
-    figures.append(fig)
+    fig.update_layout(xaxis_title='Mean vibration', yaxis_type='category',
+                      height=max(320, 80 + 20 * len(leaders)))
+    figures.append(('top %d configurations' % min(top, len(ranked)) + (' and the selection' if extra else ''),
+                    ('● marks the result above. ' if selected in leaders else '') +
+                    'Bars show vibration in score order. Scores include penalties for clicks '
+                    'and possible whine. Red marks whine risk.', fig))
 
     fig = go.Figure(go.Scatter(
         x=[a['chopper_freq_hz'] / 1000 for a in ranked],
@@ -279,19 +354,12 @@ def write_report(ranked: 'list[dict]', driver: tmc.Driver, hearing: tmc.Hearing,
         hovertext=[a['chopper'].label() for a in ranked],
     ))
     fig.add_vline(x=hearing.limit_hz / 1000, line_dash='dash', line_color='#d62728')
-    fig.update_layout(title='vibration vs chopper frequency (left of the line is audible)',
-                      xaxis_title='chopper frequency, kHz', yaxis_title='median magnitude',
+    fig.update_layout(xaxis_title='Estimated frequency, kHz', yaxis_title='Mean vibration',
                       height=420)
-    figures.append(fig)
-
-    parts = ['<html><head><meta charset="utf-8"><title>%s</title></head>'
-             '<body style="font-family: sans-serif; max-width: 1100px; margin: auto">'
-             '<h2>%s</h2>' % (title, title)]
-    parts += [f.to_html(full_html=False, include_plotlyjs='cdn' if i == 0 else False)
-              for i, f in enumerate(figures)]
-    parts.append('</body></html>')
-    with open(path, 'w') as f:
-        f.write('\n'.join(parts))
+    figures.append(('vibration vs chopper frequency',
+                    'The dashed line marks the whine threshold. Frequency is an upper estimate. '
+                    'An accelerometer cannot tell how loud the printer sounds.', fig))
+    write_page(path, title, *summary, figures)
 
 
 def _section_span(lines: 'list[str]', section: str) -> 'tuple[int, int]':
@@ -1553,21 +1621,16 @@ def run_analyze(args) -> int:
     entry = next((a for a in ranked if a['chopper'] == recorded), None)
     print_table(ranked, args.top, entry)
 
-    if not args.no_html:
-        path = args.html or str(Path(dataset) / 'report.html')
-        title = 'tmc%s %s' % (driver.name, ', '.join(steppers))
-        if demo:
-            title += ' (DEMO measurements only, no recommendation)'
-        elif incomplete:
-            title += ' (validation incomplete)'
-        write_report(ranked, driver, hearing, title, path)
-        print('\nReport: %s' % path)
-
-    if demo or incomplete:
-        print('\n' + (DEMO_ADVICE if demo else validation_advice(ds.root, manifest)))
-        return 0
+    title = 'tmc%s %s' % (driver.name, ', '.join(steppers))
+    advice = None
+    if demo:
+        title += ' (DEMO measurements only, no recommendation)'
+        advice = DEMO_ADVICE
+    elif incomplete:
+        title += ' (validation incomplete)'
+        advice = validation_advice(ds.root, manifest)
     best = ranked[0]
-    if recorded:
+    if recorded and not advice:
         require_winner_data(ds, manifest)
         validated = recorded
         if tmc.validate(validated, driver) is not None:
@@ -1584,6 +1647,15 @@ def run_analyze(args) -> int:
                   'in each back-to-back round)' % validated.label() if manifest.get('kept')
                   else '\nUsing the winner recorded by the run: %s' % validated.label())
             best = entry or {'chopper': validated}
+    if not args.no_html:
+        path = args.html or str(Path(dataset) / 'report.html')
+        summary = ('Measurements only', [advice]) if advice else _report_summary(manifest, best, ranked)
+        write_report(ranked, driver, hearing, title, path, summary=summary,
+                     selected=None if advice else best)
+        print('\nReport: %s' % path)
+    if advice:
+        print('\n' + advice)
+        return 0
     from .collect import AUTOTUNE_MEASURED, rail_snippet
     if manifest.get('autotune'):
         print('\nBest measured (not for saving: %s):\n' % AUTOTUNE_MEASURED)

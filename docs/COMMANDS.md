@@ -77,6 +77,8 @@ The scan offers no speed if a move lacks a measurement or the sensor reports los
 
 After a successful scan, the console and `find-speed.log` show the command that tunes the motor at the speed found, for example `CHOPPER_TUNE MOTOR=A SPEED=58`. Without a clear resonance peak, that speed is the one where the motor vibrates most.
 
+Open `report.html` in the scan folder shown in `find-speed.log`. It lists the tuning speed and additional peaks to check. A weak peak can matter even if Tune chose a different speed. When you [preview Verify](#chopper_verify), check that the speeds you use are listed.
+
 | parameter | default | meaning |
 |---|---|---|
 | `MOTOR` | `A` | motor to scan, one per run: `a`/`b` (a = `stepper_x`, b = `stepper_y`); `x`/`y` also accepted |
@@ -125,7 +127,9 @@ If `manifest.json` specifies a positive `validate` and has no `winner`, validati
 
 If `cleanup_complete` is `false`, the run did not confirm that the printer settings were restored. Saving and applying this result are blocked even with `VALIDATE=0`. [Check the printer](SETUP.md#homing-and-driver-temperature) before resuming. If Klipper rejects a live `APPLY=1` partway through, the tool tries to put back the loaded registers. If that fails or autotune manages the driver, follow the restart instructions in the log before moving.
 
-Offline ranking of a dataset. It ranks only the combinations inside the ranges of the dataset's run.
+Run `CHOPPER_ANALYZE MOTOR=A` for the latest search on A. Download `report.html` from the run folder under `config/chopper-autotune/datasets/` in Mainsail or Fluidd. Analyze and Find Speed reports open offline. The summary works without JavaScript. Enable it for the charts.
+
+Read the selection at the top first. Rank 1 can differ from the final choice because the ranking includes search moves and repeats within the run's ranges. The report covers that run only. Check later [Verify results](#chopper_verify) before saving.
 
 | parameter | default | meaning |
 |---|---|---|

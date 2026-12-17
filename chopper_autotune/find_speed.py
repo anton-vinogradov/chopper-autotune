@@ -134,18 +134,49 @@ def build_curve(ds: Dataset) -> 'list[tuple[int, float]]':
     return [(speed, statistics.median(values)) for speed, values in sorted(scan_magnitudes(ds).items())]
 
 
-def write_report(curve: 'list[tuple[int, float]]', peaks: 'list[int]', title: str, path: str):
+def write_report(curve: 'list[tuple[int, float]]', peaks: 'list[int]', title: str, path: str,
+                 *, incomplete=False, scan=None, primary=None):
     import plotly.graph_objects as go
+    from .html_report import write_page
+
     speeds = [speed for speed, _ in curve]
     magnitudes = [magnitude for _, magnitude in curve]
+    lines = []
+    extra = []
+    if incomplete or (scan and scan.get('incomplete')):
+        peaks = []
+        heading = 'Incomplete measurements' if incomplete else 'Could not verify the scan'
+        lines.append('Check the log and repeat the run before choosing a speed.')
+    elif scan is None:
+        heading = 'Current registers'
+        lines.append('Peaks at %s mm/s.' % ', '.join(str(speeds[i]) for i in peaks)
+                     if peaks else 'No clear resonance peak.')
+    else:
+        if primary is None:
+            heading = 'No clear resonance peak'
+            lines.append('Vibration was highest at %d mm/s on Klipper defaults.'
+                         % speeds[magnitudes.index(max(magnitudes))])
+        else:
+            heading = 'Tuning speed · %d mm/s' % primary
+            lines.append('This scan used Klipper defaults. Check other peaks before saving a Tune result.')
+        for point in scan['checkpoints']:
+            lines.append('%d mm/s · %s%s' % (point['speed'], point['reason'],
+                                             ' (uncertain)' if point['uncertain'] else ''))
+        checks = {point['speed'] for point in scan['checkpoints']} - {speeds[i] for i in peaks}
+        extra = [i for i, speed in enumerate(speeds) if speed in checks]
     fig = go.Figure()
-    fig.add_trace(go.Scatter(x=speeds, y=magnitudes, mode='lines+markers', name='median magnitude'))
-    if peaks:
-        fig.add_trace(go.Scatter(x=[speeds[i] for i in peaks], y=[magnitudes[i] for i in peaks],
-                                 mode='markers', marker={'size': 12, 'color': '#d62728'},
-                                 name='resonance peaks'))
-    fig.update_layout(title=title, xaxis_title='speed, mm/s', yaxis_title='median magnitude')
-    fig.write_html(path)
+    fig.add_trace(go.Scatter(x=speeds, y=magnitudes, mode='lines+markers',
+                             line_color='#087d77', name='median magnitude'))
+    for indices, name, color in [(peaks, 'resonance peaks', '#bd422a'),
+                                 (extra, 'additional checks', '#524bb0')]:
+        if indices:
+            fig.add_trace(go.Scatter(x=[speeds[i] for i in indices], y=[magnitudes[i] for i in indices],
+                                     mode='markers', marker=dict(size=12, color=color), name=name))
+    fig.update_layout(xaxis_title='Motor speed, mm/s', xaxis_nticks=7, yaxis_title='Median magnitude',
+                      legend=dict(orientation='h', yanchor='top', y=-0.30), height=380)
+    write_page(path, title, heading, lines, [
+        ('Vibration by speed', 'Points show the median of the available readings. '
+         'Peaks use the smoothed curve.', fig)])
 
 
 def run_find_speed(args) -> int:
@@ -299,7 +330,15 @@ def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | 
 
     path = str(root / 'report.html')
     title = 'resonance scan: motor %s (%s), %s' % (hw.motor, hw.stepper, args.source)
-    write_report(curve, [] if failed else peaks, ('incomplete ' if failed else '') + title, path)
+    context = None
+    recommended = None
+    if not failed:
+        from .verify import scan_context
+        args.completed_scan = root
+        recommended = recommend(curve, peaks)
+        context = scan_context(args.axis, args, recommended)
+    write_report(curve, peaks, ('incomplete ' if failed else '') + title, path,
+                 incomplete=failed, scan=context, primary=recommended)
     print('Done in %dm: report %s' % ((time.time() - started) // 60, path))
     if failed:
         # TUNE and DEMO announce their own failure when this scan was a stage.
@@ -308,15 +347,12 @@ def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | 
                          % hw.motor, '%s scan failed' % hw.motor)
         return 2, None, None
 
-    recommended = None
     top = max(curve, key=lambda point: point[1])
     if peaks:
-        recommended = recommend(curve, peaks)
         print('Resonance peaks: %s'
               % ', '.join('%d mm/s (magnitude %.0f)' % curve[i] for i in peaks))
         screen.final('Chopper: resonance %d mm/s' % recommended,
                      '%s peak %d mm/s' % (hw.motor, recommended))
     else:
         print('Highest magnitude %.0f at %d mm/s' % (top[1], top[0]))
-    args.completed_scan = root
     return 0, recommended, top[0]

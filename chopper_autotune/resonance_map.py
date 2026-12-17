@@ -227,7 +227,7 @@ def resonance_map(kl: Klippy, args) -> int:
     path = str(root / 'report.html')
     title = 'resonance map: motor %s (%s), current registers %s' % (hw.motor, hw.stepper, live or 'unknown')
     if not complete_map(ds, planned) or failed:
-        write_report(curve, [], 'incomplete ' + title, path)
+        write_report(curve, [], 'incomplete ' + title, path, incomplete=True)
         print('Report for incomplete map: %s' % path)
         screen.final('Motor %s: incomplete resonance map. Check the log and repeat the map.'
                      % hw.motor, '%s map failed' % hw.motor)
