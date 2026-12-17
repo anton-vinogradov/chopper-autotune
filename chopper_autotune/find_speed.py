@@ -11,7 +11,7 @@ from . import __version__
 from .collect import (OVERHEAD_CSV_SEC, OVERHEAD_STREAM_SEC, ForceMove, RunStopped, Screen,
                       check_motor_settings, confirmed, default_dataset_root, detect_hardware,
                       enter_spreadcycle, measure_baseline, measure_move, motor_label, now,
-                      rail_of, refuse_if_printing,
+                      rail_of, refuse_if_printing, refuse_live_changes,
                       refuse_multi_motor, refuse_other_motion, report_motor_settings,
                       set_rail_fields, tell_next, travel_for)
 from .dataset import Dataset, scan_id, valid_move
@@ -212,6 +212,7 @@ def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | 
         return 1, None, None
 
     refuse_if_printing(kl)
+    refuse_live_changes(kl, hw)
     if not args.csv:
         kl.subscribe_accel(hw.accel_chip)
 

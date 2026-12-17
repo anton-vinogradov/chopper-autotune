@@ -16,7 +16,8 @@ from datetime import datetime
 
 from . import __version__, tmc
 from .collect import (MOVE_MARGIN, Hardware, RunStopped, Screen, ThermalGuard, capture_stream,
-                      coupled_xy, current_registers, default_dataset_root, detect_hardware,
+                      chopper_before_motion, coupled_xy, current_registers, default_dataset_root,
+                      detect_hardware,
                       enter_spreadcycle, fit_measure_time, home_xy,
                       measure_baseline, motor_label, now, rail_of, rail_twins, refuse_after_shutdown,
                       refuse_blind_z_hop, refuse_if_printing, refuse_multi_motor, refused,
@@ -239,17 +240,14 @@ def refuse_set_live(kl: Klippy, hws: 'list[Hardware]'):
         for drive in hw.rail:
             config = tmc.baseline_chopper(drive.baseline, default=drive.driver.default)
             try:
-                lines = kl.gcode_output('DUMP_TMC STEPPER=%s REGISTER=CHOPCONF' % drive.stepper)
+                live = chopper_before_motion(kl, drive.stepper, config)
             except (KlippyError, OSError) as error:
                 refuse_after_shutdown(error)
                 unreadable.append('%s (%s)' % (drive.stepper, error))
                 continue
-            live = {name: tmc.parse_dump_field(lines, 'CHOPCONF', name) for name in config.fields()}
-            if None in live.values():
+            if live is None:
                 unreadable.append(drive.stepper)
                 continue
-            if live['toff'] == 0:
-                live['toff'] = config.toff
             if live == config.fields():
                 continue
             apart.setdefault((tmc.Chopper(**live).label(), config.label()),

@@ -16,6 +16,7 @@ from test_next_step import reviewed_save
 def two_wheel_drive(monkeypatch):
     # tune refuses multi-motor axes first thing; these tests run a 2WD config
     monkeypatch.setattr(tune.Klippy, 'settings', lambda self: {})
+    monkeypatch.setattr(tune, 'check_second_motor', lambda kl, axis: None)
 
 
 def moonraker(settings: dict, **more) -> SimpleNamespace:
