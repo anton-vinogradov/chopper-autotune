@@ -46,7 +46,7 @@ To [check other speeds before saving](COMMANDS.md#chopper_verify), preview `CHOP
 With [KlipperScreen](https://github.com/KlipperScreen/KlipperScreen) installed, `install.sh` adds **More → Chopper**. After an update, cancel if Tune, Current or Extruder still offers to save and restart Klipper. Restart KlipperScreen to load the updated panel.
 
 1. Clear the bed, home all axes and [check nozzle clearance](../README.md#usage). Use **1 Belts** if needed. Tap **2,4 Tune**. Confirm to start both motors' tests. Stay with the printer. Wait for the final message. Tune leaves the config unchanged.
-2. Open **Results**. Under **Last Tune**, check the speed and vibration for each motor. **Loaded settings** shows the registers Klipper loaded. [How to decide](../README.md#review).
+2. Open **Results**. If [Verify](COMMANDS.md#chopper_verify) warns about higher vibration or an unclear result, choose **Keep settings**. Tapping Save shows the warning again. Confirming it saves the Tune result despite the warning. If the warning changes while the dialog is open, reopen **Results**. Under **Last Tune**, check the speed and vibration for each motor. **Loaded settings** shows the registers Klipper loaded. [How to decide](../README.md#review).
 3. To leave without saving, tap the text or **Keep settings**. To save, check the motors on the button (**Save A**, **Save B**, **Save AB** or **Save E**) and confirm. The tool backs up the config, writes the displayed changes and restarts Klipper. Home again after the restart. If the result expired, check the latest run.
 
 **3 Current** and **5 Extruder** also leave the config unchanged. The first confirmation starts the test. Only a separate confirmation in **Results** saves the result. It needs no further moves or heating.

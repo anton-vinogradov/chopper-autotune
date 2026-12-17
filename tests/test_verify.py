@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from chopper_autotune import analyze, cli, collect, dataset, review, tmc, verify
+from chopper_autotune import analyze, cli, collect, dataset, review, tmc, verify, verify_save
 
 
 @pytest.fixture
@@ -163,9 +163,94 @@ def test_verification_stays_separate_from_other_active_printer_jobs(pending):
     with cli.verification_guard(tune), pytest.raises(SystemExit, match='running'):
         preview('SPEEDS=25,50')
     with cli.verification_guard(check):
-        for cmd in (['tune'], ['verify'], ['analyze', '--apply'], ['save'], ['restore']):
+        for cmd in (['tune'], ['verify'], ['analyze', '--apply'], ['analyze', '--save'],
+                    ['save'], ['restore']):
             with pytest.raises(SystemExit, match='running'):
                 cli.main(cmd)
+
+
+def record_result(plan, **result):
+    previous = verify_save.begin(plan, '1234567890abcdef')
+    verify_save.finish(plan, dict(issues=[], **result), previous)
+
+
+def test_save_only_warns_for_the_candidate_that_verify_measured(pending):
+    _, ds = pending
+    run = ds.manifest()
+    plan = preview('SPEEDS=25,50')['plan']
+    record_result(plan, outcome='inconclusive')
+    assert verify_save.warnings_for([(run, tmc.Chopper(**run['winner']))])
+    assert not verify_save.warnings_for([(run, tmc.DRIVERS['2240'].default)])
+
+
+def test_a_successful_repeat_only_clears_the_speeds_it_actually_tested(pending):
+    first = preview('SPEEDS=50')['plan']
+    other = preview('SPEEDS=26')['plan']
+    worse = dict(speed=50, trend='higher', direction='reverse', change_pct=32.4)
+    record_result(first, outcome='keep', comparisons=[worse])
+    record_result(other, outcome='inconclusive')
+    record_result(first, outcome='lower')
+    warning = dataset.load_json(review.path())['verify_warnings']['A']
+    assert 'inconclusive' in warning and '50 mm/s' not in warning
+    record_result(other, outcome='lower')
+    assert not dataset.load_json(review.path()).get('verify_warnings')
+
+
+def test_verify_requires_writable_warning_storage_before_motion(pending, monkeypatch):
+    argv = command(preview('SPEEDS=25,50'))
+    monkeypatch.setattr(dataset, 'save_json', lambda *args: None)
+    monkeypatch.setattr(verify, '_measure', lambda *args: pytest.fail('verification started'))
+    with pytest.raises(SystemExit, match='store the Verify warning'):
+        cli.main(argv)
+
+
+def test_a_full_disk_after_the_moves_cannot_make_an_increase_look_inconclusive(pending, monkeypatch):
+    _, ds = pending
+    plan = preview('SPEEDS=50')['plan']
+    previous = verify_save.begin(plan, '0123456789abcdef')
+    worse = dict(speed=50, trend='higher', direction='reverse', change_pct=32.4)
+    with monkeypatch.context() as patch:
+        patch.setattr(dataset, 'save_json', lambda *args: None)
+        with pytest.raises(SystemExit, match='store the Verify warning'):
+            verify_save.finish(plan, dict(outcome='keep', issues=['higher'], comparisons=[worse]), previous)
+    run = ds.manifest()
+    items = [(run, tmc.Chopper(**run['winner']))]
+    with pytest.raises(SystemExit, match='Verify A did not finish.*50,98'):
+        verify_save.warnings_for(items)
+    before = verify_save.begin(plan, '1234567890abcdef')
+    verify_save.finish(plan, dict(outcome='inconclusive', issues=['incomplete']), before)
+    with pytest.raises(SystemExit, match='Verify A did not finish.*50,98'):
+        verify_save.warnings_for(items)
+    record_result(preview('SPEEDS=26')['plan'], outcome='lower')
+    with pytest.raises(SystemExit, match='Verify A did not finish.*50 mm/s'):
+        verify_save.warnings_for(items)
+
+
+def test_a_damaged_warning_cannot_silently_allow_saving(pending):
+    _, ds = pending
+    plan = preview('SPEEDS=50')['plan']
+    record_result(plan, outcome='inconclusive')
+    path, = (dataset.RESULTS_HOME / 'verify').glob('*.json')
+    path.write_text('{"issues":')
+    run = ds.manifest()
+    with pytest.raises(SystemExit, match='Cannot read the Verify result'):
+        verify_save.warnings_for([(run, tmc.Chopper(**run['winner']))])
+
+
+def test_repeating_verify_repairs_a_failed_panel_update(pending, monkeypatch):
+    plan = preview('SPEEDS=25,50')['plan']
+    write = dataset.save_json
+
+    def full_disk(path, record):
+        if path != review.path():
+            write(path, record)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(dataset, 'save_json', full_disk)
+        with pytest.raises(SystemExit, match='store the review'):
+            record_result(plan, outcome='inconclusive')
+    record_result(plan, outcome='inconclusive')
+    assert 'inconclusive' in dataset.load_json(review.path())['verify_warnings']['A']
 
 
 def test_the_tuning_speed_is_not_enough_when_the_scan_is_incomplete(pending):

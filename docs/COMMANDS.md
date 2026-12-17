@@ -149,7 +149,7 @@ Verify flags a direction if any reading with your registers is at or below the 9
 
 **Stopping and recovery.** Use [`CHOPPER_STOP`](#chopper_stop). Verify tries to restore your original registers and driver mode even on a stop. If it cannot confirm the restore, check the driver with `DUMP_TMC` and [recover axis positions](SETUP.md#homing-and-driver-temperature) before continuing. A mismatch with the loaded settings blocks motion before the test. This pilot supports a single motor on the axis and excludes TMC2660 and motors managed by klipper_tmc_autotune.
 
-Verify leaves the config untouched and Klipper running. [The read-only check](CHECK.md) can replay the latest `verification.json`. **Save and the panel still use the original Tune result**, even if Verify found a regression.
+Verify leaves the config untouched and Klipper running. [The read-only check](CHECK.md) can replay the latest `verification.json`. [Save](#chopper_save) tracks warnings for each motor and Tune result separately. Checking B or previewing a plan leaves A’s warning in place. A repeat with `Lower vibration` clears warnings only at the speeds it tested. A new Tune starts without the old warnings. Keep the `verify/` folder beside `review.json`. It holds the warnings for each run. For checks made before this update, read the original Verify result before saving.
 
 ## CHOPPER_DEMO
 
@@ -184,6 +184,13 @@ The show of both motors refuses only when the config gives both motors the same 
 **After Tune, Current or Extruder**, copy the complete `CHOPPER_SAVE` command from the result. Keep `MOTOR` and all 16 characters of `REVIEW`. Add `DRY_RUN=1` to preview the proposed currents or registers. Send the original command to save exactly that result without another measurement, move or heating cycle.
 
 `REVIEW` works once. A preview keeps it valid. A new measurement with Tune, Collect, Current or Extruder cancels the previous review, even on another motor. The command checks the results, driver registers, `run_current`, `microsteps` and `interpolate` against both the loaded settings and the files for the next restart. On TMC2240 it also checks `driver_SLOPE_CONTROL`. Omitting the option is equivalent to setting it to zero. A mismatch stops the entire save. If an older Tune did not record SC, repeat Tune for a new confirmation. Check the latest result or repeat the test. For Current and Extruder, leave hearing options out of the save command.
+
+**If Verify found higher vibration**, the original Save command stops the entire batch before writing or restarting Klipper. Check the motor, speed, direction and percentage with `DRY_RUN=1` or in **Results**. Keep your settings unless you have a reason to accept the increase.
+
+- To save anyway, use the complete new command from the refusal or confirm the warning in **Results**. The new `REVIEW` code covers those motors, that Tune result and the warnings shown. Previewing keeps the code valid. Starting another Verify expires it. If there is no confirmation command, check **Results** or repeat Tune. Removing `REVIEW` or using `CHOPPER_ANALYZE SAVE=1` cannot bypass the stop for that candidate.
+- **An inconclusive Verify warns but allows saving.** Check the preview first. A previous increase still blocks the original Save command.
+- **If Verify stopped without recording a result**, Save stops too. Check `verify.log`, the driver settings and available disk space. Follow the [recovery steps](#chopper_verify) before repeating the check at the listed speeds.
+- Without Verify, Save works as usual. `CHOPPER_TUNE SAVE=1` saves before you can run a separate Verify.
 
 **Without `REVIEW`**, the command selects the latest **registers** for each requested motor. Saving a current from an earlier measurement requires `REVIEW`. `MOTOR=A` saves A, `MOTOR=AB` saves both gantry motors and `MOTOR=E` saves the extruder. Omitting `MOTOR` selects A, B and E. A run interrupted before its first measurement can leave an older run selected. Check the run names with `DRY_RUN=1`, especially for older datasets without a record of the comparison.
 
