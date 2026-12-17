@@ -127,7 +127,6 @@ def test_analyze_takes_one_motor_or_none(capsys):
 def test_save_takes_motors_a_b_and_e_in_any_combination(value, motors):
     parser = build_parser()
     assert parser.parse_args(_gcode_args(['save', 'MOTOR=' + value], FLAGS)).motor == motors
-    assert parser.parse_args(['save']).motor == 'ABE'
 
 
 @pytest.mark.parametrize('value', ['X', 'AC', ''])

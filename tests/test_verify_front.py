@@ -76,6 +76,8 @@ def test_only_the_changed_motor_remains_available_to_verify_and_save(monkeypatch
     review = dataset.load_json(dataset.RESULTS_HOME / 'review.json')
     assert review['motors'] == 'A'
     preview(PLAN)
+    with pytest.raises(SystemExit, match='MOTOR'):
+        main(['save', 'REVIEW=' + review['id']])
     assert main(['save', 'MOTOR=A', 'REVIEW=' + review['id'], 'DRY_RUN=1']) == 0
 
 

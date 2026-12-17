@@ -1049,7 +1049,7 @@ def test_chopper_save_writes_each_rail_whole_and_restore_puts_every_driver_back_
     assert_clean(mk.front)
     monkeypatch.setattr(analyze, 'dataset_dirs', lambda: roots)
     monkeypatch.setattr(analyze, 'Moonraker', lambda url: mk)
-    assert analyze.run_save_latest(build_parser().parse_args(['save'])) == 0
+    assert analyze.run_save_latest(build_parser().parse_args(['save', '--motor', 'ab'])) == 0
     assert mk.restarts == 1 and mk.uploads == ['chopper-autotune/backups/printer.cfg.bak',
                                                'chopper-autotune/last-save.json', 'printer.cfg']
     for axis in 'xy':
@@ -1118,7 +1118,7 @@ def test_a_dataset_of_one_motor_is_not_saved_on_an_axis_that_has_a_twin_now(sour
             analyze.run_analyze(build_parser().parse_args(['analyze', str(single), '--no-html', flag]))
     assert mk.uploads == [] and mk.restarts == 0 and chips(mk.front) == stock
     monkeypatch.setattr(analyze, 'dataset_dirs', lambda: [single, pair])
-    assert analyze.run_save_latest(build_parser().parse_args(['save'])) == 0
+    assert analyze.run_save_latest(build_parser().parse_args(['save', '--motor', 'ab'])) == 0
     assert 'motor A: tune motor A again: its dataset measured stepper_x alone' \
         in capsys.readouterr().out
     assert mk.restarts == 1
@@ -1152,7 +1152,7 @@ def test_a_rail_whose_twin_runs_another_driver_now_is_skipped_and_the_rest_saved
                                                            flag]))
     assert mk.uploads == [] and mk.restarts == 1 and chips(mk.front) == stock
     monkeypatch.setattr(analyze, 'dataset_dirs', lambda: roots)
-    assert analyze.run_save_latest(build_parser().parse_args(['save'])) == 0
+    assert analyze.run_save_latest(build_parser().parse_args(['save', '--motor', 'ab'])) == 0
     assert 'motor A: ' + refusal in capsys.readouterr().out
     assert mk.restarts == 2
     for section in ('tmc5160 stepper_x', 'tmc2209 stepper_x1'):

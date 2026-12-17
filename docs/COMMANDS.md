@@ -204,7 +204,9 @@ The show of both motors refuses only when the config gives both motors the same 
 - **If Verify stopped without recording a result**, Save stops too. Check `verify.log`, the driver settings and available disk space. Follow the [recovery steps](#chopper_verify) before repeating the check at the listed speeds.
 - [Automatic saving in Tune](#chopper_tune) checks both directions at one speed. It never starts Verify on its own.
 
-**Without `REVIEW`**, the command selects the latest **registers** for each requested motor. Saving a current from an earlier measurement requires `REVIEW`. `MOTOR=A` saves A, `MOTOR=AB` saves both gantry motors and `MOTOR=E` saves the extruder. Omitting `MOTOR` selects A, B and E. A run interrupted before its first measurement can leave an older run selected. Check the run names with `DRY_RUN=1`, especially for older datasets without a record of the comparison.
+**`CHOPPER_SAVE` without parameters previews A, B and E.** It leaves the files untouched and Klipper running. If a macro uses this command to save, add `MOTOR`. Use `CHOPPER_SAVE MOTOR=AB` for both gantry motors, `MOTOR=E` for the extruder or `MOTOR=ABE` to include all three. For one gantry motor, use `MOTOR=A` or `MOTOR=B`. With `REVIEW`, always include the matching `MOTOR`.
+
+**Without `REVIEW`**, the command selects the latest **registers** for each requested motor when you run it. An interrupted run can leave an older result selected. Check the run names with `DRY_RUN=1` before writing. To save a current from a measurement, include `REVIEW`.
 
 When saving changes, the command backs up the config and restarts Klipper once. The console lists the saved registers and runs and explains any skipped motors.
 

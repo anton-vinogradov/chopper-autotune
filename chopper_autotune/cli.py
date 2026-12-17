@@ -470,20 +470,18 @@ def build_parser() -> argparse.ArgumentParser:
     a.add_argument('--html', default=None, help='report path, default <dataset>/report.html')
     a.add_argument('--no-html', action='store_true')
     a.add_argument('--apply', action='store_true',
-                   help='set the best config live via SET_TMC_FIELD, until Klipper restarts. On '
-                        'a motor without klipper_tmc_autotune, a later tune, collect or find-speed '
-                        'run undoes it. Such a run ends by putting back the registers from the '
-                        'Klipper config. Demo on that motor refuses to start while the driver runs '
-                        'the applied registers')
+                   help='set the winner live via SET_TMC_FIELD until Klipper restarts. On an '
+                        'unmanaged motor, tune, collect, find-speed and demo stop before motion '
+                        'if the registers differ from the loaded settings')
     a.add_argument('--save', action='store_true',
                    help='write the best config of this dataset only into the Klipper config and '
-                        'restart Klipper. The save command writes the latest run of each motor')
+                        'restart Klipper. Use save --motor to write the latest run of selected motors')
     a.add_argument('--url', default='http://127.0.0.1:7125')
 
-    sv = sub.add_parser('save', help='save reviewed settings or the latest registers for each motor')
-    sv.add_argument('--motor', type=_save_motors, default='ABE',
-                    help='the motors to save: a, b, e (the extruder) or several, e.g. ab; '
-                         'default all three')
+    sv = sub.add_parser('save', help='preview registers or save the selected motors')
+    sv.add_argument('--motor', type=_save_motors,
+                    help='write a, b, e (extruder) or several, e.g. ab or abe. '
+                         'Omit to preview all three. Required with --review')
     sv.add_argument('--review', help='confirm the reviewed result. Use the new code if Verify '
                                      'found higher vibration')
     add_hearing(sv, recorded=True)
