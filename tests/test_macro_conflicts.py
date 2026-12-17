@@ -21,8 +21,8 @@ from chopper_autotune.cli import _gcode_args, boolean_flags, build_parser, dispa
 from klipper_config import CFG, named, our_macros, read_like_klipper, run_selfcheck, selfcheck, settings_of
 from test_klipper_front import SOURCES, awd_cfg, require
 from test_rail import dual_y, tune_through
-from test_tune_review import printer as review_printer
-from test_verify_front import printer as verify_printer, verify_worse_return
+from test_tune_review import COMPARE_TOFF, printer as review_printer
+from test_verify_front import connect_printer, preview, printer as verify_printer, verify_worse_return
 
 PANEL = os.path.join(os.path.dirname(CFG), 'klipperscreen', 'chopper.py')
 
@@ -125,6 +125,9 @@ class Widget:
     def hide(self):
         self.visible = False
 
+    def get_visible(self):
+        return self.visible
+
     def add(self, child, *place):
         self.children.append(child)
 
@@ -192,6 +195,7 @@ def panel_on(module, *paths):
     fileconfig = read_like_klipper(*paths) if paths else None
     config = {section: dict(fileconfig.items(section)) for section in fileconfig.sections()} if paths else {}
     panel = module.Panel.__new__(module.Panel)
+    panel.advanced_menu = Widget(no_show_all=True)
     panel.sent, panel.shown = [], []
     panel._screen = SimpleNamespace(
         printer=SimpleNamespace(get_config_section=lambda section: config.get(section, False)),
@@ -244,13 +248,13 @@ def test_the_panel_sends_our_macros_and_leaves_an_unknown_one_to_klipper(panel_m
 
 def test_the_panel_marks_a_replaced_button(tmp_path, panel_module):
     panel = panel_on(panel_module, CFG, another_tool(tmp_path), another_tool(tmp_path, 'CHOPPER_STOP'))
-    panel.buttons = {'1 Belts': Label(), '2,4 Tune': Label(), 'Map': Label(), 'Stop': Label()}
-    panel.commands = {'1 Belts': 'CHOPPER_BELTS', '2,4 Tune': 'CHOPPER_TUNE MOTOR=AB',
+    panel.buttons = {'Belts': Label(), 'Tune': Label(), 'Map': Label(), 'Stop': Label()}
+    panel.commands = {'Belts': 'CHOPPER_BELTS', 'Tune': 'CHOPPER_TUNE MOTOR=AB',
                       'Map': 'CHOPPER_MAP', 'Stop': 'CHOPPER_STOP'}
-    panel.step_states = lambda: {'1 Belts': True, '2,4 Tune': True}
+    panel.step_states = lambda: {'Belts': True, 'Tune': True}
     panel.mark_done_steps()
     assert {label: button.text for label, button in panel.buttons.items()} == {
-        '1 Belts': '✓ 1 Belts', '2,4 Tune': '⚠ 2,4 Tune', 'Map': 'Map', 'Stop': '⚠ Stop'}
+        'Belts': '✓ Belts', 'Tune': '⚠ Tune', 'Map': 'Map', 'Stop': '⚠ Stop'}
 
 
 def test_the_panel_does_not_show_autotunes_motor_as_tuned(tmp_path, panel_module):
@@ -368,6 +372,7 @@ def built_panel(panel_module, tmp_path, monkeypatch):
     for name in ('STATE', 'BELTS_STATE', 'ENVELOPE_STATE', 'MAP_STATE', 'CURRENT_STATE'):
         monkeypatch.setattr(panel_module, name, str(tmp_path / 'none.json'))
     monkeypatch.setattr(panel_module, 'REVIEW', str(tmp_path / 'review.json'))
+    monkeypatch.setattr(panel_module, 'VERIFY_PLAN', str(tmp_path / 'verify-plan.json'))
     monkeypatch.setattr(panel_module, 'RESTORE_PREVIEW', str(tmp_path / 'restore-preview.json'))
 
     def button(icon, label, style):
@@ -397,12 +402,195 @@ def built_panel(panel_module, tmp_path, monkeypatch):
 
 def buttons_of(panel):
     """Each button of the panel by the text on it."""
-    return {button.children[0].text: button for menu in (panel.grid, panel.review_menu, panel.restore_menu)
-            if menu.visible for button in menu.children}
+    menus = panel.grid, panel.advanced_menu, panel.review_menu, panel.restore_menu, panel.footer
+    return {button.children[0].text: button for menu in menus if menu.visible
+            for button in menu.children if button.visible}
 
 
 REVIEW = {'id': 'a37c008411adfb53', 'motors': 'B',
           'lines': ['A skipped', 'B 104 mm/s only, 1.7 A, -17% vs yours and Klipper']}
+
+
+def test_advanced_is_local_and_stop_stays_visible_on_every_page(built_panel, tmp_path):
+    panel = built_panel('')
+    home = {'Tune', 'Results', 'Show', 'Restore', 'Advanced', 'Stop'}
+    assert set(buttons_of(panel)) == home
+    buttons_of(panel)['Advanced'].tap()
+    assert set(buttons_of(panel)) == {'Belts', 'Current', 'Extruder', 'Envelope', 'Motor A',
+                                      'Motor B', 'Map', 'Back', 'Stop'}
+    buttons_of(panel)['Back'].tap()
+    assert set(buttons_of(panel)) == home
+    buttons_of(panel)['Restore'].tap()
+    assert 'Stop' in buttons_of(panel)
+    buttons_of(panel)['Cancel'].tap()
+    (tmp_path / 'review.json').write_text(json.dumps(REVIEW))
+    buttons_of(panel)['Results'].tap()
+    assert set(buttons_of(panel)) == {'Verify B', 'Save B', 'Keep settings', 'Stop'}
+    assert not panel.sent
+    buttons_of(panel)['Stop'].tap()
+    assert panel.sent == [('CHOPPER_STOP', None)]
+    assert set(buttons_of(panel)) == home
+
+
+@pytest.mark.parametrize('cfg', ['[tmc2660 stepper_x]\nrun_current: 1.2\n', dual_y('voron-2209'),
+                                 '[autotune_tmc stepper_y]\nmotor: ldo-42sth48-2004mah\n'])
+def test_the_panel_does_not_offer_verify_on_unsupported_motors(built_panel, tmp_path, cfg):
+    panel = built_panel(cfg)
+    (tmp_path / 'review.json').write_text(json.dumps(REVIEW))
+    buttons_of(panel)['Results'].tap()
+    assert 'Verify B' not in buttons_of(panel) and 'Save B' in buttons_of(panel)
+
+
+@pytest.fixture
+def verify_panel(built_panel, panel_module, monkeypatch):
+    printer = connect_printer(monkeypatch, SOURCES[-1], awd_cfg('voron-2209', twins=False))
+
+    def vibration(move):
+        speed = move['speed']
+        level = max(500, 1100 - 100 * abs(speed - 50), 4500 - 400 * abs(speed - 98))
+        if move['chips']['tmc2209 ' + move['stepper']]['toff'] == 4:
+            return level * (1.3 if speed == 50 else 0.8)
+        return level
+
+    printer.front.vibration = vibration
+    tune_through(printer, monkeypatch, COMPARE_TOFF)
+    printer.front.scripts.clear()
+    printer.front.moves.clear()
+    monkeypatch.setattr(panel_module, 'REVIEW', tune_review.path())
+    monkeypatch.setattr(panel_module, 'VERIFY_PLAN', dataset.RESULTS_HOME / 'verify-plan.json')
+    panel = built_panel(printer.files['printer.cfg'])
+    buttons_of(panel)['Results'].tap()
+    assert {'Verify A', 'Verify B'} <= buttons_of(panel).keys()
+    return panel, printer
+
+
+def request_verify(panel, motor, capsys):
+    buttons_of(panel)['Verify ' + motor].tap()
+    assert panel.sent == [('CHOPPER_VERIFY MOTOR=' + motor, None)]
+    assert 'Stop' in buttons_of(panel)
+    capsys.readouterr()
+    assert main(['verify', *panel.sent[0][0].split()[1:]]) == 0
+    return capsys.readouterr().out
+
+
+@pytest.mark.parametrize('channel', ['console', 'reopen'])
+def test_verify_preview_confirms_the_motor_speeds_and_moves_before_running(verify_panel, capsys, channel):
+    panel, printer = verify_panel
+    response = request_verify(panel, 'B', capsys)
+    if channel == 'console':
+        panel.process_update('notify_gcode_response', response)
+    else:
+        buttons_of(panel)['Results'].tap()
+    assert not printer.front.scripts and not printer.front.moves
+    assert len(panel.sent) == 2
+    script, question = panel.sent[-1]
+    assert 'To start, run ' + script in response
+    assert 'Verify B' in question and '50, 98 mm/s' in question
+    assert 'Yours 2/3/5/0 vs Tune 2/4/5/0' in question
+    assert '32 measurement moves' in question and 'homing' in question and 'parking' in question
+    assert 'No config write or restart' in question
+    assert main(['verify', *script.split()[1:]]) == 0
+    assert len(printer.front.moves) == 32
+    assert not printer.uploads and not printer.restarts
+    buttons_of(panel)['Results'].tap()
+    assert 'Verify B' in panel.status.markup and '50 mm/s' in panel.status.markup
+    buttons_of(panel)['Save AB'].tap()
+    assert '50 mm/s' in panel.sent[-1][1] and 'anyway' in panel.sent[-1][1]
+
+
+def test_declining_verify_sends_only_the_preview(verify_panel, capsys):
+    panel, printer = verify_panel
+    response = request_verify(panel, 'A', capsys)
+    questions = []
+    panel._screen._confirm_send_action = lambda widget, text, *args: questions.append(text)
+    panel.process_update('notify_gcode_response', response)
+    panel.process_update('notify_gcode_response', 'Command {chopper_verify} finished')
+    buttons_of(panel)['Results'].tap()
+    assert len(questions) == 1 and 'Verify A' in questions[0]
+    assert len(panel.sent) == 1 and not printer.front.moves
+
+
+@pytest.mark.parametrize('event', ['Stop', 'activate', 'new result', 'new plan', 'tamper', 'replaced',
+                                   'timeout'])
+def test_a_late_or_changed_verify_plan_cannot_offer_motion(
+        verify_panel, event, capsys, panel_module, tmp_path):
+    panel, printer = verify_panel
+    response = request_verify(panel, 'B', capsys)
+    if event == 'Stop':
+        buttons_of(panel)['Stop'].tap()
+        assert panel.sent[-1] == ('CHOPPER_STOP', None)
+    elif event == 'activate':
+        panel.activate()
+    elif event == 'timeout':
+        panel.process_update('notify_gcode_response', '// Command {chopper_verify} timed out')
+    elif event == 'new result':
+        dataset.save_json(tune_review.path(), REVIEW)
+    elif event == 'new plan':
+        assert main(['verify', 'MOTOR=A']) == 0
+    elif event == 'replaced':
+        replaced = panel_on(panel_module, CFG, another_tool(tmp_path, 'CHOPPER_VERIFY'))
+        panel.printer.get_config_section = replaced.printer.get_config_section
+    else:
+        path = panel_module.VERIFY_PLAN
+        preview = dataset.load_json(path)
+        preview['plan']['moves'] = 1
+        dataset.save_json(path, preview)
+    panel.process_update('notify_gcode_response', response)
+    panel.process_update('notify_gcode_response', 'Command {chopper_verify} finished')
+    assert all(question is None for _, question in panel.sent)
+    assert not printer.front.moves and 'Stop' in buttons_of(panel)
+
+
+def test_a_new_plan_after_the_verify_question_prevents_motion(verify_panel, capsys):
+    panel, printer = verify_panel
+    panel.process_update('notify_gcode_response', request_verify(panel, 'A', capsys))
+    script, question = panel.sent[-1]
+    assert question and 'REVIEW=' in script
+    assert main(['verify', 'MOTOR=A', 'SPEEDS=70']) == 0
+    with pytest.raises(SystemExit, match='Nothing moved'):
+        main(['verify', *script.split()[1:]])
+    assert not printer.front.moves
+
+
+def test_a_failed_preview_never_reuses_the_previous_verify_code(tune_panel, verify_printer):
+    assert main(['verify', 'MOTOR=A', 'SPEEDS=50']) == 0
+    buttons_of(tune_panel)['Results'].tap()
+    buttons_of(tune_panel)['Verify A'].tap()
+    with pytest.raises(SystemExit, match='Only the Tune speed'):
+        main(['verify', 'MOTOR=A'])
+    tune_panel.process_update('notify_gcode_response', '// Command {chopper_verify} finished')
+    assert 'SPEEDS=' in tune_panel.status.markup
+    assert tune_panel.sent == [('CHOPPER_VERIFY MOTOR=A', None)] and not verify_printer.front.moves
+
+
+def test_a_changed_result_cannot_start_a_verify_preview(built_panel, tmp_path):
+    panel = built_panel('')
+    path = tmp_path / 'review.json'
+    path.write_text(json.dumps(REVIEW))
+    buttons_of(panel)['Results'].tap()
+    path.write_text(json.dumps(dict(REVIEW, id='d7d4a9eb0ca0dcc1')))
+    buttons_of(panel)['Verify B'].tap()
+    assert 'Reopen Results' in panel.status.markup and not panel.sent
+
+
+@pytest.mark.parametrize('wrapper', [
+    '[gcode_macro CHOPPER_VERIFY]\ngcode:\n    G28\n'
+    '    RUN_SHELL_COMMAND CMD=chopper_verify PARAMS="{rawparams}"\n',
+    '[gcode_macro CHOPPER_VERIFY]\ngcode:\n'
+    '    RUN_SHELL_COMMAND CMD=chopper_verify PARAMS="{rawparams}" {"\\nG28"}\n',
+    '[gcode_shell_command chopper_verify]\ncommand: other-command ~/chopper-autotune/verify.sh\n',
+    '[gcode_shell_command chopper_verify]\ncommand: ~/other-chopper-autotune/verify.sh\n',
+])
+def test_verify_preview_cannot_move_through_a_custom_wrapper(
+        built_panel, tmp_path, panel_module, wrapper):
+    panel = built_panel('')
+    (tmp_path / 'review.json').write_text(json.dumps(REVIEW))
+    path = tmp_path / 'wrapper.cfg'
+    path.write_text(wrapper)
+    panel.printer.get_config_section = panel_on(panel_module, CFG, str(path)).printer.get_config_section
+    buttons_of(panel)['Results'].tap()
+    buttons_of(panel)['⚠ Verify B'].tap()
+    assert 'CHOPPER_VERIFY' in panel.status.markup and not panel.sent
 
 
 def test_the_panel_saves_the_tune_it_showed_and_displays_the_loaded_result_after_restart(
@@ -410,7 +598,7 @@ def test_the_panel_saves_the_tune_it_showed_and_displays_the_loaded_result_after
     monkeypatch.setattr(panel_module, 'REVIEW', dataset.RESULTS_HOME / 'review.json')
     monkeypatch.setattr(panel_module, 'STATE', dataset.RESULTS_HOME / 'state.json')
     panel = built_panel(review_printer.files['printer.cfg'])
-    buttons_of(panel)['2,4 Tune'].tap()
+    buttons_of(panel)['Tune'].tap()
     command, *params = panel.sent[-1][0].split()
     assert command == 'CHOPPER_TUNE'
     tune_through(review_printer, monkeypatch, _gcode_args(params, boolean_flags(build_parser())))
@@ -431,7 +619,7 @@ def test_the_panel_saves_the_tune_it_showed_and_displays_the_loaded_result_after
 
 def test_tune_leaves_the_choice_to_save_the_reviewed_motor_to_the_user(built_panel, tmp_path):
     panel = built_panel(awd_cfg('voron-2209', twins=False))
-    buttons_of(panel)['2,4 Tune'].tap()
+    buttons_of(panel)['Tune'].tap()
     (command, confirm), = panel.sent
     assert command == 'CHOPPER_TUNE MOTOR=AB'
     assert 'without saving' in confirm and 'Results' in confirm
@@ -495,7 +683,33 @@ def test_an_unfinished_verify_replaces_save_with_recovery_advice(built_panel, tm
 @pytest.fixture
 def tune_panel(built_panel, verify_printer, panel_module, monkeypatch):
     monkeypatch.setattr(panel_module, 'REVIEW', tune_review.path())
+    monkeypatch.setattr(panel_module, 'VERIFY_PLAN', dataset.RESULTS_HOME / 'verify-plan.json')
     return built_panel(verify_printer.files['printer.cfg'])
+
+
+def test_results_show_only_the_motors_and_speeds_that_passed_verify(
+        tune_panel, verify_printer, capsys):
+    assert main(preview(['verify', 'MOTOR=B', 'SPEEDS=25,50'])) == 0
+    buttons_of(tune_panel)['Results'].tap()
+    success = 'Verify B. Lower vibration at 25, 50, 60 mm/s'
+    assert success in tune_panel.status.markup and 'Verify A.' not in tune_panel.status.markup
+    buttons_of(tune_panel)['Keep settings'].tap()
+    capsys.readouterr()
+    verify_worse_return(verify_printer, capsys)
+    buttons_of(tune_panel)['Results'].tap()
+    assert success in tune_panel.status.markup and '50 mm/s reverse' in tune_panel.status.markup
+
+
+def test_new_verify_warning_replaces_a_previous_success(tune_panel, verify_printer, capsys):
+    assert main(preview(['verify', 'MOTOR=A', 'SPEEDS=25,50'])) == 0
+    buttons_of(tune_panel)['Results'].tap()
+    assert 'Verify A. Lower vibration' in tune_panel.status.markup
+    buttons_of(tune_panel)['Keep settings'].tap()
+    capsys.readouterr()
+    verify_worse_return(verify_printer, capsys)
+    buttons_of(tune_panel)['Results'].tap()
+    assert '50 mm/s reverse' in tune_panel.status.markup
+    assert 'Lower vibration' not in tune_panel.status.markup
 
 
 def test_verify_after_opening_results_requires_reading_the_warning_before_save(
@@ -562,16 +776,16 @@ def test_verify_text_is_never_markup_a_template_or_a_command(built_panel, tmp_pa
     assert command == 'CHOPPER_SAVE MOTOR=B REVIEW=' + tune_review.warning_id(review)
 
 
-@pytest.mark.parametrize('label, motors, warning, setting', [
-    ('3 Current', 'A', '100–200 mm/s', 'run_current'),
-    ('3 Current', 'B', 'nozzle contact', 'run_current'),
-    ('3 Current', 'AB', 'higher speeds', 'run_current'),
-    ('5 Extruder', 'E', '200°C', 'extruder registers'),
+@pytest.mark.parametrize('name, motors, warning, setting', [
+    ('Current', 'A', '100–200 mm/s', 'run_current'),
+    ('Current', 'B', 'nozzle contact', 'run_current'),
+    ('Current', 'AB', 'higher speeds', 'run_current'),
+    ('Extruder', 'E', '200°C', 'extruder registers'),
 ])
-def test_current_and_extruder_ask_before_saving(built_panel, tmp_path, label, motors, warning, setting):
+def test_current_and_extruder_ask_before_saving(built_panel, tmp_path, name, motors, warning, setting):
     panel = built_panel(awd_cfg('voron-2209', twins=False))
-    name = label.split()[1]
-    buttons_of(panel)[label].tap()
+    buttons_of(panel)['Advanced'].tap()
+    buttons_of(panel)[name].tap()
     (command, confirm), = panel.sent
     assert command == 'CHOPPER_' + name.upper()
     assert 'without saving' in confirm and 'Results' in confirm and warning in confirm
@@ -580,6 +794,7 @@ def test_current_and_extruder_ask_before_saving(built_panel, tmp_path, label, mo
     (tmp_path / 'review.json').write_text(json.dumps(review))
     buttons_of(panel)['Results'].tap()
     assert 'Last ' + name + '\nMeasured ' + motors in panel.status.markup
+    assert not any(key.startswith('Verify') for key in buttons_of(panel))
     buttons_of(panel)['Keep settings'].tap()
     assert len(panel.sent) == 1
     buttons_of(panel)['Results'].tap()
@@ -622,6 +837,10 @@ def test_a_review_without_eligible_motors_explains_why_with_no_save_button(built
                                  dict(REVIEW, verify_warnings={}, verify_revision='bad'),
                                  dict(REVIEW, verify_warnings={}, verify_revision='z' * 16),
                                  dict(REVIEW, verify_warnings=[]),
+                                 dict(REVIEW, verify_lower={'B': ['50', 'CHOPPER_STOP']}),
+                                 dict(REVIEW, verify_lower={'A': [50, 98]}),
+                                 dict(REVIEW, verify_lower={'B': [50, 98]}, verify_unfinished='B'),
+                                 dict(REVIEW, verify_lower={'B': [50, 98]}, verify_warnings={'B': 'Stop'}),
                                  dict(REVIEW, verify_warnings={'A': 'Verify A'}),
                                  dict(REVIEW, verify_warnings={'B': 1}),
                                  dict(REVIEW, verify_warnings={'B': ' '}),
@@ -695,7 +914,7 @@ def test_undo_all_previews_the_changes_before_asking_for_confirmation(built_pane
         buttons_of(panel)['Restore'].tap()
     assert '\n'.join(UNDO['lines']) in panel.status.markup
     panel.process_update('notify_status_update', {'display_status': {'message': 'Undo all ready'}})
-    assert set(buttons_of(panel)) == {'Undo all', 'Keep settings'}
+    assert set(buttons_of(panel)) == {'Undo all', 'Keep settings', 'Stop'}
     buttons_of(panel)['Undo all'].tap()
     command, confirm = panel.sent[-1]
     assert command == 'CHOPPER_RESTORE ALL=1 REVIEW=' + UNDO['id']
@@ -776,28 +995,28 @@ def test_undo_all_refuses_a_replaced_macro_even_for_the_preview(built_panel, tmp
     assert panel.sent == [] and 'CHOPPER_RESTORE here runs another tool' in panel.status.markup
 
 
-PLAN = ('The plan here is 1 Belts, one Tune, then 5 Extruder: without Current there is no '
-        'second Tune.')
+PLAN = 'Skip Current. One Tune is enough.'
 ENDSTOP = ('%s needs a physical endstop — this machine homes sensorless (StallGuard), and the '
            'skip referee cannot creep into a virtual switch. ' + PLAN)
 RAIL = '%s does not work yet on an axis with two motors (chopper-autotune issue #129 on GitHub). '
-CURRENT_ON_A_RAIL = RAIL % '3 Current' + PLAN
+CURRENT_ON_A_RAIL = RAIL % 'Current' + PLAN
 MAP_ON_A_RAIL = RAIL % 'Map' + 'It maps motor A (stepper_x), and stepper_x1 here drives the same axis.'
-COMMANDS = {'2,4 Tune': 'CHOPPER_TUNE MOTOR=AB', '3 Current': 'CHOPPER_CURRENT',
+COMMANDS = {'Tune': 'CHOPPER_TUNE MOTOR=AB', 'Current': 'CHOPPER_CURRENT',
             'Envelope': 'CHOPPER_ENVELOPE', 'Map': 'CHOPPER_MAP'}
 
 
 @pytest.mark.parametrize('cfg, refused', [
-    (awd_cfg('voron-2209'), {'3 Current': CURRENT_ON_A_RAIL, 'Map': MAP_ON_A_RAIL}),
+    (awd_cfg('voron-2209'), {'Current': CURRENT_ON_A_RAIL, 'Map': MAP_ON_A_RAIL}),
     # Map runs motor A, alone on X
-    (dual_y('voron-2209'), {'3 Current': CURRENT_ON_A_RAIL}),
+    (dual_y('voron-2209'), {'Current': CURRENT_ON_A_RAIL}),
     # homing sensorless as well: Current and Envelope have no endstop for their referee
-    (awd_cfg('meijjaa'), {'3 Current': ENDSTOP % '3 Current', 'Envelope': ENDSTOP % 'Envelope',
+    (awd_cfg('meijjaa'), {'Current': ENDSTOP % 'Current', 'Envelope': ENDSTOP % 'Envelope',
                           'Map': MAP_ON_A_RAIL}),
 ], ids=['awd', 'dual-y', 'awd-sensorless'])
 def test_a_two_motor_axis_marks_the_buttons_that_refuse_it_and_a_tap_says_why(built_panel, cfg,
                                                                             refused):
     panel = built_panel(cfg)
+    buttons_of(panel)['Advanced'].tap()
     buttons = buttons_of(panel)
     assert {text[:-len(' ✗')] for text in buttons if text.endswith(' ✗')} == set(refused)
     for label, reason in refused.items():
@@ -806,35 +1025,41 @@ def test_a_two_motor_axis_marks_the_buttons_that_refuse_it_and_a_tap_says_why(bu
     assert panel.sent == []
     tapped = {'Envelope', 'Map'} - set(refused)
     for label in tapped:
-        buttons[label].tap()
+        if 'Advanced' in buttons_of(panel):
+            buttons_of(panel)['Advanced'].tap()
+        buttons_of(panel)[label].tap()
     assert {script for script, confirm in panel.sent} == {COMMANDS[label] for label in tapped}
 
 
 @pytest.mark.parametrize('cfg', [awd_cfg('voron-2209'), dual_y('voron-2209'), awd_cfg('meijjaa')],
                          ids=['awd', 'dual-y', 'awd-sensorless'])
-def test_a_tune_on_a_two_motor_axis_runs_once_then_goes_to_the_extruder(built_panel, cfg):
+def test_a_tune_on_a_two_motor_axis_never_prompts_for_current(built_panel, cfg):
     panel = built_panel(cfg)
-    buttons_of(panel)['2,4 Tune'].tap()
+    buttons_of(panel)['Tune'].tap()
     (command, confirm), = panel.sent
     assert command == 'CHOPPER_TUNE MOTOR=AB'
-    assert 'Results' in confirm and '5 Extruder' in confirm and '3 Current' not in confirm
+    assert 'Results' in confirm and 'Current' not in confirm
 
 
-@pytest.mark.parametrize('printer, refused', [('voron-2209', set()), ('meijjaa', {'3 Current', 'Envelope'})])
+@pytest.mark.parametrize('printer, refused', [('voron-2209', set()), ('meijjaa', {'Current', 'Envelope'})])
 def test_one_motor_per_axis_offers_a_second_tune_only_when_current_is_available(
         built_panel, printer, refused):
     panel = built_panel(awd_cfg(printer, twins=False))
+    buttons_of(panel)['Tune'].tap()
+    buttons_of(panel)['Advanced'].tap()
     buttons = buttons_of(panel)
     assert {text[:-len(' ✗')] for text in buttons if text.endswith(' ✗')} == refused
     for label in refused:
         buttons[label + ' ✗'].tap()
         assert panel.status.markup == "<span size='large'>%s</span>" % (ENDSTOP % label)
     tapped = set(COMMANDS) - refused
-    for label in tapped:
-        buttons[label].tap()
+    for label in tapped - {'Tune'}:
+        if 'Advanced' in buttons_of(panel):
+            buttons_of(panel)['Advanced'].tap()
+        buttons_of(panel)[label].tap()
     sent = dict(panel.sent)
     assert set(sent) == {COMMANDS[label] for label in tapped}
-    assert ('3 Current' in sent['CHOPPER_TUNE MOTOR=AB']) == ('3 Current' not in refused)
+    assert ('Current' in sent['CHOPPER_TUNE MOTOR=AB']) == ('Current' not in refused)
 
 
 def refuses_two_motors(source: str, cfg: str, command: str, monkeypatch) -> bool:
@@ -867,7 +1092,9 @@ def test_a_button_is_marked_for_two_motors_exactly_where_its_tool_refuses_them(b
     # mark; these printers home on switches, so only that rule marks a button
     require(source)
     commands = built_panel(awd_cfg('voron-2209', twins=False)).commands
-    marked = {text[:-len(' ✗')] for text in buttons_of(built_panel(cfg)) if text.endswith(' ✗')}
+    panel = built_panel(cfg)
+    buttons_of(panel)['Advanced'].tap()
+    marked = {text[:-len(' ✗')] for text in buttons_of(panel) if text.endswith(' ✗')}
     assert marked == {label for label, command in commands.items()
                       if label not in ('Restore', 'Stop')
                       and refuses_two_motors(source, cfg, command, monkeypatch)}

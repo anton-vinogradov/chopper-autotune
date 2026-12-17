@@ -100,10 +100,10 @@ def finish(plan: dict, result: dict, previous: dict):
     unfinished = set(previous.get('unfinished', []))
     if 'incomplete' not in result['issues']:
         unfinished.difference_update(plan['speeds'])
-    _store(plan, issues, unfinished)
+    _store(plan, issues, unfinished, lower=result['outcome'] == 'lower')
 
 
-def _store(plan: dict, issues: list, unfinished: set, revision: str | None = None):
+def _store(plan: dict, issues: list, unfinished: set, revision: str | None = None, *, lower=False):
     motor, key = plan['motor'], plan['run']
     pending = dataset.load_json(review.path())
     if not isinstance(pending, dict) or pending.get('id') != plan['tune']:
@@ -131,6 +131,15 @@ def _store(plan: dict, issues: list, unfinished: set, revision: str | None = Non
     else:
         incomplete.discard(motor)
     panel = dict(pending, verify_warnings=updated, verify_unfinished=''.join(sorted(incomplete)))
+    # Keep only the last completed success per motor. A new check or a warning
+    # at an omitted speed must not leave the previous success on the panel.
+    passed = pending.get('verify_lower')
+    passed = dict(passed) if isinstance(passed, dict) else {}
+    if lower and not issues and not unfinished:
+        passed[motor] = plan['speeds']
+    else:
+        passed.pop(motor, None)
+    panel['verify_lower'] = passed
     if revision:
         panel['verify_revision'] = revision
     if pending != panel:

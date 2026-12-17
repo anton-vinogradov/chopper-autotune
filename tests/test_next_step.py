@@ -131,7 +131,7 @@ def test_a_tune_without_a_peak_names_the_tune_where_the_motor_vibrates_most(
                                   ['tune', '--save', '--raw'], ['tune', '--save', '--no-raw']])
 @pytest.mark.parametrize('speed', [20, 64, 250])
 def test_the_tune_a_failed_scan_names_reaches_the_display_whole(argv, speed):
-    # the panel's 2,4 Tune sends MOTOR=AB. KlipperScreen's status line and Mainsail's
+    # the panel's Tune sends MOTOR=AB. KlipperScreen's status line and Mainsail's
     # header show 120 characters of a failure, a 16-character LCD row its first words
     tune_there = find_speed.tune_at('x', speed, build_parser().parse_args(argv))
     shown = collect.failure_display('tune FAILED: ' + find_speed.no_peak('A', tune_there))
