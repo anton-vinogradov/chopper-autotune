@@ -76,6 +76,8 @@ def test_scan_sweeps_on_stock_registers_and_restores(tmp_path, monkeypatch):
             self.scripts.append(script)
 
         def gcode_output(self, script):
+            if 'REGISTER=CHOPCONF' in script:
+                return ['CHOPCONF: 00000622 toff=2 hstrt=2 hend=12']
             return []
 
         def subscribe_accel(self, chip):

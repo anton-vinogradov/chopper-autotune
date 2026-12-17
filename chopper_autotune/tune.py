@@ -11,8 +11,9 @@ from pathlib import Path
 from . import review, tmc, verify
 from .cli import command_line
 from .collect import (Screen, autotune_advice, autotune_manages, check_iterations, collect,
-                      driver_of, motor_label, rail_snippet, rail_steppers, rail_twins,
-                      refuse_autotune_save, refuse_multi_motor, refuse_nothing_to_try,
+                      detect_hardware, driver_of, motor_label, rail_of, rail_snippet, rail_steppers,
+                      rail_twins, refuse_autotune_save, refuse_if_printing, refuse_live_changes,
+                      refuse_multi_motor, refuse_nothing_to_try,
                       run_motors, save_command, tell_next, worth_saving)
 from .dataset import Dataset, measured_steppers, validation_incomplete
 from .find_speed import no_peak, scan, tune_at
@@ -120,6 +121,13 @@ def autosave_review(changed: list[dict], scans: dict) -> tuple[str, list[str]]:
     return warning, previews
 
 
+def check_second_motor(kl, axis):
+    # Scan and Collect check their own motor. Check the second one too before
+    # the first motor homes the gantry or changes any registers.
+    refuse_if_printing(kl)
+    refuse_live_changes(kl, rail_of(detect_hardware(kl, axis)))
+
+
 def run_tune(args) -> int:
     check_iterations(args.iterations)
     if not args.dry_run:
@@ -162,6 +170,8 @@ def run_tune(args) -> int:
         screen.final(text, '%s incomplete' % motor)
 
     try:
+        if len(axes) == 2 and not args.dry_run:
+            check_second_motor(kl, axes[1])
         seed_root = None
         for axis in axes:
             print('=== Motor %s ===' % motor_label(axis))

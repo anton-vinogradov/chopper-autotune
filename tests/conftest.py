@@ -116,7 +116,8 @@ def stub_printer(tmp_path, monkeypatch):
                                 baseline={'tbl': 0, 'toff': 2, 'hstrt': 2, 'hend': 12},
                                 display=True)
 
-    for module in (collect, find_speed, resonance_map):
+    monkeypatch.setattr(collect, 'chopper_before_motion', lambda kl, stepper, config: config.fields())
+    for module in (collect, find_speed, resonance_map, tune):
         for name, value in (('detect_hardware', hardware), ('ThermalGuard', StubGuard),
                             ('refuse_blind_z_hop', lambda *args: None),
                             ('park', lambda *args: None),

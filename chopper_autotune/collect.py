@@ -195,6 +195,44 @@ def autotune_stealth(settings: dict, stepper: str) -> 'bool | None':
     return None
 
 
+def chopper_before_motion(kl: Klippy, stepper: str, config: tmc.Chopper) -> 'dict | None':
+    """Read the fields a scan, search or demo would overwrite on this driver."""
+    from .analyze import shares_enable
+    lines = kl.gcode_output('DUMP_TMC STEPPER=%s REGISTER=CHOPCONF' % stepper)
+    live = {name: tmc.parse_dump_field(lines, 'CHOPCONF', name) for name in config.fields()}
+    if None in live.values():
+        return None
+    # Without a dedicated enable pin Klipper sets TOFF to zero while disabled.
+    if (live['toff'] == 0 and shares_enable(kl.settings(), stepper)
+            and kl.stepper_states().get(stepper) is False):
+        live['toff'] = config.toff
+    return live
+
+
+def refuse_live_changes(kl: Klippy, hw: Hardware):
+    """A managed driver has its own live restore path after it is enabled."""
+    for drive in hw.rail:
+        if drive.autotune is not None:
+            continue
+        config = tmc.baseline_chopper(drive.baseline, default=drive.driver.default)
+        try:
+            live = chopper_before_motion(kl, drive.stepper, config)
+        except (KlippyError, OSError) as exc:
+            refuse_after_shutdown(exc)
+            raise RunStopped('Check DUMP_TMC on %s. Cannot read CHOPCONF (%s). No motion started.'
+                             % (drive.stepper, exc)) from exc
+        if live is None:
+            raise RunStopped('Check DUMP_TMC on %s. Missing CHOPCONF data. No motion started.'
+                             % drive.stepper)
+        changes = ['%s=%d (loaded %s=%d)' % (name.upper(), live[name], name.upper(), value)
+                   for name, value in config.fields().items() if live[name] != value]
+        if changes:
+            raise RunStopped('Check motor %s (%s). Temporary registers: %s. No motion started. '
+                             'The run would undo these settings. Keep them by updating your config '
+                             'before restarting Klipper, or restart without saving to discard them.'
+                             % (hw.motor, drive.stepper, ', '.join(changes)))
+
+
 def live_chopper(kl: Klippy, stepper: str, driver: tmc.Driver) -> 'dict | None':
     """The chopper registers the driver runs RIGHT NOW, from CHOPCONF: on a motor
     klipper_tmc_autotune manages they are its values, not the config's driver_* lines.
@@ -2149,6 +2187,7 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
         return 1, None
 
     refuse_if_printing(kl)
+    refuse_live_changes(kl, hw)
     if not args.csv:
         kl.subscribe_accel(hw.accel_chip)
 
