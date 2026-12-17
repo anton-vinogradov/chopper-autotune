@@ -172,7 +172,7 @@ def test_a_tune_with_save_saves_only_the_motor_it_tuned(stock_printer, monkeypat
     scanned(monkeypatch, peak_on('B'))
     saves = []
     monkeypatch.setattr(analyze, 'run_save_latest',
-                        lambda args, motors=None, runs=None: saves.append((motors, runs)))
+                        lambda args, motors, runs, expected: saves.append((motors, runs)))
     assert tune.run_tune(build_parser().parse_args(['tune', '--save'])) == 0
     assert [(motors, [str(root) for root in runs]) for motors, runs in saves] \
         == [('B', [str(stock_printer.roots[-1])])]

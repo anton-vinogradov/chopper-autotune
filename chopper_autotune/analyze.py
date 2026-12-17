@@ -1292,12 +1292,14 @@ def tell(mk, lines: 'list[str]'):
         pass
 
 
-def run_save_latest(args, motors: 'str | None' = None, runs: 'list[Path] | None' = None) -> int:
+def run_save_latest(args, motors: 'str | None' = None, runs: 'list[Path] | None' = None,
+                    *, expected: 'list[dict] | None' = None) -> int:
     """CHOPPER_SAVE: write the newest result of each motor (motors: letters of A, B and E,
     MOTOR= by default) into the config, one restart for the batch. Before it the console
     gets a line per motor: the registers and their run, or why the motor is not saved.
     runs: the datasets to take the motors' runs from instead of all; CHOPPER_TUNE SAVE=1
-    passes its own, newer than any CHOPPER_RESTORE whatever the clock says."""
+    passes its own, newer than any CHOPPER_RESTORE whatever the clock says.
+    expected: the exact manifests that passed Tune's automatic save checks."""
     mk = Moonraker(args.url)
     loaded = mk.settings()
     # Klipper read the old copies at its last start: each motor is weighed against the
@@ -1326,6 +1328,10 @@ def run_save_latest(args, motors: 'str | None' = None, runs: 'list[Path] | None'
         if refused:
             refusals.append(line)
     checked = review.confirm(token, motors or args.motor, items) if from_tune else None
+    # Tune read these datasets before deciding to save. A changed winner or a missing
+    # motor must cancel the whole write, just as it would with a manual REVIEW code.
+    if runs is not None and checked.runs != expected:
+        raise SystemExit(review.STALE)
     if checked and items:
         checked.check(loaded)
         checked.check(restart_settings(mk))

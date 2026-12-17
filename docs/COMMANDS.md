@@ -17,7 +17,17 @@ By default the command finds a resonance speed and tunes the registers for each 
 
 Read `vs yours` for the change from your settings and `vs Klipper` for the change from Klipper defaults. If you use the defaults, the two share one result. For example, `-16.7% (4/4)` means 16.7% less vibration on average, lower in all four rounds. With `inconclusive` or `no clear change`, there is no clear vibration gain. A candidate may still win on clicks or the risk of a whine. `not compared` means that reference was missing.
 
-The four wins refer to the mean of both directions in each round. With different registers, `Mean vs yours by direction` compares each direction to the same direction on your original settings. For example, `forward -40.0%, reverse +100.0%` means vibration doubled on the return stroke. [Check the rounds](CHECK.md) if the signs differ. This breakdown does not affect the ranking or veto an explicit `SAVE=1`.
+The four wins refer to the mean of both directions in each round. With different registers, `Mean vs yours by direction` compares each direction to the same direction on your original settings. For example, `forward -40.0%, reverse +100.0%` means vibration doubled on the return stroke. This candidate can still win on average.
+
+**Automatic saving (`SAVE=1`).** Tune checks every motor whose registers would change. It holds the entire batch for review if any of these checks fails.
+
+- `vs yours` must show a clear vibration gain. A winner marked `no clear change` needs your decision.
+- Vibration must fall in both directions in all four final rounds. Tune compares the readings before rounding or adding penalties. A tie on one stroke is enough to stop automatic saving.
+- If Tune scanned for peaks, it must be able to read that scan and find no other peaks to check. Even a weak peak counts. In [#180](https://github.com/anton-vinogradov/chopper-autotune/issues/180#issuecomment-7788203828), the winner at 98 mm/s increased vibration at 50 mm/s. With an explicit `SPEED`, Tune skips the scan and checks only that speed.
+
+**If you see `No motors saved` after a completed Tune**, the config stays unchanged and Klipper keeps running. Check the motor and reason in **Results** or `tune.log`. For example, `forward 4/4, reverse 3/4` means the return stroke improved in only three rounds. Keep your settings and [check the rounds](CHECK.md). To accept the result anyway, use the complete [Save command](#chopper_save) from the summary or confirm in **Results**.
+
+Tune compares the candidate only at the tuning speed. Other peaks indicate untested speeds. On supported axes, use the suggested `CHOPPER_VERIFY MOTOR=…` command to preview them. [Verify](#chopper_verify) needs a separate confirmation to move. To check your own speeds before any write, omit `SAVE=1`. A macro that requests `SAVE=1` must allow for Tune to finish without a restart.
 
 `Invalid measurement` or `Invalid final measurement` means the sensor lost samples or reported an invalid vibration reading. Tune and Collect with validation withhold the result. Check the sensor and its connection before repeating the run.
 
@@ -33,7 +43,7 @@ If a final move fails, check `tune.log` and repeat the run. Even with all moves 
 
 The run tries and recommends only registers inside the ranges of the table below. By default the ranges leave out `TBL` 0 and effective hysteresis 16 ([why](METHOD.md#datasheet-driven-scoring-not-just-measurement)). To let the run try `TBL` 0 or effective hysteresis 16, widen the `TBL` range or raise `MAX_HYSTERESIS`, for example `CHOPPER_TUNE MOTOR=A TBL=0:3 MAX_HYSTERESIS=16`. When your registers are outside the ranges, the register search starts from the nearest combination inside them. When Klipper defaults are outside the ranges or `SKIP_AUDIBLE` skips them, the run leaves them out of the rounds. So the run prints no line about a gain over Klipper defaults.
 
-If you ran without `SAVE=1` and there is a change to save, copy the [`CHOPPER_SAVE`](#chopper_save) command from the final message or `tune.log`. Keep both `MOTOR` and `REVIEW`.
+For a manual save, copy the [`CHOPPER_SAVE`](#chopper_save) command from the final message or `tune.log`. Keep both `MOTOR` and `REVIEW`.
 
 If a motor has no clear peak, tuning skips it and continues with the next motor. The console suggests a command for the speed with the highest vibration, for example `CHOPPER_TUNE MOTOR=A SPEED=64`. It shows this after the result or before an error on the next motor. If neither motor has a clear peak, the run ends with an error and suggests a command for each motor.
 
@@ -41,7 +51,7 @@ If a motor has no clear peak, tuning skips it and continues with the next motor.
 |---|---|---|
 | `MOTOR` | `AB` | `A`, `B`, or `AB` = both (A = `stepper_x`, B = `stepper_y`), the second seeded with the first one's winner; `x`/`y`/`xy` also accepted |
 | `SPEED` | auto | skip the resonance scan and tune at this speed, mm/s. Needs `MOTOR=A` or `MOTOR=B`, since each motor has its own resonance speed |
-| `SAVE` | `0` | `1` saves eligible results automatically, with a backup and a Klipper restart if the config changes |
+| `SAVE` | `0` | `1` requests automatic saving. If all changes pass the checks above, Tune backs up the config, writes the changes and restarts Klipper |
 | `ITERATIONS` | `1` | repeats per candidate — raise on noisy mechanics |
 | `TBL` / `TOFF` / `HSTRT` / `HEND` | `1:3` / `1:8` / `0:7` / `0:15` | register ranges (`lo:hi` or a single value) |
 | `TPFD` | `0:15` | TPFD range, TMC2240/5160 only |
@@ -130,7 +140,7 @@ Offline ranking of a dataset. It ranks only the combinations inside the ranges o
 
 Before saving, check whether Tune helped at other speeds. In [#180](https://github.com/anton-vinogradov/chopper-autotune/issues/180), tuning at 98–99 mm/s reduced vibration there but increased it by nearly 60% at 25 mm/s.
 
-1. Check the result of `CHOPPER_TUNE` without `SAVE=1`. If it says `unchanged`, Tune kept your registers. You can skip Verify for that motor without repeating Tune. If Tune compared a different winner with your settings, enter `CHOPPER_VERIFY MOTOR=A` for motor A. For motor B, use `MOTOR=B`.
+1. Check the unsaved `CHOPPER_TUNE` result. If it says `unchanged`, Tune kept your registers. You can skip Verify for that motor without repeating Tune. If Tune compared a different winner with your settings, enter `CHOPPER_VERIFY MOTOR=A` for motor A. For motor B, use `MOTOR=B`.
 2. **While the printer is stationary**, check the registers, speeds and move count. The plan includes the tuning speed and peaks from this motor's Tune scan, including weak peaks. An `uncertain` peak lies near the scan edge, looks like a single spike or lacks support in one or both directions.
 3. If a speed you care about is missing, preview again with `CHOPPER_VERIFY MOTOR=A SPEEDS=25,50`, for example. In `SPEEDS`, list whole **motor speeds** in mm/s within the scan range. On CoreXY, motor speed matches toolhead speed along X or Y. It can differ on diagonals. If you specified `SPEED` in Tune, there was no scan. Add at least one other speed.
 4. Check that the sensor mount is unchanged, the printer is idle, the bed is clear and the nozzle has clearance. **Copy the entire command with `REVIEW` to start motion.** The code works once for this plan. Use `DRY_RUN=1` to preview without issuing a code.
@@ -147,7 +157,7 @@ At each speed Verify compares your registers with the Tune result in spreadCycle
 
 Verify flags a direction if any reading with your registers is at or below the 95th percentile of vibration at rest. This is a conservative check for a weak signal. Four rounds describe this run and cannot establish how often it will repeat.
 
-**Stopping and recovery.** Use [`CHOPPER_STOP`](#chopper_stop). Verify tries to restore your original registers and driver mode even on a stop. If it cannot confirm the restore, check the driver with `DUMP_TMC` and [recover axis positions](SETUP.md#homing-and-driver-temperature) before continuing. A mismatch with the loaded settings blocks motion before the test. This pilot supports a single motor on the axis and excludes TMC2660 and motors managed by klipper_tmc_autotune.
+**Stopping and recovery.** Use [`CHOPPER_STOP`](#chopper_stop). Verify tries to restore your original registers and driver mode even on a stop. If it cannot confirm the restore, check the driver with `DUMP_TMC` and [recover axis positions](SETUP.md#homing-and-driver-temperature) before continuing. A mismatch with the loaded settings blocks motion before the test. Verify requires one motor on the selected axis, free of klipper_tmc_autotune control. It checks both axes before homing, so a TMC2660 on either X or Y rules out Verify.
 
 Verify leaves the config untouched and Klipper running. [The read-only check](CHECK.md) can replay the latest `verification.json`. [Save](#chopper_save) tracks warnings for each motor and Tune result separately. Checking B or previewing a plan leaves A’s warning in place. A repeat with `Lower vibration` clears warnings only at the speeds it tested. A new Tune starts without the old warnings. Keep the `verify/` folder beside `review.json`. It holds the warnings for each run. For checks made before this update, read the original Verify result before saving.
 
@@ -190,7 +200,7 @@ The show of both motors refuses only when the config gives both motors the same 
 - To save anyway, use the complete new command from the refusal or confirm the warning in **Results**. The new `REVIEW` code covers those motors, that Tune result and the warnings shown. Previewing keeps the code valid. Starting another Verify expires it. If there is no confirmation command, check **Results** or repeat Tune. Removing `REVIEW` or using `CHOPPER_ANALYZE SAVE=1` cannot bypass the stop for that candidate.
 - **An inconclusive Verify warns but allows saving.** Check the preview first. A previous increase still blocks the original Save command.
 - **If Verify stopped without recording a result**, Save stops too. Check `verify.log`, the driver settings and available disk space. Follow the [recovery steps](#chopper_verify) before repeating the check at the listed speeds.
-- Without Verify, Save works as usual. `CHOPPER_TUNE SAVE=1` saves before you can run a separate Verify.
+- [Automatic saving in Tune](#chopper_tune) checks both directions at one speed. It never starts Verify on its own.
 
 **Without `REVIEW`**, the command selects the latest **registers** for each requested motor. Saving a current from an earlier measurement requires `REVIEW`. `MOTOR=A` saves A, `MOTOR=AB` saves both gantry motors and `MOTOR=E` saves the extruder. Omitting `MOTOR` selects A, B and E. A run interrupted before its first measurement can leave an older run selected. Check the run names with `DRY_RUN=1`, especially for older datasets without a record of the comparison.
 
