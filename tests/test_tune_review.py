@@ -8,7 +8,8 @@ import klipper_front
 from chopper_autotune import analyze, check_results, collect, dataset, review as tune_review, tune
 from chopper_autotune.cli import build_parser, main
 from test_klipper_front import SOURCES, assert_clean, printer_cfg, require
-from test_rail import resonance_at, tune_through
+from test_rail import chips, resonance_at, tune_through
+from test_verify_front import connect_printer, preview
 
 
 @pytest.fixture
@@ -232,18 +233,141 @@ def test_busy_printer_can_retry_the_same_review_when_idle(printer, monkeypatch):
     assert save(reviewed) == 0 and printer.restarts == 1
 
 
-def test_save_review_shows_a_worse_direction_even_after_four_wins(printer, monkeypatch):
-    def vibration(move):
-        current = move['chips']['tmc2209 stepper_x']['toff'] == 3
-        if move['distance'] > 0:
-            return 5000 if current else 3000
-        return 1000 if current else 2000
+COMPARE_TOFF = ['--tbl', '2', '--toff', '3:4', '--hstrt', '5', '--hend', '0', '--no-raw']
+FIXED_A = ['--motor', 'a', '--speed', '60'] + COMPARE_TOFF
 
-    monkeypatch.setattr(printer.front, 'vibration', vibration)
-    assert_clean(tune_through(printer, monkeypatch, [
-        '--motor', 'a', '--speed', '60', '--tbl', '2', '--toff', '3:4',
-        '--hstrt', '5', '--hend', '0', '--no-raw']))
+
+def worsen_one_direction(front, stepper, worse):
+    original = front.vibration
+
+    def vibration(move):
+        if move['stepper'] != stepper or move['speed'] != 60:
+            return original(move)
+        current = move['chips']['tmc2209 ' + stepper]['toff'] == 3
+        direction = 'forward' if move['distance'] > 0 else 'reverse'
+        if direction == worse:
+            return 1000 if current else 2000
+        return 5000 if current else 3000
+
+    front.vibration = vibration
+
+
+def test_save_review_shows_a_worse_direction_even_after_four_wins(printer, monkeypatch):
+    worsen_one_direction(printer.front, 'stepper_x', 'reverse')
+    assert_clean(tune_through(printer, monkeypatch, FIXED_A))
     line, = result()['lines']
     assert '-16.7% (4/4)' in line
     assert 'vs yours by direction' in line
     assert 'forward -40.0%' in line and 'reverse +100.0%' in line
+
+
+@pytest.mark.parametrize('args, motors, motor, stepper, worse, counts', [
+    (FIXED_A, 'A', 'A', 'stepper_x', 'reverse', 'forward 4/4, reverse 0/4'),
+    (COMPARE_TOFF, 'AB', 'B', 'stepper_y', 'forward', 'forward 0/4, reverse 4/4'),
+], ids=['fixed speed', 'both motors with scans'])
+def test_a_worse_direction_defers_the_whole_auto_save_for_review(
+        monkeypatch, capsys, args, motors, motor, stepper, worse, counts):
+    printer = connect_printer(monkeypatch, SOURCES[-1], printer_cfg())
+    front = printer.front
+    before = chips(front)
+    files = dict(printer.files)
+    worsen_one_direction(front, stepper, worse)
+    assert_clean(tune_through(printer, monkeypatch, args + ['--save']))
+    assert not printer.uploads and not printer.restarts
+    assert printer.files == files and chips(front) == before
+    review = result()
+    assert review['motors'] == motors
+    warning, *results = review['lines']
+    assert warning.startswith('No motors saved. Motor %s — rounds with lower vibration vs yours (%s)' %
+                              (motor, counts))
+    assert warning in capsys.readouterr().out.splitlines()
+    line = next(line for line in results if line.startswith(motor + ' '))
+    assert '-16.7% (4/4)' in line and worse + ' +100.0%' in line
+    command = 'CHOPPER_SAVE MOTOR=%s REVIEW=%s' % (motors, review['id'])
+    assert any(warning in message and command in message for message in front.console)
+    assert save(review, 'DRY_RUN=1') == 0
+    preview(['verify', 'MOTOR=' + motor, 'SPEEDS=50'])
+
+
+def test_the_command_after_a_deferred_auto_save_works_once(printer, monkeypatch):
+    worsen_one_direction(printer.front, 'stepper_x', 'reverse')
+    assert_clean(tune_through(printer, monkeypatch, FIXED_A + ['--save']))
+    warning, = [line for line in printer.front.console if 'No motors saved' in line]
+    command = ['save', *warning.split('CHOPPER_SAVE ')[1].split()]
+    assert main(command + ['DRY_RUN=1']) == 0
+    assert not printer.uploads and not printer.restarts
+    assert main(command) == 0
+    assert printer.restarts == 1
+    assert chips(printer.front)['tmc2209 stepper_x']['toff'] == 4
+    with pytest.raises(SystemExit, match='review expired'):
+        main(command)
+    assert printer.restarts == 1
+
+
+def test_weak_peaks_on_b_leave_both_motors_for_manual_verification(monkeypatch, capsys):
+    printer = connect_printer(monkeypatch, SOURCES[-1], printer_cfg())
+    front = printer.front
+    before = chips(front)
+    original = front.vibration
+
+    def vibration(move):
+        if move['stepper'] != 'stepper_y':
+            return original(move)
+        # Model the trade-off in #180. Only Verify tests the candidate at 50 mm/s.
+        speed = move['speed']
+        level = max(500, 1000 - 100 * abs(speed - 26), 1100 - 100 * abs(speed - 50),
+                    4500 - 400 * abs(speed - 98))
+        if move['chips']['tmc2209 stepper_y']['toff'] == 4:
+            return level * (1.3 if speed == 50 else 0.8)
+        return level
+
+    front.vibration = vibration
+    assert_clean(tune_through(printer, monkeypatch, COMPARE_TOFF + ['--save']))
+    assert not printer.uploads and not printer.restarts and chips(front) == before
+    review = result()
+    assert review['motors'] == 'AB'
+    warning, a, b = review['lines']
+    assert 'No motors saved' in warning and 'Motor B' in warning and 'Motor A' not in warning
+    assert '26, 50 mm/s' in warning and warning in capsys.readouterr().out
+    assert '60 mm/s' in a and '98 mm/s' in b
+    assert '(4/4)' in b and 'forward -' in b and 'reverse -' in b
+    assert any('CHOPPER_VERIFY MOTOR=B' in line for line in front.console)
+    assert {move['speed'] for move in front.moves if move['stepper'] == 'stepper_y'
+            and move['chips']['tmc2209 stepper_y']['toff'] == 4} == {98}
+
+    command = preview(['verify', 'MOTOR=B'])
+    plan = dataset.load_json(dataset.RESULTS_HOME / 'verify-plan.json')['plan']
+    assert plan['speeds'] == [26, 50, 98]
+    assert all('weak peak' in point['reason'] for point in plan['points'][:2])
+    assert main(command) == 0
+    with pytest.raises(SystemExit, match='Verify B.*50 mm/s'):
+        save(review)
+    assert not printer.uploads and not printer.restarts
+
+
+def test_tune_does_not_offer_verify_with_a_tmc2660_on_the_other_axis(monkeypatch):
+    cfg = printer_cfg().replace('tmc2209 stepper_y]\nuart_pin', 'tmc2660 stepper_y]\ncs_pin')
+    printer = connect_printer(monkeypatch, SOURCES[-1], cfg)
+
+    def vibration(move):
+        speed = move['speed']
+        level = max(3000, 4100 - 100 * abs(speed - 60), 3350 - 50 * abs(speed - 92))
+        return level if move['chips']['tmc2209 stepper_x']['toff'] == 3 else level * 0.8
+
+    printer.front.vibration = vibration
+    front = tune_through(printer, monkeypatch, COMPARE_TOFF + ['--motor', 'a', '--save'])
+    assert_clean(front)
+    assert '92 mm/s' in result()['lines'][0]
+    assert not any('CHOPPER_VERIFY' in line for line in front.console)
+    with pytest.raises(SystemExit, match='TMC2660'):
+        main(['verify', 'MOTOR=A'])
+    assert not (dataset.RESULTS_HOME / 'verify-plan.json').exists()
+    assert not printer.uploads and not printer.restarts
+
+
+def test_a_scan_with_one_peak_per_motor_can_auto_save_both(monkeypatch):
+    printer = connect_printer(monkeypatch, SOURCES[-1], printer_cfg())
+    assert_clean(tune_through(printer, monkeypatch, COMPARE_TOFF + ['--save']))
+    assert printer.restarts == 1
+    saved = chips(printer.front)
+    assert saved['tmc2209 stepper_x']['toff'] == saved['tmc2209 stepper_y']['toff'] == 4

@@ -286,7 +286,8 @@ def build_parser() -> argparse.ArgumentParser:
     u.add_argument('--speed', type=_speed, default=None,
                    help='skip the resonance scan and tune at this speed (mm/s); needs --motor a or b')
     u.add_argument('--save', action='store_true',
-                   help='save only motors compared with your settings, then restart Klipper')
+                   help='save and restart Klipper only with a clear gain, lower vibration in both '
+                        'directions in every final round and no other peaks to check')
     u.add_argument('--iterations', type=int, default=1)
     add_ranges(u)
     u.add_argument('--tpfd', type=_tpfd, default=tmc.SEARCH_SPACE.tpfd,

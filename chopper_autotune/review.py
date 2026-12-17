@@ -57,11 +57,39 @@ def comparison(rounds, chosen, current, stock) -> dict:
               'selected': magnitudes(chosen)}
     if current in rounds and chosen != current:
         result['directions'] = direction_changes(rounds[chosen], rounds[current], 0)
+        # A lower mean can hide a worse round. Compare the paired readings before rounding.
+        result['lower_by_direction'] = [
+            sum(a['magnitudes'][i] < b['magnitudes'][i] for a, b in zip(rounds[chosen], rounds[current]))
+            for i in (0, 1)]
     return result
 
 
 def compared(manifest: dict) -> bool:
     return bool((manifest.get('tune_comparison') or {}).get('current'))
+
+
+def vibration_ratio(selected: list, reference: list) -> float:
+    """Treat a ratio that displays as 1.00x as no clear change."""
+    ratio = mean(reference) / mean(selected)
+    return 1.0 if round(ratio, 2) == 1 else ratio
+
+
+def autosave_reason(result: dict) -> str:
+    """Why a changed motor needs the owner's decision before writing the batch."""
+    from .collect import BACK_TO_BACK_ROUNDS
+    n = BACK_TO_BACK_ROUNDS
+    counts = result.get('lower_by_direction')
+    if (not isinstance(counts, list) or len(counts) != 2
+            or not all(type(count) is int and 0 <= count <= n for count in counts)
+            or len(result['selected']) != n or len(result['yours']) != n):
+        return 'missing final comparisons'
+    forward, reverse = counts
+    if forward < n or reverse < n:
+        return 'rounds with lower vibration vs yours (forward %d/%d, reverse %d/%d)' % (
+            forward, n, reverse, n)
+    if vibration_ratio(result['selected'], result['yours']) <= 1:
+        return 'no clear change in vibration vs yours'
+    return ''
 
 
 def vibration(selected: list, reference: list) -> str:
@@ -72,8 +100,8 @@ def vibration(selected: list, reference: list) -> str:
     higher = sum(a > b for a, b in zip(selected, reference))
     if lower != n and higher != n:
         return 'inconclusive (%d/%d lower)' % (lower, n)
-    ratio = mean(reference) / mean(selected)
-    if round(ratio, 2) == 1:
+    ratio = vibration_ratio(selected, reference)
+    if ratio == 1:
         return 'no clear change'
     return '%+.1f%% (%d/%d)' % ((1 / ratio - 1) * 100, n, n)
 

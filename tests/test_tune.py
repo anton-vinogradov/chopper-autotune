@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from chopper_autotune import tmc, tune
+from chopper_autotune import review, tmc, tune
 from chopper_autotune.cli import build_parser
 from chopper_autotune.dataset import Dataset
 from chopper_autotune.moonraker import MoonrakerError
@@ -52,7 +52,8 @@ def make_dataset(tmp_path, axis, toff, winner=True):
         'axis': axis, 'search': 'descent', 'driver': '2209', 'stepper': 'stepper_' + axis,
         'speeds': [58 if axis == 'x' else 52], 'motor_settings': {'stepper_' + axis: {}},
         'tune_comparison': {'current': tmc.KLIPPER_DEFAULT.fields(), 'selected': [1000] * 4,
-                            'defaults': [1040] * 4, 'yours': [1040] * 4},
+                            'defaults': [1040] * 4, 'yours': [1040] * 4,
+                            'lower_by_direction': [4, 4]},
         'trim': 0.1, **({'winner': combo.fields()} if winner else {})})
     ds.append({'id': 'a', 'kind': 'move', 'status': 'ok', **combo.fields(),
                'score': {'median_magnitude': 1000.0}})
@@ -123,6 +124,63 @@ def test_the_summary_gives_the_gain_over_klipper_defaults_with_two_decimals(tmp_
     assert 'B 0/5/7/5 at 52 mm/s only. Vibration vs yours (Klipper defaults) -3.8% (4/4)' in finals[-1]
 
 
+@pytest.mark.parametrize('last_reverse', [1000, 1000.1, 1100])
+def test_auto_save_checks_every_return_even_when_both_means_improve(last_reverse):
+    def stroke(forward, reverse):
+        return {'magnitudes': [forward, reverse], 'magnitude': (forward + reverse) / 2}
+
+    current = tmc.KLIPPER_DEFAULT
+    candidate = tmc.Chopper(2, 4, 5, 0)
+    rounds = {current: [stroke(1000, 1000)] * 4,
+              candidate: [stroke(700, 900)] * 3 + [stroke(700, last_reverse)]}
+    measured = review.comparison(rounds, candidate, current, current)
+    assert max(measured['directions']) < 0
+    assert 'reverse 3/4' in review.autosave_reason(measured)
+
+
+def test_auto_save_defers_a_gain_the_summary_calls_unclear():
+    measured = {'selected': [997] * 4, 'yours': [1000] * 4, 'lower_by_direction': [4, 4]}
+    assert 'no clear change' in review.autosave_reason(measured)
+
+
+def test_auto_save_requires_direction_results_even_after_four_wins_on_average():
+    assert review.autosave_reason({'selected': [900] * 4, 'yours': [1000] * 4})
+
+
+def test_an_unreadable_scan_cannot_pass_as_a_single_peak(tmp_path):
+    run = Dataset.open(make_dataset(tmp_path, 'x', 8)).manifest()
+    scan = tune.verify.scan_context('x', SimpleNamespace(completed_scan=tmp_path / 'lost'), 58)
+    warning, previews = tune.autosave_review([run], {'x': scan})
+    assert 'No motors saved' in warning and 'scan' in warning
+    assert not previews
+
+
+@pytest.mark.parametrize('driver', ['2209', '2660'])
+def test_extra_peaks_still_hold_the_save_when_verify_is_unavailable(tmp_path, driver):
+    run = Dataset.open(make_dataset(tmp_path, 'x', 8)).manifest()
+    scan = dict(checkpoints=[dict(speed=32, uncertain=True), dict(speed=58)])
+    if driver == '2660':
+        run.update(driver=driver, verification=dict(scan, edges={'tmc2660 stepper_x': 0}))
+    else:
+        run['steppers'] = ['stepper_x', 'stepper_x1']
+    warning, previews = tune.autosave_review([run], {'x': scan})
+    assert 'No motors saved' in warning and '32 mm/s' in warning
+    assert not previews
+
+
+def test_auto_save_rejects_a_result_replaced_after_the_summary(tmp_path, monkeypatch):
+    from chopper_autotune import analyze
+    root = make_dataset(tmp_path, 'x', 8)
+    ds = Dataset.open(root)
+    expected = ds.manifest()
+    ds.update_manifest(winner=tmc.Chopper(2, 4, 5, 0).fields())
+    mk = moonraker({'tmc2209 stepper_x': {'driver_toff': 3}})
+    monkeypatch.setattr(analyze, 'Moonraker', lambda url: mk)
+    monkeypatch.setattr(analyze, 'run_save', lambda *args: pytest.fail('saved another result'))
+    with pytest.raises(SystemExit, match='review expired'):
+        analyze.run_save_latest(tune_args(save=True), 'A', [ds.root], expected=[expected])
+
+
 def test_tune_save_saves_what_save_with_the_motors_of_the_run_saves(tmp_path, monkeypatch):
     # one way to save a run: SAVE=1 now is CHOPPER_SAVE MOTOR=<its motors> later
     from pathlib import Path
@@ -131,11 +189,13 @@ def test_tune_save_saves_what_save_with_the_motors_of_the_run_saves(tmp_path, mo
     from chopper_autotune import analyze, extruder
     from chopper_autotune.cli import build_parser
     from chopper_autotune.dataset import save_json
+    from test_rail import resonance_at
     roots = {'x': make_dataset(tmp_path, 'x', 8), 'y': make_dataset(tmp_path, 'y', 6)}
     extruder.save_winner_state('2209', tmc.Chopper(3, 7, 6, 0))    # not a motor of these runs
     monkeypatch.setattr(analyze, 'dataset_dirs', lambda: [Path(roots[axis]) for axis in 'xy'])
     # the config holds other registers than the runs found
     settings = {'tmc2209 stepper_' + axis: {'driver_toff': 3} for axis in 'xy'}
+    monkeypatch.setattr(tune.Klippy, 'settings', lambda self: settings)
     told = []
     mk = moonraker(settings, gcode=told.append)
     monkeypatch.setattr(analyze, 'Moonraker', lambda url: mk)
@@ -147,7 +207,8 @@ def test_tune_save_saves_what_save_with_the_motors_of_the_run_saves(tmp_path, mo
     monkeypatch.setattr(tune, 'find_socket', lambda explicit=None: '<sock>')
     monkeypatch.setattr(tune.Klippy, 'connect', lambda self, sock=None: self)
     monkeypatch.setattr(tune.Klippy, 'close', lambda self: None)
-    monkeypatch.setattr(tune, 'scan', lambda kl, args, popup: (0, 58, 58))
+    resonance_at(monkeypatch, 58)
+    Dataset.open(roots['y']).update_manifest(speeds=[58])
     monkeypatch.setattr(tune, 'collect', lambda kl, args, popup: (0, roots[args.axis]))
 
     # a run of motor A alone leaves B's newer result unsaved

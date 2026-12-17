@@ -2186,7 +2186,7 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
     }
     if hasattr(args, 'tune_scan') and not hw.twins and hw.autotune is None:
         from .verify import tune_context
-        manifest['verification'] = tune_context(kl, kl.settings(), args.axis, args.tune_scan, speeds[0])
+        manifest['verification'] = tune_context(kl, kl.settings(), args.axis, args.tune_scan)
     ds = Dataset.create(root, manifest)
     done = set()
     if resuming:

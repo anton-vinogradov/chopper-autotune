@@ -1,14 +1,15 @@
 """One-command pipeline: resonance speed scan + register descent per motor, optional save.
 
-The second motor is seeded with the first one's winner automatically; with --save
-only winners compared with the owner's settings can be written to the config.
+The first motor's winner seeds the second search. Automatic saving requires
+a clear gain in both directions and no other peaks left to check.
 """
 from __future__ import annotations
 
 from dataclasses import fields
 from pathlib import Path
 
-from . import review, tmc
+from . import review, tmc, verify
+from .cli import command_line
 from .collect import (Screen, autotune_advice, autotune_manages, check_iterations, collect,
                       driver_of, motor_label, rail_snippet, rail_steppers, rail_twins,
                       refuse_autotune_save, refuse_multi_motor, refuse_nothing_to_try,
@@ -94,12 +95,36 @@ def winner_of(root: str, args=None) -> 'tuple[dict, tmc.Chopper]':
     return manifest, ranked[0]['chopper']
 
 
+def autosave_review(changed: list[dict], scans: dict) -> tuple[str, list[str]]:
+    """Return one decision for the batch and separate preview commands for eligible motors."""
+    reasons, previews = [], []
+    for run in changed:
+        axis = run['axis']
+        motor = motor_label(axis)
+        reason = review.autosave_reason(run['tune_comparison'])
+        if reason:
+            reasons.append('Motor %s — %s.' % (motor, reason))
+        scan = scans[axis]
+        if scan.get('incomplete'):
+            reasons.append('Motor %s — could not confirm the scan results. Repeat Tune.' % motor)
+            continue
+        extra = [str(point['speed']) for point in scan['checkpoints']
+                 if point['speed'] != run['speeds'][0]]
+        if extra:
+            reasons.append('Motor %s — Tune found other peaks at %s mm/s.' % (motor, ', '.join(extra)))
+            if run.get('verification') and verify.supports_xy_drivers(run['verification']['edges']):
+                previews.append('Preview before saving: ' + command_line('verify', axis=axis))
+    if not reasons:
+        return '', []
+    warning = 'No motors saved. ' + ' '.join(reasons) + ' Keep your settings or review the result.'
+    return warning, previews
+
+
 def run_tune(args) -> int:
     check_iterations(args.iterations)
     if not args.dry_run:
         review.invalidate()
     if args.speed is not None and args.axis == 'xy':
-        from .cli import command_line
         raise SystemExit('add MOTOR=A or B: each motor has its own resonance speed. For example: %s'
                          % command_line('tune', args, axis='x'))
     axes = ['x', 'y'] if args.axis == 'xy' else [args.axis]
@@ -124,6 +149,7 @@ def run_tune(args) -> int:
             refuse_autotune_save(settings, driver_of(settings, rail[0]) or 'XXXX', *rail)
     screen = Screen(kl, True)
     winners, roots = [], []
+    scans = {}
     # the commands that tune the motors without a clear peak: the next motor may have one.
     # The console gets them however the run ends, after its verdict or before its failure
     unpeaked = []
@@ -157,8 +183,10 @@ def run_tune(args) -> int:
                     continue
                 speed = recommended
             search = collect_args(args, axis, speed, seed_root)
-            if not args.dry_run and not args.save:
-                search.tune_scan = sweep
+            if not args.dry_run:
+                # The scan also matters on rails, where Verify cannot move one motor alone.
+                scans[axis] = verify.scan_context(axis, sweep, speed)
+                search.tune_scan = scans[axis]
             code, root = collect(kl, search, popup=False)
             if code:
                 incomplete(axis, 'the register search')
@@ -188,16 +216,22 @@ def run_tune(args) -> int:
                 print(reason)
                 changed = checked = []
                 unchanged = {}
-            token = review.publish(lines, changed, unchanged) if not args.save else None
-            if changed:
-                command = save_command(changed, token)
-                tail = 'saving ' + run_motors(changed) if args.save else 'to save: ' + command
-            else:
-                tail = 'your registers stay'
+            warning, previews = autosave_review(changed, scans) if args.save else ('', [])
+            autosave = args.save and not warning
+            summary = [warning, *lines] if warning else lines
+            tail = 'your registers stay'
+            if not autosave:
+                token = review.publish(summary, changed, unchanged)
+                if changed:
+                    instruction = ('save anyway: ' if warning else 'save: ') + save_command(changed, token)
+                    tail = 'to ' + instruction
+            elif changed:
+                tail = 'saving ' + run_motors(changed)
             # The detached log is not the console. Show the same comparisons there and
             # in Results, before a requested restart clears the display.
-            screen.final('Tune done: %s — %s' % (' · '.join(lines), tail),
-                         'Done ' + run_motors(runs))
+            screen.final('Tune done: %s — %s' % (' · '.join(summary), tail),
+                         'No motors saved' if warning else 'Done ' + run_motors(runs))
+            tell_next(kl, previews)
     finally:
         tell_next(kl, unpeaked)
         kl.close()
@@ -223,9 +257,11 @@ def run_tune(args) -> int:
         if manifest.get('improvement'):
             print('# %s than Klipper defaults\n' % gain(manifest['improvement'], 1.0))
         print()
-    if args.save and checked:
+    if warning:
+        print(warning)
+    if autosave and checked:
         from .analyze import run_save_latest
-        run_save_latest(args, run_motors(checked), roots)
+        run_save_latest(args, run_motors(checked), roots, expected=changed)
     elif changed:
-        print('To save: %s' % command)
+        print('To ' + instruction)
     return 0

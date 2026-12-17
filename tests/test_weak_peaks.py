@@ -27,6 +27,18 @@ def test_issue_180_motor_b_sc2_checks_both_weak_peaks_at_step_two():
     assert all('weak peak' in point['reason'] for point in checks[:2])
 
 
+def test_a_scan_peak_below_the_local_threshold_still_needs_verification():
+    speeds = range(20, 121, 2)
+    values = [max(3000, 4100 - 100 * abs(s - 60), 3350 - 50 * abs(s - 92)) for s in speeds]
+    curve = list(zip(speeds, values))
+    tuning = peaks.find_peaks(peaks.smooth(values))
+    assert [curve[i][0] for i in tuning] == [60, 92]
+    primary = peaks.recommend(curve, tuning)
+    assert primary == 60
+    points = peaks.checkpoints(curve, values, values, primary)
+    assert [point['speed'] for point in points] == [60, 92]
+
+
 @pytest.mark.parametrize('right, expected', [(850, [22]), (851, [])])
 def test_local_threshold_includes_15_percent_above_the_higher_valley(right, expected):
     values = [200, 920, 1160, 920, right]

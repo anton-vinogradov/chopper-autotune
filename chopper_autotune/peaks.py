@@ -83,7 +83,7 @@ def _peak_warnings(i, base, raw, sides):
     if fwd != rev:
         warnings.append('forward only' if fwd else 'reverse only')
     elif not fwd:
-        warnings.append('neither direction meets the peak threshold')
+        warnings.append('neither direction meets the local peak threshold')
     return warnings
 
 
@@ -112,6 +112,9 @@ def checkpoints(curve, forward, reverse, primary, extra=()) -> 'list[dict]':
     tuning = set(find_peaks(smoothed))
     sides = [_check_peaks(smooth(values)) for values in (forward, reverse)]
     required = {i for i, (s, _) in enumerate(curve) if s in requested}
+    if primary is not None:
+        # On a high background, a peak reported by Tune can miss the local threshold.
+        required.update(tuning)
     points = []
     for i, base in _check_peaks(smoothed, required).items():
         speed = curve[i][0]

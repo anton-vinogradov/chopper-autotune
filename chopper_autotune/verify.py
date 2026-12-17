@@ -46,10 +46,15 @@ def _current(kl, settings, axis):
     return None
 
 
-def tune_context(kl, settings, axis, sweep, speed):
-    """Keep the points from this Tune's own scan inside the reviewed manifest."""
+def supports_xy_drivers(sections):
+    # Verify reads GCONF on both axes before homing. The TMC2660 has no GCONF.
+    return not any(section.startswith('tmc2660 ') for section in sections)
+
+
+def tune_context(kl, settings, axis, scan):
+    """Keep the original driver settings and scan together for a later Verify."""
     source = dict(setup=_setup(settings, axis), run_current=_current(kl, settings, axis),
-                  scan=None, checkpoints=[])
+                  **scan)
     # Klipper sets DEDGE from MCU capabilities. The config alone cannot tell
     # us how many pulses a step takes, including on the other motor during G28.
     edges = {}
@@ -62,6 +67,12 @@ def tune_context(kl, settings, axis, sweep, speed):
             lines = []
         edges[section] = tmc.parse_dump_field(lines, 'CHOPCONF', 'dedge')
     source['edges'] = edges
+    return source
+
+
+def scan_context(axis, sweep, speed):
+    """Use the same peaks for automatic saving and the optional Verify plan."""
+    source = dict(scan=None, checkpoints=[])
     if sweep is None:
         return source
     root = getattr(sweep, 'completed_scan', None)
@@ -71,11 +82,11 @@ def tune_context(kl, settings, axis, sweep, speed):
             if (scan.get('recommended_speed') == speed and not scan['issues']
                     and scan['motor'] == collect.motor_label(axis)):
                 curve = scan['curve']
-                return dict(source, scan=root.name, checkpoints=scan['checkpoints'],
+                return dict(scan=root.name, checkpoints=scan['checkpoints'],
                             bounds=[curve[0][0], curve[-1][0]])
         except ValueError:
             pass
-    # The optional check must never pick another scan or change the search itself.
+    # A missing scan must not look like a tune at an explicit speed.
     return dict(source, incomplete=True)
 
 
@@ -305,7 +316,9 @@ def run_verify(args):
         settings = kl.settings()
         collect.refuse_multi_motor(settings, args.axis)
         hw = collect.detect_hardware(kl, args.axis)
-        if hw.driver.name == '2660' or hw.autotune is not None:
+        if not supports_xy_drivers(collect.xy_driver_sections(settings)):
+            raise SystemExit('Verify cannot check the step settings with a TMC2660 on X or Y.')
+        if hw.autotune is not None:
             raise SystemExit('Verify needs readable CHOPCONF and a driver without klipper_tmc_autotune.')
         plan, original, candidate, motion = _plan(hw, settings, args)
         _show(plan, original, candidate)

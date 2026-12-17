@@ -301,6 +301,10 @@ def resonance_at(monkeypatch, speed: int = 60):
     SPEED= names the resonance of one motor alone."""
     from chopper_autotune import tune
     monkeypatch.setattr(tune, 'scan', lambda kl, args, popup=True: (0, speed, speed))
+    scan_context = tune.verify.scan_context
+    monkeypatch.setattr(tune.verify, 'scan_context', lambda axis, sweep, speed: (
+        scan_context(axis, sweep, speed) if sweep is None else
+        dict(scan='single-peak', checkpoints=[dict(speed=speed)])))
 
 
 @pytest.mark.parametrize('source', SOURCES)

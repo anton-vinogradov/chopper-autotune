@@ -28,7 +28,7 @@ def pending(monkeypatch):
                accel=1000, measure_time=0.8, cleanup_complete=True, speeds=[98],
                winner=dict(original, toff=6), tune_comparison={'current': original},
                motor_settings={'stepper_x': dict(run_current=1.5, microsteps=16, interpolate=True)},
-               verification=verify.tune_context(kl, settings, 'x', None, 98))
+               verification=verify.tune_context(kl, settings, 'x', verify.scan_context('x', None, 98)))
     ds = dataset.Dataset.create(dataset.RESULTS_HOME / 'datasets' / 'tune', run)
     review.publish(['A at 98'], [run])
     return kl, ds
@@ -256,7 +256,8 @@ def test_repeating_verify_repairs_a_failed_panel_update(pending, monkeypatch):
 def test_the_tuning_speed_is_not_enough_when_the_scan_is_incomplete(pending):
     kl, ds = pending
     sweep = SimpleNamespace(completed_scan=ds.root.parent / 'missing')
-    ds.update_manifest(verification=verify.tune_context(kl, kl.settings(), 'x', sweep, 98))
+    scan = verify.scan_context('x', sweep, 98)
+    ds.update_manifest(verification=verify.tune_context(kl, kl.settings(), 'x', scan))
     review.publish(['A at 98'], [ds.manifest()])
     with pytest.raises(SystemExit, match='incomplete Tune scan'):
         preview('SPEEDS=25,50')
