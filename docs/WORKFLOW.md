@@ -45,32 +45,40 @@ To [check other speeds before saving](COMMANDS.md#chopper_verify), preview `CHOP
 
 With [KlipperScreen](https://github.com/KlipperScreen/KlipperScreen) installed, `install.sh` adds **More → Chopper**. After an update, cancel if Tune, Current or Extruder still offers to save and restart Klipper. Restart KlipperScreen to load the updated panel.
 
-1. Clear the bed, home all axes and [check nozzle clearance](../README.md#usage). Use **1 Belts** if needed. Tap **2,4 Tune**. Confirm to start both motors' tests. Stay with the printer. Wait for the final message. Tune leaves the config unchanged.
-2. Open **Results**. If [Verify](COMMANDS.md#chopper_verify) warns about higher vibration or an unclear result, choose **Keep settings**. Tapping Save shows the warning again. Confirming it saves the Tune result despite the warning. If the warning changes while the dialog is open, reopen **Results**. Under **Last Tune**, check the speed and vibration for each motor. **Loaded settings** shows the registers Klipper loaded. [How to decide](../README.md#review).
-3. To leave without saving, tap the text or **Keep settings**. To save, check the motors on the button (**Save A**, **Save B**, **Save AB** or **Save E**) and confirm. The tool backs up the config, writes the displayed changes and restarts Klipper. Home again after the restart. If the result expired, check the latest run.
+### Tune and check before saving
 
-**3 Current** and **5 Extruder** also leave the config unchanged. The first confirmation starts the test. Only a separate confirmation in **Results** saves the result. It needs no further moves or heating.
+1. Clear the bed, home all axes and [check nozzle clearance](../README.md#usage). Tap **Tune**. Confirm to start both motors' tests. Stay with the printer. Wait for the final message. Tune leaves the config unchanged.
+2. Open **Results**. Under **Last Tune**, check the speed and vibration for each motor. **Loaded settings** shows the registers Klipper loaded.
+3. Tap **Verify A** or **Verify B** to preview a comparison without moving. Check the registers, motor speeds, move count and room for XY homing and parking. If only one speed is available, use [`SPEEDS` in the console](COMMANDS.md#chopper_verify) to add another. Cancel if a speed you care about is missing.
+4. Check the sensor mount and clear the bed. **Accept starts motion** for the selected motor. Verify switches registers temporarily. It leaves the config unchanged and keeps Klipper running. To stop the job, tap [**Stop**](COMMANDS.md#chopper_stop). Before moving again, follow the [recovery instructions](COMMANDS.md#chopper_verify).
+5. After Verify, reopen **Results**. A successful check lists the motor and speeds where vibration fell in both directions. Check the other motor separately. If vibration rose or the result was unclear, choose **Keep settings**. Save repeats the warning. Confirming it saves the Tune result despite the warning. If Verify stopped without a result, check `verify.log` and follow the recovery instructions before repeating it.
+6. To leave without saving, tap the text or **Keep settings**. To [save](../README.md#review), check the motors on the button (**Save A**, **Save B**, **Save AB** or **Save E**) and confirm. The tool backs up the config, writes the displayed changes and restarts Klipper. Home again after the restart. If a result or warning changed, reopen **Results**.
 
-- **3 Current** runs a [free-air test](COMMANDS.md#chopper_current). In **Results → Last Current**, compare the suggested current with the loaded value for each motor. A ✓ means the test ran. After saving a change, repeat **2,4 Tune** and check a print.
-- **5 Extruder** heats the hotend to **200 °C** and moves loaded filament. Stay with the printer and check that the heater turns off. If 200 °C is unsuitable, cancel and use [CHOPPER_EXTRUDER](COMMANDS.md#chopper_extruder) with a suitable `TEMP`. Check the speed and registers in **Results → Last Extruder**.
+Verify is available for a changed, unsaved Tune result on a supported motor. The panel needs the original `CHOPPER_VERIFY` macro and `verify.sh` for the preview. If the dialog does not open, tap **Results** again or check the console. Use the console to set your own speeds.
 
-**Restore → Undo all** opens a preview. If it does not appear, tap **Restore** again or check the console. Check the date, files and values. Tap **Keep settings** to cancel or **Undo all** and confirm to restore the series. [What each restore option changes](COMMANDS.md#chopper_restore)
+### Advanced
+
+Tap **Advanced** to open the other tools. **Back** returns to the main buttons. **Stop** stays in reach when you scroll.
+
+- **Belts** checks belt tension. **Motor A** and **Motor B** briefly jog the selected motor to identify its belt, then release the motors.
+- **Current** runs a [free-air test](COMMANDS.md#chopper_current). In **Results → Last Current**, compare the suggested current with the loaded value for each motor. A ✓ means the test ran. After saving a change, repeat **Tune** and check a print.
+- **Extruder** heats the hotend to **200 °C** and moves loaded filament. Stay with the printer and check that the heater turns off. If 200 °C is unsuitable, cancel and use [CHOPPER_EXTRUDER](COMMANDS.md#chopper_extruder) with a suitable `TEMP`. Check the speed and registers in **Results → Last Extruder**.
+- **Envelope** checks speed and acceleration headroom. **Map** scans motor A for peaks and quiet speeds in about two minutes.
+
+**Current** and **Extruder** leave the config unchanged. Saving in **Results** requires a separate confirmation and no further moves or heating.
+
+With sensorless homing on X or Y, **Current** and **Envelope** show ✗. Both need a physical switch to check for lost steps. With multiple motors on X or Y, **Current** shows ✗. **Map** shows ✗ only with multiple motors on X ([#129](https://github.com/anton-vinogradov/chopper-autotune/issues/129)). Tap a marked button for the reason. No command runs. If you skip Current, one Tune is enough.
 
 ### Other controls
 
-- **Envelope** — the optional speed/acceleration headroom check;
+- **Restore → Undo all** opens a preview. If it does not appear, tap **Restore** again or check the console. Check the date, files and values. Tap **Keep settings** to cancel or **Undo all** and confirm to restore the series. [What each restore option changes](COMMANDS.md#chopper_restore)
 - **Restore → Backup** undoes only the last save, even if you tap it twice. **Klipper defaults** resets the chopper registers and keeps `run_current`. Restoring A or B clears the measurements for both and the ✓ marks for Belts, Current, Envelope and Map. Restoring only E keeps them.
-- **Show** — set the defaults and the tuned registers in turn on **both** motors and do coordinated moves so you can *hear* the whole printer change; it reports the drop in vibration of both motors together, not of each motor;
-- **Motor A** / **Motor B** — jog just that motor for a moment so you can see which physical motor and belt it is, then release the motors so you can reach in;
+- **Show** plays Klipper defaults and saved settings on both motors in turn. Listen for a difference. Its vibration result covers both motors together.
 - **Results** also lists run currents and measured skip thresholds, belt measurements, speed and acceleration limits (`350+` means the whole tested range held), and resonance peaks and dips.
-- **Map** — the resonance map for motor A (~2 min): which speeds ring (VFAs) vs stay quiet;
-- **Stop** — the same as `CHOPPER_STOP` in the [command reference](COMMANDS.md#command-reference): stop the running job that moves the printer.
 
 The idle table compares the loaded registers to Klipper defaults. For A and B a percentage appears only for an individual test against Klipper defaults at a known speed. The measured registers must match the loaded ones. A minus sign means less vibration, a plus sign more. The figure comes from the latest individual test with `CHOPPER_TUNE`, `CHOPPER_COLLECT`, a single-motor `CHOPPER_DEMO` or `CHOPPER_DEMO REPORT=1`. **Show** measures both motors together and leaves these figures unchanged. The extruder figure comes from `CHOPPER_EXTRUDER DEMO=1`.
 
 Use the console for `CHOPPER_COLLECT`, `CHOPPER_ANALYZE`, `CHOPPER_FIND_SPEED`, `CHOPPER_STATUS` and custom parameters.
-
-On a printer that homes X or Y sensorless (`virtual_endstop` in `endstop_pin`), the **3 Current** and **Envelope** buttons show ✗. Both commands detect lost motor steps by moving the head slowly into the endstop, so they need a physical switch. With a second motor on X or Y, **3 Current** shows ✗. **Map** maps motor A (`stepper_x`), so it shows ✗ only with a second motor on X. Neither command works yet on an axis with two motors ([#129](https://github.com/anton-vinogradov/chopper-autotune/issues/129)). Tapping such a button shows why and sends nothing to the printer. On such a printer the plan is 1 Belts, one Tune, then 5 Extruder: without Current there is no second Tune.
 
 ## SSH
 

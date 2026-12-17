@@ -320,7 +320,7 @@ def test_save_never_falls_back_to_an_older_run_when_the_hearing_skips_the_newest
                   [tmc.Chopper(3, toff, 0, 0) for toff in range(5, 9)])
     with pytest.raises(SystemExit, match=r'^motor A: re-run CHOPPER_TUNE with AUDIBLE_KHZ=31: '
                                          r'SKIP_AUDIBLE skips all of 02_new$'):
-        save_latest(monkeypatch, tmp_path, ['--audible-khz', '31', '--skip-audible'])
+        save_latest(monkeypatch, tmp_path, ['--motor', 'A', '--audible-khz', '31', '--skip-audible'])
     assert '01_old' not in capsys.readouterr().out
 
 
@@ -328,11 +328,11 @@ def test_save_and_save_last_keep_an_extruder_winner_the_hearing_skips(monkeypatc
     from chopper_autotune import extruder
     whining = {'driver': '2209', 'fields': {'tbl': 3, 'toff': 7, 'hstrt': 0, 'hend': 0},
                **tmc.Hearing().manifest_fields()}
-    assert save_latest(monkeypatch, tmp_path, [], whining)['extruder'] == whining
+    assert save_latest(monkeypatch, tmp_path, ['--motor', 'E'], whining)['extruder'] == whining
     with pytest.raises(SystemExit, match=r'^motor E: re-run CHOPPER_EXTRUDER with AUDIBLE_KHZ=30: '
                                          r'SKIP_AUDIBLE skips its stored winner '
                                          r'tbl3_toff7_hstrt0_hend0, which runs below 30 kHz$'):
-        save_latest(monkeypatch, tmp_path, ['--skip-audible'], whining)
+        save_latest(monkeypatch, tmp_path, ['--motor', 'E', '--skip-audible'], whining)
     with pytest.raises(SystemExit, match=r'stored winner .* runs below 30 kHz'):
         extruder.extruder_tune(None, build_parser().parse_args(['extruder', '--save-last',
                                                                 '--skip-audible']))
@@ -367,10 +367,10 @@ def test_save_says_when_the_hearing_replaces_a_recorded_winner(tmp_path, capsys)
 def test_an_extruder_winner_hears_as_its_tune_did(monkeypatch, tmp_path):
     fields = {'tbl': 3, 'toff': 7, 'hstrt': 0, 'hend': 0}                 # 20.8 kHz
     before = {'driver': '2209', 'fields': fields}                        # heard at 20 kHz
-    assert save_latest(monkeypatch, tmp_path, ['--skip-audible'], before)['extruder'] == before
+    assert save_latest(monkeypatch, tmp_path, ['--motor', 'E', '--skip-audible'], before)['extruder'] == before
     tuned = dict(before, **tmc.Hearing(31000).manifest_fields())
     with pytest.raises(SystemExit, match=r'AUDIBLE_KHZ=31: .* runs below 31 kHz$'):
-        save_latest(monkeypatch, tmp_path, ['--skip-audible'], tuned)
+        save_latest(monkeypatch, tmp_path, ['--motor', 'E', '--skip-audible'], tuned)
 
 
 def test_compare_says_when_the_two_sides_hear_differently(tmp_path, capsys):

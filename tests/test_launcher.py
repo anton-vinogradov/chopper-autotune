@@ -135,9 +135,11 @@ def test_analyze_detaches_only_an_apply_or_a_save(tmp_path, args, detached):
 
 @pytest.mark.parametrize('args, detached', [
     (['DRY_RUN=1'], False), (['MOTOR=A', 'dry_run=On'], False), (['--dry-run'], False),
-    (['DRY_RUN=0'], True), (['MOTOR=A'], True), ([], True),
+    ([], False), (['DRY_RUN=0'], False), (['SKIP_AUDIBLE=1'], False), (['REVIEW=abc'], False),
+    (['MOTOR=A'], True), (['motor=b', 'DRY_RUN=0'], True), (['--motor', 'ab'], True),
+    (['--motor=e'], True), (['DRY_RUN=1', 'MOTOR=AB'], False),
 ])
-def test_save_runs_only_a_dry_run_in_the_foreground(tmp_path, args, detached):
+def test_save_runs_the_default_preview_and_dry_runs_in_the_foreground(tmp_path, args, detached):
     # a dry run's lines go straight to the console; a save restarts Klipper through
     # Moonraker, which waits while RUN_SHELL_COMMAND holds Klipper's queue: detached
     called = launched(tmp_path, 'save.sh', args)

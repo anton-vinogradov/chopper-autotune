@@ -684,15 +684,34 @@ def changed(mk) -> 'set[str]':
 
 @pytest.mark.parametrize('motor, saved', [
     ('A', {'stepper_x'}), ('B', {'stepper_y'}), ('E', {'extruder'}), ('ae', {'stepper_x', 'extruder'}),
-    (None, {'stepper_x', 'stepper_y', 'extruder'})])
+    ('AB', {'stepper_x', 'stepper_y'}), ('ABE', {'stepper_x', 'stepper_y', 'extruder'})])
 def test_save_writes_only_the_motors_it_is_given(runs, save, motor, saved):
     # a tester who re-tuned motor A would otherwise write motor B's older, noisy result too
     runs('01_y', 'y', B, age=60)
     runs('02_x', 'x', A)
     extruder_run(E)
-    mk = save(*(['MOTOR=' + motor] if motor else []))
+    mk = save('MOTOR=' + motor)
     assert changed(mk) == saved
     assert mk.scripts[-1] == 'RESTART'
+
+
+@pytest.mark.parametrize('params', [(), ('DRY_RUN=0',)])
+def test_save_without_motor_previews_even_an_older_extruder_result_without_writing(runs, save, params):
+    extruder_run(E, age=3600)
+    runs('01_y', 'y', B)
+    runs('02_x', 'x', A)
+    mk = save(*params)
+    assert mk.files == {'printer.cfg': CFG_ABE}
+    assert not mk.uploads and not mk.deletes and 'RESTART' not in mk.scripts
+    lines = console(mk)
+    assert any('preview only' in line and 'MOTOR=AB ' in line and 'MOTOR=ABE' in line
+               for line in lines)
+    assert [line[:7] for line in lines if ': would save ' in line] == ['motor A', 'motor B', 'motor E']
+
+
+def test_save_without_motor_leaves_legacy_backups_in_place(save):
+    mk = save(mk=split_config())
+    assert mk.uploads == [] and mk.deletes == []
 
 
 def test_the_console_names_the_registers_and_the_run_of_each_motor_before_the_restart(runs, save):
@@ -701,7 +720,7 @@ def test_the_console_names_the_registers_and_the_run_of_each_motor_before_the_re
     runs('01_y', 'y', B, age=60)
     runs('02_x', 'x', A)
     extruder_run(E, age=30)
-    mk = save()
+    mk = save('MOTOR=ABE')
     when = datetime.fromtimestamp(os.path.getmtime(extruder.STATE)).strftime('%Y-%m-%d %H:%M')
     assert console(mk) == ['motor A: saving %s from run 02_x%s' % (A.label(), TBL0_A),
                            'motor B: saving %s from run 01_y' % B.label(),
@@ -725,8 +744,8 @@ def test_a_dry_run_shows_the_same_lines_and_writes_nothing(runs, save):
     runs('01_y', 'y', B, age=60)
     runs('02_x', 'x', A)
     extruder_run(E, age=30)
-    saved = save()
-    dry = save('DRY_RUN=1')
+    saved = save('MOTOR=ABE')
+    dry = save('MOTOR=ABE', 'DRY_RUN=1')
     assert console(dry) == [line.replace(': saving ', ': would save ') for line in console(saved)] \
         + ['DRY_RUN=1: nothing written, Klipper keeps running']
     assert dry.uploads == [] and 'RESTART' not in dry.scripts
@@ -760,7 +779,7 @@ def test_a_motor_whose_run_kept_its_registers_is_not_rewritten(runs, save):
     own = tmc.Chopper(0, 2, 2, 12)
     runs('01_x', 'x', own, kept=True)
     runs('02_y', 'y', B, age=60)
-    mk = save(mk=started({'printer.cfg': config_on(CFG_ABE, stepper_x=own)}))
+    mk = save('MOTOR=ABE', mk=started({'printer.cfg': config_on(CFG_ABE, stepper_x=own)}))
     assert rewritten(mk, config_on(CFG_ABE, stepper_x=own)) == {'stepper_y'}
     assert console(mk)[0] == ('motor A: your registers %s stay. In run 01_x, neither the winner '
                               'nor Klipper defaults was quieter than them in all 4 rounds'
@@ -928,7 +947,7 @@ def test_runs_from_before_the_last_restore_are_not_saved(runs, save, monkeypatch
         confirm_whole_files(mk, monkeypatch)
     else:
         restore(mk, monkeypatch, 'BACKUP' if backup else 'DEFAULTS')
-    mk = save()
+    mk = save('MOTOR=ABE')
     assert console(mk) == ['motor A: not saving run 01_x: it is older than the last CHOPPER_RESTORE '
                            'that rolled this motor back. Saving it would undo that rollback. To save '
                            'it anyway: CHOPPER_ANALYZE DATASET=%s SAVE=1' % old,
@@ -940,7 +959,7 @@ def test_runs_from_before_the_last_restore_are_not_saved(runs, save, monkeypatch
     assert mk.uploads == [] and 'RESTART' not in mk.scripts
     runs('02_x', 'x', B, age=-60)
     extruder_run(E, age=-60)
-    assert changed(save()) == {'stepper_x', 'extruder'}
+    assert changed(save('MOTOR=ABE')) == {'stepper_x', 'extruder'}
 
 
 @pytest.mark.parametrize('files, printing, failure', [
@@ -980,7 +999,7 @@ def test_a_test_reads_no_datasets_but_its_own(save, tmp_path, monkeypatch):
 
 
 def test_with_nothing_to_save_klipper_keeps_running(save):
-    mk = save()
+    mk = save('MOTOR=ABE')
     assert console(mk) == ['motor A: no tuning run to save', 'motor B: no tuning run to save',
                            'motor E: no CHOPPER_EXTRUDER run to save',
                            'Nothing to save, Klipper keeps running']
@@ -1006,7 +1025,7 @@ def test_save_skips_a_motor_with_a_twin_and_saves_the_rest(runs, save):
     runs('01_x', 'x', A)
     runs('02_y', 'y', B)
     extruder_run(E)
-    mk = save(mk=FakeMoonraker({'printer.cfg': CFG_ABE}, settings={'stepper_x': {}, 'stepper_x1': {}}))
+    mk = save('MOTOR=ABE', mk=FakeMoonraker({'printer.cfg': CFG_ABE}, settings={'stepper_x': {}, 'stepper_x1': {}}))
     assert changed(mk) == {'stepper_y', 'extruder'}
     assert console(mk)[0].startswith('motor A: tune motor A again: its dataset measured stepper_x '
                                      'alone, the config drives the axis with stepper_x, stepper_x1 now')
@@ -1048,7 +1067,7 @@ def test_save_skips_an_extruder_winner_klipper_would_not_load(runs, save):
     stale = tmc.Chopper(2, 4, 7, 10)
     extruder_run(stale, driver='2660')
     files = {'printer.cfg': CFG_ABE.replace('tmc2209 extruder', 'tmc2660 extruder')}
-    mk = save(mk=FakeMoonraker(files))
+    mk = save('MOTOR=ABE', mk=FakeMoonraker(files))
     assert 'driver_TOFF: 8' in mk.files['printer.cfg'] and 'driver_TOFF: 4' not in mk.files['printer.cfg']
     assert console(mk)[2].startswith('motor E: refusing to save %s to [tmc2660 extruder]' % stale.label())
     with pytest.raises(SystemExit, match='Klipper refuses'):
@@ -1247,13 +1266,13 @@ def test_a_second_backup_finds_nothing_to_put_back(monkeypatch):
 def test_a_backup_after_a_hand_put_the_lines_back_still_rolls_the_save_back(runs, save, monkeypatch):
     # the next CHOPPER_SAVE would write the rolled-back registers again
     runs('01_x', 'x', A, age=60)
-    mk = save()
+    mk = save('MOTOR=ABE')
     mk.files['printer.cfg'], mk.scripts = CFG_ABE, []
     backup(mk, monkeypatch)
     assert console(mk) == ['Nothing to put back from the last save, made %s: the lines it wrote '
                            'already have the values they had before it. Klipper keeps running' % when(mk)]
     mk.scripts = []
-    save(mk=mk)
+    save('MOTOR=ABE', mk=mk)
     assert console(mk)[0].startswith('motor A: not saving run 01_x: it is older than the last '
                                      'CHOPPER_RESTORE')
     assert mk.files['printer.cfg'] == CFG_ABE
@@ -1562,7 +1581,7 @@ def test_the_console_hears_of_the_old_copies_before_the_first_write(monkeypatch,
 
 def test_with_nothing_to_save_the_old_copies_move_all_the_same(save):
     # else Klipper reads the old registers until a save that writes something
-    mk = save(mk=split_config())
+    mk = save('MOTOR=ABE', mk=split_config())
     assert console(mk) == [STEPPERS_COPY, 'motor A: no tuning run to save',
                            'motor B: no tuning run to save', 'motor E: no CHOPPER_EXTRUDER run to save',
                            'Nothing to save, Klipper keeps running']
@@ -1579,7 +1598,7 @@ def test_the_old_copies_stay_while_printing(save):
     mk = split_config()
     mk.printing = True
     with pytest.raises(SystemExit, match='busy printing'):
-        save(mk=mk)
+        save('MOTOR=ABE', mk=mk)
     assert console(mk) == [] and mk.uploads == [] and mk.deletes == []
 
 
@@ -2022,7 +2041,7 @@ def test_a_record_with_the_copies_beside_the_files_still_rolls_back_by_its_lines
     mk = saved_with_copies_beside_the_files()
     mk.files['printer.cfg'] += AUTOSAVE
     if moved_by_a_save:
-        save(mk=mk)
+        save('MOTOR=ABE', mk=mk)
     mk.scripts = []
     backup(mk, monkeypatch)
     assert mk.files['printer.cfg'] == BEFORE_SAVE + AUTOSAVE
@@ -2256,7 +2275,7 @@ def test_a_motor_whose_winner_the_config_already_has_is_not_rewritten(runs, save
     extruder_run(E)
     when = datetime.fromtimestamp(os.path.getmtime(extruder.STATE)).strftime('%Y-%m-%d %H:%M')
     config = config_on(CFG_ABE, stepper_x=A, extruder=E)
-    mk = save(mk=started({'printer.cfg': config}))
+    mk = save('MOTOR=ABE', mk=started({'printer.cfg': config}))
     assert rewritten(mk, config) == {'stepper_y'} and mk.scripts[-1] == 'RESTART'
     assert console(mk) == [
         'motor A: the config already has %s, the result of run 01_x, so there is nothing to write'
@@ -2267,7 +2286,7 @@ def test_a_motor_whose_winner_the_config_already_has_is_not_rewritten(runs, save
     for params in (['MOTOR=AE'], ['MOTOR=AE', 'DRY_RUN=1']):
         mk = save(*params, mk=started({'printer.cfg': config}))
         assert mk.uploads == [] and 'RESTART' not in mk.scripts
-        assert console(mk)[:2] == [line for line in console(save(mk=started(
+        assert console(mk)[:2] == [line for line in console(save('MOTOR=ABE', mk=started(
             {'printer.cfg': config}))) if not line.startswith('motor B')]
     # a register without its line runs at the driver's stock value: so do the winner's
     runs('03_y', 'y', tmc.Chopper(2, 3, 5, 0))
@@ -2478,7 +2497,7 @@ def test_a_restore_of_one_motor_keeps_the_runs_of_the_others_to_save(runs, save,
     assert all((analyze.RESULTS_HOME / name).exists() for name in analyze.STALE_ON_RESTORE)
     restore(FakeMoonraker({'printer.cfg': CFG_ABE}), monkeypatch, 'DEFAULTS', 'MOTOR=B')
     assert not any((analyze.RESULTS_HOME / name).exists() for name in analyze.STALE_ON_RESTORE)
-    mk = save()
+    mk = save('MOTOR=ABE')
     assert changed(mk) == {'stepper_x'}
     assert console(mk)[1:] == [
         'motor B: not saving run 02_y: it is older than the last CHOPPER_RESTORE that rolled this '
@@ -2528,7 +2547,7 @@ def test_a_rollback_holds_back_the_runs_of_the_motors_it_rolled_back_alone(runs,
         else:
             restore(mk, monkeypatch, *step)
     mk.scripts = []
-    save(mk=mk)
+    save('MOTOR=ABE', mk=mk)
     assert [line[len('motor ')] for line in console(mk) if 'rolled this motor back' in line] \
         == list(rolled)
     assert [line[len('motor ')] for line in console(mk) if ': saving ' in line] \

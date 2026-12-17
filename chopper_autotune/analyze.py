@@ -5,6 +5,7 @@ Works offline on a collected dataset; the printer is only needed for --apply.
 from __future__ import annotations
 
 import configparser
+import copy
 import fnmatch
 import functools
 import hashlib
@@ -1294,17 +1295,25 @@ def tell(mk, lines: 'list[str]'):
 
 def run_save_latest(args, motors: 'str | None' = None, runs: 'list[Path] | None' = None,
                     *, expected: 'list[dict] | None' = None) -> int:
-    """CHOPPER_SAVE: write the newest result of each motor (motors: letters of A, B and E,
-    MOTOR= by default) into the config, one restart for the batch. Before it the console
-    gets a line per motor: the registers and their run, or why the motor is not saved.
+    """Preview all three motors or write the selected ones with one restart.
     runs: the datasets to take the motors' runs from instead of all; CHOPPER_TUNE SAVE=1
     passes its own, newer than any CHOPPER_RESTORE whatever the clock says.
     expected: the exact manifests that passed Tune's automatic save checks."""
+    token = getattr(args, 'review', None)
+    motors = motors or args.motor
+    lines = []
+    if not motors:
+        if token is not None:
+            raise SystemExit('Copy the complete CHOPPER_SAVE command with MOTOR and REVIEW.')
+        motors = 'ABE'
+        args = copy.copy(args)
+        args.dry_run = True
+        lines.append('No MOTOR: preview only. To save the latest registers, use CHOPPER_SAVE '
+                     'MOTOR=AB for the gantry or MOTOR=ABE to include the extruder.')
     mk = Moonraker(args.url)
     loaded = mk.settings()
     # Klipper read the old copies at its last start: each motor is weighed against the
     # config as Klipper reads it once they are gone
-    token = getattr(args, 'review', None)
     if token is not None:
         pending = load_json(review.path())
         if isinstance(pending, dict) and pending.get('kind') in ('current', 'extruder'):
@@ -1314,8 +1323,8 @@ def run_save_latest(args, motors: 'str | None' = None, runs: 'list[Path] | None'
     from_tune = token is not None or runs is not None
     stale = old_copies(mk, True)[2]
     settings = settings_without(loaded, stale)
-    lines, refusals, items, extruder_state = [], [], [], None
-    for motor in motors or args.motor:
+    refusals, items, extruder_state = [], [], None
+    for motor in motors:
         since = 0.0 if runs else last_restore(motor)
         if motor == 'E':
             line, extruder_state, refused = extruder_choice(args, settings, since)
@@ -1327,7 +1336,7 @@ def run_save_latest(args, motors: 'str | None' = None, runs: 'list[Path] | None'
         lines.append(line)
         if refused:
             refusals.append(line)
-    checked = review.confirm(token, motors or args.motor, items) if from_tune else None
+    checked = review.confirm(token, motors, items) if from_tune else None
     # Tune read these datasets before deciding to save. A changed winner or a missing
     # motor must cancel the whole write, just as it would with a manual REVIEW code.
     if runs is not None and checked.runs != expected:
