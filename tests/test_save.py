@@ -899,7 +899,7 @@ def test_incomplete_validation_allows_analysis_but_no_recommendation_or_write(
     root = runs('02_x', 'x', top=A, validate=3)
     monkeypatch.setattr(analyze, 'Moonraker', lambda url: pytest.fail('contacted the printer'))
     titles = []
-    monkeypatch.setattr(analyze, 'write_report', lambda ranked, driver, hearing, title, path:
+    monkeypatch.setattr(analyze, 'write_report', lambda ranked, driver, hearing, title, path, **kwargs:
                         titles.append(title))
     argv = ['analyze', str(root)]
     assert analyze.run_analyze(build_parser().parse_args(argv)) == 0
