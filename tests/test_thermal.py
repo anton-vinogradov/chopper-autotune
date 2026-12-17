@@ -58,6 +58,8 @@ class StatusKl:
                            'gcode_move': {'speed_factor': 1.0}}}
 
     def gcode_output(self, script):
+        if script == 'DUMP_TMC STEPPER=stepper_x REGISTER=CHOPCONF':
+            return ['// CHOPCONF: 00400053 toff=3 hstrt=5 tpfd=4']
         return []
 
     def subscribe_accel(self, chip):

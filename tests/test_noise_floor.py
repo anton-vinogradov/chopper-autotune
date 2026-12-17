@@ -43,6 +43,8 @@ class MotorKl:
                 self.motor_on = True        # holding since the last job: only park() switches it off
 
     def gcode_output(self, script):
+        if script == 'DUMP_TMC STEPPER=stepper_x REGISTER=CHOPCONF':
+            return ['// CHOPCONF: 00000622 toff=2 hstrt=2 hend=12']
         return []
 
     def subscribe_accel(self, chip):
