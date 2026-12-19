@@ -8,9 +8,9 @@ from __future__ import annotations
 from dataclasses import fields
 from pathlib import Path
 
-from . import review, tmc, verify
+from . import parameters, review, tmc, verify
 from .cli import command_line
-from .collect import (Screen, autotune_advice, autotune_goal, autotune_manages, check_iterations, collect,
+from .collect import (Screen, autotune_advice, autotune_goal, autotune_manages, collect,
                       detect_hardware, driver_of, motor_label, rail_of, rail_snippet, rail_steppers,
                       rail_twins, refuse_autotune_save, refuse_if_printing, refuse_live_changes,
                       refuse_multi_motor, refuse_nothing_to_try,
@@ -150,12 +150,9 @@ def record_completed_tune(runs, settings):
 
 
 def run_tune(args) -> int:
-    check_iterations(args.iterations)
+    parameters.check_tune(args)
     if not args.dry_run:
         review.invalidate()
-    if args.speed is not None and args.axis == 'xy':
-        raise SystemExit('add MOTOR=A or B: each motor has its own resonance speed. For example: %s'
-                         % command_line('tune', args, axis='x'))
     axes = ['x', 'y'] if args.axis == 'xy' else [args.axis]
     kl = Klippy(find_socket(args.socket)).connect()
     settings = kl.settings()

@@ -10,6 +10,7 @@ from __future__ import annotations
 import math
 import os
 
+from . import parameters
 from .collect import (KLIPPY_DIR, Screen, ThermalGuard, confirmed, coupled_xy, detect_hardware,
                       enter_spreadcycle, exit_spreadcycle, fit_row, full_steps_per_mm, home_xy,
                       rail_twins, refuse_blind_z_hop, refuse_corexz, refuse_if_printing,
@@ -242,8 +243,7 @@ def awd_note(settings: dict, motors: 'list[str]') -> str:
 
 def envelope(kl: Klippy, args) -> int:
     from .collect import motor_label
-    if args.min_speed > args.max_speed:
-        raise SystemExit('MIN_SPEED must not exceed MAX_SPEED. Nothing moved.')
+    parameters.check_bounds(args)
     motors = ['x', 'y'] if args.axis == 'xy' else [args.axis]
     hw = {m: detect_hardware(kl, m, accel=False) for m in motors}
     board = hw[motors[0]]

@@ -7,7 +7,7 @@ import re
 import signal
 import sys
 
-from . import tmc
+from . import parameters, tmc
 from .jobs import printer_lock
 from .tmc import Range                  # not from collect: parse before numpy loads
 
@@ -249,7 +249,6 @@ def macro_reason(message: str, command: str) -> str:
 def command_line(command: str, args=None, **changes) -> str:
     """The console line of a run of `command`: the parameters of `args` that differ from
     their defaults, with `changes` (by dest) applied, so it can be pasted as is."""
-    from .collect import motor_label
     values = dict(vars(args) if args else {}, **changes)
     subparsers = next(action for action in build_parser()._actions
                       if isinstance(action, argparse._SubParsersAction))
@@ -269,7 +268,7 @@ def command_line(command: str, args=None, **changes) -> str:
         elif isinstance(value, tmc.Chopper):
             value = ','.join(str(field) for field in (value.tbl, value.toff, value.hstrt, value.hend))
         elif action.dest == 'axis':
-            value = ''.join(motor_label(axis) for axis in value)
+            value = ''.join(parameters.motor_label(axis) for axis in value)
         params.append('%s=%s' % (macro_key(action.option_strings[0]),
                                  '%g' % value if isinstance(value, float) else value))
     return ' '.join([macro_name(command)] + params)
@@ -658,6 +657,7 @@ def main(argv=None) -> int:
         args.dataset = args.dataset_opt
 
     try:
+        parameters.check_launch(args)
         # Tune defaults to raw captures for the search after the speed scan.
         if getattr(args, 'raw', False) is not False and not args.dry_run:
             from .dataset import raw_storage

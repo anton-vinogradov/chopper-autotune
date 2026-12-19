@@ -7,7 +7,7 @@ from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
-from . import __version__, check_results
+from . import __version__, check_results, parameters
 from .collect import (OVERHEAD_CSV_SEC, OVERHEAD_STREAM_SEC, ForceMove, RunStopped, Screen,
                       check_motor_settings, confirmed, default_dataset_root, detect_hardware,
                       enter_spreadcycle, measure_baseline, measure_move, motor_label, now,
@@ -262,8 +262,7 @@ def _scan_complete(ds: Dataset) -> bool:
 def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | None]':
     """(exit code, the resonance speed to tune at, the speed that vibrates most): None
     for a speed not found, both None for a dry run, an abort or an incomplete scan."""
-    if min(args.min_speed, args.step, args.iterations) < 1:
-        raise SystemExit('MIN_SPEED, STEP and ITERATIONS must be positive. Nothing moved.')
+    parameters.check_scan(args)
     args.source = 'csv' if args.csv else 'stream'
     if args.trim is None:
         args.trim = 0.25 if args.csv else 0.1

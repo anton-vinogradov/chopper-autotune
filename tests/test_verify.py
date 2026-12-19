@@ -168,8 +168,8 @@ def test_verification_stays_separate_from_other_active_printer_jobs(pending):
     with cli.printer_lock(tune), pytest.raises(SystemExit, match='running'):
         preview('SPEEDS=25,50')
     with cli.printer_lock(check):
-        for cmd in (['tune'], ['verify'], ['analyze', '--apply'], ['analyze', '--save'],
-                    ['save'], ['restore']):
+        for cmd in (['tune'], ['verify', 'MOTOR=A'], ['analyze', '--apply'], ['analyze', '--save'],
+                    ['save', 'MOTOR=AB'], ['restore', 'BACKUP=1']):
             with pytest.raises(SystemExit, match='running'):
                 cli.main(cmd)
 

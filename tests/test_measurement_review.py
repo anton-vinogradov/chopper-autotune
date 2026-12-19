@@ -130,6 +130,14 @@ def test_measurement_review_expires_after_a_slope_change(monkeypatch, kind, pin,
     assert not mk.uploads and not mk.restarts
 
 
+def test_invalid_tune_keeps_current_confirmation(printer):
+    record = measure(printer, 'current')
+    with pytest.raises(SystemExit, match='MOTOR='):
+        main(['tune', 'SPEED=60'])
+    assert save(record, 'DRY_RUN=1') == 0
+    assert not printer.uploads and not printer.restarts
+
+
 @pytest.mark.parametrize('kind', ['current', 'extruder'])
 def test_failed_measurement_cancels_the_previous_save(printer, monkeypatch, kind):
     record = measure(printer, 'current')

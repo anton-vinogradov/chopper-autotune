@@ -19,7 +19,7 @@ from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
-from . import review, tmc, verify_save
+from . import parameters, review, tmc, verify_save
 from .dataset import (NON_TUNING_MODES, Dataset, RESULTS_HOME, load_json, measured_steppers,
                       move_combo, save_json, valid_magnitude, valid_move, validation_incomplete,
                       write_json, written)
@@ -1346,24 +1346,12 @@ def run_restore_config(args) -> int:
     mk = Moonraker(args.url)
     undo_all = getattr(args, 'all', False)
     token = getattr(args, 'review', None)
-    if sum((args.defaults, args.backup, undo_all)) != 1:
-        raise SystemExit('pick one: DEFAULTS=1 (stock chopper registers), BACKUP=1 (last save) '
-                         'or ALL=1 (preview the series)')
-    if token is not None and not (undo_all or args.backup):
-        raise SystemExit('REVIEW requires ALL=1 or BACKUP=1')
-    if undo_all and args.motor:
-        raise SystemExit('leave MOTOR out: ALL=1 covers every motor in the series')
-    if args.backup and args.motor:
-        raise SystemExit('leave MOTOR out: BACKUP=1 puts back the whole last save, every motor '
-                         'in it. To set only %s to Klipper\'s default registers: CHOPPER_RESTORE '
-                         'DEFAULTS=1 MOTOR=%s' % (motors_text(args.motor), args.motor))
+    parameters.check_restore(args)
     from .collect import refuse_if_printing
     refuse_if_printing(mk, 'not touching the config')
     restore_times()  # Check the previous record before changing any config file.
     if args.backup:
         return restore_backup(mk, args.whole_files, token)
-    if args.whole_files is not None:
-        raise SystemExit('WHOLE_FILES requires BACKUP=1')
     if undo_all:
         return history.restore_all(mk, token)
     review.invalidate()
@@ -1373,7 +1361,7 @@ def run_restore_config(args) -> int:
     sections = [section for section in tuned_tmc_sections(files) if section_motor(section) in motors]
     if not sections:
         raise SystemExit('no tuned TMC sections found for %s: %s Klipper\'s default registers'
-                         % (motors_text(motors), 'it already runs' if len(motors) == 1
+                         % (parameters.motors_text(motors), 'it already runs' if len(motors) == 1
                             else 'they already run'))
     # stock registers are a property of the driver: a 2240 restored to the 2209 values
     # would sit in a third state that is neither stock nor tuned
@@ -1392,13 +1380,6 @@ def section_motor(section: str) -> str:
     from .collect import motor_label
     stepper = section.split()[1]
     return 'E' if stepper == 'extruder' else motor_label(stepper[len('stepper_')])
-
-
-def motors_text(motors: str) -> str:
-    """'motor B', 'motors A and E', 'motors A, B and E'."""
-    if len(motors) == 1:
-        return 'motor ' + motors
-    return 'motors %s and %s' % (', '.join(motors[:-1]), motors[-1])
 
 
 MOTOR_AXES = {'A': 'x', 'B': 'y'}
@@ -1553,9 +1534,8 @@ def run_save_latest(args, motors: 'str | None' = None, runs: 'list[Path] | None'
     token = getattr(args, 'review', None)
     motors = motors or args.motor
     lines = []
+    parameters.check_save(motors, token)
     if not motors:
-        if token is not None:
-            raise SystemExit('Copy the complete CHOPPER_SAVE command with MOTOR and REVIEW.')
         motors = 'ABE'
         args = copy.copy(args)
         args.dry_run = True

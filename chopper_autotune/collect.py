@@ -20,11 +20,12 @@ from typing import Optional
 
 import numpy as np
 
-from . import __version__, tmc
+from . import __version__, parameters, tmc
 from .dataset import (NON_TUNING_MODES, Dataset, RESULTS_HOME, measured_steppers, measurement_id,
                       recorded_motor_settings, save_json, valid_move, valid_score, validation_incomplete)
 from .klippy import ACCEL_SECTIONS, ConsoleFenceLost, Klippy, KlippyDisconnected, KlippyError, find_socket
 from .metrics import parse_accel_csv, transients, vibration_score, window
+from .parameters import motor_label
 
 CSV_WAIT_SEC = 30.0
 MOVE_MARGIN = 0.4
@@ -51,13 +52,6 @@ THERMAL_LIMIT_C = 100.0
 # temperature (#133: an ADC_TEMP of 0 read as -265 C and would pass any limit)
 PLAUSIBLE_DIE_C = (-40.0, 165.0)
 PREFLIGHT_SEC = 1.5           # Klipper polls an enabled driver once a second
-
-
-def motor_label(axis: str) -> str:
-    """Name the driver we tune by its motor, not its axis. The chopper is a property of
-    the motor, so on any kinematics A = stepper_x, B = stepper_y — and on CoreXY those
-    two steppers *are* motors A and B (the head moves on a diagonal, not along one)."""
-    return {'x': 'A', 'y': 'B'}.get(axis.lower(), axis.upper())
 
 
 def coupled_xy(kinematics: str) -> bool:
@@ -884,8 +878,6 @@ def refuse_nothing_to_try(driver: tmc.Driver, space: tmc.Space, hearing: tmc.Hea
     takes no combo of the ranges under the hysteresis cap, or SKIP_AUDIBLE skips them all
     (TBL and TOFF alone set the chopper frequency, so no other register can lift it above
     the limit)."""
-    if space.toff == tmc.Range(0, 0):
-        raise SystemExit('drop TOFF=0 to use the default range. Zero disables the driver.')
     combos = space.combos(driver)
     if not combos:
         # the action first: the display shows its first characters (failure_display)
@@ -2200,12 +2192,6 @@ def save_command(manifests: 'list[dict]', review: 'str | None' = None) -> str:
     return command_line('save', motor=run_motors(manifests), review=review)
 
 
-def check_iterations(iterations: int):
-    # On a resume, negative iterations could cancel the extra validation moves.
-    if iterations < 1:
-        raise SystemExit('ITERATIONS must be at least 1')
-
-
 def planned_moves(hw: Hardware, args, candidates: int, speeds: 'list[int]') -> int:
     """Count both directions at each speed, allowing for every validation round."""
     iterations = candidates * args.iterations
@@ -2232,9 +2218,7 @@ def extra_moves_on_resume(ds: Dataset, args, plan, done: set, space: tmc.Space) 
 
 
 def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
-    check_iterations(args.iterations)
-    if args.validate < 0:
-        raise SystemExit('VALIDATE must be 0 or more')
+    parameters.check_collect(args)
     args.source = 'csv' if args.csv else 'stream'
     if args.trim is None:
         args.trim = 0.25 if args.csv else 0.1
@@ -2256,8 +2240,6 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
     refuse_nothing_to_try(hw.driver, space, hearing)
 
     speeds = list(args.speed.values())
-    if min(speeds) <= 0:
-        raise SystemExit('SPEED must be positive, got %s' % min(speeds))
     accel = motion.accel(args.accel, max(speeds), args.measure_time)
     limit = motion.limit
     fitted = fit_measure_time(speeds, accel, limit, args.measure_time, keep_limit=bool(hw.twins))
