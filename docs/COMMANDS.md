@@ -236,7 +236,12 @@ The show of both motors refuses only when the config gives both motors the same 
 
 **Without `REVIEW`**, the command selects the latest **registers** for each requested motor when you run it. An interrupted run can leave an older result selected. Check the run names with `DRY_RUN=1` before writing. To save a current from a measurement, include `REVIEW`.
 
-When saving changes, the command backs up the config and restarts Klipper once. The console lists the saved registers and runs and explains any skipped motors.
+Save backs up each config file it edits and reuses matching copies. After saving, it restarts Klipper once. The console lists the saved registers and runs and explains any skipped motors.
+
+**If Save loses contact with Moonraker**, wait for the connection to return.
+
+- If you see `You can retry the same Save command`, preview the original command with `DRY_RUN=1`. Check the result before retrying. Save checks the settings again.
+- If Save cannot rule out a write to Moonraker, the code expires. Compare the config, `chopper-autotune/backups/` and `chopper-autotune/last-save.json` before restarting Klipper or repeating the measurement.
 
 **When a motor is skipped**
 

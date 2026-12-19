@@ -2217,7 +2217,9 @@ def test_an_upload_names_its_folder_where_moonraker_creates_it(monkeypatch, name
     sent = []
 
     def urlopen(req, timeout):
-        sent.append(req.data.decode())
+        body = req.data.read()
+        assert req.get_header('Content-length') == str(len(body))
+        sent.append(body.decode())
         return contextlib.closing(io.BytesIO(b'{}'))
     monkeypatch.setattr('urllib.request.urlopen', urlopen)
     Moonraker().upload_config(name, 'text')
