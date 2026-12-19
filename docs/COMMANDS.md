@@ -197,13 +197,15 @@ Verify leaves the config untouched and Klipper running. The read-only check can 
 
 Check how much vibration readings vary at one speed with the same motor settings. You can run this check without Tune. It leaves the config, Tune results, Verify warnings and Save decisions unchanged.
 
-Use a Cartesian, CoreXY or H-Bot printer with one carriage, one motor per X/Y axis, an accelerometer and `FORCE_MOVE`. Kalico’s `limited_*` modes have separate axis limits and are unsupported. The selected motor must already use spreadCycle. The test also checks the active motion limits and how each controller counts steps. If it cannot read the controller settings or the driver disagrees, it stops before homing. Both drivers must support register readback. A TMC2660 or klipper_tmc_autotune on either axis rules out this check.
+Use a Cartesian, CoreXY or H-Bot printer with one carriage, one motor per X/Y axis, an accelerometer and `FORCE_MOVE`. Kalico’s `limited_*` modes have separate axis limits and are unsupported. The selected motor must already use spreadCycle. Both drivers must support register readback. A TMC2660 or klipper_tmc_autotune on either axis rules out this check.
 
 1. **Preview without motion.** Wait for the printer to finish other jobs. Enter `CHOPPER_REPEATABILITY MOTOR=B SPEED=98`. Choose `MOTOR=A` or `MOTOR=B`. Set `SPEED` to the belt speed in whole mm/s, above zero and within the printer limits. Lower it if the stroke won't fit. Use `SOCKET` only to specify a custom Klipper socket path.
 2. Check the motor, current, speed, travel and acceleration. Secure the sensor, clear the bed and check nozzle clearance. If you added `DRY_RUN=1` to preview without a code, repeat the command without that option to get one.
 3. **Copy the entire command with `REVIEW` to start.** Each new code replaces the previous one and works once for the exact plan. If the code is rejected, preview again without `REVIEW`.
 
-The tool checks both drivers, homes X/Y, parks at the center and measures vibration at rest. It makes 16 measurement moves in eight forward and return pairs, then homes X/Y again.
+The tool checks the active motion limits and how the controller and each driver count steps. If it cannot confirm the step settings or detects an X/Y offset or an active bed mesh, it stops before motion and leaves the settings untouched.
+
+After these checks, the tool homes X/Y, parks at the center and measures vibration at rest. It makes 16 measurement moves in eight forward and return pairs, then homes X/Y again.
 
 **Stopping and recovery.** Use [`CHOPPER_STOP`](#chopper_stop) and wait. X/Y may still move to home. If a print starts during the check, stop the print and rehome X/Y before moving. A driver warning or failed readback can also leave X/Y unhomed. Check the drivers with `DUMP_TMC` and check cooling after a thermal stop. Then [recover axis positions](SETUP.md#homing-and-driver-temperature) before continuing.
 
