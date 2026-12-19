@@ -7,19 +7,22 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
 
 from . import __version__
-from .collect import (OVERHEAD_CSV_SEC, OVERHEAD_STREAM_SEC, ForceMove, Screen, check_motor_settings,
-                      confirmed, coupled_xy, default_dataset_root, detect_hardware, enter_spreadcycle,
-                      exit_spreadcycle, fit_row, live_chopper, measure_baseline, now, refuse_if_printing,
-                      refuse_multi_motor, report_motor_settings, run_restore)
+from .collect import (OVERHEAD_CSV_SEC, OVERHEAD_STREAM_SEC, ForceMove, GantryUnhomed, RegistersStuck,
+                      PrinterBusy, RunStopped, Screen, check_motor_settings,
+                      confirm_home_registers, confirmed, coupled_xy, default_dataset_root,
+                      detect_hardware, exit_spreadcycle, fit_row, live_chopper,
+                      live_stealth, measure_baseline, now, refuse_if_printing, refuse_multi_motor,
+                      release_gantry, report_motor_settings, resume_after_park, run_restore)
 from .dataset import Dataset, load_json, save_json, scan_id, valid_move
 from .find_speed import (build_curve, build_speed_plan, find_peaks, find_valleys, planned_ids,
                          refuse_a_failed_scan, run_sweep, write_report)
-from .klippy import Klippy, find_socket
+from .klippy import Klippy, KlippyError, find_socket
 
 BAR_WIDTH = 32
 NEAR_WINDOW = 40            # mm/s around a target speed to look for a quieter alternative
@@ -151,6 +154,40 @@ def run_resonance_map(args) -> int:
         kl.close()
 
 
+def read_map_settings(kl, hw, previous):
+    """Use one live chopper for the entire sweep, even across a G28 or a resume."""
+    try:
+        live = live_chopper(kl, hw.stepper, hw.driver)
+        stealth = live_stealth(kl, hw.stepper, hw.driver) if hw.driver.spreadcycle_switch else False
+    except (KlippyError, OSError, ValueError) as failure:
+        raise RunStopped('Check DUMP_TMC on %s. Cannot read the map settings (%s). Nothing moved.'
+                         % (hw.stepper, failure)) from failure
+    if live is None or stealth is None:
+        raise RunStopped('Check DUMP_TMC on %s. Cannot confirm the map registers and mode. '
+                         'Nothing moved.' % hw.stepper)
+    if previous is not None and live != previous:
+        raise RunStopped('Start a new dataset without DATASET=. Cannot confirm the same '
+                         'live registers for this map. Nothing moved.')
+    hw.baseline = live
+    hw.stealth = hw.driver.spreadcycle_switch if stealth else None
+
+
+def prepare_map(motion: ForceMove, previous: dict | None):
+    kl, hw = motion.kl, motion.hw
+    motion.preflight()
+    try:
+        refuse_if_printing(kl)
+        # Thermal preflight enables the motors. This also lets us read the settings
+        # klipper_tmc_autotune applies when a driver wakes up.
+        read_map_settings(kl, hw, previous)
+        motion.park()
+    except PrinterBusy:
+        raise  # A print that started during the temperature poll owns the motors.
+    except BaseException:
+        run_restore(lambda: release_gantry(kl))
+        raise
+
+
 def resonance_map(kl: Klippy, args) -> int:
     args.source = 'csv' if args.csv else 'stream'
     if args.trim is None:
@@ -219,6 +256,9 @@ def resonance_map(kl: Klippy, args) -> int:
     done = ds.done_ids()
     planned = planned_ids(plan, args.iterations)
     resume = bool(done & planned)
+    if stored.get('cleanup_complete') is False:
+        raise SystemExit('Start a new dataset without DATASET=. The previous map could not '
+                         'confirm the driver settings. Check DUMP_TMC before moving.')
     if resume:
         if not stored.get('scan_registers'):
             raise SystemExit('start a new dataset without DATASET=: this map did not record '
@@ -228,24 +268,34 @@ def resonance_map(kl: Klippy, args) -> int:
     started = time.time()
     screen = Screen(kl, hw.display)
     clear_state(hw.motor)
-    motion.prepare()
+    prepare_map(motion, stored['scan_registers'] if resume else None)
+    live = hw.baseline
+    started_sweep = False
     try:
         measure_baseline(hw, ds, args, done)         # the noise floor: motors still off
-        # APPLY can change the live registers without changing printer.cfg.
-        # Read after enabling the stepper, when its toff is no longer zero.
-        live = enter_spreadcycle(kl, hw, restores=False)
-        if hw.autotune is None:
-            live = live_chopper(kl, hw.stepper, hw.driver)
-        if resume and stored['scan_registers'] != live:
-            raise SystemExit('start a new dataset without DATASET=: cannot confirm the same '
-                             'live registers for this map')
-        if not resume:
-            ds.update_manifest(scan_registers=live)
-        print('Map registers: %s' % (live or 'unknown. This run cannot be resumed'))
+        hw.settled = True
+        if hw.stealth:
+            print('stealthChop is active: forcing spreadCycle for the test')
+        try:
+            resume_after_park(kl, hw)
+        except (KlippyError, OSError, ValueError) as failure:
+            raise GantryUnhomed('Cannot confirm the map settings (%s). Check DUMP_TMC.'
+                                % failure) from failure
+        ds.update_manifest(scan_registers=live, cleanup_complete=False)
+        started_sweep = True
+        print('Map registers: %s' % live)
         failed = run_sweep(hw, ds, args, plan, accel, screen, motion, done)
+    except RegistersStuck as failure:
+        # Map has no candidate to undo. A later successful read cannot prove
+        # which registers were active during the sweep.
+        raise GantryUnhomed(str(failure)) from failure
     finally:
-        print('Homing')
-        run_restore(lambda: exit_spreadcycle(kl, hw), home=kl, after=(ds.flush_raw,))
+        unsafe = isinstance(sys.exc_info()[1], GantryUnhomed)
+        print('Checking driver settings before homing')
+        restored = run_restore(lambda: exit_spreadcycle(kl, hw),
+                               lambda: confirm_home_registers(kl, hw), home=kl, after=(ds.flush_raw,))
+        if started_sweep and restored and not unsafe:
+            ds.update_manifest(cleanup_complete=True)
 
     refuse_a_failed_scan(ds, hw.motor, planned)
     curve = build_curve(ds)
@@ -253,7 +303,7 @@ def resonance_map(kl: Klippy, args) -> int:
         raise SystemExit('no successful measurements')
 
     path = str(root / 'report.html')
-    title = 'resonance map: motor %s (%s), current registers %s' % (hw.motor, hw.stepper, live or 'unknown')
+    title = 'resonance map: motor %s (%s), current registers %s' % (hw.motor, hw.stepper, live)
     if not complete_map(ds, planned) or failed:
         write_report(curve, [], 'incomplete ' + title, path, incomplete=True)
         print('Report for incomplete map: %s' % path)

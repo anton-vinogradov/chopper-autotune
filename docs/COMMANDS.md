@@ -349,13 +349,17 @@ Only a complete map shows peaks, dips and `PRINT_SPEED` advice in **Results**. S
 
 **If Results says “Repeat Map A” or “Repeat Map B”**, the panel and `CHOPPER_ENVELOPE` have skipped an older summary. Smoothing could swap peaks and dips even on a complete scan. Use [`check.py --dataset <folder>`](CHECK.md) to recalculate peaks from saved readings without moving the printer. To refresh the panel, choose **Advanced → Map** and repeat only the indicated motor’s scan.
 
-If a move is missing, check the log. Repeat `CHOPPER_MAP` with the same motor and settings and pass the run folder as `DATASET=`. The printer homes and parks before checking the live registers. Only missing moves are measured. Wait for the run to finish before reading `report.html`. An interrupted run can leave the previous report in that folder.
+Map switches off both X and Y when parking. If a temporary `TOFF` would be lost, Map names the driver and stops before moving.
 
-Start a new map without `DATASET=` if the settings changed or the run has duplicates, overflow warnings or invalid readings. Do the same for older maps without `scan_registers` in `manifest.json`. A single run can finish without a register reading, but it cannot be resumed. `CHOPPER_FIND_SPEED` uses stock registers and needs its own folder.
+**Register checks.** Map checks the registers Klipper reports for the selected driver before each home and after each park. Keep the settings unchanged throughout the run. A change between checks can go unnoticed. If Map cannot confirm the registers, it stops without another home and tries to release X/Y. Check the driver with `DUMP_TMC` and [check the printer](SETUP.md#homing-and-driver-temperature) before moving again.
+
+**Resume.** If a move is missing, check the log. Repeat `CHOPPER_MAP` with the same motor and settings and pass the run folder as `DATASET=`. Map checks the live registers against the saved values before moving. It measures only missing moves. Wait for the run to finish before reading `report.html`. An interrupted run can leave the previous report in that folder.
+
+Start a new map without `DATASET=` if the settings changed or the run has duplicates, overflow warnings or invalid readings. Do the same if `manifest.json` lacks `scan_registers` or shows `cleanup_complete: false`. `CHOPPER_FIND_SPEED` uses stock registers and needs its own folder.
 
 The scan moves the printer without editing the configuration. An axis with two motors is refused for now, before anything moves ([#129](https://github.com/anton-vinogradov/chopper-autotune/issues/129)).
 
-Use `DRY_RUN=1` to preview the plan.
+Use `DRY_RUN=1` to preview the plan. The preview skips live register checks.
 
 Map saves scores and a plot by default (`NO_RAW=1`). Use `NO_RAW=0` to keep accelerometer samples. Streaming trims `TRIM=0.1` from each end of the cruise window. With `CSV=1` the default is `TRIM=0.25` at each end of the full capture.
 

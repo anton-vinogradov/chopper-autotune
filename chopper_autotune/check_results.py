@@ -182,6 +182,8 @@ def _scan(report, manifest, moves):
         issues.remove('failed')
     curve = [[s, statistics.median(values[s])] for s in sorted(values)]
     tuning = report['mode'] == 'find-speed'
+    if not tuning and manifest.get('cleanup_complete') is False:
+        issues.append('cleanup_incomplete')
     magnitudes = [m for _, m in curve]
     peaks = [] if issues else find_peaks(smooth(magnitudes) if tuning else magnitudes)
     report.update(curve=curve, peaks=[curve[i][0] for i in peaks], checkpoints=[],
