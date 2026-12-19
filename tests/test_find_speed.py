@@ -3,6 +3,7 @@ import pytest
 from chopper_autotune.dataset import Dataset
 from chopper_autotune.find_speed import (build_curve, cruise_for, find_peaks, recommend,
                                          scan_id, smooth)
+from conftest import parked_query
 
 
 def test_motor_b_in_issue_180_selects_the_smoothed_peak_at_104():
@@ -62,6 +63,7 @@ def test_scan_sweeps_on_stock_registers_and_restores(tmp_path, monkeypatch):
 
     class FakeKl:
         path = '<sock>'
+        request = staticmethod(parked_query)
 
         def __init__(self):
             self.scripts = []

@@ -10,7 +10,7 @@ import math
 
 from . import tmc
 from .collect import (ForceMove, GantryUnhomed, Hardware, RegistersStuck, RunStopped,
-                      ThermalGuard, autotune_goal,
+                      ThermalGuard, autotune_goal, check_force_move_xy,
                       confirm_home_registers, driver_of, exit_spreadcycle, gear_factor, home_xy, motor_label,
                       rail_steppers, rail_twins, refuse_after_shutdown, refuse_blind_z_hop, refuse_if_printing,
                       restore_chopper, restore_drivers, run_restore,
@@ -131,13 +131,15 @@ def refuse_cut(caps: dict, speed: float, what: str):
                             what, cap, speed))
 
 
-def rails_first(settings: dict, axes: 'list[str]', run: str) -> 'list[str]':
+def rails_first(kl: Klippy, settings: dict, axes: 'list[str]', run: str) -> 'list[str]':
     """The axes of a run of both motors, a rail before a motor alone on its axis: that one
     runs with every X/Y motor off (FORCE_MOVE), and before the rail's run its motors would
     come back on apart, unsynced. Said where both kinds meet."""
     rails = [axis for axis in axes if rail_twins(settings, axis)]
     if not rails or len(rails) == len(axes):
         return axes
+    # Check the second motor before the pair starts moving.
+    check_force_move_xy(kl)
     ordered = sorted(axes, key=lambda axis: axis not in rails)
     alone = next(axis for axis in ordered if axis not in rails)
     print('note: motor %s goes first, because motor %s runs alone on its axis, with every X/Y '

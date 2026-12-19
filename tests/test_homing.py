@@ -12,6 +12,7 @@ from chopper_autotune.collect import (PARK_INTERVAL_MOVES, ZNotHomed, homing_z_h
                                       park, refuse_blind_z_hop, rehome_unless_hot, release_gantry,
                                       run_restore)
 from chopper_autotune.klippy import KlippyError
+from conftest import motion_status
 
 Z_HOP = 10.0
 SAFE_Z_HOME = {'safe_z_home': {'z_hop': Z_HOP}}
@@ -36,6 +37,13 @@ class SafeZHomeKl:
 
     def absolute_coordinates(self):
         return True
+
+    def is_printing(self):
+        return False
+
+    def request(self, method, params=None):
+        assert method == 'objects/query'
+        return {'status': motion_status(150, 150, self.z)}
 
     def stepper_states(self):
         return {'stepper_x': True, 'stepper_y': True, 'stepper_z': True, 'extruder': True}

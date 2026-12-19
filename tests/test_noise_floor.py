@@ -12,6 +12,7 @@ from chopper_autotune import tmc
 from chopper_autotune.cli import build_parser
 from chopper_autotune.collect import Hardware
 from chopper_autotune.dataset import Dataset
+from conftest import parked_query
 
 ENABLE = re.compile(r'SET_STEPPER_ENABLE STEPPER="?stepper_x"? ENABLE=([01])')
 
@@ -20,6 +21,7 @@ class MotorKl:
     """Records G-code and follows whether stepper_x is energized, the way Klipper does."""
     path = '<sock>'
     overflows = 0
+    request = staticmethod(parked_query)
 
     def __init__(self):
         self.scripts = []

@@ -17,6 +17,10 @@ For commands that move the printer, use positive, finite values for `ACCEL` and 
 
 **Temporary TOFF.** A single-motor test with `FORCE_MOVE` can switch both X and Y off. Without a dedicated `enable_pin`, Klipper restores the configured `TOFF` the next time it enables the motor. Verify, Repeatability, Tune, Collect, Find Speed, Demo and Map check both axes before enabling the motors for these tests. If the run stops because a temporary `TOFF` would be lost, check the named stepper. To keep the value, update the config before restarting Klipper. To discard it, restart without saving. Leave the registers unchanged throughout the test.
 
+**X/Y offsets.** Tune, Collect, Find Speed, Demo, Map, Verify and Repeatability need unshifted X/Y coordinates when they use `FORCE_MOVE` for a single motor. An offset can move the parking point too close to the end of the axis. The tool checks X/Y before homing, after each parking `G28` and at the center reported by Klipper. It leaves offsets unchanged. Z and E offsets do not trigger this check.
+
+If the run stops, check `SET_GCODE_OFFSET` and `G92` in your macros. If the head missed the center, also check your homing and parking macros. Wait until the printer is idle, restore unshifted X/Y coordinates and home X/Y before retrying.
+
 ## CHOPPER_TUNE
 
 > **First run.** Leave `SAVE=1` out so you can [review the result](../README.md#review) first. If the speed scan or search fails, or final validation is incomplete, `CHOPPER_TUNE SAVE=1` saves no motors from that run.

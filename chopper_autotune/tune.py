@@ -161,7 +161,7 @@ def run_tune(args) -> int:
     if any(rail_twins(settings, axis) for axis in axes):
         # say it now, not after the other motor's tune
         refuse_rail_run(kl, args.csv, args.dry_run)
-    axes = rails_first(settings, axes, 'tune')
+    axes = rails_first(kl, settings, axes, 'tune')
     for axis in axes:
         # say it now, not after the speed scan
         name = driver_of(settings, 'stepper_' + axis)
