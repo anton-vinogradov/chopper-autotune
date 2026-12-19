@@ -88,24 +88,42 @@ def section(text, header, body, install, newline):
     return ''.join(lines[:start] + [comment(lines[start])] + notes + lines[end:])
 
 
-def referenced(config, name):
-    # Klipper resolves includes relative to the including file, even through
-    # symlinks. An included file can have any extension.
-    if not (config / 'printer.cfg').is_file():
-        return True  # A custom main file may lie outside the tree we can inspect.
-    todo = list(config.rglob('*.cfg'))
-    target = config / name
+def is_config_backup(name):
+    return (name.endswith('.chopper-backup.cfg')
+            or re.fullmatch(r'printer-[0-9]{8}_[0-9]{6}\.cfg', name) is not None)
+
+
+def config_roots(config):
+    # Other tools link their config directories here. Visit each directory once.
     seen = set()
+    for folder, dirs, files in os.walk(config, followlinks=True):
+        destination = os.path.realpath(folder)
+        if destination in seen:
+            dirs.clear()
+            continue
+        seen.add(destination)
+        for name in files:
+            if name.endswith('.cfg') and not is_config_backup(name):
+                yield Path(folder) / name
+
+
+def config_files(config, target):
+    # A backup or the file we installed matters only if another config includes it.
+    todo = [path for path in config_roots(config) if path != target]
+    seen = set()
+    recursive = None
     while todo:
         path = todo.pop()
-        if path in seen or path == target or not path.is_file():
+        if path in seen or not path.is_file():
             continue
-        if target.is_file() and path.samefile(target):
-            return True
         if len(seen) >= 4096:
-            return True  # Cyclic directory links or an unexpectedly large config.
+            raise OSError('Too many config files. Check for recursive includes or directory links.')
         seen.add(path)
-        for line in path.read_bytes().decode('utf-8', 'replace').splitlines():
+        lines = path.read_text(encoding='utf-8', errors='replace').splitlines()
+        yield path, lines
+        # Klipper resolves includes relative to the including file, even through
+        # symlinks. An included file can have any extension.
+        for line in lines:
             header = line.partition('#')[0].strip()
             if not header.lower().startswith('[include ') or ']' not in header:
                 continue
@@ -113,12 +131,50 @@ def referenced(config, name):
             # ends a header at the first ], newer versions at the last one.
             for end in {header.index(']'), header.rindex(']')}:
                 spec = header[9:end].strip()
+                # Kalico follows ** through directory links. Expanding one
+                # cycle can exhaust memory before we reach the file limit.
+                if '**' in Path(spec).parts:
+                    recursive = (path, spec)
+                    continue
                 for found in glob.iglob(str(path.parent / spec)):
-                    included = Path(found)
-                    if included == target:
-                        return True
-                    todo.append(included)
-    return False
+                    todo.append(Path(found))
+    if recursive:
+        raise OSError('Check recursive includes manually. Found %s [include %s].' % recursive)
+
+
+def referenced(config, name):
+    if not (config / 'printer.cfg').is_file():
+        return True  # A custom main file may lie outside the tree we can inspect.
+    target = config / name
+    try:
+        return any(path.samefile(target) for path, _ in config_files(config, target))
+    except OSError as error:
+        print('WARNING: Could not check includes. Keeping %s. %s' % (target, error))
+        return True
+
+
+def warn_conflicts(config):
+    # Klipper can silently replace a macro or reject a duplicate in another case.
+    target = config / MACROS
+    text = target.read_text(encoding='utf-8')
+    names = set(re.findall(r'^\[gcode_macro (CHOPPER_[A-Z_]+)\]$', text, re.M))
+    header = re.compile(r'^\s*\[gcode_(?:macro|shell_command)\s+(\w+)\s*\]', re.I)
+    conflicts = []
+    try:
+        for path, lines in config_files(config, target):
+            if path.samefile(target):
+                continue
+            for number, line in enumerate(lines, 1):
+                match = header.match(line)
+                if match and match[1].upper() in names:
+                    conflicts.append('%s:%d:%s' % (path, number, line))
+    except OSError as error:
+        print('WARNING: Could not check all macro names. Check your includes before using Chopper.', error)
+    if conflicts:
+        print('WARNING: other config files define chopper-autotune macro or shell command names:')
+        print('\n'.join(conflicts))
+        print('If Klipper reads both, it keeps one definition per name, and one of the two tools will not run.')
+        print('Resolve conflicts before using any macro, even a dry run. See docs/SETUP.md#macro-name-conflicts.')
 
 
 def install_module(directory):
@@ -204,11 +260,15 @@ def setup(action):
     if not (config / 'printer.cfg').is_file():
         print('No printer.cfg. Check includes of %s and %s in your main config before restarting.'
               % (MACROS, LEGACY))
+        if install:
+            print('If your main config does not already load %s, add [include %s] at the top.' % (MACROS, MACROS))
     if generated and not referenced(config, LEGACY) and not legacy.is_symlink() and read(legacy) == old:
         legacy.unlink()
-    if not install:
+    if install:
+        warn_conflicts(config)
+    else:
         for link in links:
-            if link.name == MACROS and referenced(config, MACROS):
+            if link.name == MACROS and link.is_symlink() and referenced(config, MACROS):
                 print('Kept %s because another config can include it. Check includes before removing the repo.' % link)
             elif link.is_symlink() and link.resolve() == links[link]:
                 link.unlink()

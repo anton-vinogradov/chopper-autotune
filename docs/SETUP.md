@@ -51,6 +51,7 @@ Long commands run in the background and write their full output to `~/printer_da
 Klipper keeps one macro per name. When two config files define the same section, Klipper merges them without a warning: for each option, the file it reads last wins. So a macro or a shell command of our name in a file read after `chopper_autotune.cfg` replaces ours. All our macro names start with `CHOPPER_`. Other tools use some of them too: [chopper-resonance-tuner](https://github.com/MRX8024/chopper-resonance-tuner) and [Chopper-tuning-guide](https://github.com/altzbox/Chopper-tuning-guide) define `CHOPPER_TUNE`, and the [gschpoozi](https://github.com/gm-tc-collaborators/gschpoozi) config generator defines `CHOPPER_ANALYZE` with a `chopper_analyze` shell command.
 
 - `install.sh` checks `*.cfg` files for matching macro and shell command names. Check any other files your config includes, such as `*.conf`. A replacement macro can move the printer even with `DRY_RUN=1`.
+- Both scripts check `printer-YYYYMMDD_HHMMSS.cfg` and `*.chopper-backup.cfg` backups only when another config includes them. If a pattern uses `**` as a directory, check the includes manually. The scripts keep the macro link and any old `chopper_force_move.cfg` in that case.
 - Ten seconds after every Klipper start, our self-check names each replaced macro on the display and in the console. That name then runs the other tool, not ours.
 - The KlipperScreen panel marks such a button with ⚠. Tapping it explains the conflict and sends nothing.
 

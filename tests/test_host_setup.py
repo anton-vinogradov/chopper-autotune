@@ -55,7 +55,7 @@ def test_repeated_install_and_removal_keep_links_comments_and_adjacent_sections(
     for path in (menu, moon):
         path.write_bytes(path.read_bytes().rstrip() + b'\r\n# keep\r\n[other]\r\nvalue: 4\r\n')
     run(home, 'uninstall')
-    run(home, 'uninstall')
+    assert 'WARNING' not in run(home, 'uninstall')
     assert printer.is_symlink() and printer.read_bytes() == original
     for path in (menu, moon):
         assert path.read_bytes().endswith(b'# keep\r\n[other]\r\nvalue: 4\r\n')
@@ -145,6 +145,75 @@ def test_keep_macro_and_force_move_files_included_through_other_extensions(home,
     assert legacy.exists()
     run(home, 'uninstall')
     assert legacy.exists() and (cfg / setup.MACROS).is_file()
+
+
+@pytest.mark.parametrize('name', ['printer-20261219_120000.cfg', 'printer.chopper-backup.cfg'])
+def test_uninstall_ignores_unused_backups_and_keeps_their_contents(home, name):
+    cfg = home / 'printer_data/config'
+    run(home, 'install')
+    saved = (cfg / 'printer.cfg').read_bytes()
+    (cfg / name).write_bytes(saved)
+    run(home, 'uninstall')
+    assert not (cfg / setup.MACROS).is_symlink()
+    assert (cfg / name).read_bytes() == saved
+
+
+@pytest.mark.parametrize('name, include', [
+    ('printer-2.cfg', ''),
+    ('printer-20261219_120000.cfg', 'printer-20261219_120000.cfg'),
+    ('printer-20261219_120000.cfg', 'printer-*.cfg'),
+    ('printer.chopper-backup.cfg', '*.chopper-backup.cfg'),
+])
+def test_protect_files_used_by_other_configs_or_included_backups(home, name, include):
+    cfg = home / 'printer_data/config'
+    if include:
+        (cfg / 'printer.cfg').write_text('[include %s]\n' % include)
+    (cfg / name).write_text('[include chopper_autotune.cfg]\n[include chopper_force_move.cfg]\n')
+    (cfg / setup.LEGACY).write_text('[force_move]\nenable_force_move: True\n')
+    run(home, 'install')
+    run(home, 'uninstall')
+    assert (cfg / setup.LEGACY).is_file()
+    assert (cfg / setup.MACROS).is_file()
+
+
+def test_recursive_include_requires_a_manual_check_before_removal(home):
+    cfg = home / 'printer_data/config'
+    (cfg / 'printer.cfg').write_text('[include vendor/**/*.cfg]\n')
+    vendor = cfg / 'vendor'
+    vendor.mkdir()
+    (vendor / 'one').symlink_to(vendor)
+    (vendor / 'two').symlink_to(vendor)
+    (vendor / 'extra.cfg').write_text('[printer]\n')
+    (cfg / setup.LEGACY).write_text('[force_move]\nenable_force_move: True\n')
+    assert 'vendor/**/*.cfg' in run(home, 'install')
+    assert 'vendor/**/*.cfg' in run(home, 'uninstall')
+    assert (cfg / setup.LEGACY).is_file()
+    assert (cfg / setup.MACROS).is_file()
+
+
+def test_install_warns_about_conflicts_in_numbered_configs_and_included_backups(home):
+    cfg = home / 'printer_data/config'
+    (cfg / 'printer.cfg').write_text('[include printer-*.cfg]\n')
+    (cfg / 'printer-2.cfg').write_text('[gcode_macro CHOPPER_TUNE]\n')
+    (cfg / 'printer-20261219_120000.cfg').write_text('# saved\n[gcode_shell_command chopper_stop]\n')
+    (cfg / 'printer.chopper-backup.cfg').write_text('[gcode_macro CHOPPER_MAP]\n')
+    output = run(home, 'install')
+    assert 'WARNING: other config files define' in output
+    assert 'printer-2.cfg:1:[gcode_macro CHOPPER_TUNE]' in output
+    assert 'printer-20261219_120000.cfg:2:[gcode_shell_command chopper_stop]' in output
+    assert 'printer.chopper-backup.cfg' not in output
+    assert 'chopper_autotune.cfg:' not in output
+
+
+def test_install_warns_about_conflicts_inside_a_linked_directory(home):
+    vendor = home / 'other-tuner'
+    vendor.mkdir()
+    (vendor / 'extra.cfg').write_text('[gcode_macro Chopper_Save]\n')
+    (home / 'printer_data/config/vendor').symlink_to(vendor)
+    (vendor / 'loop').symlink_to(vendor)
+    output = run(home, 'install')
+    assert 'vendor/extra.cfg:1:[gcode_macro Chopper_Save]' in output
+    assert output.count('extra.cfg:') == 1
 
 
 def test_preserve_annotated_headers_without_registering_them_twice(home):
