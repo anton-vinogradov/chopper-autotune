@@ -113,6 +113,31 @@ def test_unavailable_data_does_not_stop_other_checks(api, bad):
     result = check_host.snapshot()
     assert result['firmware'] == 'v0.13.0'
     assert result['moonraker'] == result['motors'] == result['accelerometer_configured'] == 'unknown'
+    assert result['warnings'] == []
+    assert 'secret' not in json.dumps(result)
+
+
+@pytest.mark.parametrize('kinematics, expected', [
+    ('corexy', []),
+    ('limited_corexz', ['unsupported_corexz']),
+    ('hybrid_corexz', ['unsupported_corexz']),
+    ('secret_corexz', []),
+])
+def test_corexz_warning_without_console_output_uses_only_known_kinematics(api, kinematics, expected):
+    settings = {'printer': {'kinematics': kinematics}}
+    api.responses.extend([{}, {}, {'status': {'configfile': {'settings': settings}}}])
+    result = check_host.snapshot()
+    assert result['warnings'] == expected
+    assert 'secret' not in json.dumps(result)
+
+
+def test_kalico_sensor_list_overrides_a_single_chip_without_sharing_names(api):
+    settings = {'printer': {'kinematics': 'corexy'},
+                'resonance_tester': {'accel_chips': 'adxl345 secret, adxl345 second',
+                                     'accel_chip': 'adxl345 secret'}}
+    api.responses.extend([{}, {}, {'status': {'configfile': {'settings': settings}}}])
+    result = check_host.snapshot()
+    assert result['warnings'] == ['ambiguous_accelerometer']
     assert 'secret' not in json.dumps(result)
 
 

@@ -45,7 +45,7 @@ Tune compares the candidate only at the tuning speed. Other peaks indicate untes
 
 **Why the first row can differ from the recommendation.** Look for `Selected rank` and the `n` column in `tune.log`. The best rechecked candidate enters the final comparison. The tuner then ranks all candidates again, including the extra moves. In [#180](https://github.com/anton-vinogradov/chopper-autotune/issues/180#issuecomment-7740991362) the first row had just two moves. The selected row at rank 55 had 14. Two came from the search, four from rechecks and eight from the final comparison.
 
-The final comparison measures the candidate, Klipper defaults and your current registers in turn. Each of four rounds uses fresh measurements with penalties for audible chopper frequencies and clicks. The table also applies a small penalty for frequencies just above the audible threshold and for high hysteresis. The final rounds omit that penalty ([why](SCIENCE.md#practical-rules-distilled-so-far)). Your registers stay unless the candidate or Klipper defaults is quieter in all four rounds.
+The final comparison measures the candidate, Klipper defaults and your current registers in turn. Each of four rounds uses fresh measurements with penalties for audible chopper frequencies and clicks. The table also applies a small penalty for frequencies just above the audible threshold and for high hysteresis. The final rounds omit that penalty ([why](SCIENCE.md#practical-rules-distilled-so-far)). When your registers take part, Tune recommends a change only if another set scores lower in every round. Check the sound separately.
 
 The run claims a gain over Klipper defaults only when its recommendation vibrates less than them in each round, with the penalties left out. The gain, printed with two decimals, must also be 1.01x or more, for example `1.04x less vibration`. Otherwise the run claims no gain and says why.
 
@@ -187,7 +187,7 @@ Verify flags a direction if any reading with your registers is at or below the 9
 
 Verify checks for an unhomed Z with Z hop enabled and for hot drivers. If either check fails, the previous report and Save warnings stay in place. Follow the [recovery steps](SETUP.md#homing-and-driver-temperature), then preview a new plan. An interruption during XY homing already blocks Save.
 
-Verify leaves the config untouched and Klipper running. [The read-only check](CHECK.md) can replay the latest `verification.json`. [Save](#chopper_save) tracks warnings for each motor and Tune result separately. Checking B or previewing a plan leaves A’s warning in place. A repeat with `Lower vibration` clears warnings only at the speeds it tested. A new Tune starts without the old warnings. Keep the `verify/` folder beside `review.json`. It holds the warnings for each run. For checks made before this update, read the original Verify result before saving.
+Verify leaves the config untouched and Klipper running. The read-only check can replay the latest `verification.json`. See the [example in the console, Results and JSON](CHECK.md#verify-example). [Save](#chopper_save) tracks warnings for each motor and Tune result separately. Checking B or previewing a plan leaves A’s warning in place. A repeat with `Lower vibration` clears warnings only at the speeds it tested. A new Tune starts without the old warnings. Keep the `verify/` folder beside `review.json`. It holds the warnings for each run. For checks made before this update, read the original Verify result before saving.
 
 ## CHOPPER_DEMO
 

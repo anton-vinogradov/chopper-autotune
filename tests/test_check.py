@@ -238,7 +238,9 @@ def test_read_only_check_recalculates_verification_from_moves(check, tmp_path, c
     assert 'Slope control: 2' in output and '25 mm/s reverse' in output
     content = next(tmp_path.glob('chopper-check-*.json')).read_text()
     assert 'private text' not in content + output
-    report, = json.loads(content)['runs']
+    data = json.loads(content)
+    assert 'host' not in data
+    report, = data['runs']
     assert report['outcome'] == 'lower' and report['motor'] == 'B'
     assert len(report['comparisons']) == 4 and 'records' not in report
 
@@ -259,7 +261,11 @@ def test_check_warns_about_unsupported_motion_and_ambiguous_sensors(
     assert ('Several accelerometers' in output) == ambiguous
     path, = tmp_path.glob('chopper-check-*.json')
     assert 'secret' not in output and 'secret' not in path.read_text()
-    assert 'warnings' not in json.loads(path.read_text())['host']
+    warnings = json.loads(path.read_text())['host']['warnings']
+    expected = ['unsupported_corexz']
+    if ambiguous:
+        expected.append('ambiguous_accelerometer')
+    assert sorted(warnings) == sorted(expected)
 
 
 @pytest.mark.parametrize('toff, label', [(3, 'Klipper defaults'), (4, 'custom Demo baseline')])

@@ -259,7 +259,7 @@ def resolve_autotune_baseline(kl: Klippy, hw: Hardware, restores: bool = True):
     """On a motor klipper_tmc_autotune manages, the run puts back what the driver ran,
     read live: its registers. The config's driver_* lines would leave the motor, and the
     re-home right after the run, on a chopper its StallGuard threshold was not tuned for.
-    restores=False: a tool that leaves the registers alone (map, envelope) only reports."""
+    With restores=False, Envelope only reports the registers it can read."""
     if hw.autotune is None:
         return
     if restores:
