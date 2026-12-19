@@ -127,6 +127,22 @@ def test_extruder_fixed_speed_is_only_the_demo_default():
         assert text.index('DEMO=1') < text.index('SPEED=%g' % DEMO_SPEED)
 
 
+@pytest.mark.parametrize('suffix, anchor', [('', 'installation-and-removal'),
+                                           ('_RU', 'установка-и-удаление')])
+def test_setup_index_links_to_installation_and_removal(suffix, anchor):
+    introduction = read('docs/SETUP%s.md' % suffix).split('\n## ', 1)[0]
+    assert '](#%s)' % anchor in introduction
+
+
+def test_manual_install_uses_the_package_requirements():
+    try:
+        import tomllib
+    except ImportError:
+        import tomli as tomllib  # pytest on Python 3.9 and 3.10
+    project = tomllib.loads(read('pyproject.toml'))['project']
+    assert sorted(read('requirements.txt').splitlines()) == sorted(project['dependencies'])
+
+
 def test_local_documentation_links_resolve():
     root = Path(REPO)
     for page in [*root.glob('README*.md'), *(root / 'docs').glob('*.md')]:

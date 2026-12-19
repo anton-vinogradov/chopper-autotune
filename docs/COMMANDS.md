@@ -201,9 +201,9 @@ The show of both motors gives one result for both motors together, not the gain 
 
 By default `MOTOR=AB` plays both motors together, using the last tuning speed of each motor when available. Omit `SPEED` for this show. Set a belt speed only with `MOTOR=A` or `MOTOR=B`. Only [Map](#chopper_map) accepts `PRINT_SPEED`.
 
-The audible show uses `ROUNDS=4` and `REPEATS=4` per setting in each round. The **Show** button requests `ROUNDS=2 REPEATS=2`. For individual motors, `TRIM` controls how much of each end of the sample window to exclude. DEFAULTS means the baseline you chose with `DEFAULT` or, if omitted, Klipper defaults. TUNED normally means the loaded registers. Demo does not select an unsaved Tune candidate.
+The audible show uses `ROUNDS=4` and `REPEATS=4` per setting in each round. The **Show** button requests `ROUNDS=2 REPEATS=2`. `TRIM` excludes a fraction of each end of the sample window for both joint and single-motor shows. DEFAULTS means the baseline you chose with `DEFAULT` or, if omitted, Klipper defaults. TUNED normally means the loaded registers. Demo does not select an unsaved Tune candidate.
 
-If you set `SPEED` for both motors, Demo stops before moving and names the command that plays one motor at that speed. It names no command when klipper_tmc_autotune manages neither motor and the config gives both motors the same registers as DEFAULTS. Then it names these registers instead (see below).
+If you set `SPEED` for both motors, Demo stops before moving. Add `DRY_RUN=1` to see which motor can play at that speed. If both motors already use DEFAULTS and neither is managed by klipper_tmc_autotune, the preview lists their registers.
 
 Without `SPEED`, a motor with no tune gets a resonance scan first. Only the show of both motors together refuses to start in that case. For a motor with tuned registers, it names the command that plays only that motor; otherwise, the command that tunes the motor. When a scan finds no clear resonance, that motor does not play. The demo names the command that plays it at the speed where it vibrates most.
 
