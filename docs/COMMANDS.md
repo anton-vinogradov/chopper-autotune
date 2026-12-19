@@ -25,7 +25,7 @@ The four wins refer to the mean of both directions in each round. With different
 
 - `vs yours` must show a clear vibration gain. A winner marked `no clear change` needs your decision.
 - Vibration must fall in both directions in all four final rounds. Tune compares the readings before rounding or adding penalties. A tie on one stroke is enough to stop automatic saving.
-- If Tune scanned for peaks, it must be able to read that scan and find no other peaks to check. Even a weak peak counts. In [#180](https://github.com/anton-vinogradov/chopper-autotune/issues/180#issuecomment-7788203828), the winner at 98 mm/s increased vibration at 50 mm/s. With an explicit `SPEED`, Tune skips the scan and checks only that speed.
+- If Tune scanned for peaks, the scan must show a clear tuning peak and no other peaks to check. A peak marked `uncertain` or even a weak second peak stops automatic saving. In [#180](https://github.com/anton-vinogradov/chopper-autotune/issues/180#issuecomment-7788203828), the winner at 98 mm/s increased vibration at 50 mm/s. With an explicit `SPEED`, Tune skips the scan and checks only that speed.
 
 **If you see `No motors saved` after a completed Tune**, the config stays unchanged and Klipper keeps running. Check the motor and reason in **Results** or `tune.log`. For example, `forward 4/4, reverse 3/4` means the return stroke improved in only three rounds. Keep your settings and [check the rounds](CHECK.md). To accept the result anyway, use the complete [Save command](#chopper_save) from the summary or confirm in **Results**.
 
@@ -69,7 +69,11 @@ If a motor has no clear peak, tuning skips it and continues with the next motor.
 
 To repeat a scan at 1 mm/s intervals, use `CHOPPER_FIND_SPEED MOTOR=A STEP=1`. This takes roughly twice as many speed points as `STEP=2` over the same range. `CHOPPER_TUNE` uses the default step. To use a peak from this scan, pass its speed with `SPEED` and the same `MOTOR` to `CHOPPER_TUNE`.
 
-The scan finds peaks on a three-point moving average. Their prominence must reach 15% of the smoothed range. Among peaks with at least half the strongest peak’s unsmoothed vibration, it picks the lowest speed.
+The scan finds peaks on a three-point moving average. Their prominence must reach 15% of the smoothed range. The scan compares the original readings at those peaks and at both ends of the range. It recommends the slowest interior peak that reaches half the largest of those readings. A plateau that reaches the first or last speed can appear as an uncertain point to check.
+
+**How far the scan can go.** `MAX_SPEED` sets the initial upper bound. With no interior peak and two successive rises to a new maximum, a complete scan can continue above that bound. Before the run, `DRY_RUN=1` shows how many extra moves are possible and the highest speed they can reach. The plan includes any extension that has already started.
+
+To finish an interrupted scan, repeat the original command with `DATASET=` set to the scan directory. Keep the original bounds, step, repeats and measurement settings. The scan fills the gaps in the saved plan before deciding whether to extend it. If the motion limits no longer fit, or an older scan lacks the original bounds for an extension, start a new run without `DATASET=`.
 
 The scan uses Klipper defaults and attempts to restore the previous registers afterwards. If it fails, [check the drivers](SETUP.md#homing-and-driver-temperature).
 
@@ -95,7 +99,7 @@ Open `report.html` in the scan folder shown in `find-speed.log`. It lists the tu
 
 Search for registers at a given speed. The ranking uses pairs of forward and return moves with the same registers, speed and iteration. If the sensor loses samples, the log keeps the reading and the ranking excludes the whole pair.
 
-To resume under the same conditions, repeat the command with the run directory in `DATASET=`. The search repeats only the missing or invalid stroke of an incomplete pair. The final comparison always uses fresh moves.
+To resume under the same conditions, repeat the command with the run directory in `DATASET=`. The search repeats only the missing or invalid stroke of an incomplete pair. The final comparison always uses fresh moves. An interrupted descent reuses its recorded starting registers, even if the seed dataset has moved. Keep the search ranges and scoring settings unchanged. Start a new dataset if the original starting registers are unavailable.
 
 After a successful search with a new result to save, the console and `collect.log` suggest two commands. `CHOPPER_ANALYZE MOTOR=A APPLY=1` sets the registers this run found, so you can hear them. `CHOPPER_SAVE MOTOR=A` saves them. After a run on motor B, both commands have `MOTOR=B`. `CHOPPER_ANALYZE` needs it: without `MOTOR`, it takes the newest run of any motor. The commands are missing when the run's winner matches the registers that Klipper runs now and reads again at its next start. Then there is nothing to hear or save, and `CHOPPER_SAVE` skips this motor. When klipper_tmc_autotune manages the motor, the commands are missing too, and `collect.log` ends with the steps to switch autotune off for this motor.
 
@@ -137,7 +141,8 @@ Read the selection at the top first. Rank 1 can differ from the final choice bec
 | `MOTOR` | any | `a`/`b`: the newest run of this motor, the same run `CHOPPER_SAVE` takes. With a `DATASET` of another motor the command refuses |
 | `TOP` | `15` | rows in the console table |
 | `AUDIBLE_KHZ` / `AUDIBLE_WEIGHT` / `SKIP_AUDIBLE` | as collected | the audible limit, its penalty, and skipping instead, as in `CHOPPER_TUNE`; by default the dataset is ranked the way its run ranked it, and `SKIP_AUDIBLE=0` lifts the run's skip |
-| `RECOMPUTE` | `0` | recompute metrics from raw samples instead of stored scores |
+| `RECOMPUTE` | `0` | recalculate vibration from raw samples and count clicks over the entire capture, including acceleration and braking |
+| `TRIM` | as collected | with `RECOMPUTE=1`, remove this fraction from each end of the constant-speed part of a streamed move or of the whole CSV capture. Omit it to keep the original window. If the old run lacks the cruise duration and original trim, you cannot change the window |
 | `HTML` / `NO_HTML` | `<dataset>/report.html` | report path / skip the report |
 | `APPLY` | `0` | apply the winner live via `SET_TMC_FIELD`, until Klipper restarts. The console names the command that saves the winner. It names none when Klipper loaded the winner from the config at its last start and reads it again at its next start. On a motor with klipper_tmc_autotune, the console names no such command (see [With klipper_tmc_autotune](SETUP.md#with-klipper_tmc_autotune)). While temporary chopper registers differ from the loaded settings, Tune, Collect, Find Speed and Demo stop [before motion](#chopper_tune). On a driver without a dedicated enable pin, Klipper restores the configured TOFF the next time it enables the motor |
 | `SAVE` | `0` | write the winner of the analyzed run into the config (backup first) and restart Klipper. Before the restart the console names the registers and the run, as with `CHOPPER_SAVE` |
