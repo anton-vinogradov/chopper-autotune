@@ -33,6 +33,38 @@ def descend(evaluate, tpfd=None, driver=DRIVER, start=tmc.Chopper(2, 3, 5, 0)):
     return best, cache
 
 
+def test_oversized_ranges_keep_the_order_of_legal_candidates():
+    from chopper_autotune.parameters import check_launch
+
+    parser = build_parser()
+    args = parser.parse_args(['tune', '--tbl', '1:99999999999999999999999'])
+    check_launch(args)
+    space = tmc.Space.of(args, DRIVER)
+    expected = tmc.Space.of(parser.parse_args(['tune', '--tbl', '1:3']), DRIVER).combos(DRIVER)
+    assert expected and space.combos(DRIVER) == expected
+
+
+def test_descent_skips_out_of_range_values_before_building_the_sweep():
+    def tried(space):
+        seen = []
+
+        def score(combo):
+            seen.append(combo)
+            return surface(combo)
+
+        coordinate_descent(DRIVER, space, DRIVER.default, score)
+        return seen
+
+    wide = tmc.Space(**dict(RANGES, tbl=Range(0, 10**24)))
+    expected = tried(FULL)
+    assert expected and tried(wide) == expected
+
+
+def test_descent_budget_counts_only_valid_hysteresis_values():
+    wide = tmc.Space(**dict(RANGES, hstrt=Range(-10**24, 10**24), hend=Range(0, 10**24)))
+    assert descent_budget(DRIVER, wide) == descent_budget(DRIVER, FULL)
+
+
 def test_descent_finds_separable_optimum():
     best, cache = descend(surface)
     assert best == tmc.Chopper(1, 6, 4, 7)

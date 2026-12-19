@@ -43,6 +43,7 @@ class Range:
         return '%d' % self.lo if self.lo == self.hi else '%d:%d' % (self.lo, self.hi)
 
 
+COMMON_FIELDS = {'tbl': Range(0, 3), 'toff': Range(1, 15), 'hstrt': Range(0, 7), 'hend': Range(0, 15)}
 TPFD_VALUES = Range(0, 15)      # the 4-bit TPFD register of the TMC2240/5160
 
 
@@ -136,14 +137,10 @@ def baseline_chopper(registers: dict, tpfd: 'Optional[int]' = None,
 
 
 def validate(c: Chopper, driver: 'Optional[Driver]' = None) -> Optional[str]:
-    if not 0 <= c.tbl <= 3:
-        return 'tbl out of range 0..3'
-    if not 1 <= c.toff <= 15:
-        return 'toff out of range 1..15 (0 disables the driver)'
-    if not 0 <= c.hstrt <= 7:
-        return 'hstrt out of range 0..7'
-    if not 0 <= c.hend <= 15:
-        return 'hend out of range 0..15'
+    for name, limits in COMMON_FIELDS.items():
+        if not limits.lo <= getattr(c, name) <= limits.hi:
+            note = ' (0 disables the driver)' if name == 'toff' else ''
+            return '%s out of range %d..%d%s' % (name, limits.lo, limits.hi, note)
     # datasheet limit is on effective values: (hstrt+1) + (hend-3) <= 16
     if c.hstrt + c.hend > 18:
         return 'effective hstrt + hend must be <= 16 (raw sum <= 18)'
@@ -210,7 +207,7 @@ def effective_hysteresis(c: Chopper) -> int:
     return (c.hstrt + 1) + (c.hend - 3)
 
 
-RANGED = ('tbl', 'toff', 'hstrt', 'hend', 'tpfd')
+RANGED = tuple(COMMON_FIELDS) + ('tpfd',)
 
 
 @dataclass(frozen=True)
@@ -258,9 +255,14 @@ class Space:
                            % (effective_hysteresis(c), self.max_hysteresis))
         return ' and '.join(reasons) or None
 
+    def field_values(self, name: str) -> range:
+        # product() copies each range before yielding even the first candidate.
+        span, limits = getattr(self, name), COMMON_FIELDS[name]
+        return range(max(span.lo, limits.lo), min(span.hi, limits.hi) + 1)
+
     def eligible(self, driver: Optional[Driver]) -> Iterator[Chopper]:
         """Yield valid combinations. With no driver, apply only the shared limits."""
-        for fields in product(self.tbl.values(), self.toff.values(), self.hstrt.values(), self.hend.values()):
+        for fields in product(*(self.field_values(name) for name in COMMON_FIELDS)):
             combo = Chopper(*fields)
             if validate(combo, driver) is None and self.outside(combo) is None:
                 yield combo

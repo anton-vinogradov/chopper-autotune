@@ -36,11 +36,11 @@ def coordinate_descent(driver: tmc.Driver, space: tmc.Space, start: tmc.Chopper,
 
     for _ in range(rounds):
         previous = best
-        for t, o in product(space.tbl.values(), space.toff.values()):
+        for t, o in product(space.field_values('tbl'), space.field_values('toff')):
             consider(replace(best, tbl=t, toff=o))
-        for value in space.hstrt.values():
+        for value in space.field_values('hstrt'):
             consider(replace(best, hstrt=value))
-        for value in space.hend.values():
+        for value in space.field_values('hend'):
             consider(replace(best, hend=value))
         if best == previous:
             break
@@ -94,7 +94,7 @@ def descent_budget(driver: tmc.Driver, space: tmc.Space, rounds: int = DESCENT_R
         return 0
     pairs = len({(c.tbl, c.toff) for c in allowed})
     # Each sweep revisits the current best, already in the cache.
-    per_round = (pairs - 1) + (len(space.hstrt.values()) - 1) + (len(space.hend.values()) - 1)
+    per_round = (pairs - 1) + (len(space.field_values('hstrt')) - 1) + (len(space.field_values('hend')) - 1)
     paths = 1 + len(_levels(space.hend))
     candidates = min(len(allowed), paths * (1 + rounds * per_round))
     if driver.has_tpfd and space.tpfd is not None:

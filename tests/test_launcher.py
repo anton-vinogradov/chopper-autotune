@@ -326,6 +326,7 @@ cli.announce_failure = cli.dispatch = no_printer
 @pytest.mark.parametrize('argv, reason', [
     (['tune', 'ITERATIONS=0'], 'ITERATIONS'),
     (['tune', 'TBL=0:1', 'TOFF=1'], 'widen ranges'),
+    (['tune', 'TBL=4:99999999999999999999999'], 'widen ranges'),
     (['collect', 'SPEED=60', 'TOFF=16'], 'widen ranges'),
     (['extruder', 'HSTRT=7', 'HEND=15'], 'widen ranges'),
     (['collect', 'SPEED=60', 'VALIDATE=-1'], 'VALIDATE'),
