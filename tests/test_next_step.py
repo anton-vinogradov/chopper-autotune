@@ -266,7 +266,7 @@ def test_a_register_search_under_autotune_says_what_autotune_means_instead(
          '--no-raw'])) == 0
     out = capsys.readouterr().out
     # once, at the end, in the log: saved registers would never reach the driver
-    assert out.count('README: With klipper_tmc_autotune') == 1
+    assert out.count('docs/SETUP.md: With klipper_tmc_autotune') == 1
     assert out.splitlines()[-1].startswith('stepper_x: klipper_tmc_autotune ([autotune_tmc '
                                            'stepper_x]) writes its own')
     assert 'CHOPPER_ANALYZE' not in out
@@ -280,7 +280,7 @@ def test_a_tune_under_autotune_says_what_autotune_means_once(stub_printer, monke
     tune.run_tune(build_parser().parse_args(['tune', '--motor', 'a', '--no-raw']))
     out = capsys.readouterr().out
     # the tune's summary says it: the register search, a stage, adds no advice of its own
-    assert out.count('README: With klipper_tmc_autotune') == 1
+    assert out.count('docs/SETUP.md: With klipper_tmc_autotune') == 1
     assert 'stepper_x: klipper_tmc_autotune ([autotune_tmc stepper_x]) writes its own' in out
 
 
@@ -330,8 +330,6 @@ def test_a_register_search_names_no_next_step_where_there_is_nothing_to_hear_or_
     hints = ['To hear the registers this run found, set them live: CHOPPER_ANALYZE MOTOR=B APPLY=1',
              'To save the registers this run found: CHOPPER_SAVE MOTOR=B']
     assert collect.hear_and_save({}, searched(tmp_path, winner=winner), None) == hints
-    # a full sweep with VALIDATE=0 records no winner: CHOPPER_SAVE says how to save it anyway
-    assert collect.hear_and_save({}, searched(tmp_path / 'grid'), None) == hints
     holding = {'tmc2209 stepper_y': {'driver_' + field: value for field, value in winner.items()}}
     for name, kept in (('kept', True), ('configured', False)):
         # the motor keeps its own registers, or the run ended on them: Klipper runs them and
@@ -502,3 +500,10 @@ def test_a_command_to_paste_is_the_run_it_names(argv):
     assert pasted(line) == args
     # the parser takes MOTOR=x too: the line itself names motors, as the user knows them
     assert all(re.fullmatch('MOTOR=[ABE]+', word) for word in line.split() if word.startswith('MOTOR='))
+
+
+def test_an_unvalidated_grid_only_links_to_read_only_analysis(tmp_path):
+    ds = searched(tmp_path, search='grid', validate=0)
+    line, = collect.hear_and_save({}, ds, None)
+    assert 'Unconfirmed' in line and 'SAVE' not in line and 'APPLY' not in line
+    assert line.endswith('CHOPPER_ANALYZE DATASET=%s' % ds.root)

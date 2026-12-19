@@ -10,7 +10,7 @@ from pathlib import Path
 
 from . import review, tmc, verify
 from .cli import command_line
-from .collect import (Screen, autotune_advice, autotune_manages, check_iterations, collect,
+from .collect import (Screen, autotune_advice, autotune_goal, autotune_manages, check_iterations, collect,
                       detect_hardware, driver_of, motor_label, rail_of, rail_snippet, rail_steppers,
                       rail_twins, refuse_autotune_save, refuse_if_printing, refuse_live_changes,
                       refuse_multi_motor, refuse_nothing_to_try,
@@ -131,6 +131,24 @@ def check_second_motor(kl, axis):
     refuse_live_changes(kl, rail_of(detect_hardware(kl, axis)))
 
 
+def record_completed_tune(runs, settings):
+    """Only mark motors whose comparison completed, including an unchanged winner."""
+    from . import dataset
+    path = dataset.RESULTS_HOME / 'state.json'
+    state = dataset.load_json(path)
+    updates = {}
+    for run in runs:
+        axis = run['axis']
+        entry = state.get(axis)
+        measured = dataset.recorded_motor_settings(run)
+        if isinstance(entry, dict) and entry.get('regs') and measured:
+            profiles = {name: dict(values, autotune=autotune_goal(settings, name))
+                        for name, values in measured.items()}
+            updates[axis] = dict(entry, tune=dict(driver=run['driver'], settings=profiles))
+    if updates:
+        dataset.save_json(path, updates, merge=True)
+
+
 def run_tune(args) -> int:
     check_iterations(args.iterations)
     if not args.dry_run:
@@ -240,6 +258,7 @@ def run_tune(args) -> int:
                     tail = 'to ' + instruction
             elif changed:
                 tail = 'saving ' + run_motors(changed)
+            record_completed_tune(checked, settings)
             # The detached log is not the console. Show the same comparisons there and
             # in Results, before a requested restart clears the display.
             screen.final('Tune done: %s — %s' % (' · '.join(summary), tail),

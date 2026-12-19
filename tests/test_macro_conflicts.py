@@ -170,7 +170,9 @@ def panel_module(monkeypatch):
     gi = types.ModuleType('gi')
     gi.require_version = lambda *args: None
     repository = types.ModuleType('gi.repository')
-    repository.GLib = SimpleNamespace(markup_escape_text=lambda text: text)
+    repository.GLib = SimpleNamespace(markup_escape_text=lambda text: text,
+                                      timeout_add_seconds=lambda delay, action: 1,
+                                      source_remove=lambda timer: None)
     repository.Gtk = SimpleNamespace(
         Label=Label, Grid=Widget, Box=Widget, EventBox=Widget, ScrolledWindow=Widget,
         Orientation=SimpleNamespace(VERTICAL=None), Align=SimpleNamespace(CENTER=None, START=None),
@@ -304,20 +306,31 @@ def test_the_results_name_each_axis_on_limited_cartesian(tmp_path, panel_module,
             in panel.results_text())
 
 
-def test_the_panel_hides_maps_that_did_not_record_completeness(tmp_path, panel_module, monkeypatch):
-    from chopper_autotune.dataset import save_json
-
+@pytest.mark.parametrize('previous', [
+    {'advice': '110→90'}, {'complete': True, 'advice': '250 ok'},
+    {'complete': True, 'advice': None}, {'complete': True, 'method': 'unknown'},
+])
+def test_panel_requests_a_new_map_only_for_the_motor_with_an_older_result(
+        tmp_path, panel_module, monkeypatch, previous):
     for name in ('STATE', 'CURRENT_STATE', 'BELTS_STATE', 'ENVELOPE_STATE'):
         monkeypatch.setattr(panel_module, name, str(tmp_path / 'none.json'))
     monkeypatch.setattr(panel_module, 'MAP_STATE', resonance_map.STATE)
     panel = panel_on(panel_module, CFG)
     panel.motors = []
-    save_json(resonance_map.STATE, {'A': {'peaks': [110], 'dips': [90], 'advice': '110→90'}})
-    assert not panel.step_states()['Map'] and 'map A' not in panel.results_text()
-    resonance_map.save_state('B', [95], [80], '95→80')
+    # Smoothing a scan with alternating peaks and dips could swap them.
+    old = {'peaks': [40, 60, 80], 'dips': [50, 70], **previous}
+    dataset.save_json(resonance_map.STATE, {'A': old})
+    assert not panel.step_states()['Map']
+    resonance_map.save_state('B', [95], [80], '95 measured, quieter 80')
     assert panel.step_states()['Map']
-    assert 'map B: peaks 95 · dips 80 · 95→80' in panel.results_text()
-    assert 'map A' not in panel.results_text()
+    text = panel.results_text()
+    assert 'map B: peaks 95 · dips 80 · 95 measured, quieter 80' in text
+    assert 'Repeat Map A' in text and 'Repeat Map B' not in text
+    assert '40,60,80' not in text and '250 ok' not in text and '110→90' not in text
+    assert dataset.load_json(resonance_map.STATE)['A'] == old
+    resonance_map.save_state('A', [30, 50, 70, 90], [40, 60, 80], None)
+    assert 'Repeat Map' not in panel.results_text()
+    assert 'map A: peaks 30,50,70,90' in panel.results_text()
 
 
 def test_the_panel_shows_only_a_figure_that_a_run_of_that_motor_alone_wrote(tmp_path, panel_module,
@@ -402,7 +415,8 @@ def built_panel(panel_module, tmp_path, monkeypatch):
 
 def buttons_of(panel):
     """Each button of the panel by the text on it."""
-    menus = panel.grid, panel.advanced_menu, panel.review_menu, panel.restore_menu, panel.footer
+    menus = (panel.grid, panel.advanced_menu, panel.map_menu, panel.review_menu, panel.restore_menu,
+             panel.footer)
     return {button.children[0].text: button for menu in menus if menu.visible
             for button in menu.children if button.visible}
 
@@ -430,6 +444,117 @@ def test_advanced_is_local_and_stop_stays_visible_on_every_page(built_panel, tmp
     buttons_of(panel)['Stop'].tap()
     assert panel.sent == [('CHOPPER_STOP', None)]
     assert set(buttons_of(panel)) == home
+
+
+@pytest.mark.parametrize('motor', ['A', 'B'])
+def test_map_asks_about_only_the_chosen_motor_and_keeps_stop_available(built_panel, motor):
+    panel = built_panel(awd_cfg('voron-2209', twins=False))
+    buttons_of(panel)['Advanced'].tap()
+    buttons_of(panel)['Map'].tap()
+    assert not panel.sent
+    assert set(buttons_of(panel)) == {'Map A', 'Map B', 'Back', 'Stop'}
+    buttons_of(panel)['Back'].tap()
+    assert 'Map' in buttons_of(panel) and not panel.sent
+    buttons_of(panel)['Map'].tap()
+    buttons_of(panel)['Map ' + motor].tap()
+    (command, confirm), = panel.sent
+    assert command == 'CHOPPER_MAP MOTOR=' + motor
+    assert 'motor ' + motor in confirm and 'home' in confirm
+    assert 'Stop' in buttons_of(panel) and 'Advanced' in buttons_of(panel)
+
+
+@pytest.mark.parametrize('blocked, allowed', [('A', 'B'), ('B', 'A')])
+def test_map_refuses_only_the_selected_rail(built_panel, blocked, allowed):
+    cfg = awd_cfg('voron-2209', twins=False)
+    stepper = 'stepper_x1' if blocked == 'A' else 'stepper_y1'
+    panel = built_panel(cfg + '\n[%s]\nmicrosteps: 16\n' % stepper)
+    buttons_of(panel)['Advanced'].tap()
+    buttons_of(panel)['Map'].tap()
+    buttons_of(panel)['Map ' + blocked + ' ✗'].tap()
+    assert not panel.sent and stepper in panel.status.markup
+    buttons_of(panel)['Map ' + allowed].tap()
+    assert [command for command, _ in panel.sent] == ['CHOPPER_MAP MOTOR=' + allowed]
+
+
+@pytest.mark.parametrize('cfg, reason', [
+    ('[printer]\nkinematics: corexz\n[tmc2209 stepper_y]\nrun_current: 0.8\n', 'CoreXZ'),
+    ('[stepper_y]\nmicrosteps: 16\n', 'supported TMC'),
+])
+def test_map_explains_an_unsupported_motor_without_sending_a_command(built_panel, cfg, reason):
+    panel = built_panel(cfg)
+    buttons_of(panel)['Advanced'].tap()
+    buttons_of(panel)['Map'].tap()
+    buttons_of(panel)['Map B ✗'].tap()
+    assert reason in panel.status.markup and not panel.sent
+
+
+def test_an_open_map_choice_rechecks_a_reconnected_printer(built_panel):
+    panel = built_panel(awd_cfg('voron-2209', twins=False))
+    buttons_of(panel)['Advanced'].tap()
+    buttons_of(panel)['Map'].tap()
+    panel._screen.printer = built_panel(dual_y('voron-2209')).printer
+    buttons_of(panel)['Map B'].tap()
+    assert 'stepper_y1' in panel.status.markup and not panel.sent
+
+
+def test_map_choices_refresh_after_a_printer_change(built_panel):
+    panel = built_panel(awd_cfg('voron-2209', twins=False))
+    buttons_of(panel)['Advanced'].tap()
+    buttons_of(panel)['Map'].tap()
+    panel._screen.printer = built_panel(dual_y('voron-2209')).printer
+    panel.activate()
+    assert 'Map B ✗' in buttons_of(panel)
+    assert 'Map A' in buttons_of(panel) and not panel.sent
+
+
+def test_map_selection_respects_the_lock(built_panel, monkeypatch):
+    panel = built_panel(awd_cfg('voron-2209', twins=False))
+    buttons_of(panel)['Advanced'].tap()
+    buttons_of(panel)['Map'].tap()
+    monkeypatch.setattr(panel, 'job_running', lambda: True)
+    buttons_of(panel)['Map B'].tap()
+    assert not panel.sent and 'running' in panel.status.markup
+    buttons_of(panel)['Stop'].tap()
+    assert panel.sent == [('CHOPPER_STOP', None)]
+
+
+@pytest.mark.parametrize('menu_open', [False, True])
+@pytest.mark.parametrize('override', [
+    '[gcode_macro CHOPPER_MAP]\ngcode:\n    _chop_workflow\n',
+    # Losing MOTOR=B silently selects A, the default.
+    '[gcode_macro CHOPPER_MAP]\ngcode:\n    RUN_SHELL_COMMAND CMD=chopper_map\n',
+    '[gcode_shell_command chopper_map]\ncommand: ~/chopper-autotune/tune.sh\n',
+])
+def test_map_checks_the_macro_and_script_when_opening_the_menu_and_choosing_a_motor(
+        built_panel, panel_module, tmp_path, override, menu_open):
+    panel = built_panel(awd_cfg('voron-2209', twins=False))
+    buttons_of(panel)['Advanced'].tap()
+    if menu_open:
+        buttons_of(panel)['Map'].tap()
+    path = tmp_path / 'override.cfg'
+    path.write_text(override)
+    replacement = panel_on(panel_module, CFG, str(path))
+    original_section = panel.printer.get_config_section
+    panel.printer.get_config_section = lambda key: (
+        replacement.printer.get_config_section(key) if 'chopper_map' in key.lower() else original_section(key))
+    if not menu_open:
+        panel.activate()
+    buttons_of(panel)['Map B' if menu_open else '⚠ Map'].tap()
+    assert not panel.sent
+    assert 'CHOPPER_MAP' in panel.status.markup and 'map.sh' in panel.status.markup
+
+
+def test_map_marks_only_the_motor_with_a_complete_result(
+        built_panel, panel_module, monkeypatch):
+    dataset.save_json(resonance_map.STATE, {'A': {'complete': False, 'method': resonance_map.MAP_METHOD,
+                                                'peaks': [80], 'dips': [60]}})
+    resonance_map.save_state('B', [80], [60], None)
+    monkeypatch.setattr(panel_module, 'MAP_STATE', resonance_map.STATE)
+    panel = built_panel(awd_cfg('voron-2209', twins=False))
+    buttons_of(panel)['Advanced'].tap()
+    buttons_of(panel)['✓ Map'].tap()
+    assert {'Map A', '✓ Map B'} <= buttons_of(panel).keys()
+    assert not panel.sent
 
 
 @pytest.mark.parametrize('cfg', ['[tmc2660 stepper_x]\nrun_current: 1.2\n', dual_y('voron-2209'),
@@ -552,14 +677,33 @@ def test_a_new_plan_after_the_verify_question_prevents_motion(verify_panel, caps
     assert not printer.front.moves
 
 
-def test_a_failed_preview_never_reuses_the_previous_verify_code(tune_panel, verify_printer):
+def test_one_speed_results_offer_a_console_check_without_a_broken_button(tune_panel, verify_printer):
+    review = dataset.load_json(tune_review.path())
+    assert review['verify_speed_counts'] == {'A': 1, 'B': 1}
+    buttons_of(tune_panel)['Results'].tap()
+    assert not {'Verify A', 'Verify B'} & buttons_of(tune_panel).keys()
+    assert 'Save AB' in buttons_of(tune_panel)
+    assert 'CHOPPER_VERIFY MOTOR=A SPEEDS=' in tune_panel.status.markup
+    assert 'CHOPPER_VERIFY MOTOR=B SPEEDS=' in tune_panel.status.markup
+    assert not tune_panel.sent and not verify_printer.front.moves
+
+
+@pytest.mark.parametrize('reply', ['finished', 'exited with status 1'])
+def test_a_failed_preview_never_reuses_the_previous_verify_code(tune_panel, verify_printer, reply):
+    # Older results have no count. Keep the preview fallback for them.
+    review = dataset.load_json(tune_review.path())
+    review.pop('verify_speed_counts', None)
+    dataset.save_json(tune_review.path(), review)
     assert main(['verify', 'MOTOR=A', 'SPEEDS=50']) == 0
     buttons_of(tune_panel)['Results'].tap()
     buttons_of(tune_panel)['Verify A'].tap()
     with pytest.raises(SystemExit, match='Only the Tune speed'):
         main(['verify', 'MOTOR=A'])
-    tune_panel.process_update('notify_gcode_response', '// Command {chopper_verify} finished')
+    tune_panel.process_update('notify_gcode_response', '// Command {chopper_verify} ' + reply)
     assert 'SPEEDS=' in tune_panel.status.markup
+    # Another preview from the console belongs to a different request.
+    assert main(['verify', 'MOTOR=A', 'SPEEDS=70']) == 0
+    tune_panel.refresh_operation()
     assert tune_panel.sent == [('CHOPPER_VERIFY MOTOR=A', None)] and not verify_printer.front.moves
 
 
@@ -671,10 +815,11 @@ def test_a_repeat_with_the_same_warning_uses_a_new_confirmation_code(built_panel
 def test_an_unfinished_verify_replaces_save_with_recovery_advice(built_panel, tmp_path, unfinished):
     panel = built_panel('')
     review = dict(REVIEW, motors='AB', lines=['A 98 mm/s', 'B 104 mm/s'],
-                  verify_warnings={}, verify_unfinished=unfinished)
+                  verify_warnings={}, verify_unfinished=unfinished, verify_speed_counts={'A': 1, 'B': 1})
     (tmp_path / 'review.json').write_text(json.dumps(review))
     buttons_of(panel)['Results'].tap()
     assert 'verify.log' in panel.status.markup and 'CHOPPER_VERIFY' in panel.status.markup
+    assert 'Only one speed' not in panel.status.markup
     assert 'Save AB' not in buttons_of(panel)
     panel.save_button.tap()
     assert not panel.sent
@@ -693,11 +838,14 @@ def test_results_show_only_the_motors_and_speeds_that_passed_verify(
     buttons_of(tune_panel)['Results'].tap()
     success = 'Verify B. Lower vibration at 25, 50, 60 mm/s'
     assert success in tune_panel.status.markup and 'Verify A.' not in tune_panel.status.markup
+    assert 'Only one speed for A' in tune_panel.status.markup
+    assert 'Only one speed for B' not in tune_panel.status.markup
     buttons_of(tune_panel)['Keep settings'].tap()
     capsys.readouterr()
     verify_worse_return(verify_printer, capsys)
     buttons_of(tune_panel)['Results'].tap()
     assert success in tune_panel.status.markup and '50 mm/s reverse' in tune_panel.status.markup
+    assert 'Only one speed' not in tune_panel.status.markup
 
 
 def test_new_verify_warning_replaces_a_previous_success(tune_panel, verify_printer, capsys):
@@ -955,6 +1103,8 @@ def test_undo_all_never_offers_the_previous_preview_after_an_error(built_panel, 
 
 @pytest.mark.parametrize('event', ['Stop', 'FAIL missing file', 'Already restored',
                                    'echo: restore FAILED: missing file',
+                                   'echo: Command {chopper_restore} exited with status 1',
+                                   'echo: Command {chopper_restore} timed out',
                                    'Chopper: The series has already been restored.'])
 def test_a_late_undo_notification_does_not_replace_the_last_status(built_panel, tmp_path, event):
     panel = built_panel('')
@@ -1000,14 +1150,14 @@ ENDSTOP = ('%s needs a physical endstop — this machine homes sensorless (Stall
            'skip referee cannot creep into a virtual switch. ' + PLAN)
 RAIL = '%s does not work yet on an axis with two motors (chopper-autotune issue #129 on GitHub). '
 CURRENT_ON_A_RAIL = RAIL % 'Current' + PLAN
-MAP_ON_A_RAIL = RAIL % 'Map' + 'It maps motor A (stepper_x), and stepper_x1 here drives the same axis.'
+MAP_ON_A_RAIL = 'Both axes have multiple motors. Map needs a single motor on the selected axis.'
 COMMANDS = {'Tune': 'CHOPPER_TUNE MOTOR=AB', 'Current': 'CHOPPER_CURRENT',
-            'Envelope': 'CHOPPER_ENVELOPE', 'Map': 'CHOPPER_MAP'}
+            'Envelope': 'CHOPPER_ENVELOPE', 'Map': 'CHOPPER_MAP MOTOR=A'}
 
 
 @pytest.mark.parametrize('cfg, refused', [
     (awd_cfg('voron-2209'), {'Current': CURRENT_ON_A_RAIL, 'Map': MAP_ON_A_RAIL}),
-    # Map runs motor A, alone on X
+    # A remains available when only Y has an extra driver.
     (dual_y('voron-2209'), {'Current': CURRENT_ON_A_RAIL}),
     # homing sensorless as well: Current and Envelope have no endstop for their referee
     (awd_cfg('meijjaa'), {'Current': ENDSTOP % 'Current', 'Envelope': ENDSTOP % 'Envelope',
@@ -1028,6 +1178,8 @@ def test_a_two_motor_axis_marks_the_buttons_that_refuse_it_and_a_tap_says_why(bu
         if 'Advanced' in buttons_of(panel):
             buttons_of(panel)['Advanced'].tap()
         buttons_of(panel)[label].tap()
+        if label == 'Map':
+            buttons_of(panel)['Map A'].tap()
     assert {script for script, confirm in panel.sent} == {COMMANDS[label] for label in tapped}
 
 
@@ -1057,6 +1209,8 @@ def test_one_motor_per_axis_offers_a_second_tune_only_when_current_is_available(
         if 'Advanced' in buttons_of(panel):
             buttons_of(panel)['Advanced'].tap()
         buttons_of(panel)[label].tap()
+        if label == 'Map':
+            buttons_of(panel)['Map A'].tap()
     sent = dict(panel.sent)
     assert set(sent) == {COMMANDS[label] for label in tapped}
     assert ('Current' in sent['CHOPPER_TUNE MOTOR=AB']) == ('Current' not in refused)
