@@ -84,7 +84,10 @@ class Moonraker:
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 return resp.read().decode()
-        except OSError as e:
+        except UnicodeDecodeError as e:
+            raise MoonrakerError('Cannot read %s as UTF-8. Keep a copy and check its encoding.'
+                                 % name) from e
+        except (OSError, http.client.HTTPException) as e:
             if missing_ok and isinstance(e, urllib.error.HTTPError) and e.code == 404:
                 return None
             raise MoonrakerError('cannot download %s: %s' % (name, e)) from e
@@ -107,7 +110,7 @@ class Moonraker:
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 resp.read()
-        except (urllib.error.HTTPError, OSError) as e:
+        except (http.client.HTTPException, OSError) as e:
             raise MoonrakerError('cannot upload %s: %s' % (name, e)) from e
 
     def delete_config(self, name: str):

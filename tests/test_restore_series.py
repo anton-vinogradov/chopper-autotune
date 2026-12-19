@@ -324,3 +324,19 @@ def test_a_manual_change_between_saves_is_not_erased(series):
     series.files['printer.cfg'] = series.files['printer.cfg'].replace('0.60', '1.20')
     confirm(preview())
     assert read(series.files['printer.cfg']) == read(BEFORE_SAVE)
+
+
+@pytest.mark.parametrize('comment', ['  # tuned', '  ; tuned'])
+def test_all_ignores_formatting_and_keeps_comments_in_a_series(series, comment):
+    printer = series.files['printer.cfg'].replace('run_current: 0.70', 'run_current = 0.70' + comment)
+    series.files['printer.cfg'] = printer.replace('\n', '\r\n')
+    run_save_currents(series, [('2209', 'stepper_x', 0.6)])
+    printer = series.files['printer.cfg']
+    assert comment in printer and '\n' not in printer.replace('\r\n', '')
+    series.files['printer.cfg'] = printer.replace('driver_HEND: 2', 'driver_HEND: 2  # tested')
+    confirm(preview())
+    restored = series.files['printer.cfg']
+    assert read(restored) == read(BEFORE_SAVE)
+    assert comment in restored and '# tested' in restored and '# by hand' in restored
+    assert '\n' not in restored.replace('\r\n', '')
+    assert restored.endswith(AUTOSAVE.replace('\n', '\r\n'))

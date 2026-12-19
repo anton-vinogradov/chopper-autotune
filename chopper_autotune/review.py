@@ -416,6 +416,7 @@ def save_measurement(mk, args, loaded: dict) -> int:
             lines.append('After saving the new current, tune again with ' + command_line('tune', axis=retune))
         what = 'the new run currents'
     if args.dry_run:
+        analyze.preview_edits(mk, writes, checked)
         analyze.tell(mk, lines + ['DRY_RUN=1: nothing written, Klipper keeps running'])
     else:
         analyze._persist(mk, writes, what, lines, checked)

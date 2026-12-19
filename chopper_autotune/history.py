@@ -135,9 +135,11 @@ def changes(record, copies, files):
             for option, entry in options.items():
                 before = entry['before']
                 original.setdefault(option, before)
-                if option in latest and before not in latest[option] and before != original[option]:
+                values = config.option_values(before)
+                if (option in latest and values not in latest[option]
+                        and values != config.option_values(original[option])):
                     conflicts.add((section, option))
-                latest[option] = (before, ['%s: %s\n' % (option, entry['saved'])])
+                latest[option] = (values, [entry['saved']])
 
     lines = ['Undo saves since %s' % datetime.fromtimestamp(steps[0]['time']).strftime('%Y-%m-%d %H:%M')]
     edits, rolled = {}, []
@@ -148,9 +150,10 @@ def changes(record, copies, files):
         now = config.option_lines(files[name], section, options)
         back = {}
         for option, before in options.items():
-            if config.option_values(now[option]) == config.option_values(before):
+            values = config.option_values(now[option])
+            if values == config.option_values(before):
                 continue
-            if (section, option) in conflicts or now[option] not in last[section][option]:
+            if (section, option) in conflicts or values not in last[section][option]:
                 conflict(section, option)
             back[option] = before
         if back:

@@ -1320,10 +1320,10 @@ def when(mk) -> str:
 
 @pytest.mark.parametrize('edit, warning', [
     # a hand or another tool rewrote a line of the save
-    (('driver_TOFF: 8\n', 'driver_TOFF: 5\n'),
+    (('driver_TOFF: 8', 'driver_TOFF: 5'),
      '[tmc2209 stepper_x] driver_TOFF changed after the save: the save wrote 8, the config has 5. '
      'Confirm to restore 3'),
-    (('driver_TOFF: 8\n', ''),
+    (('driver_TOFF: 8  # by hand\n', ''),
      '[tmc2209 stepper_x] driver_TOFF changed after the save: the save wrote 8, the config has '
      'no such line. Confirm to restore 3'),
     (('driver_HEND: 2\n', 'driver_HEND: 9\n'),
@@ -1352,7 +1352,7 @@ def test_a_line_put_back_by_hand_stays_as_the_hand_wrote_it(monkeypatch, comment
     # Klipper reads the value without the comment: nothing changed after the save, nothing to say
     mk = saved_registers()
     by_hand = 'driver_TOFF: 3 %s\n' % comment
-    mk.files['printer.cfg'] = mk.files['printer.cfg'].replace('driver_TOFF: 8\n', by_hand)
+    mk.files['printer.cfg'] = mk.files['printer.cfg'].replace('driver_TOFF: 8  # by hand\n', by_hand)
     backup(mk, monkeypatch)
     assert not any('changed after the save' in line for line in console(mk))
     assert by_hand in mk.files['printer.cfg']
@@ -2577,6 +2577,7 @@ def test_a_restore_recorded_by_an_older_version_holds_for_every_motor():
 
 @pytest.mark.parametrize('bad', ['', '[]', '{}', None])
 def test_unreadable_newest_run_never_selects_an_older_winner(runs, save, bad):
+    from chopper_autotune.demo import known_speed
     runs('previous', 'x', A, age=60)
     manifest = runs('latest', 'x', B) / 'manifest.json'
     if bad is None:
@@ -2584,6 +2585,8 @@ def test_unreadable_newest_run_never_selects_an_older_winner(runs, save, bad):
     else:
         manifest.write_text(bad)
     mk = FakeMoonraker({'printer.cfg': CFG_ABE})
+    with pytest.raises(SystemExit, match='latest/manifest.json'):
+        known_speed('x')
     with pytest.raises(SystemExit, match='latest/manifest.json'):
         save('MOTOR=A', mk=mk)
     assert not mk.uploads and not mk.scripts
@@ -2616,9 +2619,10 @@ def test_a_damaged_rollback_time_cannot_reapply_a_rolled_back_result(runs, save)
     with pytest.raises(SystemExit, match='restored.json'):
         save('MOTOR=A')
 
+
 @pytest.mark.parametrize('new', ['4', '8', '3'])
 def test_backup_confirmation_expires_when_manual_edit_changes(monkeypatch, new):
-    mk = saved_registers()
+    mk = saved_with_copies_beside_the_files()
     mk.uploads.clear()
     mk.files['printer.cfg'] = mk.files['printer.cfg'].replace('driver_TOFF: 8', 'driver_TOFF: 5')
     with pytest.raises(SystemExit, match='REVIEW=') as pending:
@@ -2628,6 +2632,7 @@ def test_backup_confirmation_expires_when_manual_edit_changes(monkeypatch, new):
     with pytest.raises(SystemExit, match='out of date'):
         restore(mk, monkeypatch, 'BACKUP', str(pending.value).split()[-1])
     assert mk.files['printer.cfg'] == text and not mk.uploads and 'RESTART' not in mk.scripts
+    assert not mk.deletes and 'printer.chopper-backup.cfg' in mk.files
 
 
 @pytest.mark.parametrize('whole', [False, True])
@@ -2668,3 +2673,40 @@ def test_partial_backup_lists_the_files_already_changed(monkeypatch):
         backup(mk, monkeypatch)
     assert mk.uploads == ['printer.cfg'] and 'RESTART' not in mk.scripts
     assert mk.files['extra.cfg'].endswith('# new setting\n')
+
+
+def test_moonraker_names_a_config_file_it_cannot_decode(monkeypatch):
+    import io
+    from chopper_autotune.moonraker import Moonraker, MoonrakerError
+    raw = '# ток мотора'.encode('cp1251')
+    monkeypatch.setattr('urllib.request.urlopen', lambda req, timeout: io.BytesIO(raw))
+    with pytest.raises(MoonrakerError, match='drivers.cfg.*UTF-8'):
+        Moonraker().download_config('config/drivers.cfg', missing_ok=True)
+
+
+@pytest.mark.parametrize('preview', [True, False])
+def test_save_refuses_a_split_section_before_uploading(runs, save, preview):
+    runs('x', 'x', A)
+    files = {'printer.cfg': '[include extra.cfg]\n' + CFG_ABE,
+             'extra.cfg': '[tmc2209 stepper_x]\nrun_current: 1.0\n'}
+    mk = FakeMoonraker(files)
+    with pytest.raises(SystemExit, match='several files: printer.cfg, extra.cfg'):
+        save('MOTOR=A', 'DRY_RUN=%d' % preview, mk=mk)
+    assert mk.files == files and not mk.uploads and 'RESTART' not in mk.scripts
+
+
+@pytest.mark.parametrize('preview', [True, False])
+def test_save_does_not_join_a_section_across_an_include(runs, save, preview):
+    runs('x', 'x', A)
+    files = {'printer.cfg': CFG_ABE + '\n[include extra.cfg]\ndriver_TOFF: 5\n',
+             'extra.cfg': '[respond]\n'}
+    mk = FakeMoonraker(files)
+    with pytest.raises(SystemExit, match='printer.cfg'):
+        save('MOTOR=A', 'DRY_RUN=%d' % preview, mk=mk)
+    assert mk.files == files and not mk.uploads and 'RESTART' not in mk.scripts
+
+
+def test_rewrite_preserves_crlf_and_terminates_a_header_at_eof():
+    text = '[stepper_x]\r\n[tmc2209 stepper_x]'
+    updated = updated_options(text, 'tmc2209 stepper_x', {'driver_TOFF': '7'})
+    assert updated == text + '\r\ndriver_TOFF: 7\r\n'

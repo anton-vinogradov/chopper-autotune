@@ -178,6 +178,15 @@ class Dataset:
                          'To inspect a different run, use CHOPPER_ANALYZE DATASET=…'
                          % self.manifest_path)
 
+    def search_manifest(self) -> dict | None:
+        manifest = self.manifest()
+        if manifest.get('mode') in NON_TUNING_MODES:
+            return None
+        if manifest.get('axis') not in ('x', 'y') or 'search' not in manifest:
+            raise SystemExit('Cannot identify the tuning run in %s. Check the dataset.'
+                             % self.manifest_path)
+        return manifest
+
     def update_manifest(self, **fields):
         manifest = self.manifest()
         manifest.update(fields)
