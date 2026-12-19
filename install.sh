@@ -3,10 +3,8 @@
 # checked first; the Klipper/Moonraker config is touched only after that succeeded,
 # so a failed install never leaves macros that have nothing to run.
 set -e
-cfg_name=chopper_autotune.cfg
 repo_path=$(dirname "$(realpath "$0")")
 config_dir=~/printer_data/config
-printer_cfg=$config_dir/printer.cfg
 venv=$repo_path/.venv
 
 fail() {
@@ -44,23 +42,5 @@ echo "Python environment ready in $venv"
 
 "$venv/bin/python" "$setup" install
 
-# Klipper keeps the definition it reads last, without a word: another tool that
-# defines one of our macro or shell command names replaces ours, or ours replaces its
-# one (#132). -R follows the symlinks tools put into the config folder; backups are
-# skipped, Klipper does not read them; any letter case counts, since a macro name in
-# another case stops Klipper from starting instead.
-names=$(sed -n 's/^\[gcode_macro \(CHOPPER_[A-Z_]*\)\]$/\1/p' "$repo_path/$cfg_name" | paste -sd'|' -)
-conflicts=$(grep -RniE --include='*.cfg' --exclude="$cfg_name" \
-    --exclude='printer-[0-9]*.cfg' --exclude='*.chopper-backup.cfg' \
-    "^\[(gcode_macro|gcode_shell_command)[[:space:]]+($names)[[:space:]]*\]" "$config_dir" 2>/dev/null || true)
-if [ -n "$conflicts" ]; then
-    echo "WARNING: other config files define chopper-autotune macro or shell command names:"
-    echo "$conflicts"
-    echo "If Klipper reads both, it keeps one definition per name, and one of the two tools will not run."
-    echo "Resolve conflicts before using any macro, even a dry run. See docs/SETUP.md#macro-name-conflicts."
-fi
-if [ ! -f "$printer_cfg" ]; then
-    echo "If your main config does not already load $cfg_name, add [include $cfg_name] at the top."
-fi
 echo "After restarting Klipper, wait ten seconds and check for macro conflicts before running any command."
 echo "Check custom includes too. See docs/SETUP.md#macro-name-conflicts and the quick start in README.md."
