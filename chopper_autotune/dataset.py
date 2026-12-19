@@ -5,7 +5,6 @@ import gzip
 import io
 import json
 import os
-import sqlite3
 from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
@@ -15,6 +14,15 @@ from .tmc import Chopper
 RESULTS_HOME = Path('~/printer_data/config/chopper-autotune').expanduser()
 RAW_DB = 'raw.sqlite3'
 NON_TUNING_MODES = ('find-speed', 'demo', 'resonance-map')
+
+
+def raw_storage():
+    try:
+        import sqlite3
+    except ImportError as error:
+        raise SystemExit('Raw captures require Python with sqlite3. Install SQLite support '
+                         'or use RAW=0 for measurement and omit RECOMPUTE=1 for analysis.') from error
+    return sqlite3
 
 
 def scan_id(speed: int, iteration: int, direction: int) -> str:
@@ -248,6 +256,7 @@ class Dataset:
         Formatting + gzipping ~5k lines between moves added 7-10 minutes to a full
         grid (measured) — the writer thread does it while the next move runs. The
         semaphore bounds how many captures wait in RAM; flush_raw() joins the queue."""
+        sqlite3 = raw_storage()
         if self._raw_writer is None:
             from concurrent.futures import ThreadPoolExecutor
             from threading import Semaphore
@@ -294,17 +303,20 @@ class Dataset:
         self.flush_raw()
         filename, _, capture_id = record['raw'].partition('#')
         path = self.root / filename
+        # A resumed run can have both old CSV files and new captures in SQLite.
+        errors = (OSError,)
         try:
-            # A resumed run can have both old CSV files and new captures in SQLite.
             if filename != RAW_DB:
                 return gzip.open(path, 'rt')
+            sqlite3 = raw_storage()
+            errors = (OSError, sqlite3.Error)
             with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as db:
                 # The first SQLite builds keyed captures by move ID.
                 row = db.execute('SELECT csv_gz FROM captures WHERE id = ?',
                                  (capture_id or record['id'],)).fetchone()
             if row is None:
                 raise OSError('no capture for %s' % record['id'])
-        except (OSError, sqlite3.Error) as error:
+        except errors as error:
             raise SystemExit('cannot read %s (%s). Restore the file or run CHOPPER_ANALYZE '
                              'without RECOMPUTE=1' % (path, error)) from error
         return gzip.open(io.BytesIO(row[0]), 'rt')

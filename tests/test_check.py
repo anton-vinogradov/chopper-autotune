@@ -28,6 +28,7 @@ def test_fresh_clone_needs_no_dependencies_and_writes_nothing(tmp_path):
     shutil.copytree(SCRIPT.parent / 'chopper_autotune', clone / 'chopper_autotune',
                     ignore=shutil.ignore_patterns('__pycache__'))
     shutil.copy(SCRIPT, clone)
+    (clone / 'sqlite3.py').write_text("raise ImportError('no SQLite on this host')")
     files = set(tmp_path.rglob('*'))
     result = subprocess.run([sys.executable, '-S', str(clone / 'check.py'), '--offline'],
                             env={'HOME': str(tmp_path)}, cwd=tmp_path, check=True,
