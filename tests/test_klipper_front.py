@@ -381,7 +381,7 @@ def test_the_extruder_tune_heats_its_own_hotend_and_leaves_it_off(source):
 
 @pytest.mark.parametrize('source', SOURCES)
 @pytest.mark.parametrize('mode', [[], ['--demo']], ids=['tune', 'demo'])
-def test_extruder_stops_if_the_heat_up_ends_below_min_extrude_temp(source, mode):
+def test_extruder_times_out_below_min_extrude_temp(source, mode, monkeypatch):
     from chopper_autotune import extruder
     require(source)
     hotend = TUNED_HOTEND.replace('min_temp: 0', 'min_temp: 0\nmin_extrude_temp: 200')
@@ -391,6 +391,9 @@ def test_extruder_stops_if_the_heat_up_ends_below_min_extrude_temp(source, mode)
         # Kalico can report can_extrude even below the configured minimum.
         heater.set_cold_extrude(True, None)
     front.heat = lambda eventtime: front.sensors[0].callback(eventtime, 198.)
+    times = iter([0., 1., 301.])
+    monkeypatch.setattr(extruder, 'time', types.SimpleNamespace(
+        monotonic=lambda: next(times), sleep=lambda seconds: None))
 
     argv = ['extruder', '--temp', '200', '--speed', '5', '--yes'] + mode
     with pytest.raises(collect.RunStopped, match='min_extrude_temp'):
@@ -475,10 +478,11 @@ def test_extruder_requires_live_readiness_before_moving(reply, error, message, m
     request = kl.request
 
     def interrupt_query(method, params=None, **kwargs):
-        if method == 'objects/query' and 'extruder' in params['objects']:
+        if (method == 'objects/query' and 'temperature' in params['objects'].get('extruder', [])
+                and any('STEPPER=extruder ENABLE=1' in script for script in front.scripts)):
             if isinstance(reply, BaseException):
                 raise reply
-            return {'status': {'extruder': reply}}
+            return {'status': {'extruder': dict(reply, target=200.)}}
         return request(method, params, **kwargs)
 
     monkeypatch.setattr(kl, 'request', interrupt_query)

@@ -12,17 +12,21 @@ import math
 import os
 import re
 import statistics
+import time
+from dataclasses import dataclass, replace
+from pathlib import Path
 
-from . import review, tmc
+from . import collect, review, tmc
 from .collect import (RunStopped, Screen, autotune_advice, autotune_goal, autotune_stealth, autotune_tag,
-                      capture_stream, confirmed, detect_hardware, live_stealth, managed_registers,
+                      capture_stream, confirmed, live_stealth, managed_registers,
                       refuse_autotune_save, refuse_if_printing, refuse_nothing_to_try, round_order,
                       run_restore, show_candidate, unexpected_stealth, wake_stepper)
-from .dataset import load_json, save_json
+from .dataset import load_json, save_json, valid_magnitude
 from .klippy import Klippy, KlippyError, find_socket
 from .metrics import transients, vibration_score
-from .search import DESCENT_ROUNDS, descent_budget, multi_start_descent, penalized_score
+from .search import DESCENT_ROUNDS, descent_budget, heard_score, multi_start_descent, penalized_score
 
+STROKE_ACCEL = 800         # mm/s² of filament
 AMP_CAP = 3.0               # max half-stroke, mm of filament (a retraction-scale swing)
 CRUISE_SEC = 2.4            # oscillation time per measurement
 VALIDATE_TOP = 3            # re-measure the best candidates before recommending
@@ -30,16 +34,18 @@ DEMO_SPEED = 5.0            # mm/s of filament without SPEED=: the reference rig
 STATE = os.path.expanduser('~/printer_data/config/chopper-autotune/extruder.json')
 
 
-def save_winner_state(driver_name: str, winner: tmc.Chopper, autotune: 'str | None' = None,
-                      hearing: tmc.Hearing = tmc.Hearing()) -> dict:
-    """The extruder has no dataset like the axes do; remember the winner so SAVE_LAST=1
-    can persist it later without re-running the whole heated tune. autotune: the
-    klipper_tmc_autotune goal it was measured under (its CoolStep changes the current);
-    the hearing it was picked with, read back like a dataset's."""
-    state = {'driver': driver_name, 'fields': winner.fields(), **hearing.manifest_fields()}
+def save_winner_state(driver_name: str, winner: tmc.Chopper, autotune: 'str | None',
+                      hearing: tmc.Hearing, settings: dict, speed: float, comparison: list) -> dict:
+    """Bind the settings at measurement time to the final rounds and the selection."""
+    state = {'driver': driver_name, 'fields': winner.fields(), **hearing.manifest_fields(),
+             'before': review.measurement_settings(settings, 'E'), 'speed': speed,
+             'comparison': comparison}
     if autotune:
         state['autotune'] = autotune
+    state['id'] = review.review_id([], [state])
     save_json(STATE, state)
+    if load_winner_state() != state:
+        raise SystemExit('Cannot verify extruder.json. Check disk space and permissions. Nothing saved.')
     return state
 
 
@@ -50,19 +56,38 @@ def load_winner_state() -> 'dict | None':
 def extruder_context(settings) -> 'tuple[tmc.Driver, str, dict, tuple | None, float]':
     """The extruder's TMC driver, its section name, current registers, the stealthChop
     switch (if configured) and min_extrude_temp."""
-    for name in tmc.DRIVERS:
-        section = settings.get('tmc%s extruder' % name)
-        if section is not None:
-            driver = tmc.DRIVERS[name]
-            regs = {f: int(section['driver_%s' % f])
-                    for f in ('tbl', 'toff', 'hstrt', 'hend') + (('tpfd',) if driver.has_tpfd else ())
-                    if section.get('driver_%s' % f) is not None}
-            stealth = None
-            if driver.spreadcycle_switch and float(section.get('stealthchop_threshold') or 0) > 0:
-                stealth = driver.spreadcycle_switch
-            min_temp = float(settings.get('extruder', {}).get('min_extrude_temp', 170))
-            return driver, name, regs, stealth, min_temp
-    raise SystemExit('no supported TMC driver section found for the extruder')
+    drive = collect.driver_config(settings, 'extruder')
+    min_temp = float(settings.get('extruder', {}).get('min_extrude_temp', 170))
+    return drive['driver'], drive['driver'].name, drive['baseline'], drive['stealth'], min_temp
+
+
+@dataclass
+class ExtruderHardware:
+    kl: Klippy
+    target: float
+    accel_chip: str
+    display: bool
+
+
+def extruder_hardware(kl: Klippy, target: float) -> ExtruderHardware:
+    collect.require_current_klipper(kl)
+    chip = collect.resolve_accel_chip(kl.settings(), 'x', lambda: kl.config_sections())
+    return ExtruderHardware(kl, target, chip, 'display_status' in kl.object_list())
+
+
+def check_live(kl: Klippy, driver: tmc.Driver, configured: dict):
+    """Check before heat and again after enabling. Managed drivers are read after enable."""
+    if autotune_goal(kl.settings(), 'extruder') is not None:
+        return
+    original = tmc.baseline_chopper(configured, default=driver.default)
+    live = collect.chopper_before_motion(kl, 'extruder', original)
+    if live is None:
+        raise RunStopped('Cannot read CHOPCONF. Check DUMP_TMC STEPPER=extruder before tuning.')
+    for field, value in original.fields().items():
+        if live[field] != value:
+            raise RunStopped('Temporary extruder %s=%d differs from loaded %d. Check DUMP_TMC '
+                             'STEPPER=extruder before tuning. No filament moved.'
+                             % (field.upper(), live[field], value))
 
 
 def resolve_extruder_stealth(kl: Klippy, driver: tmc.Driver, configured: 'tuple | None'):
@@ -99,16 +124,16 @@ def autotune_extruder_baseline(kl: Klippy, driver: tmc.Driver, configured: dict)
 def heat_script(temp: float) -> str:
     """The heater of [extruder], the one the run waits on and moves: M104 without T heats
     the ACTIVE extruder, another hotend on an IDEX or a toolchanger."""
-    return 'SET_HEATER_TEMPERATURE HEATER=extruder TARGET=%.0f' % temp
+    return 'SET_HEATER_TEMPERATURE HEATER=extruder TARGET=%s' % (int(temp) if temp == int(temp) else temp)
 
 
 def oscillation(speed: float, amp: float, cycles: int) -> str:
     lines = []
     for _ in range(cycles):
-        lines.append('FORCE_MOVE STEPPER=extruder DISTANCE=%.2f VELOCITY=%.2f ACCEL=800'
-                     % (amp, speed))
-        lines.append('FORCE_MOVE STEPPER=extruder DISTANCE=-%.2f VELOCITY=%.2f ACCEL=800'
-                     % (amp, speed))
+        lines.append('FORCE_MOVE STEPPER=extruder DISTANCE=%.2f VELOCITY=%.2f ACCEL=%d'
+                     % (amp, speed, STROKE_ACCEL))
+        lines.append('FORCE_MOVE STEPPER=extruder DISTANCE=-%.2f VELOCITY=%.2f ACCEL=%d'
+                     % (amp, speed, STROKE_ACCEL))
     return '\n'.join(lines)
 
 
@@ -118,21 +143,27 @@ def resonant_speed(curve: 'list[tuple[float, float]]') -> float:
     return max(curve, key=lambda point: point[1])[0]
 
 
-def require_hot_extruder(kl: Klippy, min_temp: float):
+# Allow the same 3 C undershoot as the initial heat-up, and bound overshoot too.
+TEMP_WINDOW = 3.
+HEAT_TIMEOUT = 300.     # bound the wait for a cold hotend or a slow cooldown
+
+
+def hotend_ready(kl: Klippy, min_temp: float, target: float, *, waiting=False) -> bool:
     """FORCE_MOVE bypasses Klipper's check. Kalico can allow cold extrusion even below
     the configured minimum, so require both the reading and the firmware's permission."""
     try:
-        result = kl.request('objects/query', {'objects': {'extruder': ['temperature', 'can_extrude']}})
+        fields = ['temperature', 'can_extrude', 'target']
+        result = kl.request('objects/query', {'objects': {'extruder': fields}})
         status = result['status']['extruder']
         temp, ready = status['temperature'], status['can_extrude']
     except (KlippyError, OSError, KeyError, TypeError) as error:
         raise RunStopped('Cannot check the extruder (%s). Check Klipper and the hotend before retrying.'
                          % error) from error
-    if (type(temp) not in (int, float) or not math.isfinite(temp)
-            or temp < min_temp or ready is not True):
-        raise RunStopped('Extruder stopped. Klipper reports temperature=%s, can_extrude=%s. '
-                         'Check the hotend and min_extrude_temp (%g C) before retrying.'
-                         % (temp, ready, min_temp))
+    if type(temp) not in (int, float) or not math.isfinite(temp) or type(ready) is not bool:
+        raise RunStopped('Extruder stopped. Invalid temperature=%s, can_extrude=%s.' % (temp, ready))
+    if type(status.get('target')) not in (float, int) or status['target'] != target:
+        raise RunStopped('Extruder stopped. Expected target %g C, Klipper reports %s. '
+                         'Check temperature controls.' % (target, status.get('target')))
 
     # The status can keep the last hot reading after sensor updates stop.
     # M105 calls the heater's get_temp(), which reports zero for stale data.
@@ -145,24 +176,59 @@ def require_hot_extruder(kl: Klippy, min_temp: float):
     if len(fields) != 1 or not re.fullmatch(r'T0:[0-9]+(?:\.[0-9]+)?', fields[0]):
         raise RunStopped('M105 must report one T0 temperature. Check the [extruder] sensor and M105.')
     current = float(fields[0][3:])
-    # M105 rounds to tenths. Keep the more precise threshold check above.
-    if not math.isfinite(current) or current <= 0 or current < round(min_temp, 1):
-        raise RunStopped('Extruder stopped. M105 reports %s. Check the [extruder] sensor and '
-                         'min_extrude_temp (%g C) before retrying.' % (fields[0], min_temp))
+    # M105 rounds to tenths. Check the precise Klipper reading as well.
+    if not math.isfinite(current) or current <= 0:
+        raise RunStopped('Extruder stopped. M105 reports %s. Check the hotend sensor.' % fields[0])
+    low, high = max(min_temp, target - TEMP_WINDOW), target + TEMP_WINDOW
+    if ready and low <= temp <= high and round(low, 1) <= current <= round(high, 1):
+        return True
+    if waiting:
+        return False
+    raise RunStopped('Extruder stopped. Temperature=%g C, M105 %s, can_extrude=%s. '
+                     'Check TEMP=%g and min_extrude_temp (%g C).' % (
+                         temp, fields[0], ready, target, min_temp))
+
+
+def wait_for_heat(kl: Klippy, min_temp: float, target: float):
+    # A long TEMPERATURE_WAIT holds the G-code queue that CHOPPER_STOP needs.
+    deadline = time.monotonic() + HEAT_TIMEOUT
+    while not hotend_ready(kl, min_temp, target, waiting=True):
+        if time.monotonic() >= deadline:
+            raise RunStopped('Extruder timed out waiting for %g C. Check the heater, sensor '
+                             'and min_extrude_temp (%g C).' % (target, min_temp))
+        time.sleep(1)
+
+
+def heater_off(kl: Klippy):
+    try:
+        kl.gcode(heat_script(0))
+        reply = kl.request('objects/query', {'objects': {'extruder': ['target']}})
+        target = reply['status']['extruder']['target']
+    except (KlippyError, OSError, TypeError, KeyError) as error:
+        raise RunStopped('Cannot confirm heater shutdown (%s). Check the hotend target now.'
+                         % error) from error
+    if type(target) not in (int, float) or target != 0:
+        raise RunStopped('Cannot confirm heater shutdown. Check the hotend target now.')
 
 
 def measure(hw, speed: float, min_temp: float) -> 'tuple[float, int]':
     amp = min(AMP_CAP, max(0.8, speed * 0.5))
     cycles = max(2, int(CRUISE_SEC / (2 * amp / speed)))
     duration = min(2.0, cycles * 2 * amp / speed - 0.2)
+    before = hw.kl.overflows
     _, samples = capture_stream(hw, oscillation(speed, amp, cycles), duration,
-                                check=lambda: require_hot_extruder(hw.kl, min_temp))
-    return vibration_score(samples, 0.0)['median_magnitude'], transients(samples)['clicks']
+                                check=lambda: hotend_ready(hw.kl, min_temp, hw.target))
+    if hw.kl.overflows != before:
+        raise RunStopped('Accelerometer overflow during extruder measurement. Check the sensor connection.')
+    magnitude = vibration_score(samples, 0.0)['median_magnitude']
+    if not valid_magnitude(magnitude):
+        raise RunStopped('Invalid extruder vibration. Check the accelerometer.')
+    return magnitude, transients(samples)['clicks']
 
 
 def descent(hw, kl, driver, speed: float, min_temp: float, hearing: tmc.Hearing, screen: Screen,
             space: tmc.Space, rounds: int = DESCENT_ROUNDS,
-            budget: 'int | None' = None) -> 'tuple[tmc.Chopper, dict]':
+            budget: 'int | None' = None, start: 'tmc.Chopper | None' = None) -> 'tuple[tmc.Chopper, dict]':
     """Multi-start coordinate descent (search.py — the same engine as the axis tune:
     joint tbl+toff phase and spanning hend seeds, closing the measured toff x hend
     blind spot a per-field single-start walk re-created), evaluating each candidate
@@ -186,14 +252,88 @@ def descent(hw, kl, driver, speed: float, min_temp: float, hearing: tmc.Hearing,
     # the E descent never sweeps tpfd, so its stock is spelled without it — a carried
     # constant would reach the winner unmeasured and overwrite the config's TPFD line
     winner = multi_start_descent(driver, space,
-                                 space.nearest(tmc.stock_chopper(driver, False), driver),
+                                 space.nearest(start or tmc.stock_chopper(driver, False), driver),
                                  evaluate, rounds)
     return winner, cache
 
 
+def compare(hw, kl, driver, speed, min_temp, hearing, current, cache):
+    """Alternate the owner's registers, defaults and finalists at one filament speed."""
+    stock = tmc.stock_chopper(driver, False)
+    top = sorted((c for c in cache if math.isfinite(cache[c])), key=cache.get)[:VALIDATE_TOP]
+    trials = {combo: dict(fields=combo.fields(), candidate=combo in top, magnitudes=[], clicks=[])
+              for combo in [current, stock, *top] if not hearing.skips(combo, driver)}
+    for index in range(collect.BACK_TO_BACK_ROUNDS):
+        for combo in round_order(list(trials), index):
+            kl.gcode(tmc.set_fields_script('extruder', combo.fields()))
+            magnitude, clicks = measure(hw, speed, min_temp)
+            trials[combo]['magnitudes'].append(magnitude)
+            trials[combo]['clicks'].append(clicks)
+    for combo, trial in trials.items():
+        print('  %s%s: mean vibration %.1f, %d clicks, search edge penalty %.1f%%'
+              % (combo.label(), ' (yours)' if combo == current else ' (defaults)' if combo == stock else '',
+                 statistics.mean(trial['magnitudes']), sum(trial['clicks']),
+                 100 * tmc.edge_penalty(combo, driver, hearing)))
+    return list(trials.values())
+
+
+def select_winner(comparison: list, current: tmc.Chopper, driver: tmc.Driver,
+                  hearing: tmc.Hearing) -> tmc.Chopper:
+    """Only a consistent improvement over the owner's actual settings justifies a change."""
+    rounds = collect.BACK_TO_BACK_ROUNDS
+    trials = {}
+    candidates = set()
+    for trial in comparison:
+        combo = tmc.Chopper(**trial['fields'])
+        if trial['candidate'] is True:
+            candidates.add(combo)
+        values, clicks = trial['magnitudes'], trial['clicks']
+        if (len(values) != rounds or len(clicks) != rounds or not all(map(valid_magnitude, values))
+                or any(type(n) is not int or n < 0 for n in clicks)
+                or combo in trials or hearing.skips(combo, driver)):
+            return current
+        scores = [heard_score(combo, [v], driver, hearing, c) for v, c in zip(values, clicks)]
+        trials[combo] = (values, clicks, scores)
+    stock = tmc.stock_chopper(driver, False)
+    if current not in trials or (stock not in trials and not hearing.skips(stock, driver)):
+        return current
+    original, old_clicks, old_scores = trials[current]
+    eligible = {}
+    for combo, (values, clicks, scores) in trials.items():
+        if (combo in candidates and all(a < b for a, b in zip(values, original))
+                and all(a <= b for a, b in zip(clicks, old_clicks))
+                and all(a < b for a, b in zip(scores, old_scores))
+                and review.vibration_ratio(values, original) > 1):
+            eligible[combo] = statistics.mean(scores)
+    return min(eligible, key=eligible.get) if eligible else current
+
+
+def comparison_refusal(state: dict, settings: dict) -> str:
+    """Also applies to SAVE_LAST and batches without a panel review code."""
+    invalid = 'Missing or invalid extruder comparison. Run CHOPPER_EXTRUDER again before saving E.'
+    if not isinstance(state, dict):
+        return invalid
+    data = state.copy()
+    recorded_id = data.pop('id', None)
+    if recorded_id != review.review_id([], [data]):
+        return invalid
+    try:
+        driver = tmc.DRIVERS[state['driver']]
+        before = state['before']
+        current = replace(tmc.Chopper(**before['registers']), tpfd=None)
+        winner = select_winner(state['comparison'], current, driver, tmc.Hearing.of(recorded=state))
+        if winner == current or winner.fields() != state['fields']:
+            return invalid
+        for key, value in review.measurement_settings(settings, 'E').items():
+            if before.get(key) != value:
+                return 'Extruder comparison expired. Check %s and repeat CHOPPER_EXTRUDER.' % key
+    except (KeyError, TypeError, ValueError, SystemExit, AttributeError):
+        return invalid
+    return ''
+
+
 def restore_extruder(kl: Klippy, driver: tmc.Driver, baseline: dict, stealth, untouched: bool):
-    # A stop during heating can leave the driver disabled. Enable it before a
-    # register write so Klipper can switch it off again even without an enable pin.
+    # Enable before writing so Klipper can switch the driver off again even without an enable pin.
     def registers():
         if not untouched:
             wake_stepper(kl, 'extruder')
@@ -204,7 +344,7 @@ def restore_extruder(kl: Klippy, driver: tmc.Driver, baseline: dict, stealth, un
         if not untouched and stealth:
             kl.gcode(tmc.set_fields_script('extruder', {stealth[0]: stealth[2]}))
 
-    run_restore(registers, mode, lambda: kl.gcode(heat_script(0)),
+    run_restore(lambda: heater_off(kl), registers, mode,
                 lambda: kl.gcode('SET_STEPPER_ENABLE STEPPER=extruder ENABLE=0'))
 
 
@@ -215,25 +355,26 @@ def extruder_show(kl: Klippy, speed: float, driver: tmc.Driver, baseline_regs: d
     or those klipper_tmc_autotune runs, read live), in round_order, at `speed` mm/s of
     filament. Refuses an extruder whose config gives Klipper defaults; heats like the tune
     does."""
-    if not baseline_regs or \
-            tmc.baseline_chopper(baseline_regs, default=driver.default) == driver.default:
+    stock = tmc.stock_chopper(driver, False)
+    if (autotune_goal(kl.settings(), 'extruder') is None
+            and replace(tmc.baseline_chopper(baseline_regs, default=driver.default), tpfd=None) == stock):
         raise SystemExit('the extruder is untuned (registers are Klipper defaults) — '
                          'run CHOPPER_EXTRUDER first, there is nothing to compare')
-    hw = detect_hardware(kl, 'x')
+    hw = extruder_hardware(kl, temp)
+    check_live(kl, driver, baseline_regs)
     kl.subscribe_accel(hw.accel_chip)
     screen = Screen(kl, hw.display)
     magnitudes = {'defaults': [], 'tuned': []}
-    # see collect.untouched_autotune: nothing is put back on autotune's extruder before
-    # its registers are read
-    untouched = autotune_goal(kl.settings(), 'extruder') is not None
+    untouched = True
     try:
         # the heater goes on INSIDE the try — a SIGTERM during the long heat-up must
         # still reach the heater off in the finally
         screen.update('Chopper E show: heating to %.0fC' % temp, force=True,
                       short='E heat %.0fC' % temp)
         kl.gcode(heat_script(temp))
-        kl.gcode('TEMPERATURE_WAIT SENSOR=extruder MINIMUM=%.0f' % (temp - 3))
+        wait_for_heat(kl, min_temp, temp)
         wake_stepper(kl, 'extruder')
+        check_live(kl, driver, baseline_regs)
         stealth = resolve_extruder_stealth(kl, driver, stealth)
         baseline_regs = autotune_extruder_baseline(kl, driver, baseline_regs)
         untouched = False
@@ -241,7 +382,10 @@ def extruder_show(kl: Klippy, speed: float, driver: tmc.Driver, baseline_regs: d
             # chopper registers only act in spreadCycle: without the force, both phases
             # would measure stealthChop vs stealthChop and report a fake 1.0x
             kl.gcode(tmc.set_fields_script('extruder', {stealth[0]: stealth[1]}))
-        sets = [('defaults', tmc.stock_chopper(driver, False).fields()), ('tuned', baseline_regs)]
+        tuned = replace(tmc.baseline_chopper(baseline_regs, default=driver.default), tpfd=None)
+        if tuned == stock:
+            raise RunStopped('The extruder runs the default registers. Nothing to compare.')
+        sets = [('defaults', stock.fields()), ('tuned', tuned.fields())]
         for round_no in (1, 2):
             for label, fields in round_order(sets, round_no - 1):
                 kl.gcode(tmc.set_fields_script('extruder', fields))
@@ -284,11 +428,24 @@ def extruder_tune(kl: Klippy, args) -> int:
     temp = float(args.temp)
     if not math.isfinite(temp) or not math.isfinite(min_temp):
         raise SystemExit('TEMP and min_extrude_temp must be finite temperatures')
+    if temp <= 0:
+        raise SystemExit('TEMP must be above zero to heat the hotend.')
     if temp < min_temp:
         raise SystemExit('TEMP=%g is below min_extrude_temp (%g C). '
                          'Check the temperature required for your filament.' % (temp, min_temp))
+    speed = round(args.speed, 2) if args.speed is not None else None
+    if speed is not None and (not math.isfinite(speed) or speed <= 0):
+        raise SystemExit('SPEED must be positive in mm/s at two decimal places.')
+    if args.min_speed <= 0 or args.min_speed > args.max_speed:
+        raise SystemExit('Use 0 < MIN_SPEED <= MAX_SPEED in mm/s.')
+    # Accelerating and braking consume v²/a millimetres of every stroke.
+    if speed is None and args.demo:
+        speed = DEMO_SPEED
+    maximum = math.sqrt(STROKE_ACCEL * AMP_CAP)
+    if (speed if speed is not None else args.max_speed) >= maximum:
+        raise SystemExit('SPEED or MAX_SPEED must be below %.2f mm/s for a %g mm stroke.'
+                         % (maximum, AMP_CAP))
     if args.demo:
-        speed = args.speed or DEMO_SPEED
         # the demo heats and force-moves exactly like the tune: same guards apply
         print('Extruder demo: Klipper defaults vs the saved registers at %g mm/s of filament. '
               'The hotend will HEAT to %.0fC (filament stays in)' % (speed, temp))
@@ -298,40 +455,48 @@ def extruder_tune(kl: Klippy, args) -> int:
             return 1
         refuse_if_printing(kl)
         return extruder_show(kl, speed, driver, baseline_regs, stealth, temp, min_temp)
-    speeds = [float(v) for v in range(args.min_speed, args.max_speed + 1)]
+    speeds = range(args.min_speed, args.max_speed + 1)
     hearing = tmc.Hearing.of(args)
     space = tmc.Space.of(args)
     refuse_nothing_to_try(driver, space, hearing)   # before the heat-up
 
+    if speed is None and hearing.skips(tmc.stock_chopper(driver, False), driver):
+        raise SystemExit('SKIP_AUDIBLE excludes the default registers used for the scan. Set SPEED.')
+    if (autotune_goal(settings, 'extruder') is None
+            and hearing.skips(tmc.baseline_chopper(baseline_regs, default=driver.default), driver)):
+        raise SystemExit('SKIP_AUDIBLE excludes the current extruder settings. Cannot compare them.')
     budget = descent_budget(driver, space, hearing=hearing)
     print('Extruder chopper tune: tmc%s, current registers %s' % (
         driver_name, baseline_regs or tmc.stock_chopper(driver, False).fields()))
     print('Registers the run tries: %s' % space.text())
     print('  hotend will HEAT to %.0fC (filament stays in); scan %s mm/s on stock '
           'registers%s; then a multi-start register descent at the resonance '
-          '(about %d candidates at %.0fs each, before rechecks)'
-          % (temp, '%g..%g' % (speeds[0], speeds[-1]) if args.speed is None else args.speed,
-             '' if args.speed is None else ' (skipped, SPEED given)', budget, CRUISE_SEC + 0.6))
+          '(about %d candidates at %.0fs each, then four rounds with up to five settings)'
+          % (temp, '%g..%g' % (speeds[0], speeds[-1]) if speed is None else speed,
+             '' if speed is None else ' (skipped, SPEED given)', budget, CRUISE_SEC + 0.6))
     if args.dry_run:
         return 0
     if not confirmed(args):
         return 1
 
     refuse_if_printing(kl)
-    hw = detect_hardware(kl, 'x')                   # the toolhead accel chip + capture stack
+    Path(STATE).unlink(missing_ok=True)
+    hw = extruder_hardware(kl, temp)
+    check_live(kl, driver, baseline_regs)
     kl.subscribe_accel(hw.accel_chip)
     screen = Screen(kl, hw.display)
 
-    untouched = autotune_goal(settings, 'extruder') is not None   # as in extruder_show
+    untouched = True
     try:
         # the heater goes on INSIDE the try: heating is the longest wait of the whole
         # run, and a SIGTERM/Ctrl-C there must still reach the heater off in the finally
         screen.update('Chopper E: heating to %.0fC' % temp, force=True, short='E heat %.0fC' % temp)
         print('Heating hotend to %.0fC...' % temp)
         kl.gcode(heat_script(temp))
-        kl.gcode('TEMPERATURE_WAIT SENSOR=extruder MINIMUM=%.0f' % (temp - 3))
+        wait_for_heat(kl, min_temp, temp)
 
         wake_stepper(kl, 'extruder')
+        check_live(kl, driver, baseline_regs)
         stealth = resolve_extruder_stealth(kl, driver, stealth)
         baseline_regs = autotune_extruder_baseline(kl, driver, baseline_regs)
         untouched = False
@@ -340,14 +505,17 @@ def extruder_tune(kl: Klippy, args) -> int:
             print('stealthChop is active on the extruder: forcing spreadCycle')
             kl.gcode(tmc.set_fields_script('extruder', {field: force}))
 
-        speed = args.speed
+        old = tmc.baseline_chopper(baseline_regs, default=driver.default)
+        current = replace(old, tpfd=None)
+        if hearing.skips(current, driver):
+            raise RunStopped('SKIP_AUDIBLE excludes the current extruder settings. Cannot compare them.')
         if speed is None:
             # scan on stock registers — a tuned chopper would mask the very peak we need
             kl.gcode(tmc.set_fields_script('extruder', tmc.stock_chopper(driver, False).fields()))
             print('Scanning filament speeds on Klipper-default registers...')
             curve = []
             for v in speeds:
-                magnitude, _ = measure(hw, v, min_temp)
+                magnitude, _ = measure(hw, float(v), min_temp)
                 curve.append((v, magnitude))
                 print('  %4.1f mm/s: %.0f' % (v, magnitude))
                 screen.update('Chopper E scan %.0f mm/s' % v, short='E scan %.0f mm/s' % v)
@@ -358,41 +526,41 @@ def extruder_tune(kl: Klippy, args) -> int:
                   % (speed, '  (weak peak — the field may be flat here)' if flat else ''))
 
         print('Register descent at %.1f mm/s...' % speed)
-        winner, cache = descent(hw, kl, driver, speed, min_temp, hearing, screen, space, budget=budget)
-
-        # winner's curse guard: re-measure the descent's top few before recommending
-        top = sorted((c for c in cache if cache[c] != float('inf')), key=cache.get)[:VALIDATE_TOP]
-        rescored = {}
-        for combo in top:
-            kl.gcode(tmc.set_fields_script('extruder', combo.fields()))
-            scores = []
-            for _ in range(2):
-                magnitude, clicks = measure(hw, speed, min_temp)
-                scores.append(penalized_score(combo, [magnitude], driver, hearing, float(clicks)))
-            rescored[combo] = statistics.mean(scores)
-            print('  validate %s: %.0f' % (combo.label(), rescored[combo]))
+        _, cache = descent(hw, kl, driver, speed, min_temp, hearing, screen, space,
+                           budget=budget, start=current)
+        comparison = compare(hw, kl, driver, speed, min_temp, hearing, current, cache)
     finally:
         restore_extruder(kl, driver, baseline_regs, stealth, untouched)
 
-    winner = min(rescored, key=rescored.get)
+    winner = select_winner(comparison, current, driver, hearing)
     goal = autotune_goal(settings, 'extruder')
-    state = save_winner_state(driver_name, winner, autotune_tag(driver_name, goal), hearing)
+    state = save_winner_state(driver_name, winner, autotune_tag(driver_name, goal), hearing,
+                              settings, speed, comparison)
+    if winner == current:
+        text = 'E at %g mm/s: no clear improvement over your settings. Keeping %s.' % (speed, current.compact())
+        if not args.save:
+            review.publish_measurement('extruder', settings, '', state, [text])
+        print(text)
+        screen.final(text, 'E kept yours')
+        return 0
     print('\n=== Extruder winner ===')
-    print('%s  score %.0f  (f_chop %.1f kHz, h_eff %d)'
-          % (winner.label(), rescored[winner],
-             tmc.chopper_freq_hz(winner, driver) / 1000.0,
+    print('%s (f_chop %.1f kHz, h_eff %d)'
+          % (winner.label(), tmc.chopper_freq_hz(winner, driver) / 1000.0,
              tmc.effective_hysteresis(winner)))
     print('[tmc%s extruder]' % driver_name)
     for key, value in winner.fields().items():
         print('driver_%s: %d' % (key, value))
     command = ''
-    text = 'Chopper E: %s score %.0f' % (winner.label(), rescored[winner])
-    if not args.save and state:
-        old = tmc.baseline_chopper(baseline_regs, default=driver.default).fields()
+    by_combo = {tmc.Chopper(**t['fields']): t['magnitudes'] for t in comparison}
+    delta = review.vibration(by_combo[winner], by_combo[current])
+    text = 'Chopper E: %s vibration %s' % (winner.label(), delta)
+    if not args.save:
+        old = old.fields()
         new = dict(old, **winner.fields())
         names = '/'.join(old).upper()
         text = 'E %s at %g mm/s: %s -> %s' % (
             names, speed, '/'.join(map(str, old.values())), '/'.join(map(str, new.values())))
+        text += '. Vibration ' + delta
         if goal:
             text += '. Managed by klipper_tmc_autotune'
         changed = 'E' if not goal and old != new else ''
@@ -404,9 +572,11 @@ def extruder_tune(kl: Klippy, args) -> int:
         why = save_refusal(settings, driver_name, 'extruder', fields=winner.fields())
         if why:
             raise SystemExit(why)
-        _persist(Moonraker(args.url),
-                 [('tmc%s extruder' % driver_name, register_options(winner.fields()))],
-                 'the extruder registers')
+        mk = Moonraker(args.url)
+        checked = review.ExtruderSave(state)
+        checked.check(mk.settings())
+        _persist(mk, [('tmc%s extruder' % driver_name, register_options(winner.fields()))],
+                 'the extruder registers', (), checked)
     elif goal:
         print(autotune_advice(settings, driver_name, 'extruder'))
     elif command:

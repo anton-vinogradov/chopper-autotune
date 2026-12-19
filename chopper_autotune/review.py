@@ -336,6 +336,24 @@ def publish_measurement(kind: str, settings: dict, motors: str,
 
 
 @dataclass
+class ExtruderSave:
+    """SAVE=1, SAVE_LAST and MOTOR=E can write without a panel review."""
+    result: dict
+
+    def check(self, settings: dict):
+        from .extruder import comparison_refusal
+        reason = comparison_refusal(self.result, settings)
+        if reason:
+            raise SystemExit(reason)
+
+    def consume(self):
+        from .extruder import load_winner_state
+        if load_winner_state() != self.result:
+            raise SystemExit(EXPIRED)
+        invalidate()
+
+
+@dataclass
 class MeasurementSave:
     record: dict
     result: dict
@@ -360,6 +378,8 @@ class MeasurementSave:
                 if value != before.get(key):
                     raise SystemExit('Measurement review expired. Check %s on motor %s. Nothing saved.'
                                      % (key, motor))
+        if self.record['kind'] == 'extruder':
+            ExtruderSave(self.result).check(settings)
 
     def check_result(self):
         if measurement_result(self.record) != self.result:
@@ -413,6 +433,8 @@ def save_measurement(mk, args, loaded: dict) -> int:
         if retune:
             lines.append('After saving the new current, tune again with ' + command_line('tune', axis=retune))
     if args.dry_run:
+        if record['kind'] == 'current':
+            writes = analyze.current_writes(currents)
         analyze.preview_edits(mk, writes, checked)
         analyze.tell(mk, lines + ['DRY_RUN=1: nothing written, Klipper keeps running'])
     elif record['kind'] == 'current':

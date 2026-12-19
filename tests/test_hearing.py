@@ -283,7 +283,7 @@ def save_latest(monkeypatch, tmp_path, argv, extruder_state=None):
     if extruder_state:
         save_json(extruder.STATE, extruder_state)
     monkeypatch.setattr(analyze, 'Moonraker', lambda url: SimpleNamespace(
-        settings=lambda: {}, accepted_commands=lambda: None, gcode=lambda script: None,
+        settings=lambda: {'tmc2209 extruder': {}}, accepted_commands=lambda: None, gcode=lambda script: None,
         list_config_files=lambda: []))
     saved = {}
     monkeypatch.setattr(analyze, 'run_save', lambda mk, items, extruder_state=None, lines=():
@@ -326,8 +326,8 @@ def test_save_never_falls_back_to_an_older_run_when_the_hearing_skips_the_newest
 
 def test_save_and_save_last_keep_an_extruder_winner_the_hearing_skips(monkeypatch, tmp_path):
     from chopper_autotune import extruder
-    whining = {'driver': '2209', 'fields': {'tbl': 3, 'toff': 7, 'hstrt': 0, 'hend': 0},
-               **tmc.Hearing().manifest_fields()}
+    from test_save import extruder_run
+    whining = extruder_run(tmc.Chopper(3, 7, 0, 0))
     assert save_latest(monkeypatch, tmp_path, ['--motor', 'E'], whining)['extruder'] == whining
     with pytest.raises(SystemExit, match=r'^motor E: re-run CHOPPER_EXTRUDER with AUDIBLE_KHZ=30: '
                                          r'SKIP_AUDIBLE skips its stored winner '
@@ -365,10 +365,11 @@ def test_save_says_when_the_hearing_replaces_a_recorded_winner(tmp_path, capsys)
 
 
 def test_an_extruder_winner_hears_as_its_tune_did(monkeypatch, tmp_path):
-    fields = {'tbl': 3, 'toff': 7, 'hstrt': 0, 'hend': 0}                 # 20.8 kHz
-    before = {'driver': '2209', 'fields': fields}                        # heard at 20 kHz
+    from test_save import extruder_run
+    fields = tmc.Chopper(3, 7, 0, 0)  # 20.8 kHz
+    before = extruder_run(fields, hearing=tmc.Hearing(20000))
     assert save_latest(monkeypatch, tmp_path, ['--motor', 'E', '--skip-audible'], before)['extruder'] == before
-    tuned = dict(before, **tmc.Hearing(31000).manifest_fields())
+    tuned = extruder_run(fields, hearing=tmc.Hearing(31000))
     with pytest.raises(SystemExit, match=r'AUDIBLE_KHZ=31: .* runs below 31 kHz$'):
         save_latest(monkeypatch, tmp_path, ['--motor', 'E', '--skip-audible'], tuned)
 
@@ -395,15 +396,19 @@ def test_the_extruder_tune_remembers_its_hearing_and_save_last_uses_it(monkeypat
 
     from chopper_autotune import extruder
     monkeypatch.setattr(extruder, 'STATE', str(tmp_path / 'extruder.json'))
+    sent = []
     kl = SimpleNamespace(settings=lambda: {'tmc2209 extruder': {}, 'extruder': {}},
-                         gcode=lambda script: None, gcode_output=lambda script: [],
+                         gcode=sent.append, gcode_output=lambda script: [],
                          subscribe_accel=lambda chip: None)
-    monkeypatch.setattr(extruder, 'detect_hardware', lambda kl, axis: SimpleNamespace(
+    monkeypatch.setattr('chopper_autotune.extruder.wait_for_heat', lambda *args: None)
+    monkeypatch.setattr('chopper_autotune.extruder.check_live', lambda *args: None)
+    kl.request = lambda *args: {'status': {'extruder': {'target': 0}}}
+    monkeypatch.setattr(extruder, 'extruder_hardware', lambda kl, axis: SimpleNamespace(
         accel_chip='adxl345', display=True))
     monkeypatch.setattr(extruder, 'refuse_if_printing', lambda kl: None)
     monkeypatch.setattr(extruder, 'Screen', lambda kl, display: SimpleNamespace(
         update=lambda *a, **k: None, final=lambda *a: None))
-    monkeypatch.setattr(extruder, 'measure', lambda hw, speed, min_temp: (100.0, 0))
+    monkeypatch.setattr(extruder, 'measure', lambda *args: (50. if 'FIELD=toff VALUE=5' in sent[-1] else 100., 0))
     edge = tmc.Chopper(0, 5, 0, 0)                  # 30.0 kHz: heard under 31, not under 30
     monkeypatch.setattr(extruder, 'descent', lambda *args, **kwargs: (edge, {edge: 100.0}))
     extruder.extruder_tune(kl, build_parser().parse_args(

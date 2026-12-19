@@ -927,6 +927,9 @@ class Front:
         self.scripts.append(script)
         try:
             self.gcode.run_script(script)
+            if script.startswith('SET_HEATER_TEMPERATURE HEATER=extruder TARGET=') and (
+                    self.printer.objects['extruder'].target_temp > 0):
+                self.printer.reactor.pause(self.printer.reactor.monotonic() + 1.)
             return None
         except self.printer.command_error as why:
             return str(why)

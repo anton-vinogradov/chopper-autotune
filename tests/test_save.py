@@ -640,12 +640,23 @@ def runs(tmp_path, monkeypatch):
     return run
 
 
-def extruder_run(winner, age=0.0, driver='2209', autotune=None, hearing=tmc.Hearing()):
+def extruder_run(winner, age=0.0, driver='2209', autotune=None, hearing=tmc.Hearing(), settings=None):
     """The winner CHOPPER_EXTRUDER stored, `age` seconds ago."""
     from chopper_autotune import extruder
-    extruder.save_winner_state(driver, winner, autotune, hearing)
+    current = tmc.DRIVERS[driver].default
+    comparison = [dict(fields=combo.fields(), candidate=combo == winner, magnitudes=[value] * 4, clicks=[0] * 4)
+                  for combo, value in [(current, 100.), (winner, 50.)]]
+    settings = settings or {'tmc%s extruder' % driver: {'driver_toff': 3}}
+    state = extruder.save_winner_state(driver, winner, autotune, hearing, settings, 5., comparison)
     when = time.time() - age
     os.utime(extruder.STATE, (when, when))
+    return state
+
+
+def extruder_for(mk):
+    from chopper_autotune.analyze import restart_settings
+    mk.config_settings['tmc2209 extruder'] = restart_settings(mk)['tmc2209 extruder']
+    return extruder_run(E, settings=mk.settings())
 
 
 @pytest.fixture
@@ -656,6 +667,8 @@ def save(monkeypatch):
 
     def run(*params, mk=None):
         mk = mk or FakeMoonraker({'printer.cfg': CFG_ABE})
+        if 'tmc2209 extruder' not in mk.config_settings and 'tmc2209 extruder' in mk.files.get('printer.cfg', ''):
+            mk.config_settings['tmc2209 extruder'] = {'driver_toff': 3}
         monkeypatch.setattr(analyze, 'Moonraker', lambda url: mk)
         parser = build_parser()
         analyze.run_save_latest(parser.parse_args(_gcode_args(['save', *params],
@@ -942,7 +955,7 @@ def test_runs_from_before_the_last_restore_are_not_saved(runs, save, monkeypatch
     extruder_run(E, age=60)
     mk = FakeMoonraker({'printer.cfg': CFG_ABE, 'printer.chopper-backup.cfg': CFG_ABE})
     if record:
-        run_save(mk, [(X, A)], {'driver': '2209', 'fields': E.fields()})
+        run_save(mk, [(X, A)], extruder_for(mk))
     if backup and not record:
         confirm_whole_files(mk, monkeypatch)
     else:
@@ -1012,7 +1025,7 @@ def test_save_last_saves_what_save_motor_e_saves(runs, save, monkeypatch):
     runs('01_x', 'x', A)
     extruder_run(E)
     saved = save('MOTOR=E')
-    mk = FakeMoonraker({'printer.cfg': CFG_ABE})
+    mk = FakeMoonraker({'printer.cfg': CFG_ABE}, settings=read(CFG_ABE))
     monkeypatch.setattr(analyze, 'Moonraker', lambda url: mk)
     assert extruder.extruder_tune(None, build_parser().parse_args(['extruder', '--save-last'])) == 0
     # the record of each save carries its own time
@@ -1239,7 +1252,7 @@ def test_backup_undoes_the_last_save_alone(monkeypatch):
     # the copies of both files are there, the rollback undoes save 2 only
     from chopper_autotune.analyze import run_save_currents
     mk = FakeMoonraker({'printer.cfg': BEFORE_SAVE, 'extra.cfg': EXTRA_CFG})
-    run_save(mk, [], {'driver': '2209', 'fields': E.fields()})
+    run_save(mk, [], extruder_for(mk))
     first = dict(mk.files)
     run_save_currents(mk, [('2209', 'stepper_x', 0.8), ('2209', 'stepper_y', 0.9)])
     backup(mk, monkeypatch)
@@ -1295,15 +1308,18 @@ def test_an_extruder_tune_that_saves_is_rolled_back_too(monkeypatch):
 
     from chopper_autotune import extruder, moonraker
     from chopper_autotune.cli import _gcode_args, boolean_flags, build_parser
-    mk = FakeMoonraker({'printer.cfg': BEFORE_SAVE, 'extra.cfg': EXTRA_CFG})
+    mk = FakeMoonraker({'printer.cfg': BEFORE_SAVE, 'extra.cfg': EXTRA_CFG}, settings=read(EXTRA_CFG))
     monkeypatch.setattr(moonraker, 'Moonraker', lambda url: mk)
-    kl = SimpleNamespace(settings=lambda: {'tmc2209 extruder': {}, 'extruder': {}},
-                         gcode=lambda script: None, subscribe_accel=lambda chip: None)
+    sent = []
+    kl = SimpleNamespace(settings=lambda: read(EXTRA_CFG), gcode=sent.append, subscribe_accel=lambda chip: None)
+    monkeypatch.setattr('chopper_autotune.extruder.wait_for_heat', lambda *args: None)
+    monkeypatch.setattr('chopper_autotune.extruder.check_live', lambda *args: None)
+    kl.request = lambda *args: {'status': {'extruder': {'target': 0}}}
     for name, stub in (('refuse_if_printing', lambda kl: None),
-                       ('detect_hardware', lambda kl, axis: SimpleNamespace(accel_chip='adxl345',
+                       ('extruder_hardware', lambda kl, axis: SimpleNamespace(accel_chip='adxl345',
                                                                            display=False)),
                        ('resolve_extruder_stealth', lambda kl, driver, stealth: None),
-                       ('measure', lambda hw, speed, min_temp: (100.0, 0))):
+                       ('measure', lambda *args: (50. if 'FIELD=toff VALUE=4' in sent[-1] else 100., 0))):
         monkeypatch.setattr(extruder, name, stub)
     parser = build_parser()
     extruder.extruder_tune(kl, parser.parse_args(_gcode_args(['extruder', 'SPEED=5', 'YES=1', 'SAVE=1'],
@@ -1402,7 +1418,7 @@ def test_a_file_that_ends_without_a_newline_gets_its_lines_back(monkeypatch):
     # as a web editor may leave it: the old last line goes back under the section header
     extra = EXTRA_CFG + 'driver_TOFF: 3'
     mk = FakeMoonraker({'printer.cfg': BEFORE_SAVE, 'extra.cfg': extra})
-    run_save(mk, [], {'driver': '2209', 'fields': E.fields()})
+    run_save(mk, [], extruder_for(mk))
     backup(mk, monkeypatch)
     assert read(mk.files['extra.cfg']) == read(extra)
 
@@ -1509,7 +1525,7 @@ def test_a_save_copies_each_file_into_the_backups_folder():
     # no [include ...*.cfg] takes these names: Klipper never reads the old values over the saved ones
     mk = FakeMoonraker({'printer.cfg': '[include config/*.cfg]\n[include extra.cfg]\n',
                         'config/steppers.cfg': STEPPERS, 'extra.cfg': EXTRA_CFG})
-    run_save(mk, [(X, A)], {'driver': '2209', 'fields': E.fields()})
+    run_save(mk, [(X, A)], extruder_for(mk))
     assert mk.uploads[:2] == ['chopper-autotune/backups/config/steppers.cfg.bak',
                               'chopper-autotune/backups/extra.cfg.bak']
     assert mk.files['chopper-autotune/backups/config/steppers.cfg.bak'] == STEPPERS
@@ -2093,7 +2109,7 @@ def test_interrupted_save_cannot_roll_back_a_later_calibration(monkeypatch, chan
         if change == 'current':
             run_save_currents(mk, [('2209', 'stepper_x', 0.8)])
         else:
-            run_save(mk, [], {'driver': '2209', 'fields': E.fields()})
+            run_save(mk, [], extruder_for(mk))
     mk.upload_config = upload
     assert mk.files['printer.cfg'] == printer
     assert_restore_refused(mk, monkeypatch, 'does not match')
@@ -2134,7 +2150,7 @@ def test_rollback_after_interrupted_upload_only_writes_changed_files(monkeypatch
 
     mk.upload_config = mk.gcode = interrupt
     with pytest.raises(MoonrakerError, match=failure):
-        run_save(mk, [(X, A)], {'driver': '2209', 'fields': E.fields()})
+        run_save(mk, [(X, A)], extruder_for(mk))
     mk.upload_config, mk.gcode = upload, gcode
     changed = [name for name in mk.uploads if name.endswith('.cfg')]
     mk.uploads.clear()
@@ -2659,7 +2675,7 @@ def test_backup_rechecks_each_config_after_the_announcement(monkeypatch, whole):
 
 def test_partial_backup_lists_the_files_already_changed(monkeypatch):
     mk = FakeMoonraker({'printer.cfg': BEFORE_SAVE, 'extra.cfg': EXTRA_CFG})
-    run_save(mk, [(X, A)], {'driver': '2209', 'fields': E.fields()})
+    run_save(mk, [(X, A)], extruder_for(mk))
     mk.scripts.clear()
     mk.uploads.clear()
     send = mk.upload_config
@@ -2710,3 +2726,20 @@ def test_rewrite_preserves_crlf_and_terminates_a_header_at_eof():
     text = '[stepper_x]\r\n[tmc2209 stepper_x]'
     updated = updated_options(text, 'tmc2209 stepper_x', {'driver_TOFF': '7'})
     assert updated == text + '\r\ndriver_TOFF: 7\r\n'
+
+
+def test_legacy_extruder_winner_is_skipped_even_in_a_batch(runs, save, monkeypatch):
+    from chopper_autotune import analyze, extruder
+    from chopper_autotune.cli import build_parser
+    from chopper_autotune.dataset import save_json
+    runs('01_x', 'x', A)
+    runs('02_y', 'y', B)
+    save_json(extruder.STATE, {'driver': '2209', 'fields': E.fields()})
+    mk = FakeMoonraker({'printer.cfg': CFG_ABE})
+    monkeypatch.setattr(analyze, 'Moonraker', lambda url: mk)
+    with pytest.raises(SystemExit, match='comparison'):
+        extruder.extruder_tune(None, build_parser().parse_args(['extruder', '--save-last']))
+    assert not mk.uploads
+    mk = save('MOTOR=ABE')
+    assert changed(mk) == {'stepper_x', 'stepper_y'}
+    assert any('comparison' in line for line in console(mk))

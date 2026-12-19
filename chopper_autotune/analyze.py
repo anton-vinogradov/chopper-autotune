@@ -771,7 +771,7 @@ def save_backups(mk, originals: dict, backups: dict, checked):
     """A failed request may have reached Moonraker. Allow a retry only if
     the first upload demonstrably left the original files in place."""
     first = next(iter(backups))
-    retry = checked and checked.record
+    retry = getattr(checked, 'record', None)
     if retry:
         before = mk.download_config(first, missing_ok=True)
         journal = mk.download_config(LAST_SAVE, missing_ok=True)
@@ -831,7 +831,7 @@ def preview_edits(mk, writes, checked):
 
 
 def _persist(mk, writes: 'list[tuple[str, dict[str, str]]]', what: str, lines: 'list[str]' = (),
-             checked: review.ReviewedSave | review.MeasurementSave | None = None):
+             checked: review.ReviewedSave | review.MeasurementSave | review.ExtruderSave | None = None):
     """Write options (driver_*, run_current) into config sections through the Moonraker
     files API. Plan edits in memory before moving old copies. Back up every file and
     write LAST_SAVE before uploading the edits and restarting Klipper. A failure mid-upload
@@ -1059,16 +1059,25 @@ def run_save(mk, items: 'list[tuple[dict, tmc.Chopper]]', extruder_state: 'dict 
             raise SystemExit(why)
     writes = register_writes(items, extruder_state)
     warnings = verify_save.warnings_for(items, checked, mk=mk)
+    if extruder_state:
+        if checked:
+            raise SystemExit(review.STALE)
+        checked = review.ExtruderSave(extruder_state)
+        checked.check(settings)
     _persist(mk, writes, 'the new registers', warnings + list(lines), checked)
+
+
+def current_writes(items):
+    from .current import amps_text
+    return [('tmc%s %s' % (driver, stepper), {'run_current': amps_text(amps)})
+            for driver, stepper, amps in items]
 
 
 def run_save_currents(mk, items: 'list[tuple[str, str, float]]', lines: 'list[str]' = (),
                       checked: review.MeasurementSave | None = None):
     """Persist (driver, stepper, amps) run currents, one restart for the batch. lines:
     what the console gets before the write (see _persist)."""
-    from .current import amps_text
-    _persist(mk, [('tmc%s %s' % (driver, stepper), {'run_current': amps_text(amps)})
-                  for driver, stepper, amps in items], 'the new run currents', lines, checked)
+    _persist(mk, current_writes(items), 'the new run currents', lines, checked)
 
 
 TUNED_FIELD_RE = re.compile(r'^\s*driver_(tbl|toff|hstrt|hend|tpfd)\s*[:=]',
@@ -1462,10 +1471,16 @@ def axis_choice(args, axis: str, settings: dict, since: float, runs: 'list[Path]
 def extruder_choice(args, settings: dict, since: float) -> 'tuple[str, dict | None, bool]':
     """As axis_choice for the extruder, whose run is the winner CHOPPER_EXTRUDER stored."""
     from .cli import command_line
-    from .extruder import STATE, load_winner_state
+    from .extruder import STATE, comparison_refusal, load_winner_state
     state = load_winner_state()
     if not state:
         return 'motor E: no CHOPPER_EXTRUDER run to save', None, False
+    if (not isinstance(state, dict) or not isinstance(state.get('driver'), str)
+            or state['driver'] not in tmc.DRIVERS
+            or not isinstance(state.get('fields'), dict)
+            or set(state['fields']) != {'tbl', 'toff', 'hstrt', 'hend'}
+            or any(type(v) is not int for v in state['fields'].values())):
+        return 'motor E: invalid extruder comparison. Repeat CHOPPER_EXTRUDER.', None, True
     taken = os.path.getmtime(STATE)
     why = save_refusal(settings, state['driver'], 'extruder', fields=state['fields'],
                        autotune=state.get('autotune')) \
@@ -1480,6 +1495,9 @@ def extruder_choice(args, settings: dict, since: float) -> 'tuple[str, dict | No
         return ('motor E: not saving the last CHOPPER_EXTRUDER run: it is older than the last '
                 'CHOPPER_RESTORE that rolled this motor back. Saving it would undo that rollback'), \
             None, False
+    why = comparison_refusal(state, settings)
+    if why:
+        return 'motor E: ' + why, None, True
     return save_line('motor E', combo, 'the CHOPPER_EXTRUDER run of ' + run, args.dry_run,
                      command_line('extruder')), state, False
 
@@ -1582,7 +1600,8 @@ def run_save_latest(args, motors: 'str | None' = None, runs: 'list[Path] | None'
     if not items and not extruder_state:
         tell(mk, lines + ['Nothing to save, Klipper keeps running'])
     elif args.dry_run:
-        preview_edits(mk, register_writes(items, extruder_state), checked)
+        check = review.ExtruderSave(extruder_state) if extruder_state else checked
+        preview_edits(mk, register_writes(items, extruder_state), check)
         warnings = verify_save.warnings_for(items, checked, preview=True, mk=mk)
         tell(mk, warnings + lines + ['DRY_RUN=1: nothing written, Klipper keeps running'])
     elif checked:

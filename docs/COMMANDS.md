@@ -333,7 +333,9 @@ Parameters: `MIN_FREQ`, `MAX_FREQ`, `HZ_PER_SEC`, `TOLERANCE`.
 
 ## CHOPPER_EXTRUDER
 
-`CHOPPER_EXTRUDER` tunes the extruder motor. **Both tuning and `DEMO=1` heat the hotend and move filament.** The default is `TEMP=200` °C. Choose a temperature suitable for the loaded filament and hotend. The motor feeds a few millimetres and retracts the same length.
+`CHOPPER_EXTRUDER` tunes the extruder motor. **Both tuning and `DEMO=1` heat the hotend and move filament.** The default is `TEMP=200` °C. Choose a temperature suitable for the loaded filament and hotend. The motor feeds a few millimetres and retracts the same length. At the 3 mm stroke limit the motor cannot reach 49 mm/s. Use a lower filament speed.
+
+The tool waits up to five minutes for the hotend to reach `TEMP` within 3 °C. It also waits for `min_extrude_temp` and Klipper’s permission to extrude. You can request `CHOPPER_STOP` while it heats or cools. If the heater target changes, or the temperature leaves this range during measurement, the tool stops before the next series of moves.
 
 [`FORCE_MOVE`](https://www.klipper3d.org/G-Codes.html#force_move) bypasses Klipper’s normal extrusion checks. Before sending each series of moves, the tool checks the [temperature and `can_extrude`](https://www.klipper3d.org/Status_Reference.html#heater) of `[extruder]`. It stops if the reported temperature is below `min_extrude_temp`, Klipper refuses extrusion or either reading is unavailable.
 
@@ -341,7 +343,13 @@ If sensor updates stop, Klipper can still show the last temperature. The tool al
 
 These checks cannot interrupt moves already sent. The tool asks Klipper to turn the heater off on exit, even if it was on at the start. After a failure, verify that the heater target is zero. Check the sensor and temperature settings before retrying.
 
-Tuning scans filament speeds on stock registers, searches at the resonance peak and rechecks up to three finalists. The register ranges match `CHOPPER_TUNE` except for `TPFD`. To save the displayed registers without reheating, use the `CHOPPER_SAVE MOTOR=E REVIEW=…` command from the result. An explicit `SAVE=1` backs up the config and writes the winner to the extruder’s TMC section. To save the last winner later without heating again, use `SAVE_LAST=1` or `CHOPPER_SAVE MOTOR=E`.
+The tool checks the extruder’s live chopper registers before heating and again after enabling the motor. If they differ from the loaded settings, check `DUMP_TMC STEPPER=extruder` before retrying. For an extruder managed by `klipper_tmc_autotune`, the tool reads the registers after enabling the motor and restores those values at the end.
+
+Tuning scans filament speeds on Klipper defaults unless you set `SPEED`. It searches at that speed or the strongest peak. The search uses the same register ranges as `CHOPPER_TUNE` and keeps `TPFD` unchanged. In four final rounds the tool alternates up to three finalists with your settings and, when allowed, Klipper defaults. It reverses the order each round. The log shows vibration, clicks and the search penalty for edge settings separately.
+
+**The tool keeps your settings unless a finalist lowers both vibration and the hearing score in every round without adding clicks.** A mean vibration ratio that rounds to 1.00× counts as a tie. A sensor overflow stops the run without retrying the move. The result applies only to the tested speed.
+
+To save the displayed result without heating again, use the `CHOPPER_SAVE MOTOR=E REVIEW=…` command from Results. With `SAVE=1`, the tool backs up the config and writes a confirmed improvement after cleanup. The same comparison is required for `SAVE_LAST=1`, `CHOPPER_SAVE MOTOR=E` and the E part of `MOTOR=ABE`. If you changed the motor settings or the old run lacks this comparison, tune E again. Starting another E tune retires the previous result even if you stop the new run.
 
 `DEMO=1` compares Klipper defaults with the tuned registers so you can hear the difference.
 

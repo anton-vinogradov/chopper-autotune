@@ -192,7 +192,7 @@ def test_tune_save_saves_what_save_with_the_motors_of_the_run_saves(tmp_path, mo
     from chopper_autotune.dataset import save_json
     from test_rail import resonance_at
     roots = {'x': make_dataset(tmp_path, 'x', 8), 'y': make_dataset(tmp_path, 'y', 6)}
-    extruder.save_winner_state('2209', tmc.Chopper(3, 7, 6, 0))    # not a motor of these runs
+    save_json(extruder.STATE, {'driver': '2209', 'fields': tmc.Chopper(3, 7, 6, 0).fields()})
     monkeypatch.setattr(analyze, 'dataset_dirs', lambda: [Path(roots[axis]) for axis in 'xy'])
     # the config holds other registers than the runs found
     settings = {'tmc2209 stepper_' + axis: {'driver_toff': 3} for axis in 'xy'}
