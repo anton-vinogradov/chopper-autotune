@@ -156,3 +156,40 @@ def test_missing_status_keeps_loaded_values(api, monkeypatch):
     assert x['status_run_current'] == y['driver'] == 'unknown'
     assert y['settings']['microsteps'] == 16
     assert 'secret' not in json.dumps(result)
+
+
+@pytest.mark.parametrize('collision', [False, True])
+def test_explicit_config_matches_section_names_only_when_unique(api, collision):
+    loaded = {'stepper_x': {'microsteps': 16}, 'tmc2209 stepper_x': {'driver_toff': 7}}
+    config = {'Stepper_X': {'microsteps': '16'}, 'TMC2209 stepper_x': {'driver_TOFF': '7'}}
+    if collision:
+        config['tmc2209 stepper_x'] = {'driver_hend': '2'}
+    api.responses.extend([{}, {}, {'status': {'configfile': {'settings': loaded, 'config': config}}}, {}])
+    motor, = check_host.snapshot()['motors']
+    assert motor['explicit'] == ('unknown' if collision else ['microsteps', 'toff'])
+
+
+@pytest.mark.parametrize('selection,models', [
+    ({}, []),
+    ({'accel_chip': 'beacon'}, ['beacon']),
+    ({'accel_chip_x': 'beacon sensor secret'}, ['beacon']),
+    ({'accel_chips': 'beacon sensor secret'}, ['beacon']),
+    ({'accel_chip': 'beacon_extra secret'}, []),
+    ({'accel_chip': ['beacon']}, []),
+])
+def test_beacon_is_an_accelerometer_only_when_selected(api, selection, models):
+    settings = {'printer': {}, 'beacon': {}, 'resonance_tester': selection}
+    api.responses.extend([{}, {}, {'status': {'configfile': {'settings': settings}}}])
+    snapshot = check_host.snapshot()
+    assert snapshot['accelerometer_models'] == models
+    assert 'secret' not in json.dumps(snapshot)
+
+
+@pytest.mark.parametrize('raw,version', [
+    ('v0.12.0.1-private', 'v0.12.0.1'),
+    ('v0.13.0-9-g' + 'a' * 40 + '-private', 'v0.13.0-9-g' + 'a' * 40),
+    ('v0.13.0-9-g1234567/private', 'v0.13.0'),
+    ('192.168.1.1', 'unknown'), ('/path/to/v0.13.0', 'unknown'), ('private', 'unknown'),
+])
+def test_versions_exclude_hostnames_addresses_and_paths(raw, version):
+    assert check_host._version(raw) == version

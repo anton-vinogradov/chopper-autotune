@@ -11,7 +11,7 @@ from pathlib import Path
 if __name__ == '__main__':
     sys.dont_write_bytecode = True
 
-from chopper_autotune import __version__, check_host, check_results, verification_report
+from chopper_autotune import __version__, check_host, check_results, tmc, verification_report
 from chopper_autotune.dataset import RESULTS_HOME, written
 
 
@@ -97,7 +97,8 @@ def show_run(run):
         if run['replay'] == 'incomplete':
             print('  Incomplete scan. No speed recommendation.')
         else:
-            print('  Peaks in the tuning filter (mm/s):', ', '.join(map(str, run['peaks'])) or 'none')
+            label = 'Map peaks' if run['mode'] == 'resonance-map' else 'Peaks in the tuning filter'
+            print('  %s (mm/s):' % label, ', '.join(map(str, run['peaks'])) or 'none')
             if run.get('recommended_speed'):
                 print('  Replayed tuning speed: %d mm/s' % run['recommended_speed'])
             points = run['checkpoints']
@@ -114,7 +115,8 @@ def show_run(run):
         if run['speeds']:
             print('  Speeds (mm/s):', ', '.join(map(str, run['speeds'])))
         if run.get('winner'):
-            print('  Recorded winner:', run['winner'])
+            print('  Recorded winner:', ' '.join('%s=%d' % (key.upper(), value)
+                                                  for key, value in run['winner'].items()))
             if run['issues']:
                 print('  Review the original log before using this result.')
         for label, sides in run['directions'].items():
@@ -123,7 +125,11 @@ def show_run(run):
         if not run['final_comparisons']:
             print('  No verified final pairs by speed and direction.')
         for row in run['final_comparisons']:
-            reference = 'DEMO reference' if row['reference'] == 'default' else row['reference']
+            reference = row['reference']
+            if reference == 'default':
+                stock = tmc.DRIVERS[run['driver']].default.fields()
+                reference = ('Klipper defaults' if run['compared']['default'] == stock
+                             else 'custom Demo baseline')
             print('  %(speed)d mm/s %(direction)s vs %(reference)s: %(change_pct)+.1f%% mean '
                   '(%(pairs)d pairs)' % dict(row, reference=reference))
         if run.get('whine_risk'):
@@ -146,7 +152,7 @@ def main(argv=None):
         print('Printer label:', args.printer)
     print('Read-only check. No printer commands or uploads.')
     if not (args.offline or args.dataset):
-        report['host'] = check_host.snapshot()
+        report['host'] = check_host.snapshot(warn=print)
         show_host(report['host'])
     print('Saved runs have their own settings. These results cannot verify print quality.')
     try:

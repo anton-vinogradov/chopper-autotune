@@ -212,6 +212,7 @@ def test_offline_report_replays_a_real_collect_final_by_speed(
     capsys.readouterr()
     assert check(['--dataset', str(root), '--report']) == 0
     output = capsys.readouterr().out
+    assert 'Recorded winner: TBL=2 TOFF=4 HSTRT=5 HEND=0' in output
     assert '60 mm/s forward vs defaults: -40.0% mean (4 pairs)' in output
     assert '61 mm/s reverse vs defaults: +100.0% mean (4 pairs)' in output
     path, = tmp_path.glob('chopper-check-*.json')
@@ -240,3 +241,36 @@ def test_read_only_check_recalculates_verification_from_moves(check, tmp_path, c
     report, = json.loads(content)['runs']
     assert report['outcome'] == 'lower' and report['motor'] == 'B'
     assert len(report['comparisons']) == 4 and 'records' not in report
+
+
+@pytest.mark.parametrize('resonance, ambiguous', [
+    ({}, True), ({'accel_chip': 'adxl345 secret'}, False),
+    ({'accel_chips': 'adxl345 secret, adxl345 second'}, True),
+    ({'accel_chip_x': 'adxl345 secret', 'accel_chip_y': 'adxl345 second'}, False)
+])
+def test_check_warns_about_unsupported_motion_and_ambiguous_sensors(
+        check, tmp_path, monkeypatch, capsys, resonance, ambiguous):
+    settings = {'printer': {'kinematics': 'corexz'}, 'adxl345 secret': {}, 'adxl345 second': {},
+                'resonance_tester': resonance}
+    monkeypatch.setattr(check_host, '_get', lambda path: {'status': {'configfile': {'settings': settings}}})
+    assert check(['--report']) == 0
+    output = capsys.readouterr().out
+    assert 'corexz' in output and 'not supported' in output
+    assert ('Several accelerometers' in output) == ambiguous
+    path, = tmp_path.glob('chopper-check-*.json')
+    assert 'secret' not in output and 'secret' not in path.read_text()
+    assert 'warnings' not in json.loads(path.read_text())['host']
+
+
+@pytest.mark.parametrize('toff, label', [(3, 'Klipper defaults'), (4, 'custom Demo baseline')])
+def test_check_distinguishes_custom_demo_baselines(check, tmp_path, capsys, toff, label):
+    from chopper_autotune import tmc
+    from test_check_results import TUNED, write_run
+    baseline = tmc.Chopper(2, toff, 5, 2, 4)
+    rows = [dict(kind='move', status='ok', speed=60, **combo.fields(), direction=direction,
+                 iteration=0, score=dict(median_magnitude=100))
+            for combo in (baseline, TUNED) for direction in (1, -1)]
+    write_run(tmp_path, dict(mode='demo', default=baseline.label(), tuned=TUNED.label(),
+                             speed=60, rounds=1, repeats=1, report=True), rows)
+    assert check(['--dataset', str(tmp_path)]) == 0
+    assert '60 mm/s forward vs ' + label in capsys.readouterr().out
