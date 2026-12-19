@@ -639,6 +639,10 @@ def main(argv=None) -> int:
         args.dataset = args.dataset_opt
 
     try:
+        # Tune defaults to raw captures for the search after the speed scan.
+        if getattr(args, 'raw', False) is not False and not args.dry_run:
+            from .dataset import raw_storage
+            raw_storage()
         with printer_lock(args):
             if stage:
                 from .dataset import RESULTS_HOME

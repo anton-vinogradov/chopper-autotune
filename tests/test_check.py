@@ -28,12 +28,24 @@ def test_fresh_clone_needs_no_dependencies_and_writes_nothing(tmp_path):
     shutil.copytree(SCRIPT.parent / 'chopper_autotune', clone / 'chopper_autotune',
                     ignore=shutil.ignore_patterns('__pycache__'))
     shutil.copy(SCRIPT, clone)
+    (clone / 'sqlite3.py').write_text("raise ImportError('no SQLite on this host')")
     files = set(tmp_path.rglob('*'))
     result = subprocess.run([sys.executable, '-S', str(clone / 'check.py'), '--offline'],
                             env={'HOME': str(tmp_path)}, cwd=tmp_path, check=True,
                             capture_output=True, text=True)
     assert 'No saved runs found' in result.stdout
     assert set(tmp_path.rglob('*')) == files
+
+
+@pytest.mark.parametrize('command', [['tune'], ['collect', 'SPEED=60'], ['map', 'RAW=1'],
+                                      ['find-speed', 'RAW=1']])
+def test_raw_storage_is_checked_before_measurements_start(monkeypatch, command):
+    from chopper_autotune import cli
+    monkeypatch.setitem(sys.modules, 'sqlite3', None)
+    monkeypatch.setattr(cli, 'dispatch', lambda args: pytest.fail('started a raw measurement'))
+    monkeypatch.setattr(cli, 'announce_failure', lambda *args: None)
+    with pytest.raises(SystemExit, match='sqlite3'):
+        cli.main(command)
 
 
 @pytest.mark.parametrize('source', SOURCES)

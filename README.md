@@ -32,11 +32,13 @@ Already installed? [Check the macros before the first run](#usage).
 
 ## Install
 
-Wait until the printer is idle. The installer adds an include to `printer.cfg`, enables `FORCE_MOVE` unless overridden and restarts Klipper. Run over SSH.
+Wait until the printer is idle. The installer adds an include to `printer.cfg`, enables `FORCE_MOVE` unless overridden and leaves services running. Run over SSH.
 
 ```sh
 bash ~/chopper-autotune/install.sh
 ```
+
+Read the installer output. When the printer is idle, restart Klipper, Moonraker and KlipperScreen if installed. [Installation paths, updates and removal](docs/SETUP.md#installation-and-removal)
 
 ## Usage
 

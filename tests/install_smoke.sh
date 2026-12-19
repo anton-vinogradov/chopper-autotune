@@ -61,6 +61,10 @@ grep -q "^WARNING: other config files define chopper-autotune macro or shell com
     || { echo "FAIL: no warning about the other tuner's CHOPPER_TUNE"; exit 1; }
 grep -q "chopper_tune.cfg:1:\[gcode_macro CHOPPER_TUNE\]" <<< "$install_out" \
     || { echo "FAIL: the warning does not name the other tuner's file"; exit 1; }
+if grep -q 'try CHOPPER_TUNE' <<< "$install_out"; then
+    echo "FAIL: suggested a macro that another tuner may replace"
+    exit 1
+fi
 as_pi "$repo/.venv/bin/python" -c 'import numpy, plotly, chopper_autotune.cli'
 grep -qx '\[include chopper_autotune.cfg\]' "$config/printer.cfg"
 ! grep -q 'chopper_force_move' "$config/printer.cfg" || { echo "FAIL: old [force_move] include left"; exit 1; }
@@ -80,8 +84,22 @@ echo "=== 3. a second run changes nothing, and keeps an old [force_move] file st
 printf '[force_move]\nenable_force_move: True\n' > "$config/chopper_force_move.cfg"
 printf '[include chopper_force_move.cfg]\n' > "$config/main.cfg"
 chown pi:pi "$config/chopper_force_move.cfg" "$config/main.cfg"
-as_pi bash "$repo/install.sh"
+mv "$config/chopper_tune.cfg" "$config/chopper_tune.conf"
+printf '[include chopper_tune.conf]\n' >> "$config/printer.cfg"
+install_out=$(as_pi bash "$repo/install.sh" 2>&1) || { echo "$install_out"; exit 1; }
+grep -q 'wait ten seconds' <<< "$install_out"
+! grep -q 'try CHOPPER_TUNE' <<< "$install_out" || { echo "FAIL: skipped custom include"; exit 1; }
 [ -e "$config/chopper_force_move.cfg" ] || { echo "FAIL: removed a [force_move] file main.cfg includes"; exit 1; }
 [ "$(grep -cx '\[include chopper_autotune.cfg\]' "$config/printer.cfg")" = 1 ]
 [ "$(grep -cx '\[update_manager chopper-autotune\]' "$config/moonraker.conf")" = 1 ]
+printf '[another_service]\nkey: keep\n' >> "$config/moonraker.conf"
+as_pi bash "$repo/uninstall.sh"
+as_pi bash "$repo/uninstall.sh"
+grep -qx 'key: keep' "$config/moonraker.conf"
+grep -qx 'kinematics: corexy' "$config/printer.cfg"
+[ ! -L "$config/chopper_autotune.cfg" ]
+[ -f "$config/chopper_force_move.cfg" ]
+[ -f "$home/klipper/klippy/extras/gcode_shell_command.py" ]
+[ -d "$config/chopper-autotune/datasets" ]
+
 echo "install smoke test passed: $(grep ^PRETTY_NAME= /etc/os-release) $(uname -m)"

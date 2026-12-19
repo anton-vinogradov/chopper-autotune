@@ -3,6 +3,7 @@
 # Copyright (C) 2019  Eric Callahan <arksine.code@gmail.com>
 #
 # This file may be distributed under the terms of the GNU GPLv3 license.
+import codecs
 import os
 import shlex
 import subprocess
@@ -26,24 +27,37 @@ class ShellCommand:
             self.cmd_RUN_SHELL_COMMAND,
             desc=self.cmd_RUN_SHELL_COMMAND_help)
 
-    def _process_output(self, eventime):
+    def _process_output(self, eventtime):
         if self.proc_fd is None:
-            return
+            return False
         try:
             data = os.read(self.proc_fd, 4096)
-        except Exception:
-            pass
-        data = self.partial_output + data.decode()
-        if '\n' not in data:
-            self.partial_output = data
-            return
-        elif data[-1] != '\n':
-            split = data.rfind('\n') + 1
-            self.partial_output = data[split:]
-            data = data[:split]
+        except BlockingIOError:
+            return False
+        except OSError:
+            logging.exception("shell_command: reading %s failed", self.name)
+            self.gcode.respond_info("Command {%s} output incomplete" % self.name)
+            self.proc_fd = None
+            return False
+        if not data:
+            return False
+        lines, newline, self.partial_output = (
+            self.partial_output + self.decoder.decode(data)).rpartition('\n')
+        if newline:
+            self.gcode.respond_info(lines + newline)
+        return True
+
+    def _finish_output(self):
+        # A child can exit before the reactor handles the last reads. A grandchild
+        # can also keep writing. Limit the final drain to 1 MiB.
+        for _ in range(256):
+            if not self._process_output(None):
+                break
         else:
-            self.partial_output = ""
-        self.gcode.respond_info(data)
+            self.gcode.respond_info("Command {%s} output may be incomplete" % self.name)
+        tail = self.partial_output + self.decoder.decode(b'', final=True)
+        if tail:
+            self.gcode.respond_info(tail)
 
     cmd_RUN_SHELL_COMMAND_help = "Run a linux shell command"
 
@@ -53,36 +67,43 @@ class ShellCommand:
         reactor = self.printer.get_reactor()
         try:
             proc = subprocess.Popen(
-                self.command + gcode_params, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                self.command + gcode_params, stderr=subprocess.STDOUT,
+                stdout=subprocess.PIPE if self.verbose else subprocess.DEVNULL)
         except Exception:
             logging.exception(
                 "shell_command: Command {%s} failed" % (self.name))
             raise self.gcode.error("Error running command {%s}" % (self.name))
-        if self.verbose:
-            self.proc_fd = proc.stdout.fileno()
-            self.gcode.respond_info("Running Command {%s}...:" % (self.name))
-            hdl = reactor.register_fd(self.proc_fd, self._process_output)
-        eventtime = reactor.monotonic()
-        endtime = eventtime + self.timeout
-        complete = False
-        while eventtime < endtime:
-            eventtime = reactor.pause(eventtime + .05)
-            if proc.poll() is not None:
-                complete = True
-                break
-        if not complete:
-            proc.terminate()
-        if self.verbose:
-            if self.partial_output:
-                self.gcode.respond_info(self.partial_output)
+        hdl = None
+        try:
+            if self.verbose:
+                self.proc_fd = proc.stdout.fileno()
+                os.set_blocking(self.proc_fd, False)
+                self.decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
                 self.partial_output = ""
-            if complete:
-                msg = "Command {%s} finished\n" % (self.name)
-            else:
-                msg = "Command {%s} timed out" % (self.name)
-            self.gcode.respond_info(msg)
-            reactor.unregister_fd(hdl)
+                self.gcode.respond_info("Running Command {%s}...:" % self.name)
+                hdl = reactor.register_fd(self.proc_fd, self._process_output)
+            eventtime = reactor.monotonic()
+            endtime = eventtime + self.timeout
+            while eventtime < endtime and proc.poll() is None:
+                eventtime = reactor.pause(eventtime + .05)
+            status = proc.poll()
+            if status is None:
+                proc.terminate()
+            if self.verbose:
+                self._finish_output()
+                if status is None:
+                    msg = "timed out"
+                elif status:
+                    msg = "exited with status %d" % status
+                else:
+                    msg = "finished"
+                self.gcode.respond_info("Command {%s} %s" % (self.name, msg))
+        finally:
+            if hdl is not None:
+                reactor.unregister_fd(hdl)
             self.proc_fd = None
+            if proc.stdout is not None:
+                proc.stdout.close()
 
 
 def load_config_prefix(config):

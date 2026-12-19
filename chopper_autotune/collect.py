@@ -38,7 +38,10 @@ MAX_VALIDATE_ROUNDS = 4
 # the winner against Klipper defaults and the motor's own registers, in turns; a win
 # counts only when it holds in every round: 4 of 4 by chance is 1 in 16
 BACK_TO_BACK_ROUNDS = 4
-KLIPPY_DIR = os.path.expanduser('~/klipper/klippy')
+KLIPPY_DIR = os.path.expanduser('~/chopper-autotune/.venv/chopper-klippy')
+if not os.path.isdir(KLIPPY_DIR):
+    from .host_setup import firmware
+    KLIPPY_DIR = str(firmware() or '')
 THERMAL_FLAGS = ('otpw', 'ot', 't120', 't143', 't150', 't157')
 # TMC2240 die sensor: otpw fires at 120 C by default, shutdown near 165 C; the ADC reads
 # the chip average while the output stages run hotter (datasheet), so stop earlier. In
