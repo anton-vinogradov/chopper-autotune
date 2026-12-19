@@ -162,3 +162,14 @@ def test_preserve_annotated_headers_without_registering_them_twice(home):
     for name in ('printer.cfg', 'moonraker.conf', 'KlipperScreen.conf'):
         assert '# user note' in (cfg / name).read_text()
         assert 'chopper' not in (cfg / name).read_text()
+
+
+def test_relative_include_walks_through_a_directory_link_before_dotdot(home):
+    cfg = home / 'printer_data/config'
+    (cfg / 'vendor/machine').mkdir(parents=True)
+    (cfg / 'shared').symlink_to('vendor/machine')
+    (cfg / 'printer.cfg').write_text('[include shared/../extra.inc]\n')
+    (cfg / 'vendor/extra.inc').write_text('[include ../chopper_autotune.cfg]\n')
+    run(home, 'install')
+    run(home, 'uninstall')
+    assert (cfg / setup.MACROS).is_file()

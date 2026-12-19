@@ -37,6 +37,17 @@ def test_fresh_clone_needs_no_dependencies_and_writes_nothing(tmp_path):
     assert set(tmp_path.rglob('*')) == files
 
 
+@pytest.mark.parametrize('command', [['tune'], ['collect', 'SPEED=60'], ['map', 'RAW=1'],
+                                      ['find-speed', 'RAW=1']])
+def test_raw_storage_is_checked_before_measurements_start(monkeypatch, command):
+    from chopper_autotune import cli
+    monkeypatch.setitem(sys.modules, 'sqlite3', None)
+    monkeypatch.setattr(cli, 'dispatch', lambda args: pytest.fail('started a raw measurement'))
+    monkeypatch.setattr(cli, 'announce_failure', lambda *args: None)
+    with pytest.raises(SystemExit, match='sqlite3'):
+        cli.main(command)
+
+
 @pytest.mark.parametrize('source', SOURCES)
 def test_report_distinguishes_explicit_defaults_without_sending_commands(
         check, source, tmp_path, monkeypatch, capsys):
@@ -229,14 +240,3 @@ def test_read_only_check_recalculates_verification_from_moves(check, tmp_path, c
     report, = json.loads(content)['runs']
     assert report['outcome'] == 'lower' and report['motor'] == 'B'
     assert len(report['comparisons']) == 4 and 'records' not in report
-
-
-@pytest.mark.parametrize('command', [['tune'], ['collect', 'SPEED=60'], ['map', 'RAW=1'],
-                                      ['find-speed', 'RAW=1']])
-def test_raw_storage_is_checked_before_measurements_start(monkeypatch, command):
-    from chopper_autotune import cli
-    monkeypatch.setitem(sys.modules, 'sqlite3', None)
-    monkeypatch.setattr(cli, 'dispatch', lambda args: pytest.fail('started a raw measurement'))
-    monkeypatch.setattr(cli, 'announce_failure', lambda *args: None)
-    with pytest.raises(SystemExit, match='sqlite3'):
-        cli.main(command)
