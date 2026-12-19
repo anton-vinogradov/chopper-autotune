@@ -12,8 +12,8 @@ jobs:
       matrix:
         python: ['3.9', '3.13']
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
       - run: shellcheck *.sh tests/*.sh
@@ -37,7 +37,7 @@ jobs:
           - {debian: trixie, runner: ubuntu-24.04-arm}
     steps:
       - run: apt-get update && apt-get install -y --no-install-recommends git ca-certificates
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: bash tests/install_smoke.sh
         env:
           CHOPPER_SMOKE_THROWAWAY: '1'
