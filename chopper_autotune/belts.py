@@ -12,6 +12,7 @@ from pathlib import Path
 
 import numpy as np
 
+from . import parameters
 from .collect import (CAPTURE_MTIME_SLACK_SEC, Screen, ThermalGuard, await_flushed, capture_files,
                       capture_pattern, capture_span, confirmed, coupled_xy, detect_hardware,
                       home_xy, motor_label, refuse_blind_z_hop, refuse_if_printing,
@@ -242,14 +243,8 @@ def belts(kl: Klippy, args) -> int:
                      'Belt %s moved' % motor_label(motor))
         return 0                                     # leaves the motors off on purpose
 
-    if not np.isfinite(args.tolerance) or args.tolerance <= 0:
-        raise SystemExit('TOLERANCE must be a positive percentage.')
+    parameters.check_belts(args)
     if not args.sweep:
-        if args.plucks < 2:
-            raise SystemExit('PLUCKS must allow at least two attempts per belt.')
-        if args.span is not None and (not np.isfinite(args.span) or args.span <= 0
-                                      or not np.isfinite(args.mu) or args.mu <= 0):
-            raise SystemExit('Use a positive SPAN in cm and MU in g/m.')
         return pluck_mode(kl, hw, args)
 
     tester = settings.get('resonance_tester') or {}

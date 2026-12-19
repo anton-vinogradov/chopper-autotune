@@ -4,7 +4,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, replace
 from itertools import product
-from typing import Optional
+from typing import Iterator, Optional
 
 BLANK_TIME_CLOCKS = (16, 24, 36, 54)
 # TMC2208/2209 use a different blank-time table than the rest of the family
@@ -258,11 +258,16 @@ class Space:
                            % (effective_hysteresis(c), self.max_hysteresis))
         return ' and '.join(reasons) or None
 
+    def eligible(self, driver: Optional[Driver]) -> Iterator[Chopper]:
+        """Yield valid combinations. With no driver, apply only the shared limits."""
+        for fields in product(self.tbl.values(), self.toff.values(), self.hstrt.values(), self.hend.values()):
+            combo = Chopper(*fields)
+            if validate(combo, driver) is None and self.outside(combo) is None:
+                yield combo
+
     def combos(self, driver: Driver) -> 'list[Chopper]':
         """The combos of the space the driver takes, tpfd left alone."""
-        combos = (Chopper(*fields) for fields in product(
-            self.tbl.values(), self.toff.values(), self.hstrt.values(), self.hend.values()))
-        return [c for c in combos if validate(c, driver) is None and self.outside(c) is None]
+        return list(self.eligible(driver))
 
     def nearest(self, c: Chopper, driver: Driver) -> Optional[Chopper]:
         """The combo of the space nearest to c, counting the steps of every register; None

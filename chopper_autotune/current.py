@@ -6,7 +6,7 @@ import os
 import re
 import sys
 
-from . import review
+from . import parameters, review
 from .collect import (GantryUnhomed, LCD_WIDTH, RunStopped, Screen, ThermalGuard, confirmed,
                       coupled_xy, detect_hardware, full_steps_per_mm,
                       home_xy, motor_label, refuse_blind_z_hop, refuse_if_printing,
@@ -465,12 +465,9 @@ def run_current_tune(args) -> int:
 
 
 def current_tune(kl: Klippy, args) -> int:
+    parameters.check_current(args)
     if not args.dry_run:
         review.invalidate()
-    if not math.isfinite(args.margin) or args.margin < 1:
-        raise SystemExit('Use MARGIN=1 or higher to cover the measured threshold. Nothing moved.')
-    if not math.isfinite(args.resolution) or args.resolution < 0.001:
-        raise SystemExit('Use RESOLUTION=0.001 or higher. Nothing moved.')
     motors = ['x', 'y'] if args.axis == 'xy' else [args.axis]
     settings = kl.settings()
     refuse_multi_motor(settings, ''.join(motors))
@@ -478,7 +475,7 @@ def current_tune(kl: Klippy, args) -> int:
     board = hw[motors[0]]
     configured = {m: float(settings['tmc%s stepper_%s' % (hw[m].driver.name, m)]['run_current'])
                   for m in motors}
-    if not 0 < args.min_current <= min(configured.values()):
+    if not args.min_current <= min(configured.values()):
         raise SystemExit('Use MIN_CURRENT above zero and no higher than the lowest run_current '
                          'of the selected motors (%g A). Nothing moved.' % min(configured.values()))
     span = min(25.0, board.axis_span / 8)

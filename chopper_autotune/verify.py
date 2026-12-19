@@ -3,13 +3,13 @@ from __future__ import annotations
 
 import math
 import os
-import re
 import time
 from types import SimpleNamespace
 
 from . import analyze, check_results, collect, dataset, peaks, review, tmc, verification_report, verify_save
 from .cli import command_line
 from .klippy import Klippy, KlippyError, find_socket
+from .parameters import check_verify
 
 STALE = 'Repeat CHOPPER_VERIFY without REVIEW to see the current plan. Nothing moved.'
 NO_TUNE = ('No pending result for this motor. Verify needs an unsaved CHOPPER_TUNE result '
@@ -145,8 +145,6 @@ def _plan(hw, settings, args):
     primary, = run['speeds']
     extra = []
     if args.speeds is not None:
-        if not re.fullmatch(r'[1-9][0-9]{0,3}(,[1-9][0-9]{0,3})*', args.speeds):
-            raise SystemExit('Use whole motor speeds in mm/s, for example SPEEDS=25,50')
         extra = sorted(set(map(int, args.speeds.split(','))))
         if source['scan']:
             low, high = source['bounds']
@@ -311,8 +309,7 @@ def _measure(hw, plan, motion, original, candidate, screen):
 
 
 def run_verify(args):
-    if not args.axis:
-        raise SystemExit('Choose one motor with MOTOR=A or MOTOR=B.')
+    check_verify(args)
     if args.review is not None and (args.dry_run or os.environ.get('CHOPPER_SYNC')):
         raise SystemExit(STALE)
     kl = Klippy(find_socket(args.socket)).connect()

@@ -16,7 +16,7 @@ import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 
-from . import collect, review, tmc
+from . import collect, parameters, review, tmc
 from .collect import (RunStopped, Screen, autotune_advice, autotune_goal, autotune_stealth, autotune_tag,
                       capture_stream, confirmed, live_stealth, managed_registers,
                       refuse_autotune_save, refuse_if_printing, refuse_nothing_to_try, round_order,
@@ -25,13 +25,11 @@ from .current import check_reported_currents, expected_current
 from .dataset import load_json, save_json, valid_magnitude
 from .klippy import Klippy, KlippyError, find_socket
 from .metrics import transients, vibration_score
+from .parameters import AMP_CAP, DEMO_SPEED, STROKE_ACCEL
 from .search import DESCENT_ROUNDS, descent_budget, heard_score, multi_start_descent, penalized_score
 
-STROKE_ACCEL = 800         # mm/s² of filament
-AMP_CAP = 3.0               # max half-stroke, mm of filament (a retraction-scale swing)
 CRUISE_SEC = 2.4            # oscillation time per measurement
 VALIDATE_TOP = 3            # re-measure the best candidates before recommending
-DEMO_SPEED = 5.0            # mm/s of filament without SPEED=: the reference rig's E resonance
 STATE = os.path.expanduser('~/printer_data/config/chopper-autotune/extruder.json')
 
 
@@ -434,6 +432,7 @@ def extruder_tune(kl: Klippy, args) -> int:
         from .analyze import run_save_latest
         return run_save_latest(args, 'E')
 
+    speed = parameters.extruder_speed(args)
     if not args.dry_run and not args.demo:
         review.invalidate()
     settings = kl.settings()
@@ -441,25 +440,11 @@ def extruder_tune(kl: Klippy, args) -> int:
     if args.save:
         refuse_autotune_save(settings, driver_name, 'extruder')    # before the heat-up
     temp = float(args.temp)
-    if not math.isfinite(temp) or not math.isfinite(min_temp):
+    if not math.isfinite(min_temp):
         raise SystemExit('TEMP and min_extrude_temp must be finite temperatures')
-    if temp <= 0:
-        raise SystemExit('TEMP must be above zero to heat the hotend.')
     if temp < min_temp:
         raise SystemExit('TEMP=%g is below min_extrude_temp (%g C). '
                          'Check the temperature required for your filament.' % (temp, min_temp))
-    speed = round(args.speed, 2) if args.speed is not None else None
-    if speed is not None and (not math.isfinite(speed) or speed <= 0):
-        raise SystemExit('SPEED must be positive in mm/s at two decimal places.')
-    if args.min_speed <= 0 or args.min_speed > args.max_speed:
-        raise SystemExit('Use 0 < MIN_SPEED <= MAX_SPEED in mm/s.')
-    # Accelerating and braking consume v²/a millimetres of every stroke.
-    if speed is None and args.demo:
-        speed = DEMO_SPEED
-    maximum = math.sqrt(STROKE_ACCEL * AMP_CAP)
-    if (speed if speed is not None else args.max_speed) >= maximum:
-        raise SystemExit('SPEED or MAX_SPEED must be below %.2f mm/s for a %g mm stroke.'
-                         % (maximum, AMP_CAP))
     if args.demo:
         # the demo heats and force-moves exactly like the tune: same guards apply
         print('Extruder demo: Klipper defaults vs the saved registers at %g mm/s of filament. '

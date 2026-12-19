@@ -1,0 +1,176 @@
+"""Checks that need only the request. Keep them independent of printer I/O and NumPy."""
+from __future__ import annotations
+
+import math
+import re
+
+from . import tmc
+
+
+def motor_label(axis: str) -> str:
+    """On all kinematics, A means stepper_x and B means stepper_y."""
+    return {'x': 'A', 'y': 'B'}.get(axis.lower(), axis.upper())
+
+
+def motors_text(motors: str) -> str:
+    """'motor B', 'motors A and E', 'motors A, B and E'."""
+    if len(motors) == 1:
+        return 'motor ' + motors
+    return 'motors %s and %s' % (', '.join(motors[:-1]), motors[-1])
+
+
+def check_launch(args):
+    """Reject mistakes before run.sh publishes a log or a new attempt cancels Save.
+    Direct calls and stages inside Tune also check the values they actually use.
+    """
+    if args.command == 'tune':
+        check_tune(args)
+    elif args.command == 'collect':
+        check_collect(args)
+    elif args.command == 'current':
+        check_current(args)
+    elif args.command == 'extruder':
+        if args.save_last:
+            return
+        extruder_speed(args)
+        if args.demo:
+            return
+    elif args.command in ('find-speed', 'map'):
+        check_scan(args)
+    elif args.command == 'envelope':
+        check_bounds(args)
+    elif args.command == 'belts' and not args.show:
+        check_belts(args)
+    elif args.command == 'demo' and args.axis == 'xy' and args.speed is not None and not args.dry_run:
+        # A dry run can still suggest a specific motor using its last measured speed.
+        raise SystemExit('Add MOTOR=A or B, or leave SPEED out. Each motor has its own resonance speed. '
+                         'Use DRY_RUN=1 to check the settings for both motors.')
+    elif args.command == 'verify':
+        check_verify(args)
+    elif args.command == 'restore':
+        check_restore(args)
+    elif args.command == 'save':
+        check_save(args.motor, args.review)
+
+    if args.command in ('tune', 'collect', 'extruder'):
+        space = tmc.Space.of(args)
+        if next(space.eligible(None), None) is None:
+            raise SystemExit('widen ranges or check MAX_HYSTERESIS. No driver can use %s.' % space.text())
+
+
+def check_toff(toff):
+    if toff == tmc.Range(0, 0):
+        raise SystemExit('drop TOFF=0 to use the default range. Zero disables the driver.')
+
+
+def check_iterations(iterations: int):
+    # On a resume, negative iterations could cancel the extra validation moves.
+    if iterations < 1:
+        raise SystemExit('ITERATIONS must be at least 1')
+
+
+def check_tune(args):
+    check_iterations(args.iterations)
+    check_toff(args.toff)
+    if args.speed is not None and args.axis == 'xy':
+        from .cli import command_line
+        raise SystemExit('add MOTOR=A or B: each motor has its own resonance speed. For example: %s'
+                         % command_line('tune', args, axis='x'))
+
+
+def check_collect(args):
+    check_iterations(args.iterations)
+    check_toff(args.toff)
+    if args.validate < 0:
+        raise SystemExit('VALIDATE must be 0 or more')
+    if args.speed.lo <= 0:
+        raise SystemExit('SPEED must be positive, got %s' % args.speed.lo)
+
+
+def check_current(args):
+    if not math.isfinite(args.margin) or args.margin < 1:
+        raise SystemExit('Use MARGIN=1 or higher to cover the measured threshold. Nothing moved.')
+    if not math.isfinite(args.resolution) or args.resolution < 0.001:
+        raise SystemExit('Use RESOLUTION=0.001 or higher. Nothing moved.')
+    if not math.isfinite(args.min_current) or args.min_current <= 0:
+        raise SystemExit('Use a positive MIN_CURRENT in amps. Nothing moved.')
+
+
+STROKE_ACCEL = 800         # mm/s² of filament
+AMP_CAP = 3.0               # max half-stroke, mm of filament (a retraction-scale swing)
+DEMO_SPEED = 5.0            # mm/s of filament without SPEED=: the reference rig's E resonance
+
+
+def extruder_speed(args):
+    if not args.demo:
+        check_toff(args.toff)
+    if not math.isfinite(args.temp) or args.temp <= 0:
+        raise SystemExit('TEMP must be above zero and finite to heat the hotend.')
+    speed = round(args.speed, 2) if args.speed is not None else None
+    if speed is not None and (not math.isfinite(speed) or speed <= 0):
+        raise SystemExit('SPEED must be positive in mm/s at two decimal places.')
+    if args.min_speed <= 0 or args.min_speed > args.max_speed:
+        raise SystemExit('Use 0 < MIN_SPEED <= MAX_SPEED in mm/s.')
+    # Accelerating and braking consume v²/a millimetres of every stroke.
+    if speed is None and args.demo:
+        speed = DEMO_SPEED
+    maximum = math.sqrt(STROKE_ACCEL * AMP_CAP)
+    if (speed if speed is not None else args.max_speed) >= maximum:
+        raise SystemExit('SPEED or MAX_SPEED must be below %.2f mm/s for a %g mm stroke.'
+                         % (maximum, AMP_CAP))
+    return speed
+
+
+def check_scan(args):
+    if min(args.min_speed, args.step, args.iterations) < 1:
+        raise SystemExit('MIN_SPEED, STEP and ITERATIONS must be positive. Nothing moved.')
+    check_bounds(args)
+
+
+def check_bounds(args):
+    if args.min_speed > args.max_speed:
+        raise SystemExit('MIN_SPEED must not exceed MAX_SPEED. Nothing moved.')
+
+
+def check_belts(args):
+    if not math.isfinite(args.tolerance) or args.tolerance <= 0:
+        raise SystemExit('TOLERANCE must be a positive percentage.')
+    if not args.sweep:
+        if args.plucks < 2:
+            raise SystemExit('PLUCKS must allow at least two attempts per belt.')
+        if args.span is not None and (not math.isfinite(args.span) or args.span <= 0
+                                      or not math.isfinite(args.mu) or args.mu <= 0):
+            raise SystemExit('Use a positive SPAN in cm and MU in g/m.')
+
+
+def check_verify(args):
+    if not args.axis:
+        raise SystemExit('Choose one motor with MOTOR=A or MOTOR=B.')
+    if args.speeds is not None and not re.fullmatch(r'[1-9][0-9]{0,3}(,[1-9][0-9]{0,3})*', args.speeds):
+        raise SystemExit('Use whole motor speeds in mm/s, for example SPEEDS=25,50')
+
+
+def check_restore(args):
+    undo_all = getattr(args, 'all', False)
+    token = getattr(args, 'review', None)
+    if sum((args.defaults, args.backup, undo_all)) != 1:
+        raise SystemExit('pick one: DEFAULTS=1 (stock chopper registers), BACKUP=1 (last save) '
+                         'or ALL=1 (preview the series)')
+    if token is not None and not (undo_all or args.backup):
+        raise SystemExit('REVIEW requires ALL=1 or BACKUP=1')
+    if undo_all and args.motor:
+        raise SystemExit('leave MOTOR out: ALL=1 covers every motor in the series')
+    if args.backup and args.motor:
+        raise SystemExit('leave MOTOR out: BACKUP=1 puts back the whole last save, every motor '
+                         'in it. To set only %s to Klipper\'s default registers: CHOPPER_RESTORE '
+                         'DEFAULTS=1 MOTOR=%s' % (motors_text(args.motor), args.motor))
+    if args.whole_files is not None:
+        if not args.backup:
+            raise SystemExit('WHOLE_FILES requires BACKUP=1')
+        if token is not None:
+            raise SystemExit('Use only one confirmation code, REVIEW or WHOLE_FILES.')
+
+
+def check_save(motors, token):
+    if token is not None and not motors:
+        raise SystemExit('Copy the complete CHOPPER_SAVE command with MOTOR and REVIEW.')

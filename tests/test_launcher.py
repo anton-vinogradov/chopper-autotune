@@ -250,7 +250,12 @@ def macro(tmp_path, monkeypatch):
         shim.chmod(0o755)
         monkeypatch.setenv('PATH', str(tmp_path) + os.pathsep + os.environ['PATH'])
     root = install(tmp_path, 'exec "%s" -m chopper_autotune "$@"\n' % sys.executable)
-    return lambda *args: launch(root, tmp_path, 'tune.sh', *args)[0]
+
+    def invoke(*args, script='tune.sh'):
+        if not (root / script).exists():
+            shutil.copy(os.path.join(REPO, script), root / script)
+        return launch(root, tmp_path, script, *args)[0]
+    return invoke
 
 
 def test_an_invalid_launch_fails_before_acknowledgement(macro):
@@ -289,3 +294,65 @@ cli.dispatch = command
     while 'accepted tune' not in log.read_text() and time.monotonic() < deadline:
         time.sleep(.01)
     assert log.read_text().strip() == 'accepted tune'
+
+
+@pytest.mark.parametrize('command, reason', [
+    (['tune', 'SPEED=60'], 'add MOTOR=A or B'),
+    (['tune', 'TOFF=0'], 'drop TOFF=0'),
+    (['extruder', 'SPEED=0'], 'SPEED must be positive'),
+    (['current', 'MARGIN=0'], 'Use MARGIN=1'),
+    (['restore'], 'pick one'),
+])
+def test_bad_request_keeps_previous_log_and_returns_reason_to_macro(
+        macro, tmp_path, monkeypatch, command, reason):
+    log = tmp_path / 'printer_data/config/chopper-autotune' / (command[0] + '.log')
+    log.parent.mkdir(parents=True)
+    log.write_text('previous run\n')
+    # A rejected request must finish while RUN_SHELL_COMMAND holds the G-code queue.
+    (tmp_path / 'sitecustomize.py').write_text("""
+import sys
+sys.modules["numpy"] = None
+from chopper_autotune import cli
+def no_printer(*args):
+    raise AssertionError('attempted to reach the printer')
+cli.announce_failure = cli.dispatch = no_printer
+""")
+    monkeypatch.setenv('PYTHONPATH', str(tmp_path) + os.pathsep + REPO)
+    done = macro(*command[1:], script=command[0] + '.sh')
+    assert done.returncode and reason in done.stdout and 'started' not in done.stdout, done.stdout
+    assert log.read_text() == 'previous run\n'
+
+
+@pytest.mark.parametrize('argv, reason', [
+    (['tune', 'ITERATIONS=0'], 'ITERATIONS'),
+    (['tune', 'TBL=0:1', 'TOFF=1'], 'widen ranges'),
+    (['collect', 'SPEED=60', 'TOFF=16'], 'widen ranges'),
+    (['extruder', 'HSTRT=7', 'HEND=15'], 'widen ranges'),
+    (['collect', 'SPEED=60', 'VALIDATE=-1'], 'VALIDATE'),
+    (['collect', 'SPEED=0:60'], 'SPEED'),
+    (['collect', 'SPEED=60', 'TOFF=0'], 'TOFF'),
+    (['extruder', 'TOFF=0'], 'TOFF'),
+    (['extruder', 'TEMP=nan'], 'TEMP'),
+    (['extruder', 'SPEED=0.001'], 'SPEED'),
+    (['extruder', 'MAX_SPEED=60'], 'MAX_SPEED'),
+    (['extruder', 'MIN_SPEED=15'], 'MIN_SPEED'),
+    (['current', 'RESOLUTION=0'], 'RESOLUTION'),
+    (['current', 'MIN_CURRENT=nan'], 'MIN_CURRENT'),
+    (['restore', 'BACKUP=1', 'MOTOR=A'], 'leave MOTOR out'),
+    (['restore', 'DEFAULTS=1', 'WHOLE_FILES=abc'], 'WHOLE_FILES'),
+    (['restore', 'BACKUP=1', 'WHOLE_FILES=abc', 'REVIEW=abc'], 'WHOLE_FILES'),
+    (['demo', 'SPEED=60'], 'MOTOR'),
+    (['save', 'REVIEW=abc'], 'MOTOR'),
+    (['find-speed', 'STEP=0'], 'STEP'),
+    (['map', 'ITERATIONS=0'], 'ITERATIONS'),
+    (['envelope', 'MIN_SPEED=360'], 'MIN_SPEED'),
+    (['belts', 'PLUCKS=1'], 'PLUCKS'),
+    (['verify'], 'MOTOR'),
+    (['verify', 'MOTOR=A', 'SPEEDS=1.5'], 'SPEEDS'),
+])
+def test_bad_parameters_are_rejected_before_taking_the_printer(monkeypatch, argv, reason):
+    from chopper_autotune import cli
+    monkeypatch.setenv('CHOPPER_SYNC', '1')
+    monkeypatch.setattr(cli, 'printer_lock', lambda args: pytest.fail('tried to lock the printer'))
+    with pytest.raises(SystemExit, match=reason):
+        cli.main(argv)
