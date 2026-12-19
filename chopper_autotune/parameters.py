@@ -7,6 +7,14 @@ import re
 from . import tmc
 
 
+MIN_MEASURE_TIME = 0.4      # ranking is window-length invariant down to here (measured)
+MIN_STEADY_SAMPLES = 32
+
+
+def travel_for(speed: float, accel: float, measure_time: float) -> float:
+    return speed * speed / accel + speed * measure_time
+
+
 def motor_label(axis: str) -> str:
     """On all kinematics, A means stepper_x and B means stepper_y."""
     return {'x': 'A', 'y': 'B'}.get(axis.lower(), axis.upper())

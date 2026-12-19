@@ -5,10 +5,10 @@ import klipper_front
 from chopper_autotune import analyze, collect, dataset, klippy, tmc, verify
 from chopper_autotune.cli import main
 from chopper_autotune.klippy import Klippy, KlippyError
-from chopper_autotune.verification_report import replay
 from test_apply_demo import analyze_through, sent_since
 from test_klipper_front import SOURCES, assert_clean, printer_cfg, require
 from test_rail import chips, running_client, tune_through
+from test_verification_report import replay
 
 SECTION = 'tmc2209 stepper_x'
 PLAN = ['verify', 'MOTOR=A', 'SPEEDS=25,50']

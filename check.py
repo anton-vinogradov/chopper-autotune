@@ -11,8 +11,9 @@ from pathlib import Path
 if __name__ == '__main__':
     sys.dont_write_bytecode = True
 
-from chopper_autotune import __version__, check_host, check_results, repeats, tmc, verification_report
-from chopper_autotune.dataset import RESULTS_HOME, written
+from chopper_autotune import (__version__, check_host, check_results, repeatability_report,
+                              repeats, tmc, verification_report)
+from chopper_autotune.dataset import RESULTS_HOME, valid_move, written
 
 
 def latest_runs(directory):
@@ -69,7 +70,7 @@ def show_host(host):
 
 def show_run(run):
     print('Motor %(motor)s, TMC%(driver)s, %(mode)s' % run)
-    if run['mode'] == 'verify':
+    if run['mode'] in ('verify', 'repeatability'):
         if 'motor_settings' in run:
             print('  Loaded current %(run_current)s A, microsteps %(microsteps)s, '
                   'interpolate %(interpolate)s' % run['motor_settings'])
@@ -79,7 +80,11 @@ def show_run(run):
             print('  Slope control: %s' % run['setup']['slope_control'])
         for line in run['lines']:
             print('  ' + line)
-        print('  ' + run['verdict'])
+        if run['mode'] == 'verify':
+            print('  ' + run['verdict'])
+        else:
+            good = sum(valid_move(row) for row in run['records'] if row['kind'] == 'move')
+            print('  %d of %d valid moves at %d mm/s.' % (good, run['moves'], run['speed']))
         return
     q = run['quality']
     for stepper, settings in run['recorded'].get('motor_settings', {}).items():
@@ -139,10 +144,33 @@ def show_run(run):
                 name for name, risk in run['whine_risk'].items() if risk) or 'none flagged')
 
 
+def read_runs(path, history):
+    if path.suffix != '.json':
+        return [check_results.summarize(path)]
+    run = check_results.read_run(path)
+    if run.get('mode') == 'repeatability':
+        earlier = run.get('history', []) if history else []
+        if not isinstance(earlier, list) or len(earlier) >= repeatability_report.HISTORY_LIMIT:
+            raise ValueError('Invalid repeatability history')
+        runs = []
+        for item in [*earlier, run]:
+            try:
+                runs.append(repeatability_report.public_run(item))
+            except ValueError:
+                runs.append({'error': 'unreadable_dataset'})
+        return runs
+    if history:
+        raise ValueError('Expected repeatability.json')
+    return [verification_report.public_run(run)]
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--offline', action='store_true', help='skip the local Moonraker query')
-    parser.add_argument('--dataset', type=Path, help='inspect one dataset directory or verification.json offline')
+    choice = parser.add_mutually_exclusive_group()
+    choice.add_argument('--dataset', type=Path, help='inspect one run directory or one saved JSON run offline')
+    choice.add_argument('--repeatability-history', action='store_true',
+                        help='inspect only the last %d repeatability runs offline' % repeatability_report.HISTORY_LIMIT)
     parser.add_argument('--printer', type=int, help='optional numeric label, e.g. 1 or 2')
     parser.add_argument('--report', action='store_true', help='write a new private JSON file in ~')
     args = parser.parse_args(argv)
@@ -153,15 +181,21 @@ def main(argv=None):
         report['printer'] = args.printer
         print('Printer label:', args.printer)
     print('Read-only check. No printer commands or uploads.')
-    if not (args.offline or args.dataset):
+    if not (args.offline or args.dataset or args.repeatability_history):
         report['host'] = check_host.snapshot(warn=print)
         show_host(report['host'])
     print('Saved runs have their own settings. These results cannot verify print quality.')
     try:
-        paths = [args.dataset.expanduser()] if args.dataset else latest_runs(RESULTS_HOME / 'datasets')
-        verification = RESULTS_HOME / 'verification.json'
-        if not args.dataset and (verification.exists() or verification.is_symlink()):
-            paths.append(verification)
+        if args.dataset:
+            paths = [args.dataset.expanduser()]
+        elif args.repeatability_history:
+            paths = [RESULTS_HOME / 'repeatability.json']
+        else:
+            paths = latest_runs(RESULTS_HOME / 'datasets')
+            for name in ('verification.json', 'repeatability.json'):
+                path = RESULTS_HOME / name
+                if path.exists() or path.is_symlink():
+                    paths.append(path)
     except (OSError, RuntimeError):
         print('Cannot list saved runs. Check access or use --dataset.', file=sys.stderr)
         return 1
@@ -170,14 +204,17 @@ def main(argv=None):
     for path in paths:
         print('Reading', path)
         try:
-            run = (verification_report.replay(path) if path.suffix == '.json'
-                   else check_results.summarize(path))
+            runs = read_runs(path, args.repeatability_history)
         except ValueError as exc:
             print('  Cannot check run:', exc)
             report['runs'].append({'error': 'unreadable_dataset'})
-        else:
+            continue
+        for run in runs:
             report['runs'].append(run)
-            show_run(run)
+            if 'error' in run:
+                print('  Cannot check run %d. Invalid repeatability series.' % len(report['runs']))
+            else:
+                show_run(run)
     if args.report:
         prefix = 'chopper-check-' + ('%d-' % args.printer if args.printer else '')
         try:

@@ -5,7 +5,7 @@ import pytest
 
 from chopper_autotune import check_results, tmc
 from chopper_autotune.dataset import measurement_id
-from chopper_autotune.verification_report import replay, summarize
+from chopper_autotune.verification_report import public_run, summarize
 
 ORIGINAL = tmc.DRIVERS['2240'].default
 CANDIDATE = tmc.Chopper(3, 4, 0, 0, 9)
@@ -153,6 +153,10 @@ def saved_run(root, **fields):
     return path
 
 
+def replay(path):
+    return public_run(check_results.read_run(path))
+
+
 def test_replay_finds_a_reverse_penalty_even_if_the_saved_verdict_claims_a_gain(tmp_path):
     rows = measurements(25, 50, readings={(50, -1): ([2000] * 4, [2200] * 4)})
     report = replay(saved_run(tmp_path, records=rows, outcome='lower', comparisons=[]))
@@ -209,5 +213,5 @@ def test_replay_reads_only_bounded_regular_files(tmp_path, monkeypatch, defect):
     else:
         path = saved_run(tmp_path)
         monkeypatch.setattr(check_results, 'MEASUREMENT_BYTES', path.stat().st_size - 1)
-    with pytest.raises(ValueError, match=r'^Invalid or unreadable verification\.json$'):
-        replay(path)
+    with pytest.raises(ValueError, match='^Invalid or unreadable JSON file$'):
+        check_results.read_run(path)

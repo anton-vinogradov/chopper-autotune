@@ -10,7 +10,7 @@ from . import __version__, collect, current, dataset, repeats, review, step_edge
 from .cli import build_parser, command_line
 from .klippy import Klippy, KlippyError, find_socket
 from .parameters import check_repeatability
-from .repeatability_report import PAIRS, summarize
+from .repeatability_report import KINEMATICS, PAIRS, TRIM, previous_runs, summarize
 
 STALE = 'Repeat CHOPPER_REPEATABILITY without REVIEW to see the current plan. Nothing moved.'
 
@@ -40,7 +40,7 @@ def _plan(kl, args):
     hw = collect.detect_hardware(kl, args.axis)
     other = collect.detect_hardware(kl, 'y' if args.axis == 'x' else 'x', accel=False)
     # FORCE_MOVE cannot enforce the separate X/Y caps of Kalico's limited_* kinematics.
-    if 'dual_carriage' in settings or hw.kinematics not in ('cartesian', 'corexy', 'hbot'):
+    if 'dual_carriage' in settings or hw.kinematics not in KINEMATICS:
         raise SystemExit('Repeatability requires cartesian, corexy or hbot with one carriage. '
                          'Unsupported kinematics: %s.' % hw.kinematics)
     if settings.get('force_move', {}).get('enable_force_move') is not True:
@@ -53,7 +53,7 @@ def _plan(kl, args):
     capture = build_parser().parse_args(['collect', '--axis', args.axis, '--speed', str(args.speed),
                                          '--no-raw'])
     capture.source = 'stream'
-    capture.trim = 0.1
+    capture.trim = TRIM
     limit = min(motion.limit, hw.axis_span / 2 - 10.0)
     max_speed = float(settings['printer']['max_velocity'])
     accel = round(motion.default_accel) if math.isfinite(motion.default_accel) else 0
@@ -210,7 +210,8 @@ def run_repeatability(args):
         review.consume_record(preview, STALE, path)
         report = dataset.RESULTS_HOME / 'repeatability.json'
         run = {key: value for key, value in plan.items() if key not in ('socket', 'klipper_pid', 'other')}
-        run.update(id=args.review, created=collect.now(), records=[], cleanup_complete=False, complete=False)
+        run.update(history=previous_runs(report), id=args.review, created=collect.now(),
+                   records=[], cleanup_complete=False, complete=False)
         screen = collect.Screen(kl, motion.hw.display)
         try:
             _measure(plan, motion, other, capture, run, report, screen)

@@ -7,13 +7,15 @@ from chopper_autotune.repeatability_report import summarize
 
 def recording():
     registers = tmc.DRIVERS['2209'].default
-    records = [dict(kind='baseline', id='baseline', status='ok',
-                    score=dict(median_magnitude=10, p95_magnitude=20))]
+    records = [dict(kind='baseline', id='baseline', status='ok', source='stream',
+                    score=dict(samples=2000, median_magnitude=10, p95_magnitude=20))]
     for i in range(8):
         for direction in (1, -1):
-            records.append(dict(kind='move', id=dataset.measurement_id(registers, 98, i, direction),
+            records.append(dict(kind='move', source='stream', **registers.fields(),
+                                id=dataset.measurement_id(registers, 98, i, direction),
                                 speed=98, direction=direction, iteration=i, elapsed_s=2 * len(records),
-                                status='ok', **registers.fields(), score=dict(median_magnitude=2000, clicks=0)))
+                                status='ok', score=dict(samples=1500, median_magnitude=2000,
+                                                        p95_magnitude=2500, clicks=0)))
     return dict(mode='repeatability', version='0.3.0', driver='2209', motor='B', kinematics='corexy',
                 registers=registers.fields(), speed=98, iterations=8, moves=16, accel=1000,
                 travel=99.764, measure_time=.92, trim=.1, capture='stream', sensor='adxl345',
