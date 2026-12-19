@@ -99,7 +99,7 @@ def add_speeds(points, primary, extra=()) -> 'list[dict]':
     return [by_speed[speed] for speed in sorted(by_speed)]
 
 
-def checkpoints(curve, forward, reverse, primary, extra=()) -> 'list[dict]':
+def checkpoints(curve, forward, reverse, primary, extra=(), *, use_smoothed=True) -> 'list[dict]':
     """Select speeds to compare from a complete scan of one motor, in speed order."""
     if len(forward) != len(curve) or len(reverse) != len(curve):
         raise ValueError('incomplete scan directions')
@@ -109,19 +109,22 @@ def checkpoints(curve, forward, reverse, primary, extra=()) -> 'list[dict]':
            for s in requested):
         raise ValueError('check speeds must be integers within the scanned range')
     raw = [m for _, m in curve]
-    smoothed = smooth(raw)
-    tuning = set(find_peaks(smoothed))
-    sides = [_check_peaks(smooth(values)) for values in (forward, reverse)]
+    heights = smooth(raw) if use_smoothed else raw
+    tuning = set(find_peaks(heights))
+    sides = [_check_peaks(smooth(values) if use_smoothed else values) for values in (forward, reverse)]
     required = {i for i, (s, _) in enumerate(curve) if s in requested}
     if primary is not None:
         # On a high background, a peak reported by Tune can miss the local threshold.
         required.update(tuning)
     points = []
-    for i, base in _check_peaks(smoothed, required).items():
+    for i, base in _check_peaks(heights, required).items():
         speed = curve[i][0]
-        peak = 'peak' if i in tuning or i in (0, len(curve) - 1) else 'weak peak'
+        if i in (0, len(curve) - 1):
+            peak = 'scan-edge maximum'
+        else:
+            peak = 'peak' if i in tuning else 'weak peak'
         reasons = ['tuning speed'] if speed == primary else []
-        reasons.append('%s (%.0f%% prominence)' % (peak, 100 * (smoothed[i] - base) / smoothed[i]))
+        reasons.append('%s (%.0f%% prominence)' % (peak, 100 * (heights[i] - base) / heights[i]))
         warnings = _peak_warnings(i, base, raw, sides)
         points.append(dict(speed=speed, reason=', '.join(reasons + warnings),
                            uncertain=bool(warnings)))

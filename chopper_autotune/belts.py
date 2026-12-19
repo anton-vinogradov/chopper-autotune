@@ -1,34 +1,14 @@
-"""CoreXY belt-diagonal response comparison. On a symmetric CoreXY, matched belts give
-matched responses, so a persistent gap between the diagonals is worth investigating —
-but honestly: a gap can be tension mismatch OR structural asymmetry, and on the
-reference rig the dominant response did NOT track tension at all (a heavy overtension
-of belt B moved its 131 Hz response by nothing — the mode is structural there). So the
-tool reports the two responses and their run-to-run deltas, and it watches for that
-exact failure: if a belt was tensioned between runs and its response did not move, it
-says so instead of asking for more turns. For absolute tension use the pluck test (the
-transverse string mode, f = sqrt(T/mu)/2L — a different mode from what an axial sweep
-through the motor excites).
+"""Compare repeatable pluck frequencies or the response to a diagonal sweep.
 
-Each diagonal is excited alone by Klipper's swept-sine TEST_RESONANCES (A = head 1,1
-drives motor A only; B = head 1,-1 drives motor B only — the same single-motor split as
-the chopper stress test). We take Klipper's *raw* capture and compute the response
-spectrum here (numpy in our own venv), so nothing needs numpy inside klippy-env; only a
-configured [resonance_tester] (as for input-shaper calibration).
-
-The default flow is the tension measurement proper: you pluck each belt's span like a
-guitar string on the display's cue and the toolhead accelerometer listens. The pluck excites
-the transverse string mode — the anchor shakes the head laterally at f and, because the
-string's tension pulses twice per cycle, axially at 2f. Two jogs map the chip's axes to the
-machine's (machine_axes); a belt is accepted once two plucks show the same line
-(tone_families), and the verdict compares the same mode on both belts (resolve_pair),
-halved when its line runs along X or Y — the axial pump at 2f — unless SPAN= makes the
-halved tension impossible. Equal spans -> matched fundamentals = matched tension; with
-SPAN= (cm) it also reports absolute newtons, T = mu * (2 * L * f)^2.
+A belt pluck can shake the toolhead at the fundamental, a harmonic or a structural
+resonance. Direction helps compare peaks but cannot identify harmonic order.
+The optional sweep measures structural response separately on each diagonal.
 """
 from __future__ import annotations
 
 import os
 import time
+from pathlib import Path
 
 import numpy as np
 
@@ -44,8 +24,7 @@ SEGMENT = 1024              # Welch window; ~0.3 s at the ADXL's ~3.2 kHz -> ~3 
 MATCH_TOLERANCE = 5.0       # percent apart below which the belts count as matched
 MAX_HZ_PER_SEC = 2.0        # Klipper caps the sweep rate here
 STATE = os.path.expanduser('~/printer_data/config/chopper-autotune/belts.json')
-# the sweep's run-to-run deltas live apart: its structural response frequencies must
-# never land in belts.json, which the panel renders as TENSION (pluck fundamentals)
+# Keep the sweep's run-to-run deltas separate from the panel's pluck frequencies.
 SWEEP_STATE = os.path.expanduser('~/printer_data/config/chopper-autotune/belts_sweep.json')
 CAPTURE = 'raw_data_*belt%s*.csv'   # TEST_RESONANCES OUTPUT=raw_data NAME=belt<label>
 
@@ -65,7 +44,10 @@ def load_state(path: 'str | None' = None) -> 'dict | None':
 
 
 def save_state(freq_a: float, freq_b: float, path: 'str | None' = None):
-    save_json(path or STATE, {'A': freq_a, 'B': freq_b})
+    result = {'A': freq_a, 'B': freq_b}
+    if path is None:
+        result.update(gap_pct=gap_pct(freq_a, freq_b), harmonic_order=None)
+    save_json(path or STATE, result)
 
 
 def progress_message(freq_a: float, freq_b: float, prev: 'dict | None',
@@ -260,7 +242,14 @@ def belts(kl: Klippy, args) -> int:
                      'Belt %s moved' % motor_label(motor))
         return 0                                     # leaves the motors off on purpose
 
-    if not args.sweep:                              # the pluck tension test is the default
+    if not np.isfinite(args.tolerance) or args.tolerance <= 0:
+        raise SystemExit('TOLERANCE must be a positive percentage.')
+    if not args.sweep:
+        if args.plucks < 2:
+            raise SystemExit('PLUCKS must allow at least two attempts per belt.')
+        if args.span is not None and (not np.isfinite(args.span) or args.span <= 0
+                                      or not np.isfinite(args.mu) or args.mu <= 0):
+            raise SystemExit('Use a positive SPAN in cm and MU in g/m.')
         return pluck_mode(kl, hw, args)
 
     tester = settings.get('resonance_tester') or {}
@@ -333,7 +322,7 @@ def belts(kl: Klippy, args) -> int:
         if insensitive(peaks, prev):
             print('Nothing moved since the last run. If you changed a belt tension in '
                   'between, the response does NOT track tension on this machine — do not '
-                  'keep tightening; check absolute tension with the pluck test instead.')
+                  'keep tightening. Check pluck frequencies independently.')
 
     message = progress_message(peaks['A'], peaks['B'], prev, args.tolerance)
     if gap_pct(peaks['A'], peaks['B']) >= args.tolerance:
@@ -360,9 +349,8 @@ def _window_tones(acc: np.ndarray, fs: float, band: 'tuple[float, float]',
     ffts = np.fft.rfft(acc * window, n=nfft, axis=0)
     spec = (np.abs(ffts) ** 2).sum(axis=1)
     if rot is not None:
-        # power of each line along the MACHINE axes: the axial tension pump shakes the
-        # frame along the belt, the transverse wave across it — polarization tells the
-        # harmonic's nature where a phone's microphone would just hear the fundamental
+        # Project onto the machine axes. A mostly vertical line must keep its
+        # vertical power in the denominator even if X dominates the XY projection.
         ex, ey = rot
         px = np.abs(ffts @ ex) ** 2
         py = np.abs(ffts @ ey) ** 2
@@ -379,8 +367,7 @@ def _window_tones(acc: np.ndarray, fs: float, band: 'tuple[float, float]',
     for power, freq, i in peaks:
         if all(abs(freq - t) > 5.0 for t in taken):
             if rot is not None:
-                total = fx[i] + fy[i]
-                shares = (float(fx[i] / total), float(fy[i] / total)) if total > 0 else (0.5, 0.5)
+                shares = float(fx[i] / power), float(fy[i] / power)
                 out.append((float(freq), float(power / median)) + shares)
             else:
                 out.append((float(freq), float(power / median)))
@@ -419,7 +406,10 @@ def pluck_tones(samples: np.ndarray, band: 'tuple[float, float]' = PLUCK_BAND,
     return best
 
 
-def tone_families(tries: 'list[list[tuple]]', tol: float = 0.03) -> 'list[dict]':
+FAMILY_TOLERANCE = 0.03
+
+
+def tone_families(tries: 'list[list[tuple]]', tol: float = FAMILY_TOLERANCE) -> 'list[dict]':
     """Cluster every line seen across the plucks into families (within tol); a family
     counts once per try. The strongest single line is not the verdict — the FAMILY
     seen most consistently is (field: the true front-span pump sat one SNR notch
@@ -446,8 +436,8 @@ def tone_families(tries: 'list[list[tuple]]', tol: float = 0.03) -> 'list[dict]'
                                  'snr': tone[1], 'classes': [cls] if cls != '?' else []})
     for fam in families:
         fam['tries'] = len(fam['try_nos'])
-        fam['cls'] = (max(set(fam['classes']), key=fam['classes'].count)
-                      if fam['classes'] else '?')
+        x, y = fam['classes'].count('X'), fam['classes'].count('Y')
+        fam['cls'] = 'X' if x > y else 'Y' if y > x else '?'
     return [f for f in families if f['tries'] >= 2]
 
 
@@ -458,9 +448,12 @@ PAIR_RATIO = 1.35           # belts of one machine never differ 2x in tension: t
 
 
 def resolve_pair(fams_a: 'list[dict]', fams_b: 'list[dict]') -> 'tuple[dict, dict] | None':
-    """The A/B verdict pair: candidates must be the SAME mode on both belts — within
-    PAIR_RATIO in frequency first of all; among those prefer matching clean
-    polarization, then frequency closeness, then consistency, then loudness."""
+    """Compare observed peaks. Prefer the lower pair when both spectra also
+    contain its octave. A change in amplitude cannot establish harmonic order."""
+    def has_octave(family, families):
+        twice = 2 * family['freq']
+        return any(abs(f['freq'] - twice) <= FAMILY_TOLERANCE * twice for f in families)
+
     best = None
     for fa in fams_a:
         for fb in fams_b:
@@ -468,7 +461,8 @@ def resolve_pair(fams_a: 'list[dict]', fams_b: 'list[dict]') -> 'tuple[dict, dic
             if ratio > PAIR_RATIO:
                 continue
             same = fa['cls'] == fb['cls'] and fa['cls'] in ('X', 'Y')
-            score = (same, -ratio, fa['tries'] + fb['tries'], fa['snr'] + fb['snr'])
+            octaves = has_octave(fa, fams_a) and has_octave(fb, fams_b)
+            score = (octaves, same, fa['tries'] + fb['tries'], -ratio, fa['snr'] + fb['snr'])
             if best is None or score > best[0]:
                 best = (score, fa, fb)
     if best is None:
@@ -490,10 +484,7 @@ def polar_class(tone: tuple) -> str:
 
 
 def machine_axes(hw, kl) -> 'tuple | None':
-    """Map the chip's axes to the MACHINE's by feeling two gentle jogs: the phone app
-    hears the fundamental because its microphone lives in the air; our chip lives on
-    the structure and hears the tension pump at 2f along the belt — telling along from
-    across is what lets us halve the right lines. None when the jogs read ambiguous."""
+    """Find the machine X/Y directions with two jogs. Return None if they look alike."""
     from .collect import capture_stream, run_restore
 
     def direction(letter):
@@ -523,7 +514,7 @@ def machine_axes(hw, kl) -> 'tuple | None':
 
 
 def tension_newtons(freq: float, span_cm: float, mu_g_per_m: float = GT2_MU) -> float:
-    """T = mu * (2 * L * f)^2 — the transverse string mode, the one that IS tension."""
+    """String-model tension if freq is the fundamental of the specified span."""
     wave_speed = 2 * (span_cm / 100.0) * freq
     return (mu_g_per_m / 1000.0) * wave_speed * wave_speed
 
@@ -602,9 +593,10 @@ def pluck_mode(kl: Klippy, hw, args) -> int:
         raise SystemExit('belt %s: no two agreeing plucks in %d tries — pluck harder, '
                          'mid-span, and re-run' % (label, args.plucks))
 
-    fundamentals = {}
+    families = {}
     try:
         guard.preflight()                           # not on a hot driver
+        Path(STATE).unlink(missing_ok=True)
         home_xy(kl, 'G28 X Y\nG90\nG1 X%.1f Y%.1f F6000\nM400' % (cx, rear_y))
         print('Capturing the quiet reference (do not touch)...')
         hold(1500)                                  # let the parking move's ring die out
@@ -617,66 +609,44 @@ def pluck_mode(kl: Klippy, hw, args) -> int:
         # very signal the plucks are for (field: 321/361 'ambient' = the 4f family)
         guard.check()
         rot = machine_axes(hw, kl)
-        print('Axis calibration: %s' % ('ok — lines will carry polarization (along-belt = '
-                                        'tension pump at 2f)' if rot else
-                                        'ambiguous — falling back to unpolarized analysis'))
+        print('Axis calibration: %s' % ('X/Y directions identified' if rot else
+                                        'ambiguous, comparing peaks without direction'))
         for label in ('A', 'B'):
-            fundamentals[label] = measure_belt(label, ambient, rot)
+            families[label] = measure_belt(label, ambient, rot)
     finally:
         # hand the gantry over on every exit — verdict, failed plucks, Stop or a hot
         # driver — the user's next move is a tensioner screw; no parting G28: the
         # release forgets the homing (hands move the head) and every next job homes first
         run_restore(lambda: release_gantry(kl))
 
-    pair = resolve_pair(fundamentals['A'], fundamentals['B'])
+    pair = resolve_pair(families['A'], families['B'])
     if pair is None:
         raise SystemExit('no matching span family on both belts (A: %s / B: %s) — pluck '
                          'the SAME span on both and re-run'
                          % (', '.join('%.0fHz pol=%s' % (f['freq'], f['cls'])
-                                      for f in fundamentals['A']),
+                                      for f in families['A']),
                             ', '.join('%.0fHz pol=%s' % (f['freq'], f['cls'])
-                                      for f in fundamentals['B'])))
+                                      for f in families['B'])))
     fam_a, fam_b = pair
 
-    # ONE fold for BOTH belts: the pair is the same mode, so the harmonic order is
-    # shared — and for the A-vs-B ratio the order cancels entirely; the fold only
-    # scales the absolute Hz. Halve when a clean polarization says "axial pump",
-    # unless SPAN= proves the halved tension impossible (sag ripple pulses at f).
-    cleaner = fam_a if fam_a['cls'] in ('X', 'Y') else fam_b
-    halve = cleaner['cls'] in ('X', 'Y')
-    if halve and args.span \
-            and tension_newtons(cleaner['freq'] / 2, args.span, args.mu) < 2.5:
-        print('halving would mean <2.5 N at SPAN=%.1f — keeping the lines as '
-              'fundamentals (sag ripple)' % args.span)
-        halve = False
-    fold = 2.0 if halve else 1.0
-    for label, fam in (('A', fam_a), ('B', fam_b)):
-        print('belt %s: %.1f Hz (pol=%s, seen %dx)%s'
-              % (label, fam['freq'], fam['cls'], fam['tries'],
-                 ' -> fundamental %.1f Hz (axial pump /2)' % (fam['freq'] / fold)
-                 if halve else ''))
-    fa, fb = fam_a['freq'] / fold, fam_b['freq'] / fold
-    # tension goes as the SQUARE of frequency, so a 3% frequency gap is a ~6% tension
-    # gap — say it in percent with the f^2 hint, or the number reads as a contradiction
-    tension_gap = ((fa / fb) ** 2 - 1) * 100
-    print('\n=== Belt tension (pluck) ===')
-    print('Belt A fundamental %.1f Hz  |  Belt B %.1f Hz' % (fa, fb))
-    print('Tension A vs B: %+.0f%%  (T ~ f^2: (%.1f/%.1f)^2 = %.2f)'
-          % (tension_gap, fa, fb, (fa / fb) ** 2))
-    if args.span:
-        ta, tb = tension_newtons(fa, args.span, args.mu), tension_newtons(fb, args.span, args.mu)
-        print('At SPAN=%.0f cm: T_A ~ %.0f N, T_B ~ %.0f N' % (args.span, ta, tb))
-    if abs(tension_gap) < args.tolerance * 2:        # tolerance is in freq %; tension ~ 2x
-        message = 'Belts matched: A %.0f / B %.0f Hz (tension %+.0f%%)' % (fa, fb, tension_gap)
-        short = 'Matched %.0f/%.0f' % (fa, fb)
-    else:
-        looser = 'A' if fa < fb else 'B'
-        message = 'Belt %s looser: A %.0f / B %.0f Hz (tension %+.0f%%)' % (looser, fa, fb,
-                                                                            tension_gap)
-        short = '%s looser %.0f%%' % (looser, abs(tension_gap))
+    for label, family in (('A', fam_a), ('B', fam_b)):
+        print('Belt %s peak %.1f Hz (axis %s, seen %dx)'
+              % (label, family['freq'], family['cls'], family['tries']))
+    fa, fb = fam_a['freq'], fam_b['freq']
+    gap = gap_pct(fa, fb)
+    verdict = 'within' if gap < args.tolerance else 'outside'
+    message = ('Peaks A %.1f / B %.1f Hz, gap %.2f%% (%s %g%% tolerance). Harmonic unknown.'
+               % (fa, fb, gap, verdict, args.tolerance))
     print(message)
+    print('Only for identical belts, equal spans and the same harmonic, '
+          'estimated tension A vs B is %+.1f%%.' % (((fa / fb) ** 2 - 1) * 100))
+    if args.span:
+        for label, order in [('fundamental', 1), ('second harmonic', 2)]:
+            ta = tension_newtons(fa / order, args.span, args.mu)
+            tb = tension_newtons(fb / order, args.span, args.mu)
+            print('If %s at SPAN=%g cm and MU=%g g/m, A ~ %.1f N, B ~ %.1f N.'
+                  % (label, args.span, args.mu, ta, tb))
+    print('Verify the peaks independently before adjusting a belt.')
     save_state(fa, fb)
-    screen.final(message + ' \u00b7 motors off', short)
-    print('\nThis is the transverse string mode — the one that IS tension (f ~ sqrt(T)); '
-          'equal spans compare directly. After adjusting, re-run to confirm the move.')
+    screen.final(message + ' Motors off.', 'Gap %.1f%% f?' % gap)
     return 0
