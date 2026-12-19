@@ -497,6 +497,29 @@ def test_a_run_stops_at_the_first_move_after_klipper_shut_down():
     assert attempts == [-1]                                  # no second attempt
 
 
+def test_disconnection_at_the_first_move_stops_the_run_without_a_retry():
+    import socket
+    from chopper_autotune.collect import RunStopped, measure_move
+    from chopper_autotune.klippy import Klippy
+    client, server = socket.socketpair()
+    server.close()
+    kl = Klippy('<test>')
+    kl.sock = client
+    attempts = []
+
+    def move(direction, travel):
+        attempts.append(direction)
+        kl.gcode('G1 X10')
+
+    move.failed = lambda error: pytest.fail('must not prepare a retry after a broken connection')
+    try:
+        with pytest.raises(RunStopped, match='connection closed'):
+            measure_move(None, None, None, {}, 26., 1., 50., -1, 1000., move)
+        assert attempts == [-1]
+    finally:
+        kl.close()
+
+
 def test_a_capture_that_stalls_in_a_shutdown_names_the_cause():
     # a shutdown lets the running M400 return, then the stream just stops
     from chopper_autotune.collect import KlipperShutdown, capture_stream

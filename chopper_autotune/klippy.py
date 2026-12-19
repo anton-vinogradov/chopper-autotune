@@ -25,6 +25,10 @@ class KlippyError(RuntimeError):
     pass
 
 
+class KlippyDisconnected(KlippyError):
+    """The last command may have run. Never send a retry on this connection."""
+
+
 class ConsoleFenceLost(KlippyError):
     """The script ran to its end; only the console lines it printed were not seen."""
 
@@ -212,17 +216,24 @@ class Klippy:
     def request(self, method: str, params: 'dict | None' = None, status_base: bool = False) -> dict:
         """status_base: this response seeds the status copy (see subscribe_status)."""
         with self._lock:
+            if self._closed:
+                raise KlippyDisconnected('klippy connection closed')
             self._next_id += 1
             request_id = self._next_id
             if status_base:
                 self._status_request = request_id
         payload = json.dumps({'id': request_id, 'method': method, 'params': params or {}})
-        self.sock.sendall(payload.encode() + SEPARATOR)
+        try:
+            self.sock.sendall(payload.encode() + SEPARATOR)
+        except OSError as error:
+            self.close()
+            raise KlippyDisconnected('klippy connection closed while sending %s (%s)' %
+                                     (method, error)) from error
         deadline = time.monotonic() + self.timeout
         with self._wakeup:
             while request_id not in self._responses:
                 if self._closed:
-                    raise KlippyError('klippy connection closed')
+                    raise KlippyDisconnected('klippy connection closed')
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise KlippyError('%s timed out after %.0fs' % (method, self.timeout))
@@ -365,7 +376,7 @@ class Klippy:
         with self._wakeup:
             while not (self._samples and self._samples[-1][0] >= t):
                 if self._closed:
-                    raise KlippyError('klippy connection closed')
+                    raise KlippyDisconnected('klippy connection closed')
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     raise KlippyError('accelerometer stream stalled, no samples past %.3f' % t)
