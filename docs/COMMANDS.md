@@ -235,7 +235,9 @@ If Save cannot identify a run because its `manifest.json` is missing or damaged,
 
 **`DEFAULTS=1`** resets chopper registers in tuned TMC sections and keeps `run_current`. Use `MOTOR=A`, `B`, `E` or a combination such as `AB`. Without `MOTOR` the command covers all three. On an axis with multiple motors it resets all drivers on that axis. Defaults are `2/3/5/0` for TMC2208/2209, `2/3/5/2` with TPFD 4 for TMC2240/5160, `1/4/0/7` for TMC2130 and `2/4/3/3` for TMC2660.
 
-**`BACKUP=1`** undoes only the last save. It restores the previous `driver_*` and `run_current` lines and removes any it added. **This includes lines you edited by hand after that save.** The console lists them before restarting Klipper. Other lines and `SAVE_CONFIG` calibrations stay in place. If the original values are already back, Klipper keeps running. Repeating Backup never undoes an earlier save.
+**`BACKUP=1`** undoes only the last save. It restores the previous `driver_*` and `run_current` lines and removes any it added. Other lines and `SAVE_CONFIG` calibrations stay in place. If the original values are already back, Klipper keeps running. Repeating Backup never undoes an earlier save.
+
+If you changed a saved value or removed its line, Backup stops before writing. Compare the saved, current and proposed values in the console. To keep your edits, stop here. To discard them and undo the last save, copy the displayed `CHOPPER_RESTORE BACKUP=1 REVIEW=…` command. Over SSH use `chopper-autotune restore --backup --review CODE`. A further change invalidates that code.
 
 **`ALL=1` previews a series of saves.** For example, if you saved a lower current and then saved new registers, Backup undoes only the registers. Undo all can also restore the original current. It leaves other options and `SAVE_CONFIG` calibrations in place.
 
@@ -252,6 +254,8 @@ In the config folder, `chopper-autotune/last-save.json` records the series. Afte
 Omit `MOTOR` for `BACKUP=1` and `ALL=1`. All restore modes require an idle printer. `DEFAULTS=1` counts as a save, so `BACKUP=1` can undo it.
 
 **If a save or restore was interrupted**, check which files changed before you retry. Keep a separate copy of the current config, the backups and `last-save.json` if present.
+
+Each file is checked again just before upload. A concurrent edit can still land after that check. If an upload fails, other files may already have changed. Check both the confirmed uploads and the file that failed. Save can reuse a `REVIEW` code after a failed first backup only if it can verify that the files stayed unchanged. It checks the result again on retry.
 
 - **Undo all was interrupted.** Run `CHOPPER_RESTORE ALL=1` again. Check the remaining changes before confirming. If the series is already closed, check the loaded settings and run `RESTART` while idle if needed.
 - **The record matches the copies.** To undo the save, run `CHOPPER_RESTORE BACKUP=1`. It skips lines that already have their original values. If the files are correct but you lost the restart confirmation, check which settings Klipper loaded. Restart Klipper while idle if it still uses the previous settings.

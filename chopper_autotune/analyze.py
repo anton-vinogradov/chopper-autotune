@@ -497,13 +497,14 @@ def klipper_reads(chunks: 'list[tuple[str, str]]') -> 'dict[str, tuple[str, dict
     return reads
 
 
-def active_config_files(mk) -> 'dict[str, str]':
+def active_config_files(mk, omit=()) -> 'dict[str, str]':
     """Only the configs Klipper actually loads: printer.cfg and the files its [include]s
     take, in the order Klipper reads them. Dated backups (printer-YYYYMMDD.cfg) and
     SAVE_CONFIG leftovers sit in the same folder and carry the same sections, but no
     include takes them."""
     read = functools.lru_cache(maxsize=None)(mk.download_config)
-    return {name: read(name) for name, _ in config_chunks(mk.list_config_files(), read)}
+    listing = [name for name in mk.list_config_files() if name not in omit]
+    return {name: read(name) for name, _ in config_chunks(listing, read)}
 
 
 def old_copies(mk, dry_run: bool = False) -> 'tuple[dict[str, tuple[str, str]], list[str], dict]':
@@ -694,10 +695,52 @@ def move_old_copies(mk, dry_run: bool = False) -> dict:
 
 def upload_edit(mk, name, before, edited):
     """The owner might have edited the file while Moonraker was writing the backups."""
-    if mk.download_config(name) != before:
+    if mk.download_config(name, missing_ok=True) != before:
         raise SystemExit('%s changed during the operation. Check the files and the journal '
                          'before retrying or restarting Klipper.' % name)
     mk.upload_config(name, edited)
+
+
+def upload_edits(mk, originals: dict, edits: dict):
+    """Stop on the first mismatch. A preceding file may already be on the printer."""
+    written = []
+    for name, text in edits.items():
+        try:
+            upload_edit(mk, name, originals[name], text)
+        except (MoonrakerError, SystemExit) as error:
+            raise type(error)('%s Confirmed config uploads: %s. Check %s before restarting Klipper.'
+                              % (error, ', '.join(written) or 'none', name)) from error
+        written.append(name)
+
+
+def save_backups(mk, originals: dict, backups: dict, checked):
+    """A failed request may have reached Moonraker. Allow a retry only if
+    the first upload demonstrably left the original files in place."""
+    first = next(iter(backups))
+    retry = checked and checked.record
+    if retry:
+        before = mk.download_config(first, missing_ok=True)
+        journal = mk.download_config(LAST_SAVE, missing_ok=True)
+        copies = backup_copies(mk)
+    if checked:
+        checked.consume()
+    for name, text in backups.items():
+        try:
+            mk.upload_config(name, text)
+        except MoonrakerError as error:
+            if retry and name == first and before != text:
+                try:
+                    if (mk.download_config(first, missing_ok=True) == before
+                            and mk.download_config(LAST_SAVE, missing_ok=True) == journal
+                            and backup_copies(mk) == copies and active_config_files(mk) == originals
+                            and not review.path().exists()):
+                        checked.check(mk.settings())
+                        checked.check_result()
+                        review.store(checked.record)
+                except (MoonrakerError, SystemExit, OSError):
+                    pass
+            raise MoonrakerError('%s. Check the config, backups and %s before retrying.'
+                                 % (error, LAST_SAVE)) from error
 
 
 def _persist(mk, writes: 'list[tuple[str, dict[str, str]]]', what: str, lines: 'list[str]' = (),
@@ -715,8 +758,8 @@ def _persist(mk, writes: 'list[tuple[str, dict[str, str]]]', what: str, lines: '
     refuse_if_printing(mk, 'not touching the config')
     if checked is None:
         review.invalidate()
-    move_old_copies(mk)
-    files = active_config_files(mk)
+    moves, migration, _ = old_copies(mk)
+    files = active_config_files(mk, moves) if moves else active_config_files(mk)
     if not files:
         raise SystemExit('could not read printer.cfg via Moonraker')
     if checked:
@@ -735,20 +778,21 @@ def _persist(mk, writes: 'list[tuple[str, dict[str, str]]]', what: str, lines: '
         if name not in edited:
             edited.append(name)
 
+    if moves:
+        previous, _ = checked_copies(mk, moves)
+        if checked:
+            checked.consume()
+            checked = None  # Migration itself can change the printer's files.
+        migrate_copies(mk, moves, migration, previous)
     journal, archives = history.prepare_save(mk, originals, record, edited)
     refuse_if_printing(mk, 'not touching the config')
     history.preview_path().unlink(missing_ok=True)
-    if checked:
-        checked.consume()
     tell(mk, lines)
-    for name, text in archives.items():
-        mk.upload_config(name, text)
-    for name in edited:
-        mk.upload_config(backup_name(name), originals[name])
+    backups = {backup_name(name): originals[name] for name in edited}
+    save_backups(mk, originals, {**archives, **backups}, checked)
     journal['copies'] = copies_digest(backup_copies(mk))
     history.write_record(mk, journal, 'open')
-    for name in edited:
-        upload_edit(mk, name, originals[name], files[name])
+    upload_edits(mk, originals, {name: files[name] for name in edited})
     mk.gcode('RESTART')
     print('\nSaved %s to %s. Copies of these files from before the save are in %s. '
           'Klipper is restarting' % (what, ', '.join(edited), BACKUPS[:-1]))
@@ -1040,12 +1084,13 @@ def rollback_text(name: str, section: str, back: 'dict[str, list[str]]') -> str:
     return '%s [%s] gets back %s' % (name, section, ' and '.join(part for part in parts if part))
 
 
-def restore_last_save(mk, record: dict) -> int:
-    """BACKUP=1 by the record of the last save: the lines it wrote go back to what they
-    were before it, everything else stays. A line changed since the save goes back too,
-    and the console says so."""
+def restore_last_save(mk, record: dict, moves: dict, migration: list, token: str | None) -> int:
+    """Ask before undoing any value the owner changed after the last save."""
+    from . import history
     from .collect import refuse_if_printing
-    files = active_config_files(mk)
+    files = active_config_files(mk, moves)
+    originals = dict(files)
+    conflicts = []
     when = datetime.fromtimestamp(record['time']).strftime('%Y-%m-%d %H:%M')
     lines, edited, gone = [], [], []
     for section, options in record['sections'].items():
@@ -1064,12 +1109,25 @@ def restore_last_save(mk, record: dict) -> int:
         if name not in edited:
             edited.append(name)
         lines.append(rollback_text(name, section, back))
-        lines += ['[%s] %s changed after the save: the save wrote %s, the config has %s. The '
-                  'rollback still puts back %s'
-                  % (section, option, options[option]['saved'],
-                     ', '.join(now[option]) or 'no such line',
-                     ', '.join(option_values(back[option])) or "Klipper's default")
-                  for option in back if now[option] != [options[option]['saved']]]
+        for option, before in back.items():
+            saved = options[option]['saved']
+            if now[option] != [saved]:
+                conflicts.append(
+                    '[%s] %s changed after the save: the save wrote %s, the config has %s. '
+                    'Confirm to restore %s' % (section, option, saved,
+                                               ', '.join(now[option]) or 'no such line',
+                                               ', '.join(option_values(before)) or "Klipper's default"))
+    if conflicts:
+        code = review.review_id(lines + conflicts, [record, copies_digest(originals)])
+        if token is None:
+            tell(mk, ['No files changed. Backup would overwrite manual edits.'] + lines + conflicts)
+            raise SystemExit('To discard the listed edits and restart Klipper, run '
+                             'CHOPPER_RESTORE BACKUP=1 REVIEW=%s' % code)
+    if token is not None and (not conflicts or token != code):
+        raise SystemExit('This preview is out of date. Run CHOPPER_RESTORE BACKUP=1 again.')
+    history.preview_path().unlink(missing_ok=True)
+    review.invalidate()
+    migrate_copies(mk, moves, migration, record)
     # a section a hand already put back counts too: a run of its motor from before the
     # rollback would write the save's registers again
     rolled = [section for section in record['sections'] if section not in gone]
@@ -1087,8 +1145,7 @@ def restore_last_save(mk, record: dict) -> int:
     tell(mk, ['Rolling back the last save, made %s:' % when] + lines
          + ['The rest of the config stays as it is, including what SAVE_CONFIG wrote. '
             'Klipper restarts now'])
-    for name in edited:
-        mk.upload_config(name, files[name])
+    upload_edits(mk, originals, {name: files[name] for name in edited})
     _record_restore(rolled)
     mk.gcode('RESTART')
     return 0
@@ -1150,9 +1207,10 @@ def confirm_replacement(mk, copies: dict, moves: dict, confirmation: str | None,
     if confirmation != code:
         raise SystemExit('The code does not match the current files. Run CHOPPER_RESTORE '
                          'BACKUP=1 again for a new preview.')
+    return {name: snapshot.get(name) for name in targets}
 
 
-def restore_backup(mk, confirmation: str | None) -> int:
+def restore_backup(mk, confirmation: str | None, token: str | None) -> int:
     from . import history
     from .collect import refuse_if_printing
     moves, lines, _ = old_copies(mk)
@@ -1164,16 +1222,15 @@ def restore_backup(mk, confirmation: str | None) -> int:
         history.ensure_finished(record)
         if history.already_restored(mk, record):
             return 0
-        history.preview_path().unlink(missing_ok=True)
-        review.invalidate()
-        migrate_copies(mk, moves, lines, record)
-        return restore_last_save(mk, record)
+        return restore_last_save(mk, record, moves, lines, token)
 
+    if token is not None:
+        raise SystemExit('REVIEW requires a recorded save. Run CHOPPER_RESTORE BACKUP=1 again.')
     if not copies:
         raise SystemExit('no copies in %s: this tool has not saved anything yet, or someone '
                          'deleted the copies' % BACKUPS[:-1])
     warnings = rails_apart(mk, copies)
-    confirm_replacement(mk, copies, moves, confirmation, warnings)
+    originals = confirm_replacement(mk, copies, moves, confirmation, warnings)
     refuse_if_printing(mk, 'not touching the config')
     history.preview_path().unlink(missing_ok=True)
     review.invalidate()
@@ -1183,8 +1240,7 @@ def restore_backup(mk, confirmation: str | None) -> int:
               'This also undoes anything written to these files after the tool copied them, such '
               'as the input shaper, bed mesh and Z offset from SAVE_CONFIG. Klipper restarts now']
          + warnings)
-    for copy, text in copies.items():
-        mk.upload_config(backed_up(copy), text)
+    upload_edits(mk, originals, {backed_up(copy): text for copy, text in copies.items()})
     _record_restore([match.group(1) for text in copies.values()
                      for match in TMC_SECTION_RE.finditer(text)])
     mk.gcode('RESTART')
@@ -1202,8 +1258,8 @@ def run_restore_config(args) -> int:
     if sum((args.defaults, args.backup, undo_all)) != 1:
         raise SystemExit('pick one: DEFAULTS=1 (stock chopper registers), BACKUP=1 (last save) '
                          'or ALL=1 (preview the series)')
-    if token is not None and not undo_all:
-        raise SystemExit('REVIEW requires ALL=1')
+    if token is not None and not (undo_all or args.backup):
+        raise SystemExit('REVIEW requires ALL=1 or BACKUP=1')
     if undo_all and args.motor:
         raise SystemExit('leave MOTOR out: ALL=1 covers every motor in the series')
     if args.backup and args.motor:
@@ -1214,7 +1270,7 @@ def run_restore_config(args) -> int:
     refuse_if_printing(mk, 'not touching the config')
     restore_times()  # Check the previous record before changing any config file.
     if args.backup:
-        return restore_backup(mk, args.whole_files)
+        return restore_backup(mk, args.whole_files, token)
     if args.whole_files is not None:
         raise SystemExit('WHOLE_FILES requires BACKUP=1')
     if undo_all:

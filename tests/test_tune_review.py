@@ -371,3 +371,43 @@ def test_a_scan_with_one_peak_per_motor_can_auto_save_both(monkeypatch):
     assert printer.restarts == 1
     saved = chips(printer.front)
     assert saved['tmc2209 stepper_x']['toff'] == saved['tmc2209 stepper_y']['toff'] == 4
+
+
+@pytest.mark.parametrize('outcome', ['no write', 'lost reply', 'cannot check', 'journal failed',
+                                     'newer result', 'config changed'])
+def test_only_a_verified_failed_first_upload_allows_review_retry(printer, monkeypatch, outcome):
+    from chopper_autotune.moonraker import MoonrakerError
+    assert_clean(tune_through(printer, monkeypatch, FIXED_A))
+    reviewed = result()
+    original = printer.upload_config
+
+    def fail_read(*args, **kwargs):
+        raise MoonrakerError('offline')
+
+    def upload(name, content):
+        if outcome == 'journal failed' and name != analyze.LAST_SAVE:
+            return original(name, content)
+        if outcome == 'lost reply':
+            original(name, content)
+        if outcome == 'cannot check':
+            patch.setattr(printer, 'download_config', fail_read)
+        if outcome == 'config changed':
+            printer.files['printer.cfg'] += '# edited\n'
+        if outcome == 'newer result':
+            path, _ = next(analyze.motor_runs('x'))
+            dataset.Dataset.open(path).update_manifest(kept=True)
+        raise MoonrakerError('upload failed')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(printer, 'upload_config', upload)
+        with pytest.raises(MoonrakerError, match='upload failed'):
+            save(reviewed)
+    assert not printer.restarts
+    if outcome == 'no write':
+        assert result() == reviewed
+        assert save(reviewed) == 0 and printer.restarts == 1
+    else:
+        assert not result()
+        with pytest.raises(SystemExit, match='review'):
+            save(reviewed)
+        assert not printer.restarts

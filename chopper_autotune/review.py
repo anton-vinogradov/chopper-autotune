@@ -235,10 +235,18 @@ class ReviewedSave:
         for run in self.runs:
             check_config(run, settings)
 
+    def check_result(self):
+        from .analyze import motor_runs
+        for run in self.runs:
+            latest = next(motor_runs(run['axis']), None)
+            if latest is None or latest[1] != run:
+                raise SystemExit(STALE)
+
     def consume(self):
         if self.record is None:
             invalidate()
             return
+        self.check_result()
         consume_record(self.record, STALE)
 
 
@@ -353,9 +361,12 @@ class MeasurementSave:
                     raise SystemExit('Measurement review expired. Check %s on motor %s. Nothing saved.'
                                      % (key, motor))
 
-    def consume(self):
+    def check_result(self):
         if measurement_result(self.record) != self.result:
             raise SystemExit(EXPIRED)
+
+    def consume(self):
+        self.check_result()
         consume_record(self.record, EXPIRED)
 
 

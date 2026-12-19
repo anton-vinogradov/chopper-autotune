@@ -1322,19 +1322,24 @@ def when(mk) -> str:
     # a hand or another tool rewrote a line of the save
     (('driver_TOFF: 8\n', 'driver_TOFF: 5\n'),
      '[tmc2209 stepper_x] driver_TOFF changed after the save: the save wrote 8, the config has 5. '
-     'The rollback still puts back 3'),
+     'Confirm to restore 3'),
     (('driver_TOFF: 8\n', ''),
      '[tmc2209 stepper_x] driver_TOFF changed after the save: the save wrote 8, the config has '
-     'no such line. The rollback still puts back 3'),
+     'no such line. Confirm to restore 3'),
     (('driver_HEND: 2\n', 'driver_HEND: 9\n'),
      '[tmc2209 stepper_y] driver_HEND changed after the save: the save wrote 2, the config has 9. '
-     "The rollback still puts back Klipper's default"),
+     "Confirm to restore Klipper's default"),
 ])
-def test_a_line_changed_after_the_save_goes_back_with_a_warning(monkeypatch, edit, warning):
+def test_overwriting_a_later_manual_edit_requires_confirmation(monkeypatch, edit, warning):
     mk = saved_registers()
     mk.files['printer.cfg'] = mk.files['printer.cfg'].replace(*edit)
-    backup(mk, monkeypatch)
+    before = dict(mk.files)
+    mk.uploads.clear()
+    with pytest.raises(SystemExit, match='CHOPPER_RESTORE BACKUP=1 REVIEW=') as pending:
+        backup(mk, monkeypatch)
     assert [line for line in console(mk) if 'changed after the save' in line] == [warning]
+    assert mk.files == before and not mk.uploads and 'RESTART' not in mk.scripts
+    restore(mk, monkeypatch, 'BACKUP', str(pending.value).split()[-1])
     config = read(mk.files['printer.cfg'])
     assert config['tmc2209 stepper_x']['driver_toff'] == '3'
     assert config['tmc2209 stepper_x']['driver_tbl'] == '1'
@@ -1448,10 +1453,14 @@ def test_backup_gives_each_driver_of_a_rail_its_own_lines_back(monkeypatch):
                                                                    'tmc2209 stepper_x1']
     mk.files['awd.cfg'] = mk.files['awd.cfg'].replace('driver_TOFF: 4', 'driver_TOFF: 6')
     mk.scripts = []
-    backup(mk, monkeypatch)
+    files = dict(mk.files)
+    with pytest.raises(SystemExit, match='REVIEW=') as pending:
+        backup(mk, monkeypatch)
+    assert mk.files == files and 'RESTART' not in mk.scripts
+    restore(mk, monkeypatch, 'BACKUP', str(pending.value).split()[-1])
     assert read(mk.files['printer.cfg']) == read(RAIL_PRINTER) and read(mk.files['awd.cfg']) == read(awd)
     assert ('[tmc2209 stepper_x1] driver_TOFF changed after the save: the save wrote 4, the config '
-            'has 6. The rollback still puts back 5') in console(mk)
+            'has 6. Confirm to restore 5') in console(mk)
     assert mk.scripts[-1] == 'RESTART'
 
 
@@ -1623,12 +1632,11 @@ def test_defaults_moves_the_old_copies_with_nothing_else_to_write(monkeypatch):
     assert mk.deletes == ['config/steppers.chopper-backup.cfg']
 
 
-def test_a_save_to_a_section_only_an_old_copy_holds_names_the_copy_before_it_refuses():
+def test_a_save_to_a_section_only_an_old_copy_holds_keeps_the_copy_in_place():
     mk = split_config(**{'config/steppers.cfg': STEPPERS.split('\n\n')[1]})
     with pytest.raises(SystemExit, match=r'section \[tmc2209 stepper_x\] not found in any config file'):
         run_save(mk, [(X, A)])
-    assert console(mk) == [STEPPERS_COPY]
-    assert mk.deletes == ['config/steppers.chopper-backup.cfg']
+    assert not mk.deletes and not mk.uploads and 'RESTART' not in mk.scripts
 
 
 def test_registers_a_run_kept_from_an_old_copy_go_into_the_config(runs, save):
@@ -2607,3 +2615,56 @@ def test_a_damaged_rollback_time_cannot_reapply_a_rolled_back_result(runs, save)
     (analyze.RESULTS_HOME / analyze.RESTORED).write_text('{')
     with pytest.raises(SystemExit, match='restored.json'):
         save('MOTOR=A')
+
+@pytest.mark.parametrize('new', ['4', '8', '3'])
+def test_backup_confirmation_expires_when_manual_edit_changes(monkeypatch, new):
+    mk = saved_registers()
+    mk.uploads.clear()
+    mk.files['printer.cfg'] = mk.files['printer.cfg'].replace('driver_TOFF: 8', 'driver_TOFF: 5')
+    with pytest.raises(SystemExit, match='REVIEW=') as pending:
+        backup(mk, monkeypatch)
+    text = mk.files['printer.cfg'].replace('driver_TOFF: 5', 'driver_TOFF: ' + new)
+    mk.files['printer.cfg'] = text
+    with pytest.raises(SystemExit, match='out of date'):
+        restore(mk, monkeypatch, 'BACKUP', str(pending.value).split()[-1])
+    assert mk.files['printer.cfg'] == text and not mk.uploads and 'RESTART' not in mk.scripts
+
+
+@pytest.mark.parametrize('whole', [False, True])
+def test_backup_rechecks_each_config_after_the_announcement(monkeypatch, whole):
+    mk = saved_registers()
+    params = []
+    if whole:
+        del mk.files[LAST_SAVE]
+        params.append(preview_whole_files(mk, monkeypatch))
+    mk.uploads.clear()
+    edited = mk.files['printer.cfg'] + '# new setting\n'
+    send = mk.gcode
+
+    def change_file(script):
+        if 'Rolling back' in script or 'Replacing whole files' in script:
+            mk.files['printer.cfg'] = edited
+        send(script)
+
+    mk.gcode = change_file
+    with pytest.raises(SystemExit, match='printer.cfg changed'):
+        restore(mk, monkeypatch, 'BACKUP', *params)
+    assert mk.files['printer.cfg'] == edited and not mk.uploads and 'RESTART' not in mk.scripts
+
+
+def test_partial_backup_lists_the_files_already_changed(monkeypatch):
+    mk = FakeMoonraker({'printer.cfg': BEFORE_SAVE, 'extra.cfg': EXTRA_CFG})
+    run_save(mk, [(X, A)], {'driver': '2209', 'fields': E.fields()})
+    mk.scripts.clear()
+    mk.uploads.clear()
+    send = mk.upload_config
+
+    def change_second_file(name, text):
+        send(name, text)
+        mk.files['extra.cfg'] += '# new setting\n'
+
+    mk.upload_config = change_second_file
+    with pytest.raises(SystemExit, match='extra.cfg changed.*printer.cfg'):
+        backup(mk, monkeypatch)
+    assert mk.uploads == ['printer.cfg'] and 'RESTART' not in mk.scripts
+    assert mk.files['extra.cfg'].endswith('# new setting\n')

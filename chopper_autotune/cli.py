@@ -506,7 +506,7 @@ def build_parser() -> argparse.ArgumentParser:
     rs.add_argument('--all', action='store_true',
                     help='preview undoing the recorded series of saves, including run currents')
     rs.add_argument('--review', metavar='CODE',
-                    help='with --all, confirm the exact changes shown in the preview')
+                    help='with --all or --backup, confirm the changes shown in the preview')
     rs.add_argument('--url', default='http://127.0.0.1:7125')
 
     cur = sub.add_parser('current', help='estimate run current per motor from free-air stress '

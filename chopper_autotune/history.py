@@ -200,8 +200,7 @@ def restore_all(mk, token):
         record.update(history=[], layout=layout(files))
     if edits:
         write_record(mk, record, 'restoring')
-        for name, text in edits.items():
-            config.upload_edit(mk, name, files[name], text)
+        config.upload_edits(mk, files, edits)
     if sections:
         config._record_restore(sections)
     write_record(mk, record, 'closed')
