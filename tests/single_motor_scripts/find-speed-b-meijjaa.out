@@ -16,7 +16,6 @@ Highest magnitude 299 at 50 mm/s
   "version": "0.3.0",
   "created": "<time>",
   "mode": "find-speed",
-  "klippy_socket": "<front>",
   "capture": "stream",
   "axis": "y",
   "stepper": "stepper_y",
@@ -48,11 +47,19 @@ Highest magnitude 299 at 50 mm/s
   "measure_time": 1.0,
   "trim": 0.1,
   "iterations": 1,
+  "initial_speeds": [
+    30,
+    40,
+    50
+  ],
+  "scan_step": 10,
+  "travel_limit": 84.0,
   "speeds": [
     30,
     40,
     50
-  ]
+  ],
+  "klippy_socket": "<front>"
 }
 === measurements.jsonl ===
 {"id": "baseline", "kind": "baseline", "source": "stream", "ts": "<time>", "score": {"samples": 400, "sample_rate_hz": 401.0, "median_magnitude": 4.9818374944722486, "p95_magnitude": 6.814623543516613, "rms": 5.000575660160494}, "status": "ok"}
