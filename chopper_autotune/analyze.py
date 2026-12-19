@@ -120,6 +120,7 @@ def latest_dataset(bases=None, axis: 'str | None' = None) -> str:
 def _recomputed_score(ds: Dataset, record: dict, manifest: dict, trim_fraction: float | None) -> dict:
     import numpy as np
 
+    from .collect import MIN_STEADY_SAMPLES
     from .metrics import parse_accel_csv, transients, trim, vibration_score, window
     if 'raw' not in record:
         raise SystemExit('--recompute needs raw csv, dataset was collected with --no-raw')
@@ -150,6 +151,8 @@ def _recomputed_score(ds: Dataset, record: dict, manifest: dict, trim_fraction: 
                 half = duration * (0.5 - fraction)
                 low, high = round(middle - half, 6), round(middle + half, 6)
             steady = window(data, low, high)
+            if 0 < len(steady) < MIN_STEADY_SAMPLES:
+                raise ValueError('only %d samples in the steady window. Reduce TRIM' % len(steady))
         elif record.get('source', manifest.get('capture')) == 'stream':
             raise ValueError('missing steady window for a streamed move')
         else:

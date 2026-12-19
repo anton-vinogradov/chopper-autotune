@@ -273,6 +273,8 @@ def test_recompute_retrims_the_cruise_only_and_counts_clicks_on_the_whole_move(t
     assert original['magnitude'] == pytest.approx(300., abs=1.)
     assert narrower['magnitude'] == pytest.approx(100., abs=1.)
     assert original['clicks'] == narrower['clicks'] == 1
+    with pytest.raises(SystemExit, match='samples in the steady window'):
+        aggregate(ds, True, 0.495)
     ds.manifest_path.write_text('{}')
     assert aggregate(ds, True, None) == [original]
     with pytest.raises(SystemExit, match='original cruise'):
