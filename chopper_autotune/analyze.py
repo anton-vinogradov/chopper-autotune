@@ -704,8 +704,9 @@ def _persist(mk, writes: 'list[tuple[str, dict[str, str]]]', what: str, lines: '
     can leave files from different items out of sync, but the originals and the record are
     already written by that point. lines: what the console gets once every edit applies,
     before the first upload of the save."""
-    from . import history
+    from . import history, jobs
     from .collect import refuse_if_printing
+    jobs.finish_measurement()
     refuse_if_printing(mk, 'not touching the config')
     if checked is None:
         review.invalidate()

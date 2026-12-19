@@ -340,8 +340,8 @@ def test_a_limited_corexy_belt_is_capped_by_max_velocity_itself(monkeypatch, kin
     monkeypatch.setattr(cur, 'detect_hardware', lambda kl, axis, accel=False: hw)
     scripts = []
     kl = SimpleNamespace(gcode=scripts.append, request=status(max_velocity),
-                         gcode_output=lambda script: KINEMATICS_REPORTS['limited_corexy'],
-                         settings=lambda: {'tmc2209 stepper_x': {'run_current': 0.8}, 'stepper_x': {}})
+                         settings=lambda: {'tmc2209 stepper_x': {'run_current': 0.8}, 'stepper_x': {},
+                                           'printer': {'max_velocity': max_velocity, 'max_accel': 10000}})
     args = build_parser().parse_args(['current', '--motor', 'a', '--yes', '--dry-run'])
     if refusal:
         with pytest.raises(SystemExit) as refused:
@@ -352,17 +352,18 @@ def test_a_limited_corexy_belt_is_capped_by_max_velocity_itself(monkeypatch, kin
     assert scripts == []
 
 
-def limited_current(monkeypatch, kinematics, report, max_velocity=500.0):
+def limited_current(monkeypatch, kinematics, max_velocity=500.0, max_y_velocity=200.0):
     from types import SimpleNamespace
 
     import chopper_autotune.current as cur
     hw = SimpleNamespace(kinematics=kinematics, axis_span=300.0, max_accel=10000.0,
                          driver=SimpleNamespace(name='2209'))
     monkeypatch.setattr(cur, 'detect_hardware', lambda kl, axis, accel=False: hw)
-    return SimpleNamespace(gcode=lambda script: pytest.fail('moved: %s' % script),
-                           request=status(max_velocity), gcode_output=lambda script: report,
-                           settings=lambda: {'tmc2209 stepper_%s' % m: {'run_current': 0.8}
-                                             for m in 'xy'})
+    cfg = {'tmc2209 stepper_%s' % m: {'run_current': 0.8} for m in 'xy'}
+    cfg['printer'] = dict(max_velocity=max_velocity, max_accel=10000, max_x_accel=3000,
+                          max_y_accel=2000, max_x_velocity=300, max_y_velocity=max_y_velocity,
+                          scale_xy_accel=kinematics == 'limited_corexy')
+    return SimpleNamespace(request=status(max_velocity), settings=lambda: cfg)
 
 
 @pytest.mark.parametrize('kinematics, motor, accel, line', [
@@ -380,7 +381,7 @@ def test_current_strokes_load_a_motor_as_the_printer_does(monkeypatch, capsys, k
     # Kalico caps each axis: max_accel alone loaded a heavy bed 3x past what it ever gets
     import chopper_autotune.current as cur
     from chopper_autotune.cli import build_parser
-    kl = limited_current(monkeypatch, kinematics, KINEMATICS_REPORTS.get(kinematics, []))
+    kl = limited_current(monkeypatch, kinematics)
     cur.current_tune(kl, build_parser().parse_args(
         ['current', '--motor', motor, '--dry-run'] + (['--accel', accel] if accel else [])))
     assert line in capsys.readouterr().out.splitlines()
@@ -390,11 +391,8 @@ def test_current_refuses_a_belt_kalico_caps_below_the_pattern(monkeypatch):
     # max_y_velocity is the user's limit for the Y motor, as max_velocity is the head's
     import chopper_autotune.current as cur
     from chopper_autotune.cli import build_parser
-    report = ['// x,y,z max_velocities: [300.0, 150.0, 15.0]\n'
-              '// x,y,z max_accels: [3000.0, 2000.0, 100.0]\n'
-              '// Per axis accelerations limits are independent of current acceleration.']
     for max_velocity in (500.0, 200.0):             # at 200 max_velocity is no cap to raise
-        kl = limited_current(monkeypatch, 'limited_cartesian', report, max_velocity)
+        kl = limited_current(monkeypatch, 'limited_cartesian', max_velocity, max_y_velocity=150)
         with pytest.raises(SystemExit) as refused:
             cur.current_tune(kl, build_parser().parse_args(['current', '--motor', 'b', '--dry-run']))
         assert str(refused.value.code).startswith(

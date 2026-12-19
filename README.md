@@ -44,7 +44,7 @@ After Klipper starts, wait ten seconds and check for [Macro name conflicts](docs
 
 Use the **Klipper console** in Mainsail or Fluidd. Start with A (`stepper_x`). B is `stepper_y`. Run one command at a time. A `started` message means the job is still running.
 
-1. Preview the plan with `CHOPPER_TUNE MOTOR=A DRY_RUN=1`. This does not move the printer. Check the planned travel and warnings in `~/printer_data/config/chopper-autotune/tune.log` before continuing. The plan assumes 60 mm/s until the scan finds a peak. Each run replaces that log.
+1. Preview the plan with `CHOPPER_TUNE MOTOR=A DRY_RUN=1`. This does not move the printer. Check the planned travel and warnings in the console before continuing. The plan assumes 60 mm/s until the scan finds a peak.
 2. Clear the bed, home all axes with `G28` and check nozzle clearance across the whole path. Stay with the printer. Use `CHOPPER_STOP` for a normal stop. The printer can still move to home X/Y. For immediate danger use your printer’s emergency stop.
 3. Run `CHOPPER_TUNE MOTOR=A`. **Motion starts without confirmation.** This measures vibration and leaves the config unchanged. Use `CHOPPER_STATUS` for progress and wait for the final message.
 

@@ -92,9 +92,9 @@ def test_chopper_stop_reads_the_same_wherever_it_is_described():
 
 def test_chopper_stop_stops_every_command_that_moves_the_printer():
     # such a command drives the printer over the klippy socket: SOCKET= is its parameter
-    stopped = re.search(r'pkill -TERM -f "\[c\]hopper-autotune \(([^)]*)\)"', read('stop.sh')).group(1)
-    assert sorted(stopped.split('|')) == sorted(command for command in commands()
-                                                if 'SOCKET' in parameters(command))
+    from chopper_autotune.jobs import MOTION
+    assert sorted(MOTION) == sorted(command for command in commands()
+                                    if 'SOCKET' in parameters(command))
 
 
 def test_the_self_check_knows_every_macro():

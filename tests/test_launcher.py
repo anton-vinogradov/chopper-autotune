@@ -72,19 +72,17 @@ def test_start_up_failure_is_reported_with_the_log_tail(tmp_path):
     assert 'started' not in done.stdout
 
 
-@needs_setsid
-def test_quick_clean_exit_is_reported_as_finished(tmp_path):
+def test_dry_run_returns_the_plan_in_the_foreground(tmp_path):
     root = install(tmp_path, 'echo "dry run: 12 moves planned"; exit 0\n')
     done, _ = launch(root, tmp_path, 'tune.sh', 'DRY_RUN=1')
     assert done.returncode == 0
-    assert 'chopper-autotune tune finished' in done.stdout
     assert 'dry run: 12 moves planned' in done.stdout
 
 
 @needs_setsid
 def test_long_run_is_detached_and_reported_as_started(tmp_path):
     marker = tmp_path / 'still-running'
-    root = install(tmp_path, 'sleep 3; touch "%s"\n' % marker)
+    root = install(tmp_path, 'mv "$CHOPPER_STAGE" "$(dirname "$CHOPPER_STAGE")/tune.log"\nsleep 3; touch "%s"\n' % marker)
     done, elapsed = launch(root, tmp_path, 'tune.sh')
     assert done.returncode == 0
     assert 'chopper-autotune tune started (PID' in done.stdout
@@ -94,8 +92,7 @@ def test_long_run_is_detached_and_reported_as_started(tmp_path):
 
 
 def test_the_cli_parses_arguments_before_numpy_loads():
-    # a bad parameter must fail inside the launcher's one-second window even on a
-    # slow host: parsing may not wait for numpy
+    # A bad parameter should fail promptly even on a slow host.
     code = 'import sys, chopper_autotune.cli; print("numpy" in sys.modules)'
     done = subprocess.run([sys.executable, '-c', code], cwd=REPO, capture_output=True, text=True)
     assert done.stdout.strip() == 'False', done.stderr
@@ -227,3 +224,64 @@ def test_a_bad_parameter_reaches_the_console_and_the_display_however_slow_the_st
 @pytest.mark.parametrize('param', ['REVIEW=abc', 'review=abc', '--review=abc', '--review'])
 def test_verify_releases_the_gcode_queue_before_motion(tmp_path, param):
     assert launched(tmp_path, 'verify.sh', [param]) == ['verify', param]
+
+
+def test_dry_runs_print_the_entire_plan_without_replacing_the_last_log(tmp_path):
+    root = install(tmp_path, 'for i in {1..10}; do echo "step $i"; done\n')
+    log = tmp_path / 'printer_data/config/chopper-autotune/tune.log'
+    log.parent.mkdir(parents=True)
+    log.write_text('previous Tune\n')
+    done, _ = launch(root, tmp_path, 'tune.sh', 'DRY_RUN=1')
+    assert done.stdout.splitlines() == ['step %d' % i for i in range(1, 11)]
+    assert log.read_text() == 'previous Tune\n'
+
+
+@pytest.fixture
+def macro(tmp_path, monkeypatch):
+    # Exercise run.sh and the installed entry point without contacting a printer.
+    monkeypatch.setenv('PYTHONPATH', REPO)
+    if not shutil.which('setsid'):
+        shim = tmp_path / 'setsid'
+        shim.write_text('#!/bin/bash\nshift\nexec "$@"\n')
+        shim.chmod(0o755)
+        monkeypatch.setenv('PATH', str(tmp_path) + os.pathsep + os.environ['PATH'])
+    root = install(tmp_path, 'exec "%s" -m chopper_autotune "$@"\n' % sys.executable)
+    return lambda *args: launch(root, tmp_path, 'tune.sh', *args)[0]
+
+
+def test_an_invalid_launch_fails_before_acknowledgement(macro):
+    done = macro('FOO=1')
+    assert done.returncode == 2 and 'drop FOO=1' in done.stdout
+    assert 'started' not in done.stdout
+
+
+def test_rejected_second_process_cannot_cut_the_live_log(macro, tmp_path, monkeypatch):
+    from chopper_autotune import cli, dataset
+    home = tmp_path / 'printer_data/config/chopper-autotune'
+    monkeypatch.setattr(dataset, 'RESULTS_HOME', home)
+    with cli.printer_lock(cli.build_parser().parse_args(['tune'])):
+        with (home / 'tune.log').open('w') as active:
+            active.write('first\n')
+            active.flush()
+            done = macro('MOTOR=A')
+            assert done.returncode and 'running (tune)' in done.stdout and 'started' not in done.stdout
+            active.write('last\n')
+        assert (home / 'tune.log').read_text() == 'first\nlast\n'
+    assert not list(home.glob('.launch.*'))
+
+
+def test_detached_cli_publishes_the_log_after_it_accepts_the_command(macro, tmp_path, monkeypatch):
+    (tmp_path / 'sitecustomize.py').write_text("""
+from chopper_autotune import cli
+def command(args):
+    print('accepted', args.command)
+cli.dispatch = command
+""")
+    monkeypatch.setenv('PYTHONPATH', str(tmp_path) + os.pathsep + REPO)
+    done = macro()
+    assert done.returncode == 0, (done.stdout, done.stderr)
+    log = tmp_path / 'printer_data/config/chopper-autotune/tune.log'
+    deadline = time.monotonic() + 10
+    while 'accepted tune' not in log.read_text() and time.monotonic() < deadline:
+        time.sleep(.01)
+    assert log.read_text().strip() == 'accepted tune'
