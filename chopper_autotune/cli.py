@@ -200,9 +200,16 @@ def macro_key(option: str) -> str:
 def macro_reason(message: str, command: str) -> str:
     """argparse's error in the words of the macro: its parameter KEY=, not the CLI option,
     and the action first, which the display shows (failure_display)."""
+    if message == 'the following arguments are required: --speed':
+        return 'set SPEED= for ' + macro_name(command)
     option = re.fullmatch(r'argument (--[\w-]+)[^:]*: (.*)', message, re.S)
     if option:
-        return 'fix %s=: %s' % (macro_key(option.group(1)), option.group(2))
+        key = macro_key(option.group(1))
+        detail = option.group(2)
+        if detail.startswith('invalid parse value:'):
+            example = '60:80' if key == 'SPEED' else '1:3'
+            detail = 'use a number or a range such as %s=%s' % (key, example)
+        return 'fix %s=: %s' % (key, detail)
     extra = re.fullmatch(r'unrecognized arguments: (.*)', message, re.S)
     if not extra:
         return message
@@ -506,7 +513,7 @@ def build_parser() -> argparse.ArgumentParser:
     rs.add_argument('--all', action='store_true',
                     help='preview undoing the recorded series of saves, including run currents')
     rs.add_argument('--review', metavar='CODE',
-                    help='with --all, confirm the exact changes shown in the preview')
+                    help='with --all or --backup, confirm the changes shown in the preview')
     rs.add_argument('--url', default='http://127.0.0.1:7125')
 
     cur = sub.add_parser('current', help='estimate run current per motor from free-air stress '

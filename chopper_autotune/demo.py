@@ -681,8 +681,8 @@ def known_speed(axis: str) -> 'int | None':
     scan range and demo datasets only echo whatever speed they were told."""
     from .analyze import dataset_dirs
     for path in reversed(dataset_dirs()):
-        manifest = Dataset(path).manifest()
-        if manifest.get('axis') != axis or 'search' not in manifest:
+        manifest = Dataset(path).search_manifest()
+        if not manifest or manifest['axis'] != axis:
             continue
         speeds = manifest.get('speeds') or []
         if len(speeds) == 1:

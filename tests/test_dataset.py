@@ -256,3 +256,25 @@ def test_failed_retry_cannot_read_the_interrupted_attempt(tmp_path, monkeypatch,
     reopened = Dataset.open(ds.root)
     with pytest.raises(SystemExit, match='no capture for m1'):
         reopened.open_raw(reopened.records()[0])
+
+
+def test_interrupted_manifest_update_keeps_the_last_complete_plan(tmp_path, monkeypatch):
+    import os
+    ds = Dataset.create(tmp_path, {'speeds': [10, 20]})
+
+    def interrupt(src, dst):
+        raise OSError('disk full')
+
+    monkeypatch.setattr(os, 'replace', interrupt)
+    with pytest.raises(OSError, match='disk full'):
+        ds.update_manifest(speeds=[10, 20, 30])
+    assert ds.manifest() == {'speeds': [10, 20]}
+    assert list(tmp_path.iterdir()) == [ds.manifest_path]
+
+
+def test_writing_state_does_not_overwrite_another_writers_temporary_file(tmp_path):
+    from chopper_autotune.dataset import save_json
+    pending = tmp_path / '.review.json.tmp'
+    pending.write_text('pending')
+    save_json(tmp_path / 'review.json', {'motors': 'B'})
+    assert pending.read_text() == 'pending'

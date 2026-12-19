@@ -142,7 +142,12 @@ def test_confirmation_rechecks_the_plan_and_printer_before_any_gcode(pending, ch
         cli.main(argv)
 
 
-def test_one_confirmation_cannot_start_two_comparisons(pending, monkeypatch):
+@pytest.fixture
+def ready(pending, monkeypatch):
+    monkeypatch.setattr(verify, '_preflight', lambda *args: None)
+
+
+def test_one_confirmation_cannot_start_two_comparisons(ready, monkeypatch):
     argv = command(preview('SPEEDS=25,50'))
     monkeypatch.setattr(collect, 'Screen', lambda *args: None)
 
@@ -196,7 +201,7 @@ def test_a_successful_repeat_only_clears_the_speeds_it_actually_tested(pending):
     assert not dataset.load_json(review.path()).get('verify_warnings')
 
 
-def test_verify_requires_writable_warning_storage_before_motion(pending, monkeypatch):
+def test_verify_requires_writable_warning_storage_before_motion(ready, monkeypatch):
     argv = command(preview('SPEEDS=25,50'))
     monkeypatch.setattr(dataset, 'save_json', lambda *args: None)
     monkeypatch.setattr(verify, '_measure', lambda *args: pytest.fail('verification started'))

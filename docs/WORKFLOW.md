@@ -72,7 +72,7 @@ With sensorless homing on X or Y, **Current** and **Envelope** show ✗. Both ne
 ### Other controls
 
 - **Restore → Undo all** opens a preview. If it does not appear, tap **Restore** again or check the console. Check the date, files and values. Tap **Keep settings** to cancel or **Undo all** and confirm to restore the series. [What each restore option changes](COMMANDS.md#chopper_restore)
-- **Restore → Backup** undoes only the last save, even if you tap it twice. **Klipper defaults** resets the chopper registers and keeps `run_current`. Restoring A or B clears the measurements for both and the ✓ marks for Belts, Current, Envelope and Map. Restoring only E keeps them.
+- **Restore → Backup** undoes only the last save, even if you tap it twice. If a value has changed since the save, check the console. Only confirm there if you want to discard the edit. **Klipper defaults** resets the chopper registers and keeps `run_current`. Restoring A or B clears the measurements for both and the ✓ marks for Belts, Current, Envelope and Map. Restoring E clears the extruder result and leaves A and B alone.
 - **Show** plays Klipper defaults and saved settings on both motors in turn. Listen for a difference. Its vibration result covers both motors together.
 - **Results** also lists run currents and measured skip thresholds, belt measurements, speed and acceleration limits (`350+` means the whole tested range held), and resonance peaks and dips.
 

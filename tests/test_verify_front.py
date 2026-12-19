@@ -6,7 +6,7 @@ from chopper_autotune import analyze, collect, dataset, klippy, verify
 from chopper_autotune.cli import main
 from chopper_autotune.klippy import Klippy, KlippyError
 from chopper_autotune.verification_report import replay
-from test_apply_demo import sent_since
+from test_apply_demo import analyze_through, sent_since
 from test_klipper_front import SOURCES, assert_clean, printer_cfg, require
 from test_rail import chips, running_client, tune_through
 
@@ -285,6 +285,28 @@ def test_save_preview_warns_about_a_lost_verify_capture(printer, monkeypatch, ca
     assert main(save) == 0
     assert any('Verify A was inconclusive' in line for line in console)
     assert printer.restarts == 1
+
+
+def test_apply_cannot_erase_an_earlier_verify_warning_before_motion(printer, monkeypatch, capsys):
+    save, change = verify_worse_return(printer, capsys)
+    report = dataset.RESULTS_HOME / 'verification.json'
+    previous = report.read_bytes()
+    analyze_through(printer, monkeypatch, 'CHOPPER_ANALYZE MOTOR=A APPLY=1')
+    printer.front.moves.clear()
+    printer.front.homings.clear()
+    command = preview(PLAN)
+    with pytest.raises(collect.RunStopped, match='DUMP_TMC'):
+        main(command)
+    assert not printer.front.moves and not printer.front.homings
+    assert not (dataset.RESULTS_HOME / 'verify-plan.json').exists()
+    assert report.read_bytes() == previous
+
+    printer.gcode('RESTART')
+    capsys.readouterr()
+    assert main(save + ['DRY_RUN=1']) == 0
+    assert any('50 mm/s reverse' in line and change in line
+               for line in capsys.readouterr().out.splitlines())
+    assert not printer.uploads
 
 
 def test_a_failed_repeat_does_not_replace_an_observed_increase(printer, monkeypatch, capsys):

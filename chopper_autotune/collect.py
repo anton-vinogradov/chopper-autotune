@@ -881,6 +881,8 @@ def refuse_nothing_to_try(driver: tmc.Driver, space: tmc.Space, hearing: tmc.Hea
     takes no combo of the ranges under the hysteresis cap, or SKIP_AUDIBLE skips them all
     (TBL and TOFF alone set the chopper frequency, so no other register can lift it above
     the limit)."""
+    if space.toff == tmc.Range(0, 0):
+        raise SystemExit('drop TOFF=0 to use the default range. Zero disables the driver.')
     combos = space.combos(driver)
     if not combos:
         # the action first: the display shows its first characters (failure_display)

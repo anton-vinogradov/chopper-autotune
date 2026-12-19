@@ -199,7 +199,7 @@ class Panel(ScreenPanel):
                 ("refresh", _("Klipper defaults"), "color1", "CHOPPER_RESTORE DEFAULTS=1",
                  _("Write each driver's stock chopper registers into every tuned motor and restart Klipper? run_current stays as saved.")),
                 ("complete", _("Backup"), "color3", "CHOPPER_RESTORE BACKUP=1",
-                 _("Undo the last save and restart Klipper? Only the registers and currents from that save change. If the record is missing, damaged or disagrees with the copies, the config stays as it is. Check the console for details.")),
+                 _("Undo the last save and restart Klipper? Only the registers and currents from that save change. If you edited those values or the record is missing or damaged, Backup stops. Check the console before confirming any further changes.")),
                 ("refresh", _("Undo all"), "color2", UNDO_ALL, None),
                 ("stop", _("Cancel"), "color4", None, None))):
             button = self._gtk.Button(icon, label, style)

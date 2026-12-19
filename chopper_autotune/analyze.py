@@ -21,7 +21,8 @@ from pathlib import Path
 
 from . import review, tmc, verify_save
 from .dataset import (NON_TUNING_MODES, Dataset, RESULTS_HOME, load_json, measured_steppers,
-                      move_combo, save_json, valid_magnitude, valid_move, validation_incomplete, written)
+                      move_combo, save_json, valid_magnitude, valid_move, validation_incomplete,
+                      write_json, written)
 from .moonraker import Moonraker, MoonrakerError
 
 DEMO_ADVICE = ('DEMO measurements are for inspection only. Use CHOPPER_TUNE '
@@ -38,7 +39,8 @@ def dataset_dirs(bases=None) -> 'list[Path]':
     """Oldest to newest by actual data write time, not by name: a custom-named dataset
     would otherwise lexicographically shadow newer timestamped ones forever."""
     return sorted((path for base in bases or dataset_bases() if base.is_dir()
-                   for path in base.iterdir() if (path / 'manifest.json').is_file()), key=written)
+                   for path in base.iterdir() if (path / 'manifest.json').is_file()
+                   or (path / 'measurements.jsonl').is_file()), key=written)
 
 
 def validation_advice(path: Path, manifest: dict) -> str:
@@ -83,9 +85,8 @@ def motor_runs(axis: str, runs: 'list[Path] | None' = None):
     named in the log."""
     from .collect import motor_label
     for path in reversed(dataset_dirs() if runs is None else runs):
-        manifest = Dataset(path).manifest()
-        if (manifest.get('axis') != axis or 'search' not in manifest
-                or manifest.get('mode') in NON_TUNING_MODES):
+        manifest = Dataset(path).search_manifest()
+        if not manifest or manifest['axis'] != axis:
             continue
         # A failed attempt must not silently select an older winner. A baseline alone
         # still means the search never started.
@@ -401,8 +402,30 @@ def replaced_options(text: str, section: str, lines: 'dict[str, list[str]]') -> 
     text_lines = text.splitlines(keepends=True)
     start, end = _section_span(text_lines, section)
     drop = _option_re(lines)
+    newline = '\r\n' if text_lines[start].endswith('\r\n') or (
+        not text_lines[start].endswith('\n') and '\r\n' in text) else '\n'
+    if not text_lines[start].endswith('\n'):
+        text_lines[start] += newline
     body = [line for line in text_lines[start + 1:end] if not drop.match(line)]
-    inserted = [line for option in lines.values() for line in option]
+    old = option_lines(text, section, lines)
+    comment = re.compile(r'[ \t]*#.*|[ \t]+;.*')
+    inserted = []
+    for option, values in lines.items():
+        pending = [line.rstrip('\r\n') for line in values]
+        # Keep a later annotation even if rollback removes the option or
+        # reinstates a line that already had a different inline comment.
+        for line in old[option]:
+            match = comment.search(line.rstrip('\r\n'))
+            if not match:
+                continue
+            existing = (comment.search(item) for item in pending)
+            if any(note and note[0].strip() == match[0].strip() for note in existing):
+                continue
+            if pending and not comment.search(pending[-1]):
+                pending[-1] += match[0]
+            else:
+                inserted.append(match[0] + newline)
+        inserted.extend(line + newline for line in pending)
     return ''.join(text_lines[:start + 1] + inserted + body + text_lines[end:])
 
 
@@ -485,20 +508,25 @@ def klipper_reads(chunks: 'list[tuple[str, str]]') -> 'dict[str, tuple[str, dict
     reads = {}
     for name, text in chunks:
         parser = configparser.RawConfigParser(strict=False, inline_comment_prefixes=(';', '#'))
-        parser.read_string('\n'.join(line.split('#', 1)[0] for line in text.split('\n')), name)
+        try:
+            parser.read_string('\n'.join(line.split('#', 1)[0] for line in text.split('\n')), name)
+        except configparser.Error as error:
+            raise SystemExit('Cannot parse %s (%s). Check the section headers and includes.'
+                             % (name, type(error).__name__)) from None
         for section in parser.sections():
             reads.setdefault(section, (name, {}))[1].update(
                 (option, (value, name)) for option, value in parser.items(section))
     return reads
 
 
-def active_config_files(mk) -> 'dict[str, str]':
+def active_config_files(mk, omit=()) -> 'dict[str, str]':
     """Only the configs Klipper actually loads: printer.cfg and the files its [include]s
     take, in the order Klipper reads them. Dated backups (printer-YYYYMMDD.cfg) and
     SAVE_CONFIG leftovers sit in the same folder and carry the same sections, but no
     include takes them."""
     read = functools.lru_cache(maxsize=None)(mk.download_config)
-    return {name: read(name) for name, _ in config_chunks(mk.list_config_files(), read)}
+    listing = [name for name in mk.list_config_files() if name not in omit]
+    return {name: read(name) for name, _ in config_chunks(listing, read)}
 
 
 def old_copies(mk, dry_run: bool = False) -> 'tuple[dict[str, tuple[str, str]], list[str], dict]':
@@ -689,34 +717,64 @@ def move_old_copies(mk, dry_run: bool = False) -> dict:
 
 def upload_edit(mk, name, before, edited):
     """The owner might have edited the file while Moonraker was writing the backups."""
-    if mk.download_config(name) != before:
+    if mk.download_config(name, missing_ok=True) != before:
         raise SystemExit('%s changed during the operation. Check the files and the journal '
                          'before retrying or restarting Klipper.' % name)
     mk.upload_config(name, edited)
 
 
-def _persist(mk, writes: 'list[tuple[str, dict[str, str]]]', what: str, lines: 'list[str]' = (),
-             checked: review.ReviewedSave | review.MeasurementSave | None = None):
-    """Write options (driver_*, run_current) into config sections through the Moonraker
-    files API: the old copies are moved first (move_old_copies), then all edits are made in
-    memory, every touched file is backed up and the record of the save (LAST_SAVE)
-    written, then the edits are uploaded and Klipper restarted once. A failure mid-upload
-    can leave files from different items out of sync, but the originals and the record are
-    already written by that point. lines: what the console gets once every edit applies,
-    before the first upload of the save."""
-    from . import history, jobs
-    from .collect import refuse_if_printing
-    jobs.finish_measurement()
-    refuse_if_printing(mk, 'not touching the config')
-    if checked is None:
-        review.invalidate()
-    move_old_copies(mk)
-    files = active_config_files(mk)
+def upload_edits(mk, originals: dict, edits: dict):
+    """Stop on the first mismatch. A preceding file may already be on the printer."""
+    written = []
+    for name, text in edits.items():
+        try:
+            upload_edit(mk, name, originals[name], text)
+        except (MoonrakerError, SystemExit) as error:
+            raise type(error)('%s Confirmed config uploads: %s. Check %s before restarting Klipper.'
+                              % (error, ', '.join(written) or 'none', name)) from error
+        written.append(name)
+
+
+def save_backups(mk, originals: dict, backups: dict, checked):
+    """A failed request may have reached Moonraker. Allow a retry only if
+    the first upload demonstrably left the original files in place."""
+    first = next(iter(backups))
+    retry = checked and checked.record
+    if retry:
+        before = mk.download_config(first, missing_ok=True)
+        journal = mk.download_config(LAST_SAVE, missing_ok=True)
+        copies = backup_copies(mk)
+    if checked:
+        checked.consume()
+    for name, text in backups.items():
+        try:
+            mk.upload_config(name, text)
+        except MoonrakerError as error:
+            advice = 'Check the config, backups and %s before retrying.' % LAST_SAVE
+            if retry and name == first and before != text:
+                try:
+                    if (mk.download_config(first, missing_ok=True) == before
+                            and mk.download_config(LAST_SAVE, missing_ok=True) == journal
+                            and backup_copies(mk) == copies and active_config_files(mk) == originals
+                            and not review.path().exists()):
+                        checked.check(mk.settings())
+                        checked.check_result()
+                        review.store(checked.record)
+                        advice = 'Files unchanged. You can retry the same Save command.'
+                except (MoonrakerError, SystemExit, OSError):
+                    pass
+            raise MoonrakerError('%s. %s' % (error, advice)) from error
+
+
+def plan_edits(mk, writes, checked):
+    """Use the same files, parser and section checks for preview and Save."""
+    moves, migration, _ = old_copies(mk)
+    files = active_config_files(mk, moves) if moves else active_config_files(mk)
     if not files:
         raise SystemExit('could not read printer.cfg via Moonraker')
+    settings = file_settings(list(files), files.__getitem__)
     if checked:
-        # Check the snapshot we edit. The files may have changed since preview.
-        checked.check(file_settings(list(files), files.__getitem__))
+        checked.check(settings)
     originals = dict(files)
     edited, record = [], {}
     for section, options in writes:
@@ -730,23 +788,50 @@ def _persist(mk, writes: 'list[tuple[str, dict[str, str]]]', what: str, lines: '
         if name not in edited:
             edited.append(name)
 
-    journal, archives = history.prepare_save(mk, originals, record, edited)
+    return originals, {name: files[name] for name in edited}, record, moves, migration
+
+
+def preview_edits(mk, writes, checked):
+    from . import history
+    _, _, _, moves, _ = plan_edits(mk, writes, checked)
+    record, _ = checked_copies(mk, moves)
+    history.ensure_finished(record)
+
+
+def _persist(mk, writes: 'list[tuple[str, dict[str, str]]]', what: str, lines: 'list[str]' = (),
+             checked: review.ReviewedSave | review.MeasurementSave | None = None):
+    """Write options (driver_*, run_current) into config sections through the Moonraker
+    files API. Plan edits in memory before moving old copies. Back up every file and
+    write LAST_SAVE before uploading the edits and restarting Klipper. A failure mid-upload
+    can leave files from different items out of sync, but the originals and the record are
+    already written by that point. lines: what the console gets once every edit applies,
+    before the first upload of the save."""
+    from . import history, jobs
+    from .collect import refuse_if_printing
+    jobs.finish_measurement()
+    refuse_if_printing(mk, 'not touching the config')
+    if checked is None:
+        review.invalidate()
+    originals, edits, record, moves, migration = plan_edits(mk, writes, checked)
+    if moves:
+        previous, _ = checked_copies(mk, moves)
+        history.ensure_finished(previous)
+        if checked:
+            checked.consume()
+            checked = None  # Migration itself can change the printer's files.
+        migrate_copies(mk, moves, migration, previous)
+    journal, archives = history.prepare_save(mk, originals, record, edits)
     refuse_if_printing(mk, 'not touching the config')
     history.preview_path().unlink(missing_ok=True)
-    if checked:
-        checked.consume()
     tell(mk, lines)
-    for name, text in archives.items():
-        mk.upload_config(name, text)
-    for name in edited:
-        mk.upload_config(backup_name(name), originals[name])
+    backups = {backup_name(name): originals[name] for name in edits}
+    save_backups(mk, originals, {**archives, **backups}, checked)
     journal['copies'] = copies_digest(backup_copies(mk))
     history.write_record(mk, journal, 'open')
-    for name in edited:
-        upload_edit(mk, name, originals[name], files[name])
+    upload_edits(mk, originals, edits)
     mk.gcode('RESTART')
     print('\nSaved %s to %s. Copies of these files from before the save are in %s. '
-          'Klipper is restarting' % (what, ', '.join(edited), BACKUPS[:-1]))
+          'Klipper is restarting' % (what, ', '.join(edits), BACKUPS[:-1]))
 
 
 def rail_mismatch(settings: dict, steppers: 'list[str]', driver_name: str) -> 'str | None':
@@ -912,6 +997,15 @@ def apply_rail(mk, settings: dict, steppers: 'list[str]', chopper: tmc.Chopper):
                                                                     ', '.join(steppers)))
 
 
+def register_writes(items, extruder_state):
+    writes = [('tmc%s %s' % (manifest['driver'], stepper), register_options(combo.fields()))
+              for manifest, combo in items for stepper in measured_steppers(manifest)]
+    if extruder_state:
+        writes.append(('tmc%s extruder' % extruder_state['driver'],
+                       register_options(extruder_state['fields'])))
+    return writes
+
+
 def run_save(mk, items: 'list[tuple[dict, tmc.Chopper]]', extruder_state: 'dict | None' = None,
              lines: 'list[str]' = (), checked: review.ReviewedSave | None = None):
     """Persist chopper winners into the Klipper config, each into every section of the
@@ -931,11 +1025,7 @@ def run_save(mk, items: 'list[tuple[dict, tmc.Chopper]]', extruder_state: 'dict 
                            fields=extruder_state['fields'], autotune=extruder_state.get('autotune'))
         if why:
             raise SystemExit(why)
-    writes = [('tmc%s %s' % (manifest['driver'], stepper), register_options(combo.fields()))
-              for manifest, combo in items for stepper in measured_steppers(manifest)]
-    if extruder_state:
-        writes.append(('tmc%s extruder' % extruder_state['driver'],
-                       register_options(extruder_state['fields'])))
+    writes = register_writes(items, extruder_state)
     warnings = verify_save.warnings_for(items, checked, mk=mk)
     _persist(mk, writes, 'the new registers', warnings + list(lines), checked)
 
@@ -975,7 +1065,7 @@ def tuned_tmc_sections(files: 'dict[str, str]') -> 'list[str]':
 # rolled away (the skip threshold, the envelope ceilings and the map are chopper
 # properties). The runs stay: the datasets and the extruder winner (extruder.json); a save
 # skips them by RESTORED.
-STALE_ON_RESTORE = ('belts.json', 'current.json', 'envelope.json', 'map.json', 'state.json')
+STALE_ON_RESTORE = ('belts.json', 'current.json', 'envelope.json', 'map.json')
 RESTORED = 'restored.json'
 
 
@@ -989,17 +1079,39 @@ def _record_restore(sections: 'list[str]'):
                 os.remove(RESULTS_HOME / name)
             except OSError:
                 pass
-    now = time.time()
-    save_json(RESULTS_HOME / RESTORED, {motor: now if motor in motors else last_restore(motor)
-                                        for motor in 'ABE'})
+    times = restore_times()
+    times.update(dict.fromkeys(motors, time.time()))
+    write_json(RESULTS_HOME / RESTORED, times)
+    # Gantry tests can depend on both X and Y. Extruder results are independent.
+    path = RESULTS_HOME / 'state.json'
+    state = load_json(path)
+    if motors & set('AB'):
+        state.pop('x', None)
+        state.pop('y', None)
+    if 'E' in motors:
+        state.pop('extruder', None)
+    if state:
+        save_json(path, state)
+    else:
+        path.unlink(missing_ok=True)
+
+
+def restore_times() -> dict:
+    """Older versions kept a single time for all motors. An unreadable record
+    must never re-enable a winner that the owner rolled back."""
+    path = RESULTS_HOME / RESTORED
+    if not path.exists():
+        return dict.fromkeys('ABE', 0.0)
+    restored = load_json(path)
+    times = {key: restored.get(key, restored.get('time', 0.0)) for key in 'ABE'}
+    if (not restored.keys() & {'A', 'B', 'E', 'time'}
+            or any(type(t) not in (int, float) or not 0 <= t < float('inf') for t in times.values())):
+        raise SystemExit('Cannot verify the last rollback. Check %s before saving.' % path)
+    return times
 
 
 def last_restore(motor: str) -> float:
-    """When CHOPPER_RESTORE last rolled back this motor (A, B or E), 0 if never; an older
-    version kept one time for all motors. A run of the motor measured before it is not
-    saved: the next CHOPPER_SAVE would write the rolled-back registers again."""
-    restored = load_json(RESULTS_HOME / RESTORED)
-    return restored.get(motor, restored.get('time', 0.0))
+    return restore_times()[motor]
 
 
 def rollback_text(name: str, section: str, back: 'dict[str, list[str]]') -> str:
@@ -1013,12 +1125,13 @@ def rollback_text(name: str, section: str, back: 'dict[str, list[str]]') -> str:
     return '%s [%s] gets back %s' % (name, section, ' and '.join(part for part in parts if part))
 
 
-def restore_last_save(mk, record: dict) -> int:
-    """BACKUP=1 by the record of the last save: the lines it wrote go back to what they
-    were before it, everything else stays. A line changed since the save goes back too,
-    and the console says so."""
+def restore_last_save(mk, record: dict, moves: dict, migration: list, token: str | None) -> int:
+    """Ask before undoing any value the owner changed after the last save."""
+    from . import history
     from .collect import refuse_if_printing
-    files = active_config_files(mk)
+    files = active_config_files(mk, moves)
+    originals = dict(files)
+    conflicts = []
     when = datetime.fromtimestamp(record['time']).strftime('%Y-%m-%d %H:%M')
     lines, edited, gone = [], [], []
     for section, options in record['sections'].items():
@@ -1037,12 +1150,26 @@ def restore_last_save(mk, record: dict) -> int:
         if name not in edited:
             edited.append(name)
         lines.append(rollback_text(name, section, back))
-        lines += ['[%s] %s changed after the save: the save wrote %s, the config has %s. The '
-                  'rollback still puts back %s'
-                  % (section, option, options[option]['saved'],
-                     ', '.join(now[option]) or 'no such line',
-                     ', '.join(option_values(back[option])) or "Klipper's default")
-                  for option in back if now[option] != [options[option]['saved']]]
+        for option, before in back.items():
+            saved = options[option]['saved']
+            if now[option] != [saved]:
+                conflicts.append(
+                    '[%s] %s changed after the save: the save wrote %s, the config has %s. '
+                    'Confirm to restore %s' % (section, option, saved,
+                                               ', '.join(now[option]) or 'no such line',
+                                               ', '.join(option_values(before)) or "Klipper's default"))
+    code = None
+    if conflicts:
+        code = review.review_id(lines + conflicts, [record, copies_digest(originals)])
+        if token is None:
+            tell(mk, ['No files changed. Backup would overwrite manual edits.'] + lines + conflicts)
+            raise SystemExit('To discard the listed edits and restart Klipper, run '
+                             'CHOPPER_RESTORE BACKUP=1 REVIEW=%s' % code)
+    if token is not None and token != code:
+        raise SystemExit('This preview is out of date. Run CHOPPER_RESTORE BACKUP=1 again.')
+    history.preview_path().unlink(missing_ok=True)
+    review.invalidate()
+    migrate_copies(mk, moves, migration, record)
     # a section a hand already put back counts too: a run of its motor from before the
     # rollback would write the save's registers again
     rolled = [section for section in record['sections'] if section not in gone]
@@ -1060,8 +1187,7 @@ def restore_last_save(mk, record: dict) -> int:
     tell(mk, ['Rolling back the last save, made %s:' % when] + lines
          + ['The rest of the config stays as it is, including what SAVE_CONFIG wrote. '
             'Klipper restarts now'])
-    for name in edited:
-        mk.upload_config(name, files[name])
+    upload_edits(mk, originals, {name: files[name] for name in edited})
     _record_restore(rolled)
     mk.gcode('RESTART')
     return 0
@@ -1123,9 +1249,10 @@ def confirm_replacement(mk, copies: dict, moves: dict, confirmation: str | None,
     if confirmation != code:
         raise SystemExit('The code does not match the current files. Run CHOPPER_RESTORE '
                          'BACKUP=1 again for a new preview.')
+    return {name: snapshot.get(name) for name in targets}
 
 
-def restore_backup(mk, confirmation: str | None) -> int:
+def restore_backup(mk, confirmation: str | None, token: str | None) -> int:
     from . import history
     from .collect import refuse_if_printing
     moves, lines, _ = old_copies(mk)
@@ -1137,16 +1264,15 @@ def restore_backup(mk, confirmation: str | None) -> int:
         history.ensure_finished(record)
         if history.already_restored(mk, record):
             return 0
-        history.preview_path().unlink(missing_ok=True)
-        review.invalidate()
-        migrate_copies(mk, moves, lines, record)
-        return restore_last_save(mk, record)
+        return restore_last_save(mk, record, moves, lines, token)
 
+    if token is not None:
+        raise SystemExit('REVIEW requires a recorded save. Run CHOPPER_RESTORE BACKUP=1 again.')
     if not copies:
         raise SystemExit('no copies in %s: this tool has not saved anything yet, or someone '
                          'deleted the copies' % BACKUPS[:-1])
     warnings = rails_apart(mk, copies)
-    confirm_replacement(mk, copies, moves, confirmation, warnings)
+    originals = confirm_replacement(mk, copies, moves, confirmation, warnings)
     refuse_if_printing(mk, 'not touching the config')
     history.preview_path().unlink(missing_ok=True)
     review.invalidate()
@@ -1156,8 +1282,7 @@ def restore_backup(mk, confirmation: str | None) -> int:
               'This also undoes anything written to these files after the tool copied them, such '
               'as the input shaper, bed mesh and Z offset from SAVE_CONFIG. Klipper restarts now']
          + warnings)
-    for copy, text in copies.items():
-        mk.upload_config(backed_up(copy), text)
+    upload_edits(mk, originals, {backed_up(copy): text for copy, text in copies.items()})
     _record_restore([match.group(1) for text in copies.values()
                      for match in TMC_SECTION_RE.finditer(text)])
     mk.gcode('RESTART')
@@ -1175,8 +1300,8 @@ def run_restore_config(args) -> int:
     if sum((args.defaults, args.backup, undo_all)) != 1:
         raise SystemExit('pick one: DEFAULTS=1 (stock chopper registers), BACKUP=1 (last save) '
                          'or ALL=1 (preview the series)')
-    if token is not None and not undo_all:
-        raise SystemExit('REVIEW requires ALL=1')
+    if token is not None and not (undo_all or args.backup):
+        raise SystemExit('REVIEW requires ALL=1 or BACKUP=1')
     if undo_all and args.motor:
         raise SystemExit('leave MOTOR out: ALL=1 covers every motor in the series')
     if args.backup and args.motor:
@@ -1185,8 +1310,9 @@ def run_restore_config(args) -> int:
                          'DEFAULTS=1 MOTOR=%s' % (motors_text(args.motor), args.motor))
     from .collect import refuse_if_printing
     refuse_if_printing(mk, 'not touching the config')
+    restore_times()  # Check the previous record before changing any config file.
     if args.backup:
-        return restore_backup(mk, args.whole_files)
+        return restore_backup(mk, args.whole_files, token)
     if args.whole_files is not None:
         raise SystemExit('WHOLE_FILES requires BACKUP=1')
     if undo_all:
@@ -1423,6 +1549,7 @@ def run_save_latest(args, motors: 'str | None' = None, runs: 'list[Path] | None'
     if not items and not extruder_state:
         tell(mk, lines + ['Nothing to save, Klipper keeps running'])
     elif args.dry_run:
+        preview_edits(mk, register_writes(items, extruder_state), checked)
         warnings = verify_save.warnings_for(items, checked, preview=True, mk=mk)
         tell(mk, warnings + lines + ['DRY_RUN=1: nothing written, Klipper keeps running'])
     elif checked:
@@ -1584,6 +1711,8 @@ def run_analyze(args) -> int:
         # the action first: the display shows its first characters (failure_display)
         raise SystemExit('drop DATASET= or MOTOR=: %s is a run of motor %s, not of motor %s'
                          % (dataset, motor_label(manifest.get('axis') or '?'), motor_label(axis)))
+    if not isinstance(manifest.get('driver'), str) or manifest['driver'] not in tmc.DRIVERS:
+        raise SystemExit('Cannot identify the driver in %s. Check the dataset.' % ds.manifest_path)
     driver = tmc.DRIVERS[manifest['driver']]
     demo = manifest.get('mode') == 'demo'
     if demo and (args.apply or args.save):

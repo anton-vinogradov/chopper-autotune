@@ -253,12 +253,16 @@ def _check_setup(hw, plan):
             raise collect.RunStopped('Check live slope_control on ' + hw.stepper)
 
 
+def _preflight(hw, plan, original):
+    _check_setup(hw, plan)
+    _check_driver(hw, plan, original, bool(hw.stealth), before=True)
+    hw.kl.subscribe_accel(hw.accel_chip)
+    collect.refuse_if_printing(hw.kl)
+
+
 def _measure(hw, plan, motion, original, candidate, screen):
     kl = hw.kl
     stealth = bool(hw.stealth)
-    _check_setup(hw, plan)
-    _check_driver(hw, plan, original, stealth, before=True)
-    kl.subscribe_accel(hw.accel_chip)
     args = SimpleNamespace(source='stream', csv=False, raw=False, trim=0.1,
                            measure_time=plan['measure_time'])
     records = []
@@ -340,6 +344,9 @@ def run_verify(args):
             raise SystemExit(STALE)
         collect.refuse_if_printing(kl)
         review.consume_record(preview, STALE, path)
+        # APPLY can leave different registers on the driver. Consume this plan
+        # but keep the last report and warnings until we can start moving.
+        _preflight(hw, plan, original)
         previous = verify_save.begin(plan, args.review)
         report = dataset.RESULTS_HOME / 'verification.json'
         report.unlink(missing_ok=True)

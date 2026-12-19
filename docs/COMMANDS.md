@@ -229,11 +229,17 @@ The hearing options `AUDIBLE_KHZ`, `AUDIBLE_WEIGHT` and `SKIP_AUDIBLE` default t
 
 A run of an older version of the tool, or one with `TBL=0:3` or `MAX_HYSTERESIS=16`, can record a winner with `TBL` 0 or effective hysteresis 16. By default the search leaves out these edges ([why](METHOD.md#datasheet-driven-scoring-not-just-measurement)). When `CHOPPER_SAVE` saves such registers, the motor's line in the console warns about it. The line also names the command that searches again without these edges, for example `CHOPPER_TUNE MOTOR=A`, or `CHOPPER_EXTRUDER` for the extruder. The save still goes ahead. `CHOPPER_TUNE SAVE=1` and `CHOPPER_ANALYZE SAVE=1` warn the same way.
 
+The preview and Save check the same target files. Keep each TMC section in one file. After an `[include]`, start a new section before adding options. If the error names a file that cannot be read as UTF-8, keep a copy and check its encoding before retrying.
+
+If Save cannot identify a run because its `manifest.json` is missing or damaged, it stops before selecting an older result. Check the folder named in the error. To inspect a different run, use `CHOPPER_ANALYZE DATASET=/path/to/run` with the full path to its folder.
+
 ## CHOPPER_RESTORE
 
 **`DEFAULTS=1`** resets chopper registers in tuned TMC sections and keeps `run_current`. Use `MOTOR=A`, `B`, `E` or a combination such as `AB`. Without `MOTOR` the command covers all three. On an axis with multiple motors it resets all drivers on that axis. Defaults are `2/3/5/0` for TMC2208/2209, `2/3/5/2` with TPFD 4 for TMC2240/5160, `1/4/0/7` for TMC2130 and `2/4/3/3` for TMC2660.
 
-**`BACKUP=1`** undoes only the last save. It restores the previous `driver_*` and `run_current` lines and removes any it added. **This includes lines you edited by hand after that save.** The console lists them before restarting Klipper. Other lines and `SAVE_CONFIG` calibrations stay in place. If the original values are already back, Klipper keeps running. Repeating Backup never undoes an earlier save.
+**`BACKUP=1`** undoes only the last save. It restores the previous `driver_*` and `run_current` lines and removes any it added. Other lines and `SAVE_CONFIG` calibrations stay in place. If the original values are already back, Klipper keeps running. Repeating Backup never undoes an earlier save.
+
+If a value differs from both the saved and original values, Backup stops before writing. This also covers a deleted line that existed before the save. Compare the saved, current and proposed values in the console. To keep your edits, stop here. To discard them and undo the last save, copy the displayed `CHOPPER_RESTORE BACKUP=1 REVIEW=…` command. Over SSH use `chopper-autotune restore --backup --review CODE`. A further change invalidates that code.
 
 **`ALL=1` previews a series of saves.** For example, if you saved a lower current and then saved new registers, Backup undoes only the registers. Undo all can also restore the original current. It leaves other options and `SAVE_CONFIG` calibrations in place.
 
@@ -241,7 +247,7 @@ A run of an older version of the tool, or one with `TBL=0:3` or `MAX_HYSTERESIS=
 2. To proceed, copy the complete `CHOPPER_RESTORE ALL=1 REVIEW=…` command with the `REVIEW` code from the preview. Over SSH, run `chopper-autotune restore --all`, then `chopper-autotune restore --all --review CODE` on the same host. A change to the files or journal requires a new preview.
 3. Klipper restarts once after a change. If every line is already back, confirmation just closes the series. The next save starts a new series. Neither Backup nor a repeated confirmation can reapply an intermediate value.
 
-Undo all stops on a change to the set of config files or motor sections, or a conflicting edit to a recorded line. A hand edit identical to the line before the last write looks like a rollback. Check the proposed values before confirming. To keep an edit, cancel and restore only the lines you need by hand.
+Undo all stops on a change to the set of config files or motor sections, or a conflicting edit to a recorded line. Matching the value from before the last write counts as a rollback. Comments and line endings do not affect that comparison. Check the proposed values before confirming. To keep an edit, cancel and restore only the lines you need by hand.
 
 Restoring A or B clears the panel's measurements for both motors. [Touchscreen controls](WORKFLOW.md#from-the-touchscreen--klipperscreen)
 
@@ -250,6 +256,8 @@ In the config folder, `chopper-autotune/last-save.json` records the series. Afte
 Omit `MOTOR` for `BACKUP=1` and `ALL=1`. All restore modes require an idle printer. `DEFAULTS=1` counts as a save, so `BACKUP=1` can undo it.
 
 **If a save or restore was interrupted**, check which files changed before you retry. Keep a separate copy of the current config, the backups and `last-save.json` if present.
+
+Each file is checked again just before upload. A concurrent edit can still land after that check. If an upload fails, other files may already have changed. Check both the confirmed uploads and the file that failed. Save can reuse a `REVIEW` code after a failed first backup only if it can verify that the files stayed unchanged. It checks the result again on retry.
 
 - **Undo all was interrupted.** Run `CHOPPER_RESTORE ALL=1` again. Check the remaining changes before confirming. If the series is already closed, check the loaded settings and run `RESTART` while idle if needed.
 - **The record matches the copies.** To undo the save, run `CHOPPER_RESTORE BACKUP=1`. It skips lines that already have their original values. If the files are correct but you lost the restart confirmation, check which settings Klipper loaded. Restart Klipper while idle if it still uses the previous settings.
