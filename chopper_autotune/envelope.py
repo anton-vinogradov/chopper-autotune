@@ -14,8 +14,8 @@ from .collect import (KLIPPY_DIR, Screen, ThermalGuard, confirmed, coupled_xy, d
                       enter_spreadcycle, exit_spreadcycle, fit_row, full_steps_per_mm, home_xy,
                       rail_twins, refuse_blind_z_hop, refuse_corexz, refuse_if_printing,
                       run_restore)
-from .current import (Referee, accel_along, axis_limits, belt_cap, belt_top, free_strokes,
-                      keep_axis_limits, lift_axis_limits, live_limits, referee_axis, stress_vector,
+from .current import (Referee, accel_along, belt_cap, belt_top, free_strokes,
+                      keep_axis_limits, lift_axis_limits, live_limits, planned_limits, referee_axis, stress_vector,
                       stroke_accel, stroke_peak, velocity_caps, velocity_needs)
 from .dataset import save_json
 from .klippy import Klippy, find_socket
@@ -255,7 +255,7 @@ def envelope(kl: Klippy, args) -> int:
     # G1 feed is clamped to max_velocity, the one in force now: rungs above it would "hold"
     # without ever being run, as would rungs a stroke is too short to reach
     limits = live_limits(kl)
-    per_axis = axis_limits(kl, board.kinematics)
+    per_axis = planned_limits(kl, settings, board.kinematics, args.dry_run)
     configured = float(settings.get('printer', {}).get('max_velocity') or 0)
     # the speed ladder at the printer's own accel: on Kalico's limited_* kinematics what
     # its per-axis limits give the strokes of this motor

@@ -160,9 +160,9 @@ def test_one_confirmation_cannot_start_two_comparisons(pending, monkeypatch):
 def test_verification_stays_separate_from_other_active_printer_jobs(pending):
     tune = cli.build_parser().parse_args(['tune'])
     check = cli.build_parser().parse_args(['verify', '--motor', 'a'])
-    with cli.verification_guard(tune), pytest.raises(SystemExit, match='running'):
+    with cli.printer_lock(tune), pytest.raises(SystemExit, match='running'):
         preview('SPEEDS=25,50')
-    with cli.verification_guard(check):
+    with cli.printer_lock(check):
         for cmd in (['tune'], ['verify'], ['analyze', '--apply'], ['analyze', '--save'],
                     ['save'], ['restore']):
             with pytest.raises(SystemExit, match='running'):

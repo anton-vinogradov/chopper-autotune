@@ -20,32 +20,58 @@ if [ ! -x "$bin" ]; then
     echo "ERROR: chopper-autotune is not installed ($bin is missing). Run: bash $here/install.sh"
     exit 1
 fi
+# A plan can print more than the tail of a log. The foreground must never send
+# G-code, since RUN_SHELL_COMMAND holds the queue until the tool exits.
+shopt -s nocasematch
+for arg in "$@"; do
+    case $arg in
+        --dry-run|DRY_RUN=1|DRY_RUN=true|DRY_RUN=yes|DRY_RUN=on|DRY_RUN=y) sync=1 ;;
+    esac
+done
 if [ -n "$sync" ]; then
-    # the tool must not report failures through Klipper while this macro holds the
-    # gcode queue: the output goes straight to the console instead
     CHOPPER_SYNC=1 exec "$bin" "$cmd" "$@"
 fi
-log=~/printer_data/config/chopper-autotune/$cmd.log
-mkdir -p "$(dirname "$log")"
-# -w: $! stays the tool's lifetime even if setsid has to fork
-setsid -w "$bin" "$cmd" "$@" > "$log" 2>&1 < /dev/null &
+dir=~/printer_data/config/chopper-autotune
+mkdir -p "$dir" || exit 1
+stage=$(mktemp "$dir/.launch.XXXXXXXX") || exit 1
+# Python renames the open file only after parsing and acquiring the printer.
+exec 3>"$stage" || exit 1
+CHOPPER_STAGE="$stage" setsid -w "$bin" "$cmd" "$@" >&3 2>&1 3>&- < /dev/null &
 pid=$!
-# a start-up failure (bad parameter, broken environment) exits within a second and
-# would otherwise be visible only in the log
-sleep 1
-if kill -0 "$pid" 2>/dev/null; then
-    echo "chopper-autotune $cmd started (PID $pid); progress on the display/console, log: $log"
+exec 3>&-
+log=$dir/$cmd.log
+deadline=$((SECONDS + 15))
+while [ -e "$stage" ] && kill -0 "$pid" 2>/dev/null; do
+    if (( SECONDS >= deadline )); then
+        # If the rename already won, the command has started. Otherwise removing
+        # its staging file makes the rename fail before dispatch.
+        if unlink "$stage" 2>/dev/null; then
+            echo "ERROR: chopper-autotune $cmd did not start in time. Check the installation."
+            exit 1
+        fi
+        break
+    fi
+    sleep .05
+done
+if [ ! -e "$stage" ] && kill -0 "$pid" 2>/dev/null; then
+    echo "chopper-autotune $cmd started (PID $pid). Progress on the display and console. Log: $log"
     exit 0
 fi
 wait "$pid"
 status=$?
+if [ -e "$stage" ]; then
+    log=$stage
+fi
 if [ "$status" -eq 0 ]; then
-    echo "chopper-autotune $cmd finished; log: $log"
+    echo "chopper-autotune $cmd finished"
 else
-    echo "ERROR: chopper-autotune $cmd exited with status $status; log: $log"
+    echo "ERROR: chopper-autotune $cmd exited with status $status"
     if grep -qE '^(ModuleNotFoundError|ImportError)' "$log"; then
         echo "The Python environment is broken (e.g. after an OS upgrade). Run: bash $here/install.sh"
     fi
 fi
 tail -n 5 "$log"
+if [ "$log" = "$stage" ]; then
+    unlink "$stage"
+fi
 exit "$status"

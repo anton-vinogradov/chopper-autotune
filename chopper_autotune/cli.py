@@ -6,9 +6,9 @@ import os
 import re
 import signal
 import sys
-from contextlib import contextmanager
 
 from . import tmc
+from .jobs import printer_lock
 from .tmc import Range                  # not from collect: parse before numpy loads
 
 
@@ -608,35 +608,12 @@ def announce_failure(args, message: str):
         pass
 
 
-@contextmanager
-def verification_guard(args):
-    """Keep other printer commands out of a comparison and its cleanup.
-    A preview and a confirmed run share one plan file. Stop uses its own script."""
-    from .dataset import RESULTS_HOME
-    verify = args.command == 'verify'
-    affects_printer = (hasattr(args, 'socket') or args.command in ('restore', 'save')
-                       or getattr(args, 'apply', False) or getattr(args, 'save', False))
-    if not affects_printer or not RESULTS_HOME.is_dir():
-        # No results directory means no pending Tune or verification plan.
-        yield
-        return
-    import fcntl
-    fd = os.open(RESULTS_HOME, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_NB | (fcntl.LOCK_EX if verify else fcntl.LOCK_SH))
-        except BlockingIOError:
-            raise SystemExit('Another chopper command is running. Wait for it to finish.') from None
-        yield
-    finally:
-        os.close(fd)
-
-
 def main(argv=None) -> int:
     if hasattr(sys.stdout, 'reconfigure'):
         sys.stdout.reconfigure(line_buffering=True)
     install_sigterm_handler()
 
+    stage = os.environ.pop('CHOPPER_STAGE', None)
     parser = build_parser()
     argv = sys.argv[1:] if argv is None else argv
     try:
@@ -645,23 +622,33 @@ def main(argv=None) -> int:
         command = argv[0] if argv else parser.prog
         reason = macro_reason(failure.reason, command) if isinstance(failure, BadParameter) \
             else failure.code
-        # run.sh prints a start-up failure only within its first second: a CLI that starts
-        # slower is past it, as detached as any run
         if isinstance(reason, str):
-            announce_failure(None, '%s FAILED: %s' % (command, reason))
+            if stage or os.environ.get('CHOPPER_SYNC'):
+                print(reason, file=sys.stderr)
+            else:
+                announce_failure(None, '%s FAILED: %s' % (command, reason))
         raise
     if getattr(args, 'dataset_opt', None):
         args.dataset = args.dataset_opt
 
     try:
-        with verification_guard(args):
+        with printer_lock(args):
+            if stage:
+                from .dataset import RESULTS_HOME
+                # Moving the open file releases run.sh. A rejected launch never
+                # replaces a live log or waits for the macro's G-code queue.
+                if not os.path.samefile(stage, sys.stdout.fileno()):
+                    raise SystemExit('Cannot confirm the launch log. Nothing started.')
+                os.replace(stage, RESULTS_HOME / (args.command + '.log'))
+                stage = None
             return dispatch(args)
     except SystemExit as failure:
-        if isinstance(failure.code, str):           # a refusal with a reason (not Stop's int)
+        if not stage and isinstance(failure.code, str):
             announce_failure(args, '%s FAILED: %s' % (args.command, failure.code))
         raise
     except Exception as failure:
-        announce_failure(args, '%s FAILED: %s' % (args.command, failure))
+        if not stage:
+            announce_failure(args, '%s FAILED: %s' % (args.command, failure))
         raise
 
 

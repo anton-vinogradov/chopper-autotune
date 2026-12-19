@@ -15,8 +15,8 @@ from .collect import (ForceMove, GantryUnhomed, Hardware, RegistersStuck, RunSto
                       rail_twins, refuse_after_shutdown, refuse_blind_z_hop, refuse_if_printing,
                       restore_chopper, restore_drivers, run_restore,
                       set_rail_fields, travel_for, xy_driver_sections)
-from .current import (accel_along, axis_limits, belt_cap, free_strokes, live_limits, stress_vector,
-                      velocity_caps, velocity_needs)
+from .current import (accel_along, axis_limits, belt_cap, config_limits, free_strokes, live_limits,
+                      stress_vector, velocity_caps, velocity_needs)
 from .klippy import Klippy, KlippyError
 
 KINEMATICS = ('cartesian', 'limited_cartesian', 'corexy', 'limited_corexy')
@@ -110,19 +110,6 @@ def refuse_rail_run(kl: Klippy, csv: bool, dry_run: bool):
     if 'z' not in toolhead['homed_axes'] and tilted(kl.settings()):
         raise SystemExit('home all axes (G28), then retry: [bed_tilt] moves Z on every move of a '
                          'two-motor axis, and Z is not homed. Nothing was moved')
-
-
-def config_limits(settings: dict, kinematics: str) -> 'dict | None':
-    """Kalico's per-axis limits of limited_* as the config sets them, in axis_limits' shape:
-    a dry run sends no G-code (SET_KINEMATICS_LIMIT reports the ones in force)."""
-    if not kinematics.startswith('limited_'):
-        return None
-    printer = settings['printer']
-    accels = [float(printer.get('max_%s_accel' % axis, printer['max_accel'])) for axis in 'xy']
-    top = math.sqrt(2) * float(printer['max_velocity'])
-    velocities = [float(printer.get('max_%s_velocity' % axis, top))
-                  for axis in 'xy'] if kinematics == 'limited_cartesian' else []
-    return {'accels': accels, 'velocities': velocities, 'scale': bool(printer.get('scale_xy_accel'))}
 
 
 def config_registers(drive: Hardware) -> str:

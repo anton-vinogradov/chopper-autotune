@@ -197,10 +197,8 @@ def test_an_accel_given_runs_the_ladder_as_asked_without_a_per_axis_note(monkeyp
 
     import chopper_autotune.envelope as env
     from chopper_autotune.cli import build_parser
-    report = ['// x,y,z max_accels: (8000.0, 2000.0, 100.0)\n'
-              '// Per axis accelerations limits are independent of current acceleration.']
-    kl = SimpleNamespace(settings=lambda: {'printer': {'kinematics': 'limited_corexy'}},
-                         gcode_output=lambda script: report,
+    kl = SimpleNamespace(settings=lambda: {'printer': {'kinematics': 'limited_corexy',
+                                                       'max_accel': 10000, 'max_velocity': 500}},
                          request=lambda method, params=None: {'status': {
                              'toolhead': {'max_velocity': 500.0, 'max_accel': 3000.0, 'minimum_cruise_ratio': 0.5},
                              'gcode_move': {'speed_factor': 1.0}}})

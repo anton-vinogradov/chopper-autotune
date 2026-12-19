@@ -26,6 +26,10 @@ Follow the [quick start](../README.md) to check the printer and install the macr
 
 The installer builds the Python environment first and changes the Klipper config only after that works. It expects one Klipper instance with its config in `~/printer_data/config`. It includes `chopper_autotune.cfg` on the first line of `printer.cfg`. That file also enables `FORCE_MOVE` (`[force_move]`): Klipper reads a `[force_move]` section of your own later, so yours still decides. CI runs it on clean Debian bookworm and trixie (amd64, and trixie on arm64).
 
+Only one Chopper command can control the printer or change the config at a time. If you see `Another chopper command is running`, wait for it to finish, including recovery. You can still check `CHOPPER_STATUS` or preview a plan with `DRY_RUN=1`. A preview prints in the console and leaves the previous log intact. On Kalico the plan uses the configured per-axis limits. The run checks the live limits.
+
+`CHOPPER_STOP` requests a stop of the active measurement, including one started over SSH by the same user. It cannot interrupt a config upload or restart. Wait for recovery and check the log before moving. This guard does not block a print or commands from other software.
+
 Long commands run in the background and write their full output to `~/printer_data/config/chopper-autotune/<command>.log` (for example `tune.log`, `find-speed.log`). `CHOPPER_STATUS`, `CHOPPER_SAVE DRY_RUN=1` and `CHOPPER_ANALYZE` without `APPLY`/`SAVE` print straight to the console. If a macro prints `ERROR: chopper-autotune is not installed`, or a run fails with `ModuleNotFoundError` after an OS upgrade, run `bash ~/chopper-autotune/install.sh` again and read its last lines. Do not edit `install.sh` itself: Moonraker refuses to update a modified repo. If you already did, restore it with `git -C ~/chopper-autotune checkout -- install.sh`, then update and run `install.sh` again.
 
 ## Macro name conflicts

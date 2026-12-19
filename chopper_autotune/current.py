@@ -210,6 +210,27 @@ def accel_along(kinematics: str, vec: 'tuple[float, float]', accel: float,
     return min(accel, cap * accel / scale if limits['scale'] else cap)
 
 
+def config_limits(settings: dict, kinematics: str) -> 'dict | None':
+    """Kalico's per-axis limits of limited_* as the config sets them, in axis_limits' shape:
+    a dry run sends no G-code (SET_KINEMATICS_LIMIT reports the ones in force)."""
+    if not kinematics.startswith('limited_'):
+        return None
+    printer = settings['printer']
+    accels = [float(printer.get('max_%s_accel' % axis, printer['max_accel'])) for axis in 'xy']
+    top = math.sqrt(2) * float(printer['max_velocity'])
+    velocities = [float(printer.get('max_%s_velocity' % axis, top))
+                  for axis in 'xy'] if kinematics == 'limited_cartesian' else []
+    return {'accels': accels, 'velocities': velocities, 'scale': bool(printer.get('scale_xy_accel'))}
+
+
+def planned_limits(kl, settings, kinematics, dry_run):
+    if dry_run:
+        if kinematics.startswith('limited_'):
+            print('Preview uses the configured per-axis limits. The run checks the live limits.')
+        return config_limits(settings, kinematics)
+    return axis_limits(kl, kinematics)
+
+
 def axis_limits(kl: Klippy, kinematics: str) -> 'dict | None':
     """The per-axis limits Kalico's limited_* kinematics hold now, set at runtime or not:
     SET_KINEMATICS_LIMIT without parameters reports them. None on other kinematics."""
@@ -365,7 +386,7 @@ def current_tune(kl: Klippy, args) -> int:
                          'of the selected motors (%g A). Nothing moved.' % min(configured.values()))
     span = min(25.0, board.axis_span / 8)
     limits = live_limits(kl)
-    per_axis = axis_limits(kl, board.kinematics)
+    per_axis = planned_limits(kl, settings, board.kinematics, args.dry_run)
     accels = {}
     for m in motors:
         vec = stress_vector(board.kinematics, m)
