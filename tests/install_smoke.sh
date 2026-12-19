@@ -84,7 +84,11 @@ echo "=== 3. a second run changes nothing, and keeps an old [force_move] file st
 printf '[force_move]\nenable_force_move: True\n' > "$config/chopper_force_move.cfg"
 printf '[include chopper_force_move.cfg]\n' > "$config/main.cfg"
 chown pi:pi "$config/chopper_force_move.cfg" "$config/main.cfg"
-as_pi bash "$repo/install.sh"
+mv "$config/chopper_tune.cfg" "$config/chopper_tune.conf"
+printf '[include chopper_tune.conf]\n' >> "$config/printer.cfg"
+install_out=$(as_pi bash "$repo/install.sh" 2>&1) || { echo "$install_out"; exit 1; }
+grep -q 'wait ten seconds' <<< "$install_out"
+! grep -q 'try CHOPPER_TUNE' <<< "$install_out" || { echo "FAIL: skipped custom include"; exit 1; }
 [ -e "$config/chopper_force_move.cfg" ] || { echo "FAIL: removed a [force_move] file main.cfg includes"; exit 1; }
 [ "$(grep -cx '\[include chopper_autotune.cfg\]' "$config/printer.cfg")" = 1 ]
 [ "$(grep -cx '\[update_manager chopper-autotune\]' "$config/moonraker.conf")" = 1 ]

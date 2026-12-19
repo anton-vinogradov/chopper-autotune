@@ -88,6 +88,8 @@ def section(text, header, body, install, newline):
 def referenced(config, name):
     # Klipper resolves includes relative to the including file, even through
     # symlinks. An included file can have any extension.
+    if not (config / 'printer.cfg').is_file():
+        return True  # A custom main file may lie outside the tree we can inspect.
     todo = list(config.rglob('*.cfg'))
     target = config / name
     seen = set()
@@ -196,6 +198,9 @@ def setup(action):
                 link.symlink_to(os.path.relpath(source, link.parent.resolve()))
     for change in changes:
         replace(*change)
+    if not (config / 'printer.cfg').is_file():
+        print('No printer.cfg. Check includes of %s and %s in your main config before restarting.'
+              % (MACROS, LEGACY))
     if generated and not referenced(config, LEGACY) and not legacy.is_symlink() and read(legacy) == old:
         legacy.unlink()
     if not install:

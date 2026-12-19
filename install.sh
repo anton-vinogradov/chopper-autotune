@@ -58,8 +58,9 @@ if [ -n "$conflicts" ]; then
     echo "$conflicts"
     echo "If Klipper reads both, it keeps one definition per name, and one of the two tools will not run."
     echo "Resolve conflicts before using any macro, even a dry run. See docs/SETUP.md#macro-name-conflicts."
-elif [ -f "$printer_cfg" ]; then
-    echo "After restarting, try CHOPPER_TUNE DRY_RUN=1 in the console to preview the plan without moving."
-else
-    echo "No printer.cfg. Add [include $cfg_name] to the first line of your main config before restarting."
 fi
+if [ ! -f "$printer_cfg" ]; then
+    echo "If your main config does not already load $cfg_name, add [include $cfg_name] at the top."
+fi
+echo "After restarting Klipper, wait ten seconds and check for macro conflicts before running any command."
+echo "Check custom includes too. See docs/SETUP.md#macro-name-conflicts and the quick start in README.md."

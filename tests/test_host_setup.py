@@ -174,3 +174,16 @@ def test_relative_include_walks_through_a_directory_link_before_dotdot(home):
     run(home, 'install')
     run(home, 'uninstall')
     assert (cfg / setup.MACROS).is_file()
+
+
+def test_unknown_main_config_keeps_both_includes_on_install_and_removal(home):
+    cfg = home / 'printer_data/config'
+    (cfg / 'printer.cfg').rename(cfg / 'main.conf')
+    (cfg / 'main.conf').write_text('[include extras.conf]\n')
+    (cfg / 'extras.conf').write_text('[include chopper_autotune.cfg]\n[include chopper_force_move.cfg]\n')
+    legacy = cfg / setup.LEGACY
+    legacy.write_text('[force_move]\nenable_force_move: True\n')
+    for action in ('install', 'uninstall'):
+        output = run(home, action)
+        assert legacy.is_file() and (cfg / setup.MACROS).is_file()
+        assert 'No printer.cfg' in output

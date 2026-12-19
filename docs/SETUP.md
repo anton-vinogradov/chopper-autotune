@@ -24,7 +24,9 @@ After updating, run the installer again to refresh the bundled `gcode_shell_comm
 
 To uninstall, run `bash ~/chopper-autotune/uninstall.sh`. Keep the repo until you have checked all remaining includes. Datasets and the shared shell module stay in place. If you customized the Chopper menu or update section, save a copy and remove that section yourself before retrying.
 
-Read the messages before restarting. Neither script restarts services. When idle, restart Klipper, Moonraker and KlipperScreen if installed. On a standard systemd host run `sudo systemctl restart klipper moonraker` and, if applicable, `sudo systemctl restart KlipperScreen`. After installation check `CHOPPER_STATUS` and the More menu on the screen.
+If there is no `printer.cfg`, the scripts keep both `chopper_autotune.cfg` and any old `chopper_force_move.cfg`. Check the includes in your main config and any files it loads. For installation, include `chopper_autotune.cfg` once. For removal, remove both includes before deleting the files or the checkout. Check your own `[force_move]` settings before restarting.
+
+Read the messages before restarting. Neither script restarts services. When idle, restart Klipper, Moonraker and KlipperScreen if installed. On a standard systemd host run `sudo systemctl restart klipper moonraker` and, if applicable, `sudo systemctl restart KlipperScreen`. After Klipper starts, wait ten seconds. Check for [macro name conflicts](#macro-name-conflicts) before using any Chopper command. Then check `CHOPPER_STATUS` and the More menu on the screen.
 
 ## Usage
 
@@ -46,7 +48,7 @@ Long commands run in the background and write their full output to `~/printer_da
 
 Klipper keeps one macro per name. When two config files define the same section, Klipper merges them without a warning: for each option, the file it reads last wins. So a macro or a shell command of our name in a file read after `chopper_autotune.cfg` replaces ours. All our macro names start with `CHOPPER_`. Other tools use some of them too: [chopper-resonance-tuner](https://github.com/MRX8024/chopper-resonance-tuner) and [Chopper-tuning-guide](https://github.com/altzbox/Chopper-tuning-guide) define `CHOPPER_TUNE`, and the [gschpoozi](https://github.com/gm-tc-collaborators/gschpoozi) config generator defines `CHOPPER_ANALYZE` with a `chopper_analyze` shell command.
 
-- `install.sh` lists the other config files that define one of our macro or shell command names.
+- `install.sh` checks `*.cfg` files for matching macro and shell command names. Check any other files your config includes, such as `*.conf`. A replacement macro can move the printer even with `DRY_RUN=1`.
 - Ten seconds after every Klipper start, our self-check names each replaced macro on the display and in the console. That name then runs the other tool, not ours.
 - The KlipperScreen panel marks such a button with ⚠. Tapping it explains the conflict and sends nothing.
 
