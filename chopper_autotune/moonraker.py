@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import http.client
+import io
 import json
 import posixpath
 import urllib.error
@@ -14,6 +15,10 @@ from .klippy import PRINT_FIELDS, print_job_active
 
 class MoonrakerError(RuntimeError):
     pass
+
+
+class UploadNotSent(MoonrakerError):
+    """The first connection failed before Moonraker could receive the upload."""
 
 
 class Moonraker:
@@ -104,14 +109,22 @@ class Moonraker:
             'Content-Type: text/plain\r\n\r\n%s\r\n' % (boundary, filename, content),
             '--%s--\r\n' % boundary,
         ]).encode()
+        # A refused connection can also follow a redirect. Keep track of
+        # whether the HTTP client has started reading the original upload.
+        payload = io.BytesIO(body)
         req = urllib.request.Request(
-            self.url + '/server/files/upload', data=body, method='POST',
-            headers={'Content-Type': 'multipart/form-data; boundary=%s' % boundary})
+            self.url + '/server/files/upload', data=payload, method='POST',
+            headers={'Content-Type': 'multipart/form-data; boundary=%s' % boundary,
+                     'Content-Length': str(len(body))})
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 resp.read()
         except (http.client.HTTPException, OSError) as e:
-            raise MoonrakerError('cannot upload %s: %s' % (name, e)) from e
+            message = 'cannot upload %s: %s' % (name, e)
+            if (isinstance(e, urllib.error.URLError) and isinstance(e.reason, ConnectionRefusedError)
+                    and not payload.closed and payload.tell() == 0):
+                raise UploadNotSent(message) from e
+            raise MoonrakerError(message) from e
 
     def delete_config(self, name: str):
         req = urllib.request.Request('%s/server/files/config/%s' % (self.url, urllib.parse.quote(name)),

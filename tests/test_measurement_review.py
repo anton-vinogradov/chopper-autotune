@@ -1,13 +1,16 @@
 """Current and Extruder can save what the owner saw without another printer run."""
 
+import http.client
 import re
 import time
+import urllib.error
 
 import pytest
 
 import klipper_front
 from chopper_autotune import analyze, collect, current, dataset, extruder, review
 from chopper_autotune.cli import main
+from chopper_autotune.moonraker import Moonraker, MoonrakerError
 from test_klipper_front import HOTEND, SOURCES, TUNED_HOTEND, assert_clean, printer_cfg, require, run_tool
 
 
@@ -178,6 +181,138 @@ def test_busy_printer_can_retry_measurement_save_when_idle(printer, monkeypatch,
             save(record)
     assert not printer.uploads and not printer.restarts
     assert save(record) == 0 and printer.restarts == 1
+
+
+def repeated_current(printer):
+    """Two restores leave identical copies under both backups/ and originals/."""
+    for _ in range(2):
+        assert save(measure(printer, 'current')) == 0
+        assert main(['restore', 'BACKUP=1']) == 0
+    assert printer.files[analyze.backup_name('printer.cfg')] == printer.files['printer.cfg']
+    printer.uploads.clear()
+    return measure(printer, 'current')
+
+
+def test_current_after_a_rollback_reuses_the_matching_backup(printer):
+    record = repeated_current(printer)
+    original = printer.files['printer.cfg']
+    assert save(record) == 0
+    assert printer.uploads == [analyze.LAST_SAVE, 'printer.cfg']
+    assert main(['restore', 'BACKUP=1']) == 0
+    assert printer.files['printer.cfg'] == original
+
+
+def test_changed_backup_stops_the_journal_without_consuming_the_review(printer, monkeypatch):
+    record = repeated_current(printer)
+    name = analyze.backup_name('printer.cfg')
+    original = printer.files[name]
+
+    def edit_after_preview(mk, lines):
+        mk.files[name] = '# edited\n' + original
+
+    with monkeypatch.context() as patch:
+        patch.setattr(analyze, 'tell', edit_after_preview)
+        with pytest.raises(SystemExit, match='Backup copies changed'):
+            save(record)
+    assert not printer.uploads
+    printer.files[name] = original
+    assert save(record) == 0
+
+
+@pytest.mark.parametrize('identical', [False, True], ids=['backup first', 'journal first'])
+def test_first_connection_refusal_keeps_current_for_a_single_retry(printer, monkeypatch, identical):
+    record = repeated_current(printer) if identical else measure(printer, 'current')
+    before = dict(printer.files)
+    attempts = []
+
+    def offline(*args, **kwargs):
+        raise MoonrakerError('offline')
+
+    def refused(connection):
+        patch.setattr(printer, 'download_config', offline)
+        patch.setattr(printer, 'settings', offline)
+        raise ConnectionRefusedError('connection refused')
+
+    def upload(name, text):
+        attempts.append(name)
+        Moonraker().upload_config(name, text)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(printer, 'upload_config', upload)
+        patch.setattr(http.client.HTTPConnection, 'connect', refused)
+        with pytest.raises(MoonrakerError, match='retry the same Save command'):
+            save(record)
+    assert attempts == [analyze.LAST_SAVE if identical else analyze.backup_name('printer.cfg')]
+    assert printer.files == before
+    assert save(record) == 0
+    with pytest.raises(SystemExit, match='review expired'):
+        save(record)
+
+
+def test_a_connection_error_after_sending_body_bytes_expires_the_review(printer, monkeypatch):
+    record = measure(printer, 'current')
+    bodies = []
+
+    def interrupted(connection, data):
+        if data.startswith(b'POST '):
+            return
+        bodies.append(data)
+        raise ConnectionRefusedError()
+
+    def offline(*args, **kwargs):
+        raise MoonrakerError('offline')
+
+    def upload(name, text):
+        patch.setattr(printer, 'download_config', offline)
+        Moonraker().upload_config(name, text)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(printer, 'upload_config', upload)
+        patch.setattr(http.client.HTTPConnection, 'send', interrupted)
+        with pytest.raises(MoonrakerError):
+            save(record)
+    assert b'printer.cfg.bak' in b''.join(bodies)
+    with pytest.raises(SystemExit, match='review expired'):
+        save(record)
+
+
+@pytest.mark.parametrize('failure', ['after backup', 'redirect', 'lost reply', 'timeout'])
+def test_uncertain_or_later_upload_cannot_reuse_current_review(printer, monkeypatch, failure):
+    record = measure(printer, 'current')
+    attempts = []
+    upload = printer.upload_config
+
+    def offline(*args, **kwargs):
+        raise MoonrakerError('offline')
+
+    def fail(req, timeout):
+        patch.setattr(printer, 'download_config', offline)
+        if failure == 'redirect':
+            # A second connection can fail after the first server took the body.
+            assert req.data.read()
+        if failure == 'lost reply':
+            raise http.client.RemoteDisconnected()
+        if failure == 'timeout':
+            raise urllib.error.URLError(TimeoutError())
+        raise urllib.error.URLError(ConnectionRefusedError())
+
+    def send(name, text):
+        attempts.append(name)
+        if failure == 'after backup' and name != analyze.LAST_SAVE:
+            return upload(name, text)
+        Moonraker().upload_config(name, text)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(printer, 'upload_config', send)
+        patch.setattr('urllib.request.urlopen', fail)
+        with pytest.raises(MoonrakerError):
+            save(record)
+    assert attempts[-1] == (analyze.LAST_SAVE if failure == 'after backup' else
+                            analyze.backup_name('printer.cfg'))
+    with pytest.raises(SystemExit, match='review expired') as expired:
+        save(record)
+    assert 'CHOPPER_TUNE' not in str(expired.value)
+    assert not printer.restarts
 
 
 @pytest.mark.parametrize('change', ['edit', 'cleanup'])

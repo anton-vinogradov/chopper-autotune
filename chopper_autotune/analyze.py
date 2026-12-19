@@ -23,7 +23,7 @@ from . import review, tmc, verify_save
 from .dataset import (NON_TUNING_MODES, Dataset, RESULTS_HOME, load_json, measured_steppers,
                       move_combo, save_json, valid_magnitude, valid_move, validation_incomplete,
                       write_json, written)
-from .moonraker import Moonraker, MoonrakerError
+from .moonraker import Moonraker, MoonrakerError, UploadNotSent
 
 DEMO_ADVICE = ('DEMO measurements are for inspection only. Use CHOPPER_TUNE '
                'to select registers before applying or saving them.')
@@ -767,35 +767,45 @@ def upload_edits(mk, originals: dict, edits: dict):
         written.append(name)
 
 
-def save_backups(mk, originals: dict, backups: dict, checked):
-    """A failed request may have reached Moonraker. Allow a retry only if
-    the first upload demonstrably left the original files in place."""
-    first = next(iter(backups))
+def save_backups_and_journal(mk, originals, backups, journal, copies, checked):
+    """The first upload can be the journal if all the backups already match."""
+    from . import history
     retry = getattr(checked, 'record', None)
-    if retry:
-        before = mk.download_config(first, missing_ok=True)
-        journal = mk.download_config(LAST_SAVE, missing_ok=True)
-        copies = backup_copies(mk)
-    if checked:
+    if retry and backups:
+        previous = mk.download_config(LAST_SAVE, missing_ok=True)
+    if checked and backups:
         checked.consume()
-    for name, text in backups.items():
-        try:
+    wrote = False
+    try:
+        for name, text in backups.items():
             mk.upload_config(name, text)
-        except MoonrakerError as error:
-            advice = 'Check the config, backups and %s before retrying.' % LAST_SAVE
-            if retry and name == first and before != text:
-                try:
-                    if (mk.download_config(first, missing_ok=True) == before
-                            and mk.download_config(LAST_SAVE, missing_ok=True) == journal
-                            and backup_copies(mk) == copies and active_config_files(mk) == originals
-                            and not review.path().exists()):
-                        checked.check(mk.settings())
-                        checked.check_result()
-                        review.store(checked.record)
-                        advice = 'Files unchanged. You can retry the same Save command.'
-                except (MoonrakerError, SystemExit, OSError):
-                    pass
-            raise MoonrakerError('%s. %s' % (error, advice)) from error
+            wrote = True
+        if copies_digest(backup_copies(mk)) != journal['copies']:
+            raise SystemExit('Backup copies changed during Save. Check the config and %s '
+                             'before retrying or restarting Klipper.' % LAST_SAVE)
+        if checked and not backups:
+            checked.consume()
+        history.write_record(mk, journal, 'open')
+    except MoonrakerError as error:
+        advice = 'Check the config, backups and %s before retrying.' % LAST_SAVE
+        if retry and not wrote:
+            first = next(iter(backups), None)
+            try:
+                # A timeout may hide a successful upload. Check the files before
+                # returning the confirmation unless the first connection failed.
+                safe = isinstance(error, UploadNotSent)
+                if (not safe and first and mk.download_config(first, missing_ok=True) == copies.get(first)
+                        and mk.download_config(LAST_SAVE, missing_ok=True) == previous
+                        and backup_copies(mk) == copies and active_config_files(mk) == originals):
+                    checked.check(mk.settings())
+                    safe = True
+                if safe and not review.path().exists():
+                    checked.check_result()
+                    review.store(checked.record)
+                    advice = 'You can retry the same Save command when Moonraker is available.'
+            except (MoonrakerError, SystemExit, OSError):
+                pass
+        raise MoonrakerError('%s. %s' % (error, advice)) from error
 
 
 def plan_edits(mk, writes, checked):
@@ -852,14 +862,11 @@ def _persist(mk, writes: 'list[tuple[str, dict[str, str]]]', what: str, lines: '
             checked.consume()
             checked = None  # Migration itself can change the printer's files.
         migrate_copies(mk, moves, migration, previous)
-    journal, archives = history.prepare_save(mk, originals, record, edits)
+    journal, backups, copies = history.prepare_save(mk, originals, record, edits)
     refuse_if_printing(mk, 'not touching the config')
     history.preview_path().unlink(missing_ok=True)
     tell(mk, lines)
-    backups = {backup_name(name): originals[name] for name in edits}
-    save_backups(mk, originals, {**archives, **backups}, checked)
-    journal['copies'] = copies_digest(backup_copies(mk))
-    history.write_record(mk, journal, 'open')
+    save_backups_and_journal(mk, originals, backups, journal, copies, checked)
     upload_edits(mk, originals, edits)
     mk.gcode('RESTART')
     print('\nSaved %s to %s. Copies of these files from before the save are in %s. '
@@ -1560,7 +1567,10 @@ def run_save_latest(args, motors: 'str | None' = None, runs: 'list[Path] | None'
     # config as Klipper reads it once they are gone
     if token is not None:
         pending = load_json(review.path())
-        if isinstance(pending, dict) and pending.get('kind') in ('current', 'extruder'):
+        if not pending:
+            raise SystemExit('Save review expired. Check Results and the config before repeating '
+                             'the measurement. Nothing saved.')
+        if pending.get('kind') in ('current', 'extruder'):
             return review.save_measurement(mk, args, loaded)
     # A rejected confirmation must leave even old backup files in place.
     # A successful write moves them in _persist.

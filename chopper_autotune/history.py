@@ -100,14 +100,20 @@ def prepare_save(mk, files, sections, edited):
         earlier = previous.get('history', []) + [step(previous, copies)]
     # Keep the first full copy when the next save would replace it. BACKUP still
     # needs the latest copy for the interrupted-save check.
-    originals = {}
+    uploads = {}
     if previous:
         listing = mk.list_config_files()
         for name in edited:
             archive = 'chopper-autotune/originals/' + name + '.bak'
             if config.backup_name(name) in copies and archive not in listing:
-                originals[archive] = copies[config.backup_name(name)]
-    return dict(time=time.time(), sections=sections, layout=layout(files), history=earlier), originals
+                uploads[archive] = copies[config.backup_name(name)]
+    backups = {config.backup_name(name): files[name] for name in edited}
+    journal = dict(time=time.time(), sections=sections, layout=layout(files), history=earlier,
+                   copies=config.copies_digest({**copies, **backups}))
+    for name, text in backups.items():
+        if copies.get(name) != text:
+            uploads[name] = text
+    return journal, uploads, copies
 
 
 def conflict(section, option):
