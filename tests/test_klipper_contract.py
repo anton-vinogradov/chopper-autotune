@@ -1731,8 +1731,8 @@ LIMITED = [
 def test_the_strokes_get_what_the_tools_plan_under_kalicos_per_axis_limits(name, state, motor):
     # Kalico caps each axis whatever M204 asks: CURRENT loads a motor as the printer does,
     # the envelope lifts the accel limits its rungs run past, and both put them back
-    from chopper_autotune.current import (accel_along, axis_limits, belt_cap, keep_axis_limits,
-                                          lift_axis_limits, velocity_caps)
+    from chopper_autotune.current import (accel_along, axis_limits, belt_cap, lift_axis_limits,
+                                          restore_axis_limits, velocity_caps)
     source = next((s for s in fetched('limited_corexy.py') if s and s.startswith('kalico')), None)
     require(source)
     kinematics = limited_kinematics(source, name, **copy.deepcopy(state))
@@ -1754,8 +1754,6 @@ def test_the_strokes_get_what_the_tools_plan_under_kalicos_per_axis_limits(name,
     assert stroke_accel == pytest.approx(accel_along(name, vec, accel, limits))
     assert stroke_accel < accel                     # the per-axis limit would cut a rung
 
-    restores = []
-    keep_axis_limits(kl, limits, restores)
     lift_axis_limits(kl, name, limits, motor)
     assert stroke() == pytest.approx((belt, accel))  # the rung's accel; the velocity limits stay
     if name == 'limited_cartesian':
@@ -1763,8 +1761,7 @@ def test_the_strokes_get_what_the_tools_plan_under_kalicos_per_axis_limits(name,
         other = (0.0, 1.0) if motor == 'x' else (1.0, 0.0)
         assert stroke(other)[1] == pytest.approx(accel_along(name, other, accel,
                                                              dict(limits, scale=False)))
-    for restore in restores:
-        restore()
+    restore_axis_limits(kl, name, limits)
     assert {key: getattr(kinematics, key) for key in state} == state
 
 

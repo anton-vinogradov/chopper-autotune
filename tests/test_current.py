@@ -211,19 +211,18 @@ def test_kalicos_accel_limits_step_aside_for_a_motors_strokes_and_come_back(kine
                                                                            lifted, restored):
     from types import SimpleNamespace
 
-    from chopper_autotune.current import axis_limits, keep_axis_limits, lift_axis_limits
+    from chopper_autotune.current import axis_limits, lift_axis_limits, restore_axis_limits
     scripts = []
     kl = SimpleNamespace(gcode=scripts.append,
                          gcode_output=lambda script: KINEMATICS_REPORTS[kinematics])
-    limits, restores = axis_limits(kl, kinematics), []
-    keep_axis_limits(kl, limits, restores)
+    limits = axis_limits(kl, kinematics)
     lift_axis_limits(kl, kinematics, limits, motor)
     assert scripts == [lifted]
-    restores[0]()
+    restore_axis_limits(kl, kinematics, limits)
     assert scripts == [lifted, restored]
-    keep_axis_limits(kl, None, restores)
+    restore_axis_limits(kl, kinematics, None)
     lift_axis_limits(kl, 'corexy', None, motor)
-    assert len(restores) == 1 and scripts == [lifted, restored]
+    assert scripts == [lifted, restored]
     assert axis_limits(kl, 'corexy') is None
     with pytest.raises(SystemExit, match='did not report the limited_corexy limits'):
         axis_limits(SimpleNamespace(gcode_output=lambda script: ['// Unknown command']),
@@ -266,9 +265,10 @@ def test_a_limited_corexy_belt_is_capped_by_max_velocity_itself(monkeypatch, kin
                          driver=SimpleNamespace(name='2209'))
     monkeypatch.setattr(cur, 'detect_hardware', lambda kl, axis, accel=False: hw)
     scripts = []
-    kl = SimpleNamespace(gcode=scripts.append, request=status(max_velocity),
-                         settings=lambda: {'tmc2209 stepper_x': {'run_current': 0.8}, 'stepper_x': {},
-                                           'printer': {'max_velocity': max_velocity, 'max_accel': 10000}})
+    cfg = homing_setup()
+    cfg['tmc2209 stepper_x'] = {'run_current': 0.8}
+    cfg['printer'].update(kinematics=kinematics, max_velocity=max_velocity, max_accel=10000)
+    kl = SimpleNamespace(gcode=scripts.append, request=status(max_velocity), settings=lambda: cfg)
     args = build_parser().parse_args(['current', '--motor', 'a', '--yes', '--dry-run'])
     if refusal:
         with pytest.raises(SystemExit) as refused:
@@ -287,7 +287,8 @@ def limited_current(monkeypatch, kinematics, max_velocity=500.0, max_y_velocity=
                          driver=SimpleNamespace(name='2209'))
     monkeypatch.setattr(cur, 'detect_hardware', lambda kl, axis, accel=False: hw)
     cfg = {'tmc2209 stepper_%s' % m: {'run_current': 0.8} for m in 'xy'}
-    cfg['printer'] = dict(max_velocity=max_velocity, max_accel=10000, max_x_accel=3000,
+    cfg.update(homing_setup())
+    cfg['printer'] = dict(kinematics=kinematics, max_velocity=max_velocity, max_accel=10000, max_x_accel=3000,
                           max_y_accel=2000, max_x_velocity=300, max_y_velocity=max_y_velocity,
                           scale_xy_accel=kinematics == 'limited_corexy')
     return SimpleNamespace(request=status(max_velocity), settings=lambda: cfg)

@@ -235,9 +235,10 @@ def axis_limits(kl: Klippy, kinematics: str) -> 'dict | None':
         found = re.search(r'max_%s: [(\[]([^)\]]*)' % name, report)
         return [float(value) for value in found.group(1).split(',')] if found else None
     accels, velocities = values('accels'), values('velocities')
-    if not accels or (kinematics == 'limited_cartesian') != bool(velocities):
-        raise SystemExit('SET_KINEMATICS_LIMIT did not report the %s limits (%r). Nothing was '
-                         'moved' % (kinematics, report))
+    if (not accels or len(accels) < 2 or (kinematics == 'limited_cartesian') != bool(velocities)
+            or (velocities and len(velocities) < 2)):
+        raise SystemExit('SET_KINEMATICS_LIMIT did not report the %s limits (%r). '
+                         'Check the X/Y limits before moving.' % (kinematics, report))
     return {'accels': accels[:2], 'velocities': (velocities or [])[:2],
             'scale': 'limits scale with' in report}
 
@@ -251,18 +252,19 @@ def accel_caps(limits: dict, lifted: str = '') -> str:
         for axis, value in zip('xy', limits['accels'])))
 
 
-def keep_axis_limits(kl: Klippy, limits: 'dict | None', restores: list):
-    """The per-axis accel limits in force come back after the run: registered before any lift."""
+def restore_axis_limits(kl: Klippy, kinematics: str, limits: 'dict | None'):
     if limits:
-        restores.append(lambda: kl.gcode(accel_caps(limits)))
+        kl.gcode(accel_caps(limits))
+        if axis_limits(kl, kinematics) != limits:
+            raise GantryUnhomed('Check SET_KINEMATICS_LIMIT before homing. '
+                                'Kalico did not restore the X/Y limits.')
 
 
 def lift_axis_limits(kl: Klippy, kinematics: str, limits: 'dict | None', motor: str):
     """Kalico's limited_* kinematics cap each axis's acceleration whatever M204 asks: a
     stroke would run below its rung, and a rung never run would 'hold'. Lifted for this
     motor's strokes: on limited_corexy both axes (the strokes run diagonals), on
-    limited_cartesian its own, the other axis keeps its limit for the moves that set the
-    strokes up. The velocity limits stay: rungs above them are not run (velocity_caps)."""
+    limited_cartesian its own. The velocity limits stay in force."""
     if limits:
         kl.gcode(accel_caps(limits, 'xy' if coupled_xy(kinematics) else motor))
 
@@ -408,17 +410,25 @@ def free_strokes(kl: Klippy, settings: dict, limits: dict, restores: list):
                 'SHAPER_FREQ_%s=0' % axis.upper() for axis in sorted(freqs)))
 
 
+def start_strokes(kl, board, motor, vec, span, accel, per_axis):
+    # The approach can move the heavy bed even when testing only X. Finish
+    # it under the printer's limits before applying the stress acceleration.
+    cx, cy = board.center
+    kl.gcode('G90\nG1 X%.1f Y%.1f F6000\nM400' % (cx - span * vec[0], cy - span * vec[1]))
+    if per_axis:
+        lift_axis_limits(kl, board.kinematics, per_axis, motor)
+    kl.gcode('M204 S%.0f' % accel)
+
+
 def run_rung(kl: Klippy, board, motor: str, current: float, configured: float,
              vec: 'tuple[float, float]', span: float, accel: float, check=lambda: None,
-             expected: 'dict | None' = None):
+             expected: 'dict | None' = None, per_axis=None):
     """One rung at `current`. check() runs before every stroke pair (about a second each,
     Klipper's own polling cadence): a whole rung is 15-30 s of load, a driver that
     warns of over-temperature may shut down within seconds (#133)."""
     cx, cy = board.center
     check()
-    # from one end: the first stroke runs the full 2*span too
-    kl.gcode('G90\nM204 S%.0f\nG1 X%.1f Y%.1f F6000\nM400'
-             % (accel, cx - span * vec[0], cy - span * vec[1]))
+    start_strokes(kl, board, motor, vec, span, accel, per_axis)
     # %r: the exact current (the bisection's 3 decimals, the config's 0.566), not 0.57
     kl.gcode('SET_TMC_CURRENT STEPPER=stepper_%s CURRENT=%r' % (motor, current))
     if expected is not None:
@@ -433,6 +443,8 @@ def run_rung(kl: Klippy, board, motor: str, current: float, configured: float,
                      % (cx + span * vec[0], cy + span * vec[1], feed,
                         cx - span * vec[0], cy - span * vec[1], feed))
     kl.gcode('SET_TMC_CURRENT STEPPER=stepper_%s CURRENT=%r' % (motor, configured))
+    if per_axis:
+        restore_axis_limits(kl, board.kinematics, per_axis)
 
 
 def unify_recommendation(recommended: 'dict[str, float]', configured: 'dict[str, float]',
@@ -505,6 +517,8 @@ def current_tune(kl: Klippy, args) -> int:
                              % (stroke_accel(top, span, vec), accels[m], motor_label(m),
                                 stroke_peak(span, vec, accels[m]), top))
 
+    expected = expected_currents(settings)  # G28 X Y uses both axes even for MOTOR=A
+    ref = Referee(kl, settings, limits, expected)
     print('Current tuning on motor(s) %s: free-air pattern (single-motor load, belts %s mm/s, '
           '±%.0f mm), endstop referee, margin %.1fx over the measured skip threshold'
           % ('+'.join(motor_label(m) for m in motors), '/'.join(map(str, BELT_SPEEDS)), span,
@@ -518,15 +532,13 @@ def current_tune(kl: Klippy, args) -> int:
                   if not args.accel and accels[m] < board.max_accel else '')
         print('  motor %s: configured run_current %.2f A, strokes at %.0f mm/s2%s'
               % (motor_label(m), configured[m], accels[m], capped))
+    if not args.dry_run and not confirmed(args):
+        return 1
+    check_xy_path(kl, settings, limits)
     if args.dry_run:
         return 0
-    if not confirmed(args):
-        return 1
 
     refuse_if_printing(kl)
-    check_xy_path(kl, settings, limits)
-    expected = expected_currents(settings)  # G28 X Y uses both axes even for MOTOR=A
-    ref = Referee(kl, settings, limits, expected)
     expected_currents(settings, args.axis, args.min_current)  # check the floor before homing
     screen = Screen(kl, board.display)
     guard = ThermalGuard(kl, settings)
@@ -538,10 +550,10 @@ def current_tune(kl: Klippy, args) -> int:
     try:
         home_xy(kl, 'G28 X Y\nG90')
         free_strokes(kl, settings, limits, restores)
-        keep_axis_limits(kl, per_axis, restores)
+        if per_axis:
+            restores.append(lambda: restore_axis_limits(kl, board.kinematics, per_axis))
         for m in motors:
             label = motor_label(m)
-            lift_axis_limits(kl, board.kinematics, per_axis, m)
             guard.check()
             ref.calibrate()
             vec = stress_vector(board.kinematics, m)
@@ -551,7 +563,7 @@ def current_tune(kl: Klippy, args) -> int:
                 screen.update('Chopper current %s @ %.2fA' % (label, current), force=True,
                               short='%s test %.2fA' % (label, current))
                 run_rung(kl, board, m, current, configured[m], vec, span, accels[m], guard.check,
-                         expected | expected_currents(settings, m, current))
+                         expected | expected_currents(settings, m, current), per_axis)
                 guard.check()
                 slip = ref.slipped()
                 held = slip is not None and abs(slip) < SLIP_HEAD_MM
