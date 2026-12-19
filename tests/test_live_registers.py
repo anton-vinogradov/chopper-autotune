@@ -1,7 +1,7 @@
 """A scan or search must not undo the owner's temporary chopper settings."""
 import pytest
 
-from chopper_autotune import collect
+from chopper_autotune import analyze, collect, dataset, tmc
 from chopper_autotune.klippy import KlippyError
 from test_apply_demo import sent_since
 from test_klipper_front import SOURCES, assert_clean, awd_cfg, printer_cfg, run_tool
@@ -62,6 +62,37 @@ def test_klipper_disabled_toff_is_not_a_temporary_edit(monkeypatch):
     assert run_tool(front, *RUNS['collect'])[0] == 0
     assert_clean(front)
     assert front.moves
+
+
+@pytest.mark.parametrize('source', SOURCES)
+@pytest.mark.parametrize('command', ['collect', 'find-speed'])
+def test_measuring_a_preserves_temporary_toff_on_b_without_a_dedicated_enable_pin(
+        monkeypatch, source, command):
+    cfg = printer_cfg().replace('enable_pin: !P21\n', '')
+    printer = connect_printer(monkeypatch, source, cfg)
+    analyze.run_apply(printer, '2209', ['stepper_y'], tmc.Chopper(2, 5, 4, 3))
+    front = printer.front
+    before = len(front.scripts)
+    with pytest.raises(collect.RunStopped, match='stepper_y.*TOFF=5'):
+        run_tool(front, *RUNS[command])
+    assert all(line.startswith('DUMP_TMC ') for line in sent_since(front, before))
+    assert front.chips['tmc2209 stepper_y'].field('toff') == 5
+
+
+@pytest.mark.parametrize('source', SOURCES)
+def test_refused_collect_resume_keeps_the_winner_and_panel_result(monkeypatch, source, tmp_path):
+    cfg = printer_cfg().replace('enable_pin: !P21\n', '')
+    printer = connect_printer(monkeypatch, source, cfg)
+    command = [*RUNS['collect'][1], '--dataset', str(tmp_path)]
+    assert run_tool(printer.front, collect.collect, command)[0] == 0
+    manifest = tmp_path / 'manifest.json'
+    state = dataset.RESULTS_HOME / 'state.json'
+    assert dataset.load_json(manifest)['winner'] and dataset.load_json(state)['x']
+    original = manifest.read_bytes(), state.read_bytes()
+    analyze.run_apply(printer, '2209', ['stepper_y'], tmc.Chopper(2, 5, 4, 3))
+    with pytest.raises(collect.RunStopped, match='stepper_y.*TOFF=5'):
+        run_tool(printer.front, collect.collect, command)
+    assert (manifest.read_bytes(), state.read_bytes()) == original
 
 
 @pytest.mark.parametrize('driver, field, value', [('2209', 'toff', 0), ('2240', 'tpfd', 6)])

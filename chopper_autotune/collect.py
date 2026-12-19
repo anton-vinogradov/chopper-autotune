@@ -212,21 +212,25 @@ def chopper_before_motion(kl: Klippy, stepper: str, config: tmc.Chopper) -> 'dic
     return live
 
 
+def require_chopper_before_motion(kl: Klippy, stepper: str, config: tmc.Chopper) -> dict:
+    try:
+        live = chopper_before_motion(kl, stepper, config)
+    except (KlippyError, OSError) as exc:
+        refuse_after_shutdown(exc)
+        raise RunStopped('Check DUMP_TMC on %s. Cannot read CHOPCONF (%s). No motion started.'
+                         % (stepper, exc)) from exc
+    if live is None:
+        raise RunStopped('Check DUMP_TMC on %s. Missing CHOPCONF data. No motion started.' % stepper)
+    return live
+
+
 def refuse_live_changes(kl: Klippy, hw: Hardware):
     """A managed driver has its own live restore path after it is enabled."""
     for drive in hw.rail:
         if drive.autotune is not None:
             continue
         config = tmc.baseline_chopper(drive.baseline, default=drive.driver.default)
-        try:
-            live = chopper_before_motion(kl, drive.stepper, config)
-        except (KlippyError, OSError) as exc:
-            refuse_after_shutdown(exc)
-            raise RunStopped('Check DUMP_TMC on %s. Cannot read CHOPCONF (%s). No motion started.'
-                             % (drive.stepper, exc)) from exc
-        if live is None:
-            raise RunStopped('Check DUMP_TMC on %s. Missing CHOPCONF data. No motion started.'
-                             % drive.stepper)
+        live = require_chopper_before_motion(kl, drive.stepper, config)
         changes = ['%s=%d (loaded %s=%d)' % (name.upper(), live[name], name.upper(), value)
                    for name, value in config.fields().items() if live[name] != value]
         if changes:
@@ -234,6 +238,9 @@ def refuse_live_changes(kl: Klippy, hw: Hardware):
                              'The run would undo these settings. Keep them by updating your config '
                              'before restarting Klipper, or restart without saving to discard them.'
                              % (hw.motor, drive.stepper, ', '.join(changes)))
+    if not hw.twins:
+        # A resume clears the previous winner before ForceMove checks again at motor enable.
+        protect_toff(kl, kl.settings())
 
 
 def live_chopper(kl: Klippy, stepper: str, driver: tmc.Driver) -> 'dict | None':
@@ -645,6 +652,22 @@ def xy_driver_sections(settings: dict) -> 'list[str]':
     """The TMC sections of every X/Y motor, twins included."""
     steppers = {'stepper_x', 'stepper_y'} | {twin for axis in 'xy' for twin in rail_twins(settings, axis)}
     return [name for name in settings if name.startswith('tmc') and name.split(' ', 1)[-1] in steppers]
+
+
+def protect_toff(kl: Klippy, settings: dict):
+    """Parking or a failed temperature check can disable both X and Y, even for one motor."""
+    from .analyze import shares_enable
+    for section in xy_driver_sections(settings):
+        driver, stepper = section.split(' ', 1)
+        if driver.removeprefix('tmc') not in tmc.DRIVERS or not shares_enable(settings, stepper):
+            continue
+        config = driver_config(settings, stepper)
+        loaded = tmc.baseline_chopper(config['baseline'], default=config['driver'].default)
+        live = require_chopper_before_motion(kl, stepper, loaded)
+        if live['toff'] != loaded.toff:
+            raise RunStopped('%s has TOFF=%d and no dedicated enable pin. Parking could reset '
+                             'TOFF to %d. Check your temporary settings before retrying. Nothing moved.'
+                             % (stepper, live['toff'], loaded.toff))
 
 
 class ThermalGuard:
@@ -1561,9 +1584,11 @@ class ForceMove:
         self.park()
 
     def preflight(self):
-        """Check Z and driver temperature before homing. The poll enables X/Y."""
-        self.guard = ThermalGuard(self.kl, self.kl.settings())
-        refuse_blind_z_hop(self.kl, self.kl.settings())
+        """Check Z and temporary TOFF before the driver temperature poll enables X/Y."""
+        settings = self.kl.settings()
+        self.guard = ThermalGuard(self.kl, settings)
+        refuse_blind_z_hop(self.kl, settings)
+        protect_toff(self.kl, settings)
         try:
             self.guard.preflight()
         except DriverTooHot:

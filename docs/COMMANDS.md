@@ -15,6 +15,8 @@ For commands that move the printer, use positive, finite values for `ACCEL` and 
 
 **Registers.** Klipper defaults depend on the driver model. The loaded configuration includes your overrides. The live registers are what the chip uses now and can differ after `APPLY=1` or another tool’s changes. A candidate is a set under test. Selecting it in a report leaves the loaded configuration unchanged.
 
+**Temporary TOFF.** A single-motor test with `FORCE_MOVE` can switch both X and Y off. Without a dedicated `enable_pin`, Klipper restores the configured `TOFF` the next time it enables the motor. Verify, Tune, Collect, Find Speed, Demo and Map check both axes before enabling the motors for these tests. If the run stops because a temporary `TOFF` would be lost, check the named stepper. To keep the value, update the config before restarting Klipper. To discard it, restart without saving. Leave the registers unchanged throughout the test.
+
 ## CHOPPER_TUNE
 
 > **First run.** Leave `SAVE=1` out so you can [review the result](../README.md#review) first. If the speed scan or search fails, or final validation is incomplete, `CHOPPER_TUNE SAVE=1` saves no motors from that run.

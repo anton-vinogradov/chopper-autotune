@@ -2,7 +2,7 @@
 import pytest
 
 import klipper_front
-from chopper_autotune import analyze, collect, dataset, klippy, verify
+from chopper_autotune import analyze, collect, dataset, klippy, tmc, verify
 from chopper_autotune.cli import main
 from chopper_autotune.klippy import Klippy, KlippyError
 from chopper_autotune.verification_report import replay
@@ -497,19 +497,42 @@ def test_homing_that_leaves_the_motor_at_a_lower_current_cancels_the_comparison(
     assert not (dataset.RESULTS_HOME / 'verification.json').exists()
 
 
-def test_klipper_can_disable_a_driver_without_an_enable_pin_between_tune_and_verify(monkeypatch):
-    cfg = printer_cfg().replace('enable_pin: !P20\n', '')
+def tune_a_without_enable_pin(monkeypatch, stepper):
+    pin = 'P20' if stepper == 'stepper_x' else 'P21'
+    cfg = printer_cfg().replace('enable_pin: !%s\n' % pin, '')
     mk = connect_printer(monkeypatch, SOURCES[-1], cfg)
-    front = tune_through(mk, monkeypatch, [
+    tune_through(mk, monkeypatch, [
         '--motor', 'a', '--speed', '60', '--no-raw', '--tbl', '2', '--toff', '3:4',
         '--hstrt', '5', '--hend', '0:3'])
+    return mk
+
+
+@pytest.mark.parametrize('stepper', ['stepper_x', 'stepper_y'])
+def test_klipper_can_disable_a_driver_without_an_enable_pin_between_tune_and_verify(monkeypatch, stepper):
+    mk = tune_a_without_enable_pin(monkeypatch, stepper)
+    front = mk.front
     original = chips(front)
-    mk.gcode('SET_STEPPER_ENABLE STEPPER=stepper_x ENABLE=0')
-    assert chips(front)[SECTION]['toff'] == 0
+    mk.gcode('SET_STEPPER_ENABLE STEPPER=%s ENABLE=0' % stepper)
+    assert chips(front)['tmc2209 ' + stepper]['toff'] == 0
     start = len(front.moves)
     assert main(preview(PLAN)) == 0
     assert len(front.moves) - start == 48 and chips(front) == original
     assert_clean(front)
+
+
+def test_verify_a_preserves_b_temporary_toff_even_when_warning_storage_fails(monkeypatch):
+    mk = tune_a_without_enable_pin(monkeypatch, 'stepper_y')
+    command = preview(PLAN)
+    analyze.run_apply(mk, '2209', ['stepper_y'], tmc.Chopper(2, 5, 4, 3))
+    front = mk.front
+    chip = front.chips['tmc2209 stepper_y']
+    assert chip.field('toff') == 5
+    front.scripts.clear()
+    monkeypatch.setattr(dataset, 'save_json', lambda *args: None)
+    with pytest.raises(collect.RunStopped, match='stepper_y.*TOFF=5'):
+        main(command)
+    assert not any('SET_STEPPER_ENABLE' in script or 'G28' in script for script in front.scripts)
+    assert chip.field('toff') == 5
 
 
 def stop_on_first_candidate_move(front, monkeypatch):
