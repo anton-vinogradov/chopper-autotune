@@ -1917,7 +1917,10 @@ def show_candidate(screen: Screen, motor: str, count: int, score: float, estimat
 def resume_descent(ds: Dataset, previous: dict, run: dict, driver: tmc.Driver):
     """Reuse the first candidate of an interrupted search, even if its seed dataset moved.
     A completed search can still supply measurements for a new search in other ranges."""
-    if previous.get('search') != 'descent' or previous.get('cleanup_complete') is not False:
+    if previous.get('search') != 'descent':
+        return None
+    if previous.get('cleanup_complete') is not False and (
+            previous.get('winner') or not previous.get('descent_start')):
         return None
     for key in ('search', 'ranges', 'max_hysteresis', 'audible_khz', 'audible_weight',
                 'skip_audible', 'capture', 'trim', 'iterations', 'baseline_registers',
@@ -1983,7 +1986,12 @@ def run_descent(hw: Hardware, ds: Dataset, args, space: tmc.Space,
             show_candidate(screen, hw.motor, stats['candidates'], score, estimate)
         return score
 
+    # A managed driver exposes its real registers only after it has been enabled.
+    managed = {drive.stepper: drive.baseline for drive in hw.rail if drive.autotune is not None}
     if saved_start is not None:
+        if managed != ds.manifest().get('descent_managed', {}):
+            raise SystemExit('Cannot resume with different managed registers. '
+                             'Start a new dataset without DATASET=.')
         start = saved_start
         print('Resuming from the recorded start %s' % start.label())
     else:
@@ -1992,7 +2000,7 @@ def run_descent(hw: Hardware, ds: Dataset, args, space: tmc.Space,
         # One TPFD spelling per run, after clamping the seed to the search ranges.
         start = space.nearest(replace(start, tpfd=None if stock.tpfd is None else (
             start.tpfd if start.tpfd is not None else stock.tpfd)), hw.driver)
-        ds.update_manifest(descent_start=start.fields())
+        ds.update_manifest(descent_start=start.fields(), descent_managed=managed)
         if args.seed_from:
             print('Seeded from %s: starting at %s' % (args.seed_from, start.label()))
 

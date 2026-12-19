@@ -929,3 +929,56 @@ def test_interrupted_descent_reuses_the_clamped_seed_and_candidate_order(
     assert run('stopped') == 0
     assert [m['id'] for m in resumed.moves()] == [m['id'] for m in original.moves()]
     assert resumed.manifest()['winner'] == original.manifest()['winner']
+
+
+def test_a_failed_descent_keeps_its_start_after_restoring_the_driver(
+        stub_printer, monkeypatch, tmp_path):
+    root = tmp_path / 'retry'
+    args = build_parser().parse_args(['collect', '--speed', '58', '--search', 'descent',
+                                      '--dataset', str(root), '--tbl', '2', '--toff', '2:4',
+                                      '--hstrt', '0', '--hend', '0', '--validate', '0', '--yes'])
+
+    def lose_sample(ds, row):
+        if row.get('toff') == 3:
+            row['score']['overflows'] = 1
+        append(ds, row)
+
+    append = Dataset.append
+    with monkeypatch.context() as patch:
+        patch.setattr(Dataset, 'append', lose_sample)
+        assert collect_module.collect(stub_printer.kl(), args)[0] == 2
+    assert Dataset.open(root).manifest()['cleanup_complete']
+    args.toff = tmc.SEARCH_SPACE.toff
+    with pytest.raises(SystemExit, match='interrupted descent'):
+        collect_module.collect(stub_printer.kl(), args)
+
+
+def test_managed_register_change_stops_a_resumed_descent_before_another_candidate(
+        stub_printer, monkeypatch, tmp_path):
+    args = build_parser().parse_args(['collect', '--speed', '58', '--search', 'descent',
+                                      '--dataset', str(tmp_path), '--tbl', '2', '--toff', '2:4',
+                                      '--hstrt', '0', '--hend', '0', '--validate', '0', '--yes'])
+    detect = collect_module.detect_hardware
+
+    def managed(kl, axis):
+        hw = detect(kl, axis)
+        hw.autotune = 'performance'
+        return hw
+
+    def read_live(kl, hw):
+        hw.baseline = dict(hw.baseline, toff=toff)
+
+    def stop(*args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(collect_module, 'detect_hardware', managed)
+    monkeypatch.setattr(collect_module, 'enter_spreadcycle', read_live)
+    toff = 3
+    with monkeypatch.context() as patch:
+        patch.setattr(collect_module, 'run_measurement', stop)
+        with pytest.raises(KeyboardInterrupt):
+            collect_module.collect(stub_printer.kl(), args)
+    toff = 4
+    with pytest.raises(SystemExit, match='managed registers'):
+        collect_module.collect(stub_printer.kl(), args)
+    assert not stub_printer.measured
