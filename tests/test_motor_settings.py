@@ -83,7 +83,10 @@ def test_slope_change_stops_resume_before_homing(source, tmp_path, capsys, case)
 def test_a_resume_does_not_assign_current_settings_to_old_measurements(source, tmp_path, case):
     tool, argv = RUNS[case]
     mode = {'find-speed': 'find-speed', 'map': 'resonance-map'}.get(case)
-    ds = Dataset.create(tmp_path, {'mode': mode, 'stepper': 'stepper_x', 'axis': 'x'})
+    manifest = {'mode': mode, 'stepper': 'stepper_x', 'axis': 'x'}
+    if case == 'find-speed':
+        manifest.update(driver='2209', iterations=1, speeds=list(range(30, 91, 10)))
+    ds = Dataset.create(tmp_path, manifest)
     front = klipper_front.Front(source, printer_cfg())
     run_tool(front, tool, argv + ['--dataset', str(tmp_path)])
     assert_clean(front)
