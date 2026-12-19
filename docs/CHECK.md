@@ -97,6 +97,20 @@ Subtract the lowest reading from the highest and divide by the median of those r
 
 The JSON field `repeatability` is part of each Tune `final_comparisons` entry and each Verify `comparisons` entry. It gives the count, median, minimum, maximum, `range_pct` and `near_floor` for `selected` and `reference`. The two sets share one `within_range` flag. These observations do not change the winner, the Verify verdict or the Save checks.
 
+### Share a fixed-settings series
+
+After [CHOPPER_REPEATABILITY](COMMANDS.md#chopper_repeatability), the normal check includes the latest series. To share only that series, run
+
+```sh
+python3 ~/chopper-autotune/check.py --dataset ~/printer_data/config/chopper-autotune/repeatability.json --report
+```
+
+The printer keeps up to eight recent series in that single file, including interrupted tests. To include all eight if available, run `python3 ~/chopper-autotune/check.py --repeatability-history --report`. Both commands work offline and leave out the host and other tests. Review the new `chopper-check-…json` file before sharing. Keep the original `repeatability.json` local. It can contain a sensor name and error messages.
+
+The report lists each series separately, oldest first. It includes the motor settings, sensor model, speed, acceleration, stroke length and measurement window. In `records` the rest reading comes first. Each move gives its direction, seconds from the start of capture (`elapsed_s`), vibration and available sample and loss counts. A failed or incomplete series has no range. The check recomputes the numbers from the recorded moves.
+
+A maintainer can [replay the series offline](../tests/REPLAY.md) to see whether two labels on identical settings would appear to differ in Tune's final rounds. One series cannot establish how often that happens.
+
 ## Share a report
 
 1. Run the command below on printer 1. On the second host replace `1` with `2`. This labels the file and never switches hosts. You can omit `--printer 1` for a single printer.

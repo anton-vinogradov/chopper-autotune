@@ -211,7 +211,7 @@ After these checks, the tool homes X/Y, parks at the center and measures vibrati
 
 **Read the result** in the console or `~/printer_data/config/chopper-autotune/repeatability.log`. Read `forward` and `reverse` separately. Each line shows the median, minimum, maximum, [range](CHECK.md#repeatability) and click count for eight moves. A range of 5% means the highest and lowest readings differ by 5% of the median. With `Near noise floor`, percentages may be misleading.
 
-The same folder holds one `repeatability.json`. A failed run can leave the previous report or an incomplete series. Use the result only if `id` matches your `REVIEW` code and `complete` is `true`. A lost reading ends the series. Check the sensor and log before requesting a fresh plan.
+The same folder holds one `repeatability.json`. A failed run can leave the previous report or an incomplete series. Use the result only if `id` matches your `REVIEW` code and `complete` is `true`. A lost reading ends the series. Check the sensor and log before requesting a fresh plan. [How to share a series](CHECK.md#share-a-fixed-settings-series).
 
 ## CHOPPER_DEMO
 

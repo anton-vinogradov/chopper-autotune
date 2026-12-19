@@ -43,6 +43,20 @@ def _source(root: Path, name: str, limit: int):
         raise ValueError('cannot read ' + name) from None
 
 
+def read_run(path: Path) -> dict:
+    """Read one bounded regular JSON file. Validate and filter its contents before sharing."""
+    try:
+        with _source(path.parent, path.name, MEASUREMENT_BYTES) as source:
+            data = source.read(MEASUREMENT_BYTES + 1)
+        if len(data) <= MEASUREMENT_BYTES:
+            run = json.loads(data)
+            if isinstance(run, dict):
+                return run
+    except (ValueError, RecursionError):
+        pass
+    raise ValueError('Invalid or unreadable JSON file')
+
+
 def read_manifest(root: Path) -> dict:
     """Read metadata for local selection only. Only summarize() filters private fields."""
     with _source(root, 'manifest.json', MANIFEST_BYTES) as source:

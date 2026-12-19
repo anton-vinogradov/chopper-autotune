@@ -25,12 +25,10 @@ from .dataset import (NON_TUNING_MODES, Dataset, RESULTS_HOME, measured_steppers
                       recorded_motor_settings, save_json, valid_move, valid_score, validation_incomplete)
 from .klippy import ACCEL_SECTIONS, ConsoleFenceLost, Klippy, KlippyDisconnected, KlippyError, find_socket
 from .metrics import parse_accel_csv, transients, vibration_score, window
-from .parameters import motor_label
+from .parameters import MIN_MEASURE_TIME, MIN_STEADY_SAMPLES, motor_label, travel_for
 
 CSV_WAIT_SEC = 30.0
 MOVE_MARGIN = 0.4
-MIN_MEASURE_TIME = 0.4      # ranking is window-length invariant down to here (measured)
-MIN_STEADY_SAMPLES = 32
 PARK_INTERVAL_MOVES = 400
 OVERHEAD_STREAM_SEC = 0.3
 OVERHEAD_CSV_SEC = 3.0
@@ -919,10 +917,6 @@ def refuse_nothing_to_try(driver: tmc.Driver, space: tmc.Space, hearing: tmc.Hea
                          'TBL/TOFF ranges allow runs at %.1f kHz, below AUDIBLE_KHZ=%g. '
                          'Lower AUDIBLE_KHZ or widen TBL/TOFF'
                          % (driver.name, top / 1000, hearing.limit_hz / 1000))
-
-
-def travel_for(speed: float, accel: float, measure_time: float) -> float:
-    return speed * speed / accel + speed * measure_time
 
 
 def fit_measure_time(speeds: 'list[int]', accel: float, limit: float,

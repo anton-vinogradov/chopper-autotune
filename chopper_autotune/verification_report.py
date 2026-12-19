@@ -1,9 +1,7 @@
 """Compare one candidate with the owner's registers on fresh, paired moves."""
 from __future__ import annotations
 
-import json
 from itertools import product
-from pathlib import Path
 
 from . import check_host, check_results, repeats, tmc
 from .dataset import measurement_id, valid_magnitude
@@ -149,15 +147,9 @@ def summarize(records: list, speeds: list[int], original: tmc.Chopper, candidate
                 comparisons=points, noise_floor_p95=floor)
 
 
-def replay(path: Path) -> dict:
+def public_run(run):
     """Recompute a shareable report from the moves. Ignore saved conclusions and free text."""
     try:
-        limit = check_results.MEASUREMENT_BYTES
-        with check_results._source(path.parent, path.name, limit) as source:
-            data = source.read(limit + 1)
-        if len(data) > limit:
-            raise ValueError
-        run = json.loads(data)
         driver = tmc.DRIVERS[run['driver']]
         original = check_results._registers(run['original'], driver)
         candidate = check_results._registers(run['candidate'], driver)
