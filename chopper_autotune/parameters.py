@@ -47,6 +47,8 @@ def check_launch(args):
                          'Use DRY_RUN=1 to check the settings for both motors.')
     elif args.command == 'verify':
         check_verify(args)
+    elif args.command == 'repeatability':
+        check_repeatability(args)
     elif args.command == 'restore':
         check_restore(args)
     elif args.command == 'save':
@@ -148,6 +150,13 @@ def check_verify(args):
         raise SystemExit('Choose one motor with MOTOR=A or MOTOR=B.')
     if args.speeds is not None and not re.fullmatch(r'[1-9][0-9]{0,3}(,[1-9][0-9]{0,3})*', args.speeds):
         raise SystemExit('Use whole motor speeds in mm/s, for example SPEEDS=25,50')
+
+
+def check_repeatability(args):
+    if args.axis not in ('x', 'y'):
+        raise SystemExit('Choose one motor with MOTOR=A or MOTOR=B.')
+    if not 1 <= args.speed <= 9999:
+        raise SystemExit('Use one whole motor SPEED from 1 to 9999 mm/s within the printer limits.')
 
 
 def check_restore(args):

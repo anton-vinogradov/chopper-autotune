@@ -245,9 +245,13 @@ def _check_setup(hw, plan):
                            settings[section]['interpolate'])
     if _current(kl, settings, hw.stepper[-1]) != plan['live_run_current']:
         raise collect.RunStopped('Check live run_current on ' + hw.stepper)
-    if 'slope_control' in plan['setup']:
-        lines = kl.gcode_output('DUMP_TMC STEPPER=%s REGISTER=DRV_CONF' % hw.stepper)
-        if tmc.parse_dump_field(lines, 'DRV_CONF', 'slope_control') != plan['setup']['slope_control']:
+    check_slope_control(hw, plan['setup'])
+
+
+def check_slope_control(hw, setup):
+    if 'slope_control' in setup:
+        lines = hw.kl.gcode_output('DUMP_TMC STEPPER=%s REGISTER=DRV_CONF' % hw.stepper)
+        if tmc.parse_dump_field(lines, 'DRV_CONF', 'slope_control') != setup['slope_control']:
             raise collect.RunStopped('Check live slope_control on ' + hw.stepper)
 
 

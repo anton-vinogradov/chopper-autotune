@@ -466,6 +466,14 @@ def build_parser() -> argparse.ArgumentParser:
     v.add_argument('--socket')
     v.add_argument('--dry-run', action='store_true', help='show the plan without a confirmation code')
 
+    repeat = sub.add_parser('repeatability',
+                            help='check the spread of repeated measurements with unchanged registers')
+    add_motor(repeat, False, 'one motor, a or b, required', optional=True)
+    repeat.add_argument('--speed', type=_speed, required=True, help='one motor speed in whole mm/s')
+    repeat.add_argument('--review', help='run the exact plan shown by the preview, once')
+    repeat.add_argument('--socket')
+    repeat.add_argument('--dry-run', action='store_true', help='show the plan without a confirmation code')
+
     s = sub.add_parser('simulate', help='replay the descent strategy against a recorded grid dataset')
     s.add_argument('dataset')
     add_hearing(s, recorded=True)
@@ -610,6 +618,8 @@ def announce_failure(args, message: str):
     error reaches the console directly anyway."""
     if os.environ.get('CHOPPER_SYNC'):
         return
+    if getattr(args, 'command', None) == 'repeatability' and (not args.review or args.dry_run):
+        return
     try:
         from .klippy import Klippy, find_socket
         from .collect import accepted_commands, console_safe, failure_display
@@ -648,7 +658,7 @@ def main(argv=None) -> int:
         reason = macro_reason(failure.reason, command) if isinstance(failure, BadParameter) \
             else failure.code
         if isinstance(reason, str):
-            if stage or os.environ.get('CHOPPER_SYNC'):
+            if stage or os.environ.get('CHOPPER_SYNC') or command == 'repeatability':
                 print(reason, file=sys.stderr)
             else:
                 announce_failure(None, '%s FAILED: %s' % (command, reason))
@@ -719,6 +729,9 @@ def dispatch(args) -> int:
     if args.command == 'verify':
         from .verify import run_verify
         return run_verify(args)
+    if args.command == 'repeatability':
+        from .repeatability import run_repeatability
+        return run_repeatability(args)
     if args.command == 'simulate':
         from .search import run_simulate
         return run_simulate(args)

@@ -65,7 +65,8 @@ if grep -q 'try CHOPPER_TUNE' <<< "$install_out"; then
     echo "FAIL: suggested a macro that another tuner may replace"
     exit 1
 fi
-as_pi "$repo/.venv/bin/python" -c 'import numpy, plotly, chopper_autotune.cli'
+as_pi "$repo/.venv/bin/python" -c 'import numpy, plotly, chopper_autotune.cli, chopper_autotune.repeatability'
+as_pi "$repo/repeatability.sh" --help | grep -- '--speed'
 grep -qx '\[include chopper_autotune.cfg\]' "$config/printer.cfg"
 ! grep -q 'chopper_force_move' "$config/printer.cfg" || { echo "FAIL: old [force_move] include left"; exit 1; }
 [ ! -e "$config/chopper_force_move.cfg" ] || { echo "FAIL: old [force_move] file left"; exit 1; }

@@ -21,7 +21,10 @@ def test_another_printer_command_cannot_enter_during_tune(other, first_run, monk
             cli.main(other.split())
 
 
-def test_stop_reaches_module_launch_and_does_not_interrupt_recovery(tmp_path):
+@pytest.mark.parametrize('request_args', [
+    ['tune'], ['repeatability', 'MOTOR=B', 'SPEED=98', 'REVIEW=0123456789abcdef'],
+])
+def test_stop_reaches_module_launch_and_does_not_interrupt_recovery(tmp_path, request_args):
     # The only simulated component is the measuring routine. Hold cleanup open
     # until the second Stop has returned, then confirm normal unwinding.
     hook = tmp_path / 'sitecustomize.py'
@@ -42,7 +45,7 @@ cli.dispatch = measure
 """)
     root = Path(__file__).resolve().parents[1]
     env = dict(os.environ, HOME=str(tmp_path), PYTHONPATH=os.pathsep.join(map(str, (tmp_path, root))))
-    process = subprocess.Popen([sys.executable, '-m', 'chopper_autotune', 'tune'], env=env,
+    process = subprocess.Popen([sys.executable, '-m', 'chopper_autotune', *request_args], env=env,
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
     def stop():
         return subprocess.run(['bash', str(root / 'stop.sh')], env=env, text=True,
@@ -65,6 +68,15 @@ cli.dispatch = measure
         if process.poll() is None:
             process.kill()
         process.wait()
+
+
+def test_repeatability_preview_holds_the_printer_without_accepting_stop():
+    args = cli.build_parser().parse_args(['repeatability', '--motor', 'b', '--speed', '98'])
+    with cli.printer_lock(args):
+        assert not (dataset.RESULTS_HOME / '.stop').exists()
+        with pytest.raises(SystemExit, match='running .*repeatability'):
+            with cli.printer_lock(cli.build_parser().parse_args(['tune'])):
+                pytest.fail('Tune started during the repeatability preview')
 
 
 def test_autosave_closes_stop_before_upload_and_keeps_exclusive_access():
