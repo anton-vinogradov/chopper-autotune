@@ -1,11 +1,16 @@
 """Read the child's entire response, even when it exits before the reactor runs."""
+import importlib.util
 import os
+from pathlib import Path
 import sys
 import time
 from types import SimpleNamespace
 
-
-import gcode_shell_command as shell
+# Klipper loads this file from extras. It is not part of the Python package.
+spec = importlib.util.spec_from_file_location('shell', Path(__file__).resolve().parents[1]
+                                              / 'gcode_shell_command.py')
+shell = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(shell)
 
 
 class Reactor:
