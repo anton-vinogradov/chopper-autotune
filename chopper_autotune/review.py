@@ -399,25 +399,24 @@ def save_measurement(mk, args, loaded: dict) -> int:
         lines.append(analyze.save_line('motor E', combo, 'the reviewed CHOPPER_EXTRUDER run',
                                        args.dry_run, command_line('extruder')))
         writes = [('tmc%s extruder' % result['driver'], analyze.register_options(result['fields']))]
-        what = 'the extruder registers'
     else:
-        from .current import amps_text
-        writes, retune = [], ''
+        currents, retune = [], ''
         for motor in args.motor:
             drive = record['settings'][motor]
             amps = result[motor]['recommended']
             if not 0 < result[motor]['threshold'] <= amps < drive['run_current']:
                 raise SystemExit(EXPIRED)
             axis = analyze.MOTOR_AXES[motor]
-            writes.append(('tmc%s stepper_%s' % (drive['driver'], axis), {'run_current': amps_text(amps)}))
+            currents.append((drive['driver'], 'stepper_' + axis, amps))
             if not drive['autotune']:
                 retune += axis
         if retune:
             lines.append('After saving the new current, tune again with ' + command_line('tune', axis=retune))
-        what = 'the new run currents'
     if args.dry_run:
         analyze.preview_edits(mk, writes, checked)
         analyze.tell(mk, lines + ['DRY_RUN=1: nothing written, Klipper keeps running'])
+    elif record['kind'] == 'current':
+        analyze.run_save_currents(mk, currents, lines, checked)
     else:
-        analyze._persist(mk, writes, what, lines, checked)
+        analyze._persist(mk, writes, 'the extruder registers', lines, checked)
     return 0

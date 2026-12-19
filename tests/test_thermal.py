@@ -511,7 +511,7 @@ def test_the_demo_show_stops_at_the_first_stroke_after_klipper_shut_down(monkeyp
     monkeypatch.setattr(demo_mod, 'capture_stream', capture)
     board = SimpleNamespace(kinematics='corexy', center=(130.0, 130.0), kl=StatusKl())
     with pytest.raises(KlipperShutdown):
-        demo_mod._sweep(board, {'x': 58, 'y': 34}, 1000, 100.0, SimpleNamespace(repeats=2))
+        demo_mod._sweep(board, {'x': 58, 'y': 34}, 1000, 100.0, SimpleNamespace(repeats=2, trim=None))
     assert len(strokes) == 1
 
 
@@ -663,7 +663,7 @@ def test_current_strokes_load_a_heavy_bed_as_the_printer_does(monkeypatch):
     monkeypatch.setattr(cur, 'Referee', lambda *a: SimpleNamespace(calibrate=lambda: None,
                                                                      slipped=lambda: 0.0))
     cur.current_tune(kl, build_parser().parse_args(['current', '--motor', 'b', '--yes']))
-    rungs = {float(accel) for script in kl.scripts if script.startswith('G28 X Y\nG90\nM204')
+    rungs = {float(accel) for script in kl.scripts if script.startswith('G90\nM204')
              for accel in re.findall(r'M204 S(\d+)', script)}
     assert rungs == {2000.0}
     assert 'SET_KINEMATICS_LIMIT SCALE=0 X_ACCEL=8000.0 Y_ACCEL=1000000' in kl.scripts

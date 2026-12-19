@@ -841,3 +841,140 @@ def test_a_run_asks_to_proceed_only_at_a_terminal(source, module, tool, argv, te
         assert (code[0] if isinstance(code, tuple) else code) == 1
         assert asked == ['Proceed? [y/N] '] and capsys.readouterr().out.endswith('Aborted\n')
         assert not front.moves
+
+
+@pytest.mark.parametrize('source', SOURCES)
+@pytest.mark.parametrize('stuck', [None, 'original', 'candidate'])
+def test_force_rehome_restores_then_checks_the_candidate(source, monkeypatch, tmp_path, stuck):
+    require(source)
+    monkeypatch.setattr(collect, 'PARK_INTERVAL_MOVES', 2)
+    cfg = printer_cfg().replace('uart_pin: P30', 'uart_pin: P30\nstealthchop_threshold: 999999')
+    front = klipper_front.Front(source, cfg)
+    run = front.run
+    others = []
+
+    def change(script):
+        out = run(script)
+        if 'G28 X Y' in script and len(front.homings) == 2:
+            run('SET_TMC_FIELD STEPPER=stepper_x FIELD=toff VALUE=5')
+        if stuck == 'original' and len(front.moves) == 2 and 'FIELD=toff VALUE=3' in script:
+            run('SET_TMC_FIELD STEPPER=stepper_x FIELD=toff VALUE=5')
+        if stuck == 'candidate' and len(front.homings) == 2 and 'FIELD=toff VALUE=4' in script:
+            run('SET_TMC_FIELD STEPPER=stepper_x FIELD=toff VALUE=5')
+        if 'FORCE_MOVE' in script:
+            others.append(front.status({'stepper_enable': None})['stepper_enable']['steppers']['stepper_y'])
+        return out
+    front.run = change
+    args = ['collect', '--axis', 'x', '--speed', '60', '--tbl', '1:1', '--toff', '4:4',
+            '--hstrt', '4:4', '--hend', '3:3', '--iterations', '2', '--validate', '0',
+            '--yes', '--no-raw', '--dataset', str(tmp_path / 'grid')]
+    if stuck == 'original':
+        with pytest.raises(collect.GantryUnhomed, match='original registers'):
+            run_tool(front, collect.collect, args)
+        assert_clean(front)
+        assert len(front.moves) == 2 and len(front.homings) == 1
+        assert front.status({'toolhead': ['homed_axes']})['toolhead']['homed_axes'] == ''
+        return
+    if stuck:
+        with pytest.raises(collect.RegistersStuck, match='test registers'):
+            run_tool(front, collect.collect, args)
+    else:
+        assert run_tool(front, collect.collect, args)[0] == 0
+    assert_clean(front)
+    original, mid, last = (h['chips']['tmc2209 stepper_x'] for h in front.homings)
+    assert original == mid == last
+    assert [m['chips']['tmc2209 stepper_x']['toff'] for m in front.moves] == [4] * (2 if stuck else 4)
+    assert others == [False] * len(front.moves)
+
+
+@pytest.mark.parametrize('source', SOURCES)
+@pytest.mark.parametrize('stop', [False, True])
+def test_show_runs_both_belts_at_the_recorded_speed_and_honors_trim(source, monkeypatch, stop):
+    from chopper_autotune import demo
+    require(source)
+    front = klipper_front.Front(source, printer_cfg().replace(*TUNED).replace(
+        '[tmc2209 stepper_y]\n', TUNED[1].replace('stepper_x', 'stepper_y')))
+    front.run(AT_RUNTIME)
+    limits = limits_in_force(front)
+    trims = []
+    score = demo.vibration_score
+
+    def observe(data, trim):
+        trims.append(trim)
+        if stop:
+            raise KeyboardInterrupt
+        return score(data, trim)
+    monkeypatch.setattr(demo, 'vibration_score', observe)
+    monkeypatch.setattr(demo, 'known_speed', lambda axis: 60)
+    args = ['demo', '--rounds', '1', '--repeats', '1', '--trim', '0.1']
+    if stop:
+        with pytest.raises(KeyboardInterrupt):
+            run_tool(front, demo.showcase_together, args)
+    else:
+        assert run_tool(front, demo.showcase_together, args) == 0
+    assert_clean(front)
+    assert limits_in_force(front) == limits
+    assert trims == [0.1] * (1 if stop else 4)
+    for move in front.head_moves[1:]:
+        assert move['cruise_ratio'] == 0
+        assert move['belts']['x'] == move['belts']['y'] == pytest.approx(60)
+
+
+@pytest.mark.parametrize('source', SOURCES)
+@pytest.mark.parametrize('end', [0, 250])
+@pytest.mark.parametrize('error', [(15., 0.), (-15., 0.), (5., 5.), (0., -5.)])
+def test_referee_after_a_slip_only_homes_both_axes(source, end, error):
+    require(source)
+    cfg = printer_cfg().replace('position_endstop: 0\nposition_max: 250',
+                                'position_endstop: %s\nposition_max: 250' % end)
+    front = klipper_front.Front(source, cfg)
+    kl = front.connect()
+    try:
+        ref = current.Referee(kl, kl.settings(), current.live_limits(kl))
+        kl.gcode('G28 X Y')
+        ref.calibrate()
+        kl.gcode('G1 X125 Y125 F1200\nM400')
+        kin = front.toolhead.get_kinematics()
+        for i, shift in enumerate(error):
+            kin.head[i] += shift
+        moves = len(front.head_moves)
+        assert ref.slipped() == pytest.approx(max(error, key=abs))
+        assert kin.head[:2] == [end, end]
+        assert len(front.head_moves) == moves
+        assert front.homings[-1]['axes'] == 'xy'
+        assert ref.slipped() == pytest.approx(0.)
+        assert not any('SET_KINEMATIC_POSITION' in script for script in front.scripts)
+        assert_clean(front)
+    finally:
+        kl.close()
+
+
+@pytest.mark.parametrize('source', SOURCES)
+def test_homing_only_x_does_not_hide_a_slip_on_y(source):
+    require(source)
+    front = klipper_front.Front(source, printer_cfg())
+    front.run('G28 X Y\nG1 X100 Y100 F6000\nM400')
+    kin = front.toolhead.get_kinematics()
+    kin.head[1] += 5
+    front.run('G28 X')
+    assert kin.head[:2] == [0., 105.]
+
+
+@pytest.mark.parametrize('source', SOURCES)
+@pytest.mark.parametrize('tool', ['current', 'envelope'])
+@pytest.mark.parametrize('change, command, error', [
+    ('', 'SET_GCODE_OFFSET X=2', 'offset'),
+    ('[bed_mesh]\n[bed_mesh saved]\n', 'BED_MESH_PROFILE LOAD=saved', 'mesh'),
+    ('[homing_override]\naxes: xy\ngcode: G28 X Y\n', '', 'homing_override'),
+])
+def test_stress_refuses_ambiguous_homing_before_any_motion(source, tool, change, command, error):
+    from chopper_autotune.envelope import envelope
+    require(source)
+    front = klipper_front.Front(source, printer_cfg(extra=change))
+    if command:
+        front.run(command)
+    with pytest.raises(SystemExit, match=error):
+        run_tool(front, current.current_tune if tool == 'current' else envelope, [tool, '--yes'])
+    assert not front.head_moves and not front.homings
+    if 'bed_mesh' in change:
+        assert front.printer.objects['bed_mesh'].loaded == 'saved'

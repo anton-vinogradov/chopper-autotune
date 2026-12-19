@@ -359,21 +359,21 @@ def run(source, scenario):
     freed = current.live_limits(kl)
     rungs = []
 
-    def stroke_records():
+    def stroke_records(count):
         return [{'speed': belt_speed(record, kinematics, motor), 'length': record['length'],
-                 'accel': record['accel']} for record in TRAPQ[1:-1]]  # between the end moves
+                 'accel': record['accel']} for record in TRAPQ[-count:]]
     if scenario['tool'] == 'envelope':
         for speed, accel in scenario['rungs']:
             del TRAPQ[:]
             envelope.stress_burst(kl, board, motor, vec, speed, accel, scenario['span'])
-            rungs.append({'speed': speed, 'accel': accel, 'strokes': stroke_records()})
+            rungs.append({'speed': speed, 'accel': accel, 'strokes': stroke_records(2 * envelope.STRESS_REPS)})
     elif scenario['tool'] == 'g1':
         rungs = [g1_stroke(kl, force_move, kinematics, motor, vec, speed, scenario)
                  for speed in scenario['speeds']]
     else:
         del TRAPQ[:]
         current.run_rung(kl, board, motor, 0.8, 1.0, vec, scenario['span'], scenario['accel'])
-        strokes = stroke_records()
+        strokes = stroke_records(2 * current.STROKES_PER_SPEED * len(current.BELT_SPEEDS))
         pairs = len(strokes) // len(current.BELT_SPEEDS)
         rungs = [{'speed': speed, 'accel': scenario['accel'],
                   'strokes': strokes[index * pairs:(index + 1) * pairs]}

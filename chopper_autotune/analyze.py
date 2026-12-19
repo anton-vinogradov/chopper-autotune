@@ -1062,12 +1062,13 @@ def run_save(mk, items: 'list[tuple[dict, tmc.Chopper]]', extruder_state: 'dict 
     _persist(mk, writes, 'the new registers', warnings + list(lines), checked)
 
 
-def run_save_currents(mk, items: 'list[tuple[str, str, float]]', lines: 'list[str]' = ()):
+def run_save_currents(mk, items: 'list[tuple[str, str, float]]', lines: 'list[str]' = (),
+                      checked: review.MeasurementSave | None = None):
     """Persist (driver, stepper, amps) run currents, one restart for the batch. lines:
     what the console gets before the write (see _persist)."""
     from .current import amps_text
     _persist(mk, [('tmc%s %s' % (driver, stepper), {'run_current': amps_text(amps)})
-                  for driver, stepper, amps in items], 'the new run currents', lines)
+                  for driver, stepper, amps in items], 'the new run currents', lines, checked)
 
 
 TUNED_FIELD_RE = re.compile(r'^\s*driver_(tbl|toff|hstrt|hend|tpfd)\s*[:=]',

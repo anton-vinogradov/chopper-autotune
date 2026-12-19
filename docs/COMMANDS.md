@@ -174,6 +174,8 @@ Verify leaves the config untouched and Klipper running. [The read-only check](CH
 
 ## CHOPPER_DEMO
 
+The default `TRIM` is `0.25` for both motors together and `0.1` for a single motor. For example, `TRIM=0.1` drops the first and last 10% of each sample window. The joint show temporarily sets `M220 S100` and `minimum_cruise_ratio=0`, disables input shaping and restores the previous settings afterward. With one motor per axis, clear any X/Y offset and active bed mesh first. Save the mesh before clearing it if you need it again. If the stroke is too short to reach the recorded speeds, check the estimated peak speeds in the log.
+
 A missing measurement prevents a verdict for that comparison. If the two values tie at two decimal places, the display says `same vib`. A demo dataset is for inspection only. To apply or save settings, use a completed register search.
 
 Plays the driver defaults against the saved/tuned registers, alternating so you can *hear* the difference. The display and console show which registers play: DEFAULTS or TUNED. Each round plays DEFAULTS and TUNED one after the other, and every other round TUNED goes first. The vibration can rise or fall during the show, for example from heat. With an even number of rounds, a steady rise or fall shifts the vibration of DEFAULTS and TUNED by the same amount. With an odd number, a rise makes TUNED look worse than it is, and a fall makes it look better. So keep `ROUNDS` even; with `REPORT=1`, keep `ITERATIONS` even.
@@ -275,11 +277,13 @@ Older versions may leave `config/steppers.chopper-backup.cfg` beside `config/ste
 
 ## CHOPPER_CURRENT
 
-Estimate `run_current` per motor from a free-air single-motor stress pattern (the printer's own accel: `max_accel`, on Kalico's `limited_*` kinematics what the per-axis limits give the stroke; belt speeds through 200 mm/s) with an **endstop referee** — skipped steps land as a position offset that an endstop creep measures deterministically, because a stall can be nearly silent (measured; see [SCIENCE.md](SCIENCE.md)).
+Estimate `run_current` for each motor with free-air moves at belt speeds up to 200 mm/s. By default the test uses `max_accel`, subject to Kalico’s per-axis limits on `limited_*` kinematics.
+
+**Current and Envelope use an experimental check for lost steps.** Both axes need physical endstops and standard XY homing. Clear any X/Y offset and active bed mesh first. Save the mesh before clearing it if needed. The test refuses `homing_override` and sensorless homing. Clear the bed and watch the printer. After each set of strokes the tool runs `G28 X Y` and compares step counters. Only residual position loss is detectable. Skips in opposite directions can cancel. Stop and check the endstops if homing is inconsistent. [How the check works](SCIENCE.md).
 
 The test requires enough acceleration and travel to reach 200 mm/s. Otherwise it stops before motion and reports the limiting setting. It finds the skip threshold by bisection and recommends `threshold × MARGIN` (default `2.0`). Use `MARGIN` of at least 1, `RESOLUTION` of at least 0.001 A and a positive `MIN_CURRENT` no higher than the lowest selected motor's configured current. A rounded recommendation below the measured threshold blocks saving.
 
-To save the proposed currents without repeating the test, use the [CHOPPER_SAVE](#chopper_save) command with `REVIEW` from the result. An explicit `CHOPPER_CURRENT SAVE=1` runs a new test and saves immediately. After changing the current, repeat `CHOPPER_TUNE` and review the result. Skip that step for motors managed by klipper_tmc_autotune, which writes its own registers on startup.
+To save the proposed currents without repeating the test, use the [CHOPPER_SAVE](#chopper_save) command with `REVIEW` from the result. Even `CHOPPER_CURRENT SAVE=1` now stops for review. Update any macros that expect an automatic write and restart. After changing the current, repeat `CHOPPER_TUNE` and review the result. Skip that step for motors managed by klipper_tmc_autotune, which writes its own registers on startup.
 
 On coupled-XY both motors are written the **max** of the two recommendations, though never above each motor's own configured `run_current` (the config is each motor's rating boundary — A/B are not guaranteed identical parts): they share one kinematics and the threshold gap is mechanical drag that drifts (measured: a per-motor 0.60 A hit a speed ceiling its 0.95 A twin did not). `PER_MOTOR=1` keeps the measured split. An axis with two motors is refused for now, before anything moves ([#129](https://github.com/anton-vinogradov/chopper-autotune/issues/129)).
 
@@ -289,7 +293,7 @@ Parameters: `MOTOR`, `MARGIN`, `MIN_CURRENT`, `RESOLUTION`, `ACCEL`, `SAVE`, `DR
 
 ## CHOPPER_ENVELOPE
 
-The motor's **torque ceiling** at the configured current: how fast and how hard each motor can be pushed before it skips a step. Climbs a speed ladder (default `150→350` mm/s at full accel) and an acceleration ladder (`1–4×` `max_accel` at a moderate speed), same single-motor stress and **endstop referee** as `CHOPPER_CURRENT`; the safe ceiling is the last rung before the first skip, reported with a `1.3×` margin.
+Estimate how fast each motor can run at its configured current. The [Current requirements and limitations](#chopper_current) apply. The test increases belt speed from 150 to 350 mm/s at full acceleration, then tests accelerations from 1 to 4 times `max_accel` at a moderate speed by default. The recommendation includes a 1.3× margin.
 
 Each stroke runs ±25 mm around the center on each axis it moves (a diagonal on CoreXY; less on a small printer), from standstill to standstill. For the strokes the tools set Klipper's `minimum_cruise_ratio` to 0, so a stroke brakes as hard as it accelerates, undo an `M220` speed factor left from a print, and switch input shaping off (it smooths what the motors get below the planned move; unshaped is the harder load); afterwards all three go back to what they were, and so does the acceleration in force (an `M204` left from a print).
 

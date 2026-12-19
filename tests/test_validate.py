@@ -850,7 +850,7 @@ def test_parker_parks_before_drift_reaches_rail():
     original = cm.park
     cm.park = lambda kl_, hw_, release=True: parks.append(True)
     try:
-        before_move = cm.make_parker(kl, hw)
+        before_move = cm.make_parker(kl, hw, rehome=cm.park)
         # span 260 -> headroom 120; alternating moves never park
         for _ in range(3):
             before_move(1, 104.0)

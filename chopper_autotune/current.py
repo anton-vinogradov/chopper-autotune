@@ -1,12 +1,4 @@
-"""Run-current tuning: find the minimal current that survives a free-air stress
-pattern, with an endstop referee catching the skipped steps.
-
-The referee is the judge, not the accelerometer: a stall can be nearly silent
-(measured — the default chopper at 0.65 A lost 14.8 mm with no roar), but skipped
-steps always land as a position offset, and the endstop cannot be fooled. A skip
-is quantized to one electrical cycle (4 full steps ≈ 0.8 mm of belt), far above
-the 0.2 mm creep resolution.
-"""
+"""Estimate the current that holds a free-air stress pattern, using repeat XY homing."""
 from __future__ import annotations
 
 import math
@@ -15,20 +7,17 @@ import re
 import sys
 
 from . import review
-from .collect import (LCD_WIDTH, Screen, ThermalGuard, autotune_goal, confirmed, coupled_xy, detect_hardware,
+from .collect import (GantryUnhomed, LCD_WIDTH, Screen, ThermalGuard, confirmed, coupled_xy,
+                      detect_hardware, full_steps_per_mm,
                       home_xy, motor_label, refuse_blind_z_hop, refuse_if_printing,
                       refuse_multi_motor, run_restore)
 from .dataset import save_json
-from .klippy import Klippy, find_socket
+from .klippy import Klippy, KlippyError, find_socket
 
 BELT_SPEEDS = (100, 150, 200)
 STATE = os.path.expanduser('~/printer_data/config/chopper-autotune/current.json')
 STROKES_PER_SPEED = 3
-COARSE_STEP = 2.0          # fast approach step; the fine creep only covers the last one
-CREEP_STEP = 0.2          # fine step near the trigger, for the actual precision
-CREEP_START = 12.0         # true distance from the endstop before a creep
-CREEP_RANGE = 28.0         # how far the SET_KINEMATIC_POSITION lie lets us travel
-SLIP_HEAD_MM = 0.3         # threshold on the head offset; one slip quantum is ~0.8
+SLIP_HEAD_MM = 0.3         # residual head offset on either axis
 
 
 def stress_vector(kinematics: str, motor: str) -> 'tuple[float, float]':
@@ -38,12 +27,6 @@ def stress_vector(kinematics: str, motor: str) -> 'tuple[float, float]':
     if coupled_xy(kinematics):
         return (1.0, 1.0) if motor == 'x' else (1.0, -1.0)
     return (1.0, 0.0) if motor == 'x' else (0.0, 1.0)
-
-
-def referee_axis(kinematics: str, motor: str) -> str:
-    """A slipped motor shifts the head; on coupled-XY either endstop sees half the
-    belt slip, so the X endstop serves both motors."""
-    return 'x' if coupled_xy(kinematics) or motor == 'x' else 'y'
 
 
 def bisect_threshold(holds, lo: float, hi: float, resolution: float) -> float:
@@ -61,89 +44,92 @@ def bisect_threshold(holds, lo: float, hi: float, resolution: float) -> float:
 
 
 class Referee:
-    """Position-loss detector: creep toward an endstop in CREEP_STEP moves polling
-    QUERY_ENDSTOPS; the trigger distance vs the expected one is the head offset.
-    SET_KINEMATIC_POSITION widens the legal travel so offsets of either sign are
-    measurable up to ~±13 mm; a per-run calibration absorbs the systematic bias."""
+    """Compare step counts at the same two physical endstops after each stress test.
 
-    def __init__(self, kl: Klippy, axis: str, settings: dict, park_other: float):
-        rail = settings['stepper_' + axis]
-        endstop_pin = str(rail.get('endstop_pin') or '')
-        if 'virtual_endstop' in endstop_pin:
-            # sensorless homing: the "endstop" is StallGuard, which needs sustained
-            # velocity to detect a stall — the referee's slow creep would never trigger
-            # it (or trigger it randomly). Refuse honestly instead of measuring noise.
-            raise SystemExit('the %s endstop is sensorless (%s) — the endstop referee '
-                             'needs a physical switch; CHOPPER_CURRENT/CHOPPER_ENVELOPE '
-                             'are not available on this machine (the accelerometer tools '
-                             'all work)' % (axis, endstop_pin))
+    Klipper's MCU_stepper.set_position preserves get_mcu_position() across coordinate
+    resets. note_homing_end reads the MCU counter back. At identical XY coordinates,
+    extra steps to reach the switches measure net position loss, including homing error.
+    Skips that cancel within the pattern remain invisible.
+    """
+
+    def __init__(self, kl: Klippy, settings: dict, limits: dict):
         self.kl = kl
-        self.axis = axis
-        self.endstop = float(rail['position_endstop'])
-        mid = (float(rail.get('position_min', 0.0)) + float(rail['position_max'])) / 2
-        self.home_dir = 1.0 if self.endstop > mid else -1.0
-        self.park_other = park_other
-        self.bias = 0.0
-        self.key = None
+        self.accel = limits['max_accel']
+        for name in ('homing_override', 'gcode_macro g28', 'ratos_homing', 'dual_carriage'):
+            if name in settings:
+                raise SystemExit('Cannot verify repeatable X/Y homing with [%s]. Nothing moved.' % name)
+        if (settings.get('beacon') or {}).get('home_xy_position') is not None:
+            raise SystemExit('Cannot verify repeatable X/Y homing with Beacon homing. Nothing moved.')
+        kinematics = settings['printer']['kinematics']
+        self.coupled = coupled_xy(kinematics)
+        if not self.coupled and kinematics not in ('cartesian', 'limited_cartesian'):
+            raise SystemExit('Cannot verify X/Y position on %s. Nothing moved.' % kinematics)
+        self.home, self.steps, self.probe = [], [], []
+        for axis in 'xy':
+            rail = settings['stepper_' + axis]
+            pin = rail.get('endstop_pin')
+            if not pin or 'virtual_endstop' in pin.lower():
+                raise SystemExit('Both X and Y need physical endstops. Cannot use sensorless '
+                                 'homing on %s. Nothing moved.' % axis.upper())
+            end = float(rail['position_endstop'])
+            low, high = float(rail.get('position_min', 0)), float(rail['position_max'])
+            # Move a short distance into the travel, exciting both belts on CoreXY.
+            distance = 6. if axis == 'x' else 3.
+            toward_max = rail.get('homing_positive_dir')
+            if toward_max is None:
+                toward_max = end > (low + high) / 2
+            target = end - distance if toward_max else end + distance
+            if not low <= target <= high:
+                raise SystemExit('Too little travel for the X/Y homing check. Nothing moved.')
+            self.home.append(end)
+            self.probe.append(target)
+            self.steps.append(full_steps_per_mm(rail) * int(rail['microsteps']))
+        self.start = None
 
-    def _endstop_key(self) -> str:
-        """The rail's endstop in query_endstops/status: 'x' on every release and in Kalico,
-        'stepper_x' on Klipper master since the Generic Cartesian rework (May 2025). Asked
-        before any move: a trigger the referee cannot read would creep the head past it."""
-        if self.key is None:
-            names = self.kl.request('query_endstops/status')
-            self.key = next((key for key in ('stepper_' + self.axis, self.axis) if key in names), None)
-            if self.key is None:
-                raise SystemExit('Klipper reports no endstop for %s (it reports: %s), so the '
-                                 'endstop referee cannot see the head reach it; nothing moved '
-                                 'toward it' % (self.axis, ', '.join(names) or 'none'))
-        return self.key
+    def _read(self, expected):
+        report = '\n'.join(self.kl.gcode_output('M400\nGET_POSITION'))
+        counters = re.findall(r'(?m)^(?:// )?mcu: (.*)$', report)
+        position = re.findall(r'(?m)^(?:// )?toolhead: X:([-\d.]+) Y:([-\d.]+)', report)
+        try:
+            if len(counters) != 1 or len(position) != 1 or any(
+                    abs(float(got) - want) > 0.001 for got, want in zip(position[0], expected)):
+                raise ValueError
+            values = []
+            for axis in 'xy':
+                value, = re.findall(r'\bstepper_%s:(-?\d+)(?=\s|$)' % axis, counters[0])
+                values.append(int(value))
+            return values
+        except ValueError:
+            raise SystemExit('GET_POSITION did not confirm X/Y coordinates and step counts. '
+                             'Check homing before retrying.')
 
-    def _triggered(self) -> bool:
-        return self.kl.request('query_endstops/status').get(self._endstop_key()) == 'TRIGGERED'
-
-    def _creep(self, lie: float, step: float, feed: int, travelled: float) -> 'float | None':
-        """Step toward the endstop until it triggers; returns the travel at the trigger."""
-        while travelled < CREEP_RANGE - 1.0:
-            travelled += step
-            self.kl.gcode('G1 %s%.3f F%d\nM400' % (self.axis.upper(),
-                                                   lie + self.home_dir * travelled, feed))
-            if self._triggered():
-                return travelled
-        return None
-
-    def _measure(self) -> 'float | None':
-        a = self.axis
-        other = 'y' if a == 'x' else 'x'
-        self._endstop_key()
-        start = self.endstop - self.home_dir * CREEP_START
-        lie = self.endstop - self.home_dir * CREEP_RANGE
-        self.kl.gcode('G90\nG1 %s%.2f %s%.2f F6000\nM400'
-                      % (a.upper(), start, other.upper(), self.park_other))
-        # SET_HOMED=<axis>: the default marks Z homed as well
-        self.kl.gcode('SET_KINEMATIC_POSITION %s=%.3f SET_HOMED=%s' % (a.upper(), lie, a.upper()))
-        # fast coarse approach, then back off one coarse step and creep in fine steps
-        coarse = self._creep(lie, COARSE_STEP, 3000, 0.0)
-        if coarse is None:
-            home_xy(self.kl, 'G28 %s' % a.upper())
-            return None
-        back = max(0.0, coarse - COARSE_STEP)
-        self.kl.gcode('G1 %s%.3f F1800\nM400' % (a.upper(), lie + self.home_dir * back))
-        travelled = self._creep(lie, CREEP_STEP, 1200, back)
-        home_xy(self.kl, 'G28 %s' % a.upper())
-        return None if travelled is None else CREEP_START - travelled
+    def _delta(self, end):
+        # MCU position is a signed 32-bit counter. The shortest wrapped delta
+        # between two homes is unambiguous over the travel of one stress test.
+        x, y = [((b - a + 2**31) % 2**32 - 2**31) / steps
+                for a, b, steps in zip(self.start, end, self.steps)]
+        return ((x + y) / 2, (x - y) / 2) if self.coupled else (x, y)
 
     def calibrate(self):
-        offset = self._measure()
-        if offset is None or abs(offset) > 1.5:
-            raise SystemExit('endstop referee calibration failed on %s (offset %s) — '
-                             'check the endstop before tuning current' % (self.axis, offset))
-        self.bias = offset
+        self.start = self._read(self.home)
+        self.kl.gcode('G90\nG1 X%.3f Y%.3f F600\nM400' % tuple(self.probe))
+        dx, dy = self._delta(self._read(self.probe))
+        if any(abs(actual - (target - end)) > 0.05 for actual, target, end in
+               zip((dx, dy), self.probe, self.home)):
+            raise SystemExit('X/Y step counters failed the known-distance check. Check GET_POSITION.')
+        if abs(self.slipped()) > 0.1:
+            raise SystemExit('X/Y homing did not repeat within 0.1 mm. Check both endstops.')
 
-    def slipped(self) -> 'float | None':
-        """Bias-corrected head offset; None = out of range (a massive slip)."""
-        offset = self._measure()
-        return None if offset is None else offset - self.bias
+    def slipped(self) -> float:
+        """Re-home both axes directly. Do not approach the switches with a G1 after a slip."""
+        try:
+            home_xy(self.kl, 'M204 S%s\nG28 X Y' % self.accel)
+        except (KlippyError, TimeoutError, OSError) as failure:
+            raise GantryUnhomed('X/Y homing failed (%s). Check both axes before retrying.' % failure)
+        end = self._read(self.home)
+        delta = self._delta(end)
+        self.start = end
+        return -max(delta, key=abs)
 
 
 AXIS_LIMIT_LIFTED = 1000000
@@ -280,8 +266,21 @@ def live_limits(kl: Klippy) -> dict:
     100%)."""
     status = kl.request('objects/query', {'objects': {
         'toolhead': ['max_velocity', 'max_accel', 'minimum_cruise_ratio'],
-        'gcode_move': ['speed_factor']}})['status']
-    return dict(status['toolhead'], speed_factor=status['gcode_move']['speed_factor'])
+        'gcode_move': ['speed_factor', 'homing_origin']}})['status']
+    move = status['gcode_move']
+    return dict(status['toolhead'], speed_factor=move['speed_factor'],
+                xy_offset=move.get('homing_origin', (0., 0.))[:2])
+
+
+def check_xy_path(kl: Klippy, settings: dict, limits: dict):
+    """These strokes use absolute head coordinates. Leave offsets and meshes untouched."""
+    if any(limits['xy_offset']):
+        raise SystemExit('Clear the X/Y G-code offset before running. Nothing moved.')
+    if 'bed_mesh' in settings:
+        mesh = kl.request('objects/query', {'objects': {
+            'bed_mesh': ['profile_name', 'mesh_matrix']}})['status']['bed_mesh']
+        if mesh.get('profile_name') or mesh.get('mesh_matrix'):
+            raise SystemExit('Active bed mesh. Save it if needed, clear it and retry. Nothing moved.')
 
 
 def shaper_freqs(kl: Klippy) -> 'dict[str, str]':
@@ -321,8 +320,8 @@ def run_rung(kl: Klippy, board, motor: str, current: float, configured: float,
     cx, cy = board.center
     check()
     # from one end: the first stroke runs the full 2*span too
-    home_xy(kl, 'G28 X Y\nG90\nM204 S%.0f\nG1 X%.1f Y%.1f F6000\nM400'
-            % (accel, cx - span * vec[0], cy - span * vec[1]))
+    kl.gcode('G90\nM204 S%.0f\nG1 X%.1f Y%.1f F6000\nM400'
+             % (accel, cx - span * vec[0], cy - span * vec[1]))
     # %r: the exact current (the bisection's 3 decimals, the config's 0.566), not 0.57
     kl.gcode('SET_TMC_CURRENT STEPPER=stepper_%s CURRENT=%r' % (motor, current))
     factor = math.hypot(*vec)                   # belt speed per unit of head feed
@@ -334,7 +333,6 @@ def run_rung(kl: Klippy, board, motor: str, current: float, configured: float,
             kl.gcode('G1 X%.1f Y%.1f F%.0f\nG1 X%.1f Y%.1f F%.0f\nM400'
                      % (cx + span * vec[0], cy + span * vec[1], feed,
                         cx - span * vec[0], cy - span * vec[1], feed))
-    kl.gcode('G1 X%.1f Y%.1f F6000\nM400' % (cx, cy))
     kl.gcode('SET_TMC_CURRENT STEPPER=stepper_%s CURRENT=%r' % (motor, configured))
 
 
@@ -427,6 +425,8 @@ def current_tune(kl: Klippy, args) -> int:
         return 1
 
     refuse_if_printing(kl)
+    check_xy_path(kl, settings, limits)
+    ref = Referee(kl, settings, limits)
     screen = Screen(kl, board.display)
     guard = ThermalGuard(kl, settings)
     recommended, thresholds = {}, {}
@@ -440,8 +440,6 @@ def current_tune(kl: Klippy, args) -> int:
         for m in motors:
             label = motor_label(m)
             lift_axis_limits(kl, board.kinematics, per_axis, m)
-            ref = Referee(kl, referee_axis(board.kinematics, m), settings,
-                          board.center[0 if referee_axis(board.kinematics, m) == 'y' else 1])
             guard.check()
             ref.calibrate()
             vec = stress_vector(board.kinematics, m)
@@ -451,7 +449,7 @@ def current_tune(kl: Klippy, args) -> int:
                 screen.update('Chopper current %s @ %.2fA' % (label, current), force=True,
                               short='%s test %.2fA' % (label, current))
                 run_rung(kl, board, m, current, configured[m], vec, span, accels[m], guard.check)
-                guard.check()                        # before the referee's crawl
+                guard.check()
                 slip = ref.slipped()
                 held = slip is not None and abs(slip) < SLIP_HEAD_MM
                 rungs.append((current, held))
@@ -491,7 +489,6 @@ def current_tune(kl: Klippy, args) -> int:
               'kinematics, and the threshold gap is mechanical drag that drifts. '
               'PER_MOTOR=1 keeps the measured split.' % amps_text(max(unified.values())))
         recommended = unified
-    from .cli import command_line
     changed = [m for m in motors if recommended[m] != configured[m]]
     if any(not 0 < thresholds[m] <= recommended[m] < configured[m] for m in changed):
         raise SystemExit('Check MARGIN and MIN_CURRENT. The rounded current must cover the measured '
@@ -504,13 +501,12 @@ def current_tune(kl: Klippy, args) -> int:
         change = '-> %s A' % amps_text(recommended[m]) if m in changed else 'unchanged'
         lines.append('%s run_current %s A %s (held at %s A)' %
                      (motor_label(m), configured[m], change, thresholds[m]))
-    lines.append('This free-air test cannot predict lost steps during printing. Verify with a print.')
+    lines.append('Experimental free-air test. Skips can cancel. Verify with a print.')
     if args.save:
-        tail = ' — saving' if changed else ''
-    else:
-        motors_to_save = ''.join(map(motor_label, changed))
-        command = review.publish_measurement('current', settings, motors_to_save, result, lines)
-        tail = ' — to save: ' + command if command else ''
+        print('SAVE=1 requires review. This homing check is experimental. No config was written.')
+    motors_to_save = ''.join(map(motor_label, changed))
+    command = review.publish_measurement('current', settings, motors_to_save, result, lines)
+    tail = ' — to save: ' + command if command else ''
     short = ' '.join('%s %sA' % (motor_label(m), amps_text(recommended[m])) for m in motors)
     screen.final('Current: ' + ' · '.join(lines) + tail,
                  short if len(short) <= LCD_WIDTH else 'See current.log')
@@ -519,15 +515,6 @@ def current_tune(kl: Klippy, args) -> int:
         print('[tmc%s stepper_%s]\nrun_current: %s' % (hw[m].driver.name, m, amps_text(recommended[m])))
     if not changed:
         print('Nothing to save: recommended current equals the configured one')
-    elif args.save:
-        from .analyze import run_save_currents
-        from .moonraker import Moonraker
-        # klipper_tmc_autotune writes its own chopper at start: nothing to tune again there
-        retune = ''.join(m for m in changed if autotune_goal(settings, 'stepper_' + m) is None)
-        run_save_currents(Moonraker(args.url), [(hw[m].driver.name, 'stepper_' + m, recommended[m])
-                                                for m in changed],
-                          ['The chopper optimum depends on the run current, so tune again: '
-                           + command_line('tune', axis=retune, save=True)] if retune else [])
     else:
         print('To save: ' + command)
     return 0

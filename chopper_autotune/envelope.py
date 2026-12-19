@@ -14,8 +14,9 @@ from .collect import (KLIPPY_DIR, Screen, ThermalGuard, confirmed, coupled_xy, d
                       enter_spreadcycle, exit_spreadcycle, fit_row, full_steps_per_mm, home_xy,
                       rail_twins, refuse_blind_z_hop, refuse_corexz, refuse_if_printing,
                       run_restore)
-from .current import (Referee, accel_along, belt_cap, belt_top, free_strokes,
-                      keep_axis_limits, lift_axis_limits, live_limits, planned_limits, referee_axis, stress_vector,
+from .current import (SLIP_HEAD_MM, Referee, accel_along, planned_limits, belt_cap, belt_top,
+                      check_xy_path, free_strokes,
+                      keep_axis_limits, lift_axis_limits, live_limits, stress_vector,
                       stroke_accel, stroke_peak, velocity_caps, velocity_needs)
 from .dataset import save_json
 from .klippy import Klippy, find_socket
@@ -133,7 +134,6 @@ def verdict_now(now: 'float | None', suggested: float, over: str, ok: str = 'ok'
 
 
 STRESS_REPS = 3
-SKIP_HEAD_MM = 0.6                            # head offset that counts as a lost step (~0.8 mm quantum)
 
 
 def stress_burst(kl: Klippy, board, motor: str, vec: 'tuple[float, float]',
@@ -152,7 +152,6 @@ def stress_burst(kl: Klippy, board, motor: str, vec: 'tuple[float, float]',
         kl.gcode('G1 X%.1f Y%.1f F%.0f\nG1 X%.1f Y%.1f F%.0f\nM400'
                  % (cx + span * vec[0], cy + span * vec[1], feed,
                     cx - span * vec[0], cy - span * vec[1], feed))
-    kl.gcode('G1 X%.1f Y%.1f F6000\nM400' % (cx, cy))
 
 
 def stroke_ladders(kinematics: str, motor: str, axis_span: float, speeds, accel: float, accels,
@@ -291,6 +290,9 @@ def envelope(kl: Klippy, args) -> int:
         return 1
 
     refuse_if_printing(kl)
+    check_xy_path(kl, settings, limits)
+    ref = Referee(kl, settings, limits)
+    print('Experimental XY homing check. Skips can cancel within a set of strokes.')
     screen = Screen(kl, board.display)
     guard = ThermalGuard(kl, settings)
     if note:
@@ -312,7 +314,7 @@ def envelope(kl: Klippy, args) -> int:
             print('\n=== Motor %s @ %.2f A ===' % (label, current))
 
             def skips(slip):
-                return slip is None or abs(slip) > SKIP_HEAD_MM
+                return slip is None or abs(slip) >= SLIP_HEAD_MM
 
             def report(value, skipped, unit, label=label):
                 screen.update('Chopper envelope %s %g%s' % (label, value, unit), force=True,
@@ -323,9 +325,6 @@ def envelope(kl: Klippy, args) -> int:
             # even if its acknowledgement never arrives.
             restores.append(lambda mm=m: exit_spreadcycle(kl, hw[mm]))
             enter_spreadcycle(kl, hw[m], restores=False)
-            ref = Referee(kl, referee_axis(board.kinematics, m), settings,
-                          board.center[1] if referee_axis(board.kinematics, m) == 'x'
-                          else board.center[0])
             guard.check()
             ref.calibrate()
             print(' speed ceiling (accel %.0f):' % bases[m])

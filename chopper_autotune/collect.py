@@ -1038,9 +1038,6 @@ def now() -> str:
 
 
 def park(kl: Klippy, hw: Hardware, release: bool = True):
-    # a mid-run re-home keeps the motors energized: on a stepper without a dedicated
-    # enable pin every disable->enable resets toff (Klipper restores its config copy,
-    # klipper_tmc_autotune re-applies its value), replacing the candidate's
     # G90: a macro may have left relative moves on, and G0 would then move by the center
     home_xy(kl, 'G28 X Y\nG90\nG0 X%.1f Y%.1f F6000\nM400' % hw.center
             + ('\n' + motors_off_but_z(kl) if release else ''))
@@ -1454,7 +1451,41 @@ def run_measurement(hw: Hardware, ds: Dataset, args, combo: tmc.Chopper, speed: 
                         motion, attempts)
 
 
-def make_parker(kl: Klippy, hw: Hardware, guard: 'ThermalGuard | None' = None):
+def repark(kl: Klippy, hw: Hardware):
+    """Home on the original chopper. A G28 macro or a fresh enable may reset TOFF.
+    MAP only observes the live chopper, so never overwrite it with config values."""
+    try:
+        if hw.candidate:
+            original = tmc.baseline_chopper(hw.baseline, default=hw.driver.default).fields()
+            restore_chopper(kl, hw)
+        else:
+            original = live_chopper(kl, hw.stepper, hw.driver)
+        exit_spreadcycle(kl, hw)
+        if not original or (hw.candidate and live_chopper(kl, hw.stepper, hw.driver) != original):
+            raise GantryUnhomed('Cannot confirm the original registers. Check DUMP_TMC before homing.')
+        if hw.driver.spreadcycle_switch and live_stealth(kl, hw.stepper, hw.driver) != bool(hw.stealth):
+            raise GantryUnhomed('Cannot confirm the original driver mode. Check DUMP_TMC before homing.')
+        try:
+            park(kl, hw)
+        except (KlippyError, ValueError, TimeoutError, OSError) as failure:
+            refuse_after_shutdown(failure)
+            raise GantryUnhomed('Mid-run homing failed (%s). Home X and Y again.' % failure)
+        wake_stepper(kl, hw.stepper)
+        if hw.driver.spreadcycle_switch:
+            field, force, _ = hw.driver.spreadcycle_switch
+            kl.gcode(tmc.set_fields_script(hw.stepper, {field: force}))
+        expected = dict(original, **(hw.candidate or {}))
+        if hw.candidate:
+            kl.gcode(tmc.set_fields_script(hw.stepper, expected))
+        if live_chopper(kl, hw.stepper, hw.driver) != expected or (
+                hw.driver.spreadcycle_switch and live_stealth(kl, hw.stepper, hw.driver) is not False):
+            raise RegistersStuck('Cannot confirm the test registers after homing. Check DUMP_TMC.')
+    except (KlippyError, ValueError, TimeoutError, OSError) as failure:
+        refuse_after_shutdown(failure)
+        raise RegistersStuck('Check the drivers before continuing. Re-home failed (%s).' % failure)
+
+
+def make_parker(kl: Klippy, hw: Hardware, guard: 'ThermalGuard | None' = None, rehome=repark):
     """Consulted before every physical move, retries included: stops on a driver
     over-temperature warning, re-homes on the periodic cadence and whenever accumulated
     net drift would leave the move no safe headroom — retries and direction-unbalanced
@@ -1467,7 +1498,7 @@ def make_parker(kl: Klippy, hw: Hardware, guard: 'ThermalGuard | None' = None):
         guard.check()
         if state['moves'] >= PARK_INTERVAL_MOVES or abs(state['net'] + direction * travel) > headroom:
             print('Re-homing to reset accumulated drift')
-            park(kl, hw, release=False)
+            rehome(kl, hw)
             state['moves'] = 0
             state['net'] = 0.0
         state['moves'] += 1

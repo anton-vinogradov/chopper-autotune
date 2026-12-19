@@ -50,7 +50,7 @@ RUNS = {
     'collect': (collect.collect, COLLECT + ['--axis', 'x', '--speed', '60']),
     # meijjaa's max_accel/10 fits 40 mm/s into its Y
     'collect-b': (collect.collect, COLLECT + ['--axis', 'y', '--speed', '40']),
-    # a re-home every 3 moves: the one between the moves, on the candidate (make_parker)
+    # a re-home every 3 moves: the one between the moves, on the original settings (make_parker)
     'collect-rehome': (collect.collect, COLLECT + ['--axis', 'x', '--speed', '60']),
     # stepper_x warns of heat after the 3rd move: the stop releases the gantry, each X/Y
     # motor switched on and off (rehome_unless_hot)

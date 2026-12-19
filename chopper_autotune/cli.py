@@ -533,7 +533,7 @@ def build_parser() -> argparse.ArgumentParser:
                      help='stress acceleration, default the printer\'s own: max_accel, on Kalico\'s '
                           'limited_* what the per-axis limits give the stroke')
     cur.add_argument('--save', action='store_true',
-                     help='write the recommended run_current into the config and restart')
+                     help='show the reviewed save command for run_current (no automatic write)')
     cur.add_argument('--socket', default=None)
     cur.add_argument('--url', default='http://127.0.0.1:7125')
     cur.add_argument('--dry-run', action='store_true')
