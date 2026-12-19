@@ -307,6 +307,10 @@ class Klippy:
         result = self.request('objects/query', {'objects': {'stepper_enable': ['steppers']}})
         return result['status']['stepper_enable']['steppers']
 
+    def absolute_coordinates(self) -> bool:
+        result = self.request('objects/query', {'objects': {'gcode_move': ['absolute_coordinates']}})
+        return result['status']['gcode_move']['absolute_coordinates']
+
     def homed_axes(self) -> str:
         result = self.request('objects/query', {'objects': {'toolhead': ['homed_axes']}})
         return result['status']['toolhead']['homed_axes']

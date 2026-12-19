@@ -9,6 +9,8 @@
 
 At the start of a speed scan, register search, map or demo, the log shows the `run_current`, `microsteps` and `interpolate` settings Klipper loaded for each motor involved. For TMC2240 drivers it also shows the configured `slope_control` (SC). If a recorded value has changed since a run you want to resume, start a new run without `DATASET=`. For older runs without these fields, check the conditions yourself. [Check the settings in a report](CHECK.md).
 
+For commands that move the printer, use positive, finite values for `ACCEL` and `MEASURE_TIME`. If you set `TRIM`, use a fraction from 0 up to but excluding 0.5. The tool trims this fraction from each end of the measurement window.
+
 ## CHOPPER_TUNE
 
 > **First run.** Leave `SAVE=1` out so you can [review the result](../README.md#review) first. If the speed scan or search fails, or final validation is incomplete, `CHOPPER_TUNE SAVE=1` saves no motors from that run.
@@ -174,6 +176,10 @@ Verify leaves the config untouched and Klipper running. [The read-only check](CH
 
 ## CHOPPER_DEMO
 
+Use a `TRIM` fraction of at least 0 and less than 0.5. Set `ROUNDS`, `REPEATS` and `ITERATIONS` to positive integers.
+
+The default `TRIM` is `0.25` for both motors together and `0.1` for a single motor. For example, `TRIM=0.1` drops the first and last 10% of each sample window. The joint show temporarily sets `M220 S100` and `minimum_cruise_ratio=0`, disables input shaping and restores the previous settings afterward. With one motor per axis, clear any X/Y offset and active bed mesh first. Save the mesh before clearing it if you need it again. If the stroke is too short to reach the recorded speeds, check the estimated peak speeds in the log.
+
 A missing measurement prevents a verdict for that comparison. If the two values tie at two decimal places, the display says `same vib`. A demo dataset is for inspection only. To apply or save settings, use a completed register search.
 
 Plays the driver defaults against the saved/tuned registers, alternating so you can *hear* the difference. The display and console show which registers play: DEFAULTS or TUNED. Each round plays DEFAULTS and TUNED one after the other, and every other round TUNED goes first. The vibration can rise or fall during the show, for example from heat. With an even number of rounds, a steady rise or fall shifts the vibration of DEFAULTS and TUNED by the same amount. With an odd number, a rise makes TUNED look worse than it is, and a fall makes it look better. So keep `ROUNDS` even; with `REPORT=1`, keep `ITERATIONS` even.
@@ -275,11 +281,15 @@ Older versions may leave `config/steppers.chopper-backup.cfg` beside `config/ste
 
 ## CHOPPER_CURRENT
 
-Estimate `run_current` per motor from a free-air single-motor stress pattern (the printer's own accel: `max_accel`, on Kalico's `limited_*` kinematics what the per-axis limits give the stroke; belt speeds through 200 mm/s) with an **endstop referee** — skipped steps land as a position offset that an endstop creep measures deterministically, because a stall can be nearly silent (measured; see [SCIENCE.md](SCIENCE.md)).
+Estimate `run_current` for each motor with free-air moves at belt speeds up to 200 mm/s. By default the test uses `max_accel`, subject to Kalico’s per-axis limits on `limited_*` kinematics.
+
+**Current and Envelope use an experimental check for lost steps.** Both axes need physical endstops and standard XY homing. Clear any X/Y offset and active bed mesh first. Save the mesh before clearing it if needed. The test refuses `homing_override` and sensorless homing. Clear the bed and watch the printer. After each set of strokes the tool runs `G28 X Y` and compares step counters. Only residual position loss is detectable. Skips in opposite directions can cancel. Stop and check the endstops if homing is inconsistent. [How the check works](SCIENCE.md).
+
+Both tests check `run_current` for all X/Y drivers before moving. Even with `MOTOR=A`, homing moves both axes. If Klipper reports a different value, check for temporary overrides such as `SET_TMC_CURRENT`. Restore the configured current before retrying. To keep a temporary setting, update your config first and restart Klipper. Current also checks each test setting and its restoration before homing. The check accounts for driver rounding. It uses Klipper’s reported values and cannot measure electrical current.
 
 The test requires enough acceleration and travel to reach 200 mm/s. Otherwise it stops before motion and reports the limiting setting. It finds the skip threshold by bisection and recommends `threshold × MARGIN` (default `2.0`). Use `MARGIN` of at least 1, `RESOLUTION` of at least 0.001 A and a positive `MIN_CURRENT` no higher than the lowest selected motor's configured current. A rounded recommendation below the measured threshold blocks saving.
 
-To save the proposed currents without repeating the test, use the [CHOPPER_SAVE](#chopper_save) command with `REVIEW` from the result. An explicit `CHOPPER_CURRENT SAVE=1` runs a new test and saves immediately. After changing the current, repeat `CHOPPER_TUNE` and review the result. Skip that step for motors managed by klipper_tmc_autotune, which writes its own registers on startup.
+To save the proposed currents without repeating the test, use the [CHOPPER_SAVE](#chopper_save) command with `REVIEW` from the result. Even `CHOPPER_CURRENT SAVE=1` now stops for review. Update any macros that expect an automatic write and restart. After changing the current, repeat `CHOPPER_TUNE` and review the result. Skip that step for motors managed by klipper_tmc_autotune, which writes its own registers on startup.
 
 On coupled-XY both motors are written the **max** of the two recommendations, though never above each motor's own configured `run_current` (the config is each motor's rating boundary — A/B are not guaranteed identical parts): they share one kinematics and the threshold gap is mechanical drag that drifts (measured: a per-motor 0.60 A hit a speed ceiling its 0.95 A twin did not). `PER_MOTOR=1` keeps the measured split. An axis with two motors is refused for now, before anything moves ([#129](https://github.com/anton-vinogradov/chopper-autotune/issues/129)).
 
@@ -289,7 +299,7 @@ Parameters: `MOTOR`, `MARGIN`, `MIN_CURRENT`, `RESOLUTION`, `ACCEL`, `SAVE`, `DR
 
 ## CHOPPER_ENVELOPE
 
-The motor's **torque ceiling** at the configured current: how fast and how hard each motor can be pushed before it skips a step. Climbs a speed ladder (default `150→350` mm/s at full accel) and an acceleration ladder (`1–4×` `max_accel` at a moderate speed), same single-motor stress and **endstop referee** as `CHOPPER_CURRENT`; the safe ceiling is the last rung before the first skip, reported with a `1.3×` margin.
+Estimate how fast each motor can run at its configured current. The [Current requirements and limitations](#chopper_current) apply. The test increases belt speed from 150 to 350 mm/s at full acceleration, then tests accelerations from 1 to 4 times `max_accel` at a moderate speed by default. The recommendation includes a 1.3× margin.
 
 Each stroke runs ±25 mm around the center on each axis it moves (a diagonal on CoreXY; less on a small printer), from standstill to standstill. For the strokes the tools set Klipper's `minimum_cruise_ratio` to 0, so a stroke brakes as hard as it accelerates, undo an `M220` speed factor left from a print, and switch input shaping off (it smooths what the motors get below the planned move; unshaped is the harder load); afterwards all three go back to what they were, and so does the acceleration in force (an `M204` left from a print).
 
@@ -329,7 +339,9 @@ Parameters: `MIN_FREQ`, `MAX_FREQ`, `HZ_PER_SEC`, `TOLERANCE`.
 
 ## CHOPPER_EXTRUDER
 
-`CHOPPER_EXTRUDER` tunes the extruder motor. **Both tuning and `DEMO=1` heat the hotend and move filament.** The default is `TEMP=200` °C. Choose a temperature suitable for the loaded filament and hotend. The motor feeds a few millimetres and retracts the same length.
+`CHOPPER_EXTRUDER` tunes the extruder motor. **Both tuning and `DEMO=1` heat the hotend and move filament.** The default is `TEMP=200` °C. Choose a temperature suitable for the loaded filament and hotend. The motor feeds a few millimetres and retracts the same length. At the 3 mm stroke limit the motor cannot reach 49 mm/s. Use a lower filament speed.
+
+The tool waits up to five minutes for the hotend to reach `TEMP` within 3 °C. It also waits for `min_extrude_temp` and Klipper’s permission to extrude. You can request `CHOPPER_STOP` while it heats or cools. If the heater target changes, or the temperature leaves this range during measurement, the tool stops before the next series of moves.
 
 [`FORCE_MOVE`](https://www.klipper3d.org/G-Codes.html#force_move) bypasses Klipper’s normal extrusion checks. Before sending each series of moves, the tool checks the [temperature and `can_extrude`](https://www.klipper3d.org/Status_Reference.html#heater) of `[extruder]`. It stops if the reported temperature is below `min_extrude_temp`, Klipper refuses extrusion or either reading is unavailable.
 
@@ -337,7 +349,15 @@ If sensor updates stop, Klipper can still show the last temperature. The tool al
 
 These checks cannot interrupt moves already sent. The tool asks Klipper to turn the heater off on exit, even if it was on at the start. After a failure, verify that the heater target is zero. Check the sensor and temperature settings before retrying.
 
-Tuning scans filament speeds on stock registers, searches at the resonance peak and rechecks up to three finalists. The register ranges match `CHOPPER_TUNE` except for `TPFD`. To save the displayed registers without reheating, use the `CHOPPER_SAVE MOTOR=E REVIEW=…` command from the result. An explicit `SAVE=1` backs up the config and writes the winner to the extruder’s TMC section. To save the last winner later without heating again, use `SAVE_LAST=1` or `CHOPPER_SAVE MOTOR=E`.
+Before heating and again after enabling the motor, the tool checks `run_current` and the chopper registers. If you changed the current temporarily, restore the configured value before retrying. For `klipper_tmc_autotune`, the tool still checks the current but takes the register values from the enabled motor.
+
+Before disabling the motor, the tool checks the restored registers, driver mode and current. If it cannot confirm them, the run stops without saving. Check `DUMP_TMC STEPPER=extruder` and the heater target before retrying.
+
+Tuning scans filament speeds on Klipper defaults unless you set `SPEED`. It searches at that speed or the strongest peak. The search uses the same register ranges as `CHOPPER_TUNE` and keeps `TPFD` unchanged. In four final rounds the tool alternates up to three finalists with your settings and, when allowed, Klipper defaults. It reverses the order each round. The log shows vibration, clicks and the search penalty for edge settings separately.
+
+**The tool keeps your settings unless a finalist lowers both vibration and the hearing score in every round without adding clicks.** A mean vibration ratio that rounds to 1.00× counts as a tie. A sensor overflow stops the run without retrying the move. The result applies only to the tested speed.
+
+To save the displayed result without heating again, use the `CHOPPER_SAVE MOTOR=E REVIEW=…` command from Results. With `SAVE=1`, the tool backs up the config and writes a confirmed improvement after cleanup. The same comparison is required for `SAVE_LAST=1`, `CHOPPER_SAVE MOTOR=E` and the E part of `MOTOR=ABE`. If you changed the motor settings or the old run lacks this comparison, tune E again. Starting another E tune retires the previous result even if you stop the new run.
 
 `DEMO=1` compares Klipper defaults with the tuned registers so you can hear the difference.
 

@@ -93,15 +93,16 @@ def run_extruder(monkeypatch, *params: str) -> 'tuple[list[str], list[tmc.Choppe
     it sends, the registers it measures, the winner it remembers."""
     import re
     from types import SimpleNamespace
-    sent, measured, winners = [], [], []
+    sent, measured = [], []
     kl = SimpleNamespace(settings=lambda: {'tmc2209 extruder': {}, 'extruder': {}},
                          gcode=sent.append, subscribe_accel=lambda chip: None)
     monkeypatch.setattr(extruder_mod, 'refuse_if_printing', lambda kl: None)
-    monkeypatch.setattr(extruder_mod, 'detect_hardware', lambda kl, axis: SimpleNamespace(
+    monkeypatch.setattr('chopper_autotune.extruder.wait_for_heat', lambda *args: None)
+    monkeypatch.setattr('chopper_autotune.extruder.check_live', lambda *args: None)
+    kl.request = lambda *args: {'status': {'extruder': {'target': 0}}}
+    monkeypatch.setattr(extruder_mod, 'extruder_hardware', lambda kl, axis: SimpleNamespace(
         accel_chip='adxl345', display=False))
     monkeypatch.setattr(extruder_mod, 'resolve_extruder_stealth', lambda kl, driver, stealth: None)
-    monkeypatch.setattr(extruder_mod, 'save_winner_state',
-                        lambda name, winner, *rest: winners.append(winner))
 
     def measure(hw, speed, min_temp):
         values = dict(re.findall(r'FIELD=(\w+) VALUE=(\d+)', sent[-1]))
@@ -109,7 +110,7 @@ def run_extruder(monkeypatch, *params: str) -> 'tuple[list[str], list[tmc.Choppe
         return edgy(measured[-1]), 0
     monkeypatch.setattr(extruder_mod, 'measure', measure)
     extruder_mod.extruder_tune(kl, macro('extruder', 'SPEED=5', 'YES=1', *params))
-    return sent, measured, winners[-1]
+    return sent, measured, tmc.Chopper(**extruder_mod.load_winner_state()['fields'])
 
 
 def test_the_descent_seeds_every_hend_level_inside_the_cap():

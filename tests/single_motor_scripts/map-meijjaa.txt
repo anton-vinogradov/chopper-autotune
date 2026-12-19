@@ -61,6 +61,10 @@ M117 A speed 3/3
 
 RESPOND PREFIX="Chopper:" MSG="speed scan 3/3"
 
+ECHO CHOPPER-<token>=BEGIN
+DUMP_TMC STEPPER=stepper_x REGISTER=GCONF
+ECHO CHOPPER-<token>=END
+
 G28 X Y
 
 M117 A pk -

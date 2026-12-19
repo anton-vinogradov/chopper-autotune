@@ -472,12 +472,12 @@ def test_endstop_tools_need_no_accelerometer():
         detect_hardware(FakeKl(settings), 'x')
 
 
-def test_mid_run_rehome_keeps_the_motors_energized():
+def test_mid_run_rehome_releases_other_motors_but_keeps_z():
     from types import SimpleNamespace
 
     from chopper_autotune.collect import PARK_INTERVAL_MOVES, make_parker, park
     scripts = []
-    kl = SimpleNamespace(gcode=scripts.append, settings=lambda: {},
+    kl = SimpleNamespace(gcode=scripts.append, settings=lambda: {}, absolute_coordinates=lambda: True,
                          stepper_states=lambda: {'stepper_x': True, 'stepper_y': True,
                                                  'stepper_z': True, 'extruder': True})
     hw = SimpleNamespace(center=(130.0, 130.0), axis_span=260.0)
@@ -486,10 +486,11 @@ def test_mid_run_rehome_keeps_the_motors_energized():
         assert 'SET_STEPPER_ENABLE STEPPER="%s" ENABLE=0' % name in scripts[-1]
     assert 'stepper_z' not in scripts[-1]          # Z keeps its homing (safe_z_home z_hop)
     assert 'M18' not in scripts[-1]
-    before_move = make_parker(kl, hw)
+    before_move = make_parker(kl, hw, rehome=park)
     for _ in range(PARK_INTERVAL_MOVES + 1):
         before_move(1, 1.0)
-    # a disable->enable mid-run would reset toff (Klipper's config copy or klipper_tmc_autotune)
+    assert 'SET_STEPPER_ENABLE STEPPER="stepper_y" ENABLE=0' in scripts[-1]
+    assert 'stepper_z' not in scripts[-1]
     assert 'G28 X Y' in scripts[-1] and 'M18' not in scripts[-1]
 
 
@@ -499,7 +500,7 @@ def test_park_moves_to_the_center_in_absolute_coordinates():
 
     from chopper_autotune.collect import park
     scripts = []
-    kl = SimpleNamespace(gcode=scripts.append, settings=lambda: {})
+    kl = SimpleNamespace(gcode=scripts.append, settings=lambda: {}, absolute_coordinates=lambda: True)
     park(kl, SimpleNamespace(center=(130.0, 130.0)), release=False)
     lines = scripts[-1].split('\n')
     assert lines.index('G90') < lines.index('G0 X130.0 Y130.0 F6000')

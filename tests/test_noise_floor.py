@@ -28,6 +28,9 @@ class MotorKl:
     def settings(self):
         return {}
 
+    def absolute_coordinates(self):
+        return True
+
     def stepper_states(self):
         return {'stepper_x': True, 'stepper_y': True, 'stepper_z': True}
 
@@ -43,6 +46,8 @@ class MotorKl:
                 self.motor_on = True        # holding since the last job: only park() switches it off
 
     def gcode_output(self, script):
+        if 'REGISTER=GCONF' in script:
+            return ['GCONF: 00000004 en_spreadcycle=1']
         if script == 'DUMP_TMC STEPPER=stepper_x REGISTER=CHOPCONF':
             return ['// CHOPCONF: 00000622 toff=2 hstrt=2 hend=12']
         return []

@@ -32,6 +32,7 @@ class StatusKl:
         self._settings = settings
         self.queries = []
         self.scripts = []
+        self.amps = {}
 
     def subscribe_status(self, objects):
         self.queries.append(objects)
@@ -43,6 +44,9 @@ class StatusKl:
     def settings(self):
         return self._settings
 
+    def absolute_coordinates(self):
+        return True
+
     def stepper_states(self):
         return {'stepper_x': True, 'stepper_y': True, 'stepper_z': True, 'extruder': False}
 
@@ -51,13 +55,24 @@ class StatusKl:
 
     def gcode(self, script):
         self.scripts.append(script)
+        if script.startswith('SET_TMC_CURRENT'):
+            _, motor, amps = script.split()
+            self.amps[motor[-1]] = float(amps.split('=')[1])
 
     def request(self, method, params=None):
-        # the live limits at Klipper's defaults: objects/query of toolhead and gcode_move
+        from chopper_autotune.current import expected_current
+        if any('run_current' in (fields or []) for fields in params['objects'].values()):
+            status = {}
+            for name in params['objects']:
+                value = expected_current('2240', self._settings[name], self.amps.get(name[-1]))
+                status[name] = {'run_current': value}
+            return {'status': status}
         return {'status': {'toolhead': {'max_velocity': 500.0, 'max_accel': 3000.0, 'minimum_cruise_ratio': 0.5},
                            'gcode_move': {'speed_factor': 1.0}}}
 
     def gcode_output(self, script):
+        if 'REGISTER=GCONF' in script:
+            return ['GCONF: 00000004 en_spreadcycle=1']
         if script == 'DUMP_TMC STEPPER=stepper_x REGISTER=CHOPCONF':
             return ['// CHOPCONF: 00400053 toff=3 hstrt=5 tpfd=4']
         return []
@@ -261,9 +276,14 @@ def test_the_envelope_calls_a_short_ladder_untested_only_without_a_skip(tmp_path
 
     import chopper_autotune.envelope as env
     kl = StatusKl()
-    kl.request = lambda method, params=None: {'status': {
-        'toolhead': {'max_velocity': 200.0, 'max_accel': 3000.0, 'minimum_cruise_ratio': 0.5},   # set at runtime
-        'gcode_move': {'speed_factor': 1.0}}}
+    request = kl.request
+
+    def limited(method, params=None):
+        reply = request(method, params)
+        if 'toolhead' in reply['status']:
+            reply['status']['toolhead']['max_velocity'] = 200.0
+        return reply
+    kl.request = limited
     monkeypatch.setattr(env, 'detect_hardware', lambda kl_, axis, accel=False: hardware(kl_))
     burst = {}
 
@@ -299,7 +319,7 @@ def test_a_stop_after_a_motor_of_the_envelope_is_not_swallowed(tmp_path, monkeyp
 
     def gcode(script):
         real_gcode(script)
-        if script == 'M204 S3000' and not motors:
+        if script == 'M204 S3000.0' and not motors:
             motors.append('A')
             raise SystemExit(143)                   # CHOPPER_STOP right after motor A
     kl.gcode = gcode
@@ -325,12 +345,12 @@ def test_an_interrupted_current_restore_saves_nothing(tmp_path, monkeypatch, fau
     monkeypatch.setattr(analyze_mod, 'run_save_currents', lambda mk, items, *rest: saved.append(items))
     if fault == 'z-lost':
         kl._settings = dict(SETTINGS, safe_z_home={'z_hop': 10})
-        kl.homed_axes = lambda: '' if 'M204 S3000' in kl.scripts else 'xyz'
+        kl.homed_axes = lambda: '' if 'M204 S3000.0' in kl.scripts else 'xyz'
     real_gcode = kl.gcode
 
     def gcode(script):
         real_gcode(script)
-        if fault == 'stop' and script == 'M204 S3000':
+        if fault == 'stop' and script == 'M204 S3000.0':
             raise SystemExit(143)
         if fault == 'current-write-error' and script.startswith('SET_TMC_CURRENT'):
             raise collect_mod.KlippyError('current write failed')
@@ -346,7 +366,7 @@ def test_an_interrupted_current_restore_saves_nothing(tmp_path, monkeypatch, fau
         assert 'current write failed' in str(error.value)
     else:
         assert 'Z not homed' in str(error.value)
-    assert 'M204 S3000' in kl.scripts
+    assert 'M204 S3000.0' in kl.scripts
     assert 'G28 X Y' not in kl.scripts
     assert gantry_released(kl.scripts[-1], cycle=True)
 
@@ -511,7 +531,7 @@ def test_the_demo_show_stops_at_the_first_stroke_after_klipper_shut_down(monkeyp
     monkeypatch.setattr(demo_mod, 'capture_stream', capture)
     board = SimpleNamespace(kinematics='corexy', center=(130.0, 130.0), kl=StatusKl())
     with pytest.raises(KlipperShutdown):
-        demo_mod._sweep(board, {'x': 58, 'y': 34}, 1000, 100.0, SimpleNamespace(repeats=2))
+        demo_mod._sweep(board, {'x': 58, 'y': 34}, 1000, 100.0, SimpleNamespace(repeats=2, trim=None))
     assert len(strokes) == 1
 
 
@@ -663,7 +683,7 @@ def test_current_strokes_load_a_heavy_bed_as_the_printer_does(monkeypatch):
     monkeypatch.setattr(cur, 'Referee', lambda *a: SimpleNamespace(calibrate=lambda: None,
                                                                      slipped=lambda: 0.0))
     cur.current_tune(kl, build_parser().parse_args(['current', '--motor', 'b', '--yes']))
-    rungs = {float(accel) for script in kl.scripts if script.startswith('G28 X Y\nG90\nM204')
+    rungs = {float(accel) for script in kl.scripts if script.startswith('G90\nM204')
              for accel in re.findall(r'M204 S(\d+)', script)}
     assert rungs == {2000.0}
     assert 'SET_KINEMATICS_LIMIT SCALE=0 X_ACCEL=8000.0 Y_ACCEL=1000000' in kl.scripts

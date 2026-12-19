@@ -24,7 +24,8 @@ from .collect import (MOVE_MARGIN, Hardware, RunStopped, Screen, ThermalGuard, c
                       report_motor_settings, restore_drivers, round_order,
                       run_measurement, set_rail_fields, tell_next, travel_for,
                       untouched_autotune)
-from .current import live_limits, velocity_caps
+from .current import (accel_along, axis_limits, check_xy_path, free_strokes, live_limits,
+                      motion_restores, velocity_caps)
 from .dataset import Dataset, valid_move
 from .klippy import Klippy, KlippyError, find_socket
 from .metrics import vibration_score
@@ -336,16 +337,37 @@ def showcase_together(kl, args) -> int:
     # drivers, which re-energizes a hot one on a stepper without an enable pin
     refuse_blind_z_hop(kl, kl.settings())
     guard.preflight()
-    accel_now = live_limits(kl)['max_accel']        # an M204 left from a print comes back
+    limits = live_limits(kl)
+    settings = kl.settings()
+    check_xy_path(kl, settings, limits)
+    vx, vy = head_velocity(board.kinematics, speed['x'], speed['y'])
+    feed = math.hypot(vx, vy)
+    unit = vx / feed, vy / feed
+    per_axis = axis_limits(kl, board.kinematics)
+    if board.kinematics == 'limited_corexy':
+        refuse_cut(velocity_caps(board.kinematics, unit, limits['max_velocity']),
+                   max(speed.values()), 'the faster belt')
+    else:
+        refuse_cut(velocity_caps(board.kinematics, unit, limits['max_velocity']), feed, 'the head')
+        if per_axis:
+            for axis, cap in zip(MOTORS, per_axis['velocities']):
+                refuse_cut({'max_%s_velocity' % axis: (cap, cap)}, speed[axis], hw[axis].motor)
+    actual = accel_along(board.kinematics, unit, accel, per_axis)
+    peak = math.sqrt(actual * span * MOVE_MARGIN)
+    if peak < feed:
+        print('Short stroke. Belt speeds peak at A %.1f and B %.1f mm/s, below the recorded speeds.'
+              % (speed['x'] * peak / feed, speed['y'] * peak / feed))
+    restores = motion_restores(kl, limits)
     for line in same_rounds:
         screen.tell(line)
     try:
         # home and hold at center with the motors ENABLED (park disables them) for G1 moves
         home_xy(kl, 'G28 X Y\nG90\nM204 S%.0f\nG1 X%.1f Y%.1f F6000\nM400' % (accel, *board.center))
+        free_strokes(kl, settings, limits, restores)
         results = _play(kl, hw, args, tuned, default, screen,
-                        lambda: _sweep(board, speed, accel, span, args, guard.check))
+                        lambda: _sweep(board, speed, actual, span, args, guard.check))
     finally:
-        restore_drivers(kl, [hw[axis] for axis in MOTORS], lambda: kl.gcode('M204 S%.0f' % accel_now))
+        restore_drivers(kl, [hw[axis] for axis in MOTORS], *restores)
     return _verdict(kl, args, results, screen, tuned, default)
 
 
@@ -447,13 +469,13 @@ def head_velocity(kinematics, motor_a, motor_b):
     return float(motor_a), float(motor_b)
 
 
-def _measure_stroke(board, move, duration, magnitudes):
+def _measure_stroke(board, move, duration, magnitudes, trim):
     overflows = board.kl.overflows
     _, data = capture_stream(board, move, duration)
     if board.kl.overflows != overflows:
         print('  sweep failed: lost accelerometer samples')
         return
-    magnitudes.append(vibration_score(data, 0.25)['median_magnitude'])
+    magnitudes.append(vibration_score(data, 0.25 if trim is None else trim)['median_magnitude'])
 
 
 def _sweep(board, speed, accel, span, args, check=lambda: None):
@@ -468,6 +490,7 @@ def _sweep(board, speed, accel, span, args, check=lambda: None):
     # motor through more electrical cycles per pass, so the before/after is longer and clearer
     stroke = span * MOVE_MARGIN
     dx, dy = stroke * vx / feed, stroke * vy / feed
+    feed = min(feed, math.sqrt(stroke * accel))
     check()
     board.kl.gcode('G1 X%.2f Y%.2f F%.0f\nM400' % (cx - dx / 2, cy - dy / 2, feed * 60))
     mags = []
@@ -476,7 +499,7 @@ def _sweep(board, speed, accel, span, args, check=lambda: None):
             check()
             move = 'G1 X%.2f Y%.2f F%.0f' % (hx, hy, feed * 60)
             try:
-                _measure_stroke(board, move, stroke / feed + feed / accel, mags)
+                _measure_stroke(board, move, stroke / feed + feed / accel, mags, args.trim)
             except (KlippyError, ValueError, TimeoutError, OSError) as failure:
                 refuse_after_shutdown(failure)
                 print('  sweep failed: %s' % failure)
@@ -493,7 +516,7 @@ def _rail_sweep(board, motion, feed, accel, stroke, args):
             try:
                 motion(direction, stroke)
                 move = motion.script(direction * stroke, feed, accel)
-                _measure_stroke(board, move, stroke / feed + feed / accel, mags)
+                _measure_stroke(board, move, stroke / feed + feed / accel, mags, args.trim)
             except (KlippyError, ValueError, TimeoutError, OSError) as failure:
                 refuse_after_shutdown(failure)
                 motion.failed(failure)

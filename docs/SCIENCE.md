@@ -168,11 +168,9 @@ What the cross-check put into our own code **[model]**:
 Why 1.8 A on 1.0 A-rated motors? Because at lower currents the printer used to
 skip steps — so we measured the skip threshold instead of guessing at it:
 
-- **The referee.** A skipped step is quantized — one electrical cycle = 4 full
-  steps ≈ 0.8 mm of belt — and always lands as a position offset. Creeping
-  toward an endstop in 0.2 mm moves while polling `QUERY_ENDSTOPS` measures
-  that offset deterministically (`SET_KINEMATIC_POSITION` widens the legal
-  range to ±13 mm; a per-run calibration absorbs the systematic bias).
+- **How the original tests measured lost steps.** Those runs approached
+  one endstop in small steps. A large slip could put even the starting point
+  of that approach beyond the switch. The tool now uses normal XY homing.
 - **The stress.** On coupled-XY kinematics a pure X move splits the load
   between both motors — the honest single-motor worst case is the X=Y
   (motor A) / X=−Y (motor B) diagonal at full machine acceleration through the
@@ -227,15 +225,19 @@ the motor *out* as the bottleneck, so you stop chasing current/register tweaks
 for speed and look at flow and the shaper instead. `CHOPPER_ENVELOPE` reports
 the ceiling (or "not the limit") per motor; it is read-only.
 
-**Making the referee fast enough to sweep.** The original endstop creep stepped
-0.2 mm at a time over ~12 mm — deterministic but slow, and it looks like the
-head is idle. A full envelope sweep would be dozens of such creeps. The fix is a
-two-phase approach: a coarse 2 mm stride until the endstop first trips, then back
-off one stride and creep the last 2 mm at 0.2 mm for the precision. Same trigger
-resolution, ~4× fewer moves — and it speeds up `CHOPPER_CURRENT` too. (The unit
-test for it models the head's *physical* position separately from Klipper's
-belief, so the non-monotonic back-off-and-re-approach is checked faithfully; a
-path-length model would only pass by luck.)
+**How the current test checks residual displacement.** Before applying the
+load, the tool checks the `GET_POSITION` counters on a move 6 mm along X and
+3 mm along Y away from the switches. It stops if the distance error exceeds
+0.05 mm or repeated homing differs by more than 0.1 mm.
+
+After each set of strokes, `G28 X Y` re-establishes both coordinates.
+At the same coordinates, the change in MCU counts is the extra travel
+needed to reach the switches. For CoreXY the X and Y displacements are
+half the sum and half the difference of the belt travels in millimetres.
+The test flags a residual displacement of at least 0.3 mm on either axis.
+Switch repeatability affects the result. Skips that cancel leave no signal.
+The new method has simulator coverage. The measurements above used the
+previous method.
 
 ## Belts: what a diagonal sweep really measures — a falsification
 

@@ -69,6 +69,9 @@ def test_scan_sweeps_on_stock_registers_and_restores(tmp_path, monkeypatch):
         def settings(self):
             return {}
 
+        def absolute_coordinates(self):
+            return True
+
         def stepper_states(self):
             return {'stepper_x': True, 'stepper_y': True, 'stepper_z': True}
 
@@ -76,6 +79,8 @@ def test_scan_sweeps_on_stock_registers_and_restores(tmp_path, monkeypatch):
             self.scripts.append(script)
 
         def gcode_output(self, script):
+            if 'REGISTER=GCONF' in script:
+                return ['GCONF: 00000004 en_spreadcycle=1']
             if 'REGISTER=CHOPCONF' in script:
                 return ['CHOPCONF: 00000622 toff=2 hstrt=2 hend=12']
             return []

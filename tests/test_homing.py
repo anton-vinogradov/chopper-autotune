@@ -34,6 +34,9 @@ class SafeZHomeKl:
     def homed_axes(self):
         return ''.join(axis for axis in 'xyz' if axis in self.homed)
 
+    def absolute_coordinates(self):
+        return True
+
     def stepper_states(self):
         return {'stepper_x': True, 'stepper_y': True, 'stepper_z': True, 'extruder': True}
 
@@ -62,7 +65,7 @@ def run_a_job(kl, moves=PARK_INTERVAL_MOVES * 2 + 1):
     hw = SimpleNamespace(center=(150.0, 150.0), axis_span=300.0)
     try:
         park(kl, hw)
-        before_move = make_parker(kl, hw)
+        before_move = make_parker(kl, hw, rehome=park)
         for _ in range(moves):
             before_move(1, 1.0)                     # periodic mid-run re-homes
     finally:
@@ -113,7 +116,7 @@ def test_a_failed_mid_run_homing_stops_instead_of_climbing():
     kl = SafeZHomeKl(homed='xyz', z=40.0)
     hw = SimpleNamespace(center=(150.0, 150.0), axis_span=300.0)
     park(kl, hw)
-    before_move = make_parker(kl, hw)
+    before_move = make_parker(kl, hw, rehome=park)
     for index in range(PARK_INTERVAL_MOVES):
         before_move(1 if index % 2 else -1, 1.0)     # no drift: re-home on the count
     kl.fail_next_homing = True
@@ -139,14 +142,13 @@ def test_the_extruder_tools_never_switch_z_off():
     assert "SET_STEPPER_ENABLE STEPPER=extruder ENABLE=0" in source
 
 
-def test_the_referee_marks_only_its_own_axis_homed():
-    # SET_KINEMATIC_POSITION marks every axis homed by default: Z too, at a made-up height
+def test_referee_never_homes_after_losing_z_with_a_z_hop():
     from chopper_autotune.current import Referee
-    kl = SafeZHomeKl(homed='xyz', z=40.0)
-    kl.request = lambda method, params=None: {'stepper_x': 'TRIGGERED'}
-    settings = {'stepper_x': {'endstop_pin': 'PA1', 'position_endstop': 0, 'position_max': 300}}
-    Referee(kl, 'x', settings, 150.0).slipped()
-    assert 'SET_KINEMATIC_POSITION X=28.000 SET_HOMED=X' in kl.scripts
+    from test_current import homing_setup
+    kl = SafeZHomeKl(homed='xy')
+    with pytest.raises(ZNotHomed):
+        Referee(kl, homing_setup(), {'max_accel': 1000}).slipped()
+    assert kl.scripts == []
 
 
 def test_the_refusal_keeps_its_instruction_on_the_display():

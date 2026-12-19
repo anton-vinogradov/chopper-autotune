@@ -207,3 +207,19 @@ def test_an_accel_given_runs_the_ladder_as_asked_without_a_per_axis_note(monkeyp
     env.envelope(kl, build_parser().parse_args(['envelope', '--motor', 'a', '--accel', '3000',
                                                 '--dry-run']))
     assert 'mm/s (accel 3000); accel ladder 3000/4500/6000/9000/12000' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('option', ['min-speed', 'max-speed', 'step', 'accel-probe-speed'])
+@pytest.mark.parametrize('value', ['0', '-1'])
+def test_nonpositive_envelope_speeds_do_not_reach_the_printer(option, value, capsys):
+    from chopper_autotune.cli import build_parser
+    with pytest.raises(SystemExit) as failure:
+        build_parser().parse_args(['envelope', '--' + option, value])
+    assert failure.value.code == 2 and '--' + option in capsys.readouterr().err
+
+
+def test_a_reversed_envelope_range_stops_before_reading_the_printer():
+    from chopper_autotune.cli import build_parser
+    from chopper_autotune.envelope import envelope
+    with pytest.raises(SystemExit, match='MIN_SPEED.*MAX_SPEED'):
+        envelope(None, build_parser().parse_args(['envelope', '--min-speed', '200', '--max-speed', '150']))

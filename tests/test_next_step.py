@@ -424,6 +424,8 @@ def run_current(monkeypatch, argv, kinematics='corexy', configured=(1.2, 1.2), a
               'gcode_move': {'speed_factor': 1.0},
               'gcode': {'commands': {'M117': {}, 'M118': {}, 'RESPOND': {}}}}
     settings = {'tmc2209 stepper_%s' % m: {'run_current': amps} for m, amps in zip('xy', configured)}
+    status.update({name: {'run_current': current.expected_current('2209', section)}
+                   for name, section in settings.items()})
     settings.update({'autotune_tmc stepper_' + m: {} for m in autotune})
     kl = SimpleNamespace(gcode=scripts.append, request=lambda method, params=None: {'status': status},
                          settings=lambda: settings)
@@ -444,61 +446,25 @@ def run_current(monkeypatch, argv, kinematics='corexy', configured=(1.2, 1.2), a
     return mk.final, mk.shown, mk
 
 
-def test_a_saved_current_names_the_tune_again_once_it_writes(monkeypatch, capsys):
-    final, shown, mk = run_current(monkeypatch, ['current', '--save'])
-    assert mk.files['printer.cfg'].count('run_current: 0.82') == 2
-    # the final message comes before the write, which may still fail: it names no tune
-    assert final.endswith(' — saving')
-    tune_again = 'The chopper optimum depends on the run current, so tune again: CHOPPER_TUNE SAVE=1'
-    assert mk.console() == [tune_again]
-    assert mk.events.index('RESPOND PREFIX="Chopper:" MSG="%s"' % tune_again) \
-        < mk.events.index('upload printer.cfg')
-    assert tune_again in capsys.readouterr().out.splitlines()
-    assert shown == 'A 0.82A B 0.82A'                     # the display keeps the currents
-    # only a motor whose current changed is tuned again
-    _, _, mk = run_current(monkeypatch, ['current', '--save'], 'cartesian', (1.2, 0.8))
-    assert 'stepper_y]\nrun_current: 0.8\n' in mk.files['printer.cfg']
-    assert mk.console()[-1].endswith(': CHOPPER_TUNE MOTOR=A SAVE=1')
-
-
 @pytest.mark.parametrize('immediate', [False, True])
-def test_common_current_cannot_round_past_the_other_motors_rating(monkeypatch, immediate):
+def test_common_current_needs_review_and_never_rounds_above_a_rating(monkeypatch, immediate):
     from chopper_autotune import analyze
     argv = ['current', '--min-current', '0.2']
     if immediate:
         argv.append('--save')
     final, _, mk = run_current(monkeypatch, argv, configured=(0.836, 0.838))
-    if not immediate:
-        mk.settings = lambda: analyze.file_settings(mk.list_config_files(), mk.download_config)
-        monkeypatch.setattr(analyze, 'Moonraker', lambda url: mk)
-        analyze.run_save_latest(pasted(reviewed_save('B')))
-    assert mk.files['printer.cfg'].count('run_current: 0.836\n') == 2
+    assert mk.events == []
     assert 'B run_current 0.838 A -> 0.836 A' in final
-
-
-def test_a_current_the_config_cannot_take_names_no_tune(monkeypatch):
-    # Klipper merges a section declared in two files; the tool refuses to guess which to edit
-    twice = Config((1.2, 1.2))
-    twice.files['steppers.cfg'] = '[tmc2209 stepper_x]\nrun_current: 1.2\n'
-    twice.files['printer.cfg'] = '[include steppers.cfg]\n' + twice.files['printer.cfg']
-    with pytest.raises(SystemExit, match='found in several files'):
-        run_current(monkeypatch, ['current', '--save'], config=twice)
-    assert twice.final.endswith(' — saving')
-    assert 'CHOPPER_TUNE' not in twice.final and twice.console() == []
-    assert not [event for event in twice.events if event.startswith('upload ')]
-
-
-def test_a_current_under_autotune_names_no_tune_of_its_motor(monkeypatch):
-    # klipper_tmc_autotune writes its own chopper at every start: TUNE SAVE=1 refuses there
-    _, _, mk = run_current(monkeypatch, ['current', '--save'], autotune='x')
-    assert mk.console() == ['The chopper optimum depends on the run current, so tune again: '
-                            'CHOPPER_TUNE MOTOR=B SAVE=1']
-    _, _, mk = run_current(monkeypatch, ['current', '--save'], autotune='xy')
-    assert mk.files['printer.cfg'].count('run_current: 0.82') == 2 and mk.console() == []
+    assert final.endswith(' — to save: ' + reviewed_save('B'))
+    mk.settings = lambda: analyze.file_settings(mk.list_config_files(), mk.download_config)
+    monkeypatch.setattr(analyze, 'Moonraker', lambda url: mk)
+    analyze.run_save_latest(pasted(reviewed_save('B')))
+    assert mk.files['printer.cfg'].count('run_current: 0.836\n') == 2
 
 
 @pytest.mark.parametrize('argv, motors', [
     (['current'], 'AB'),
+    (['current', '--save'], 'AB'),
     (['current', '--motor', 'b', '--margin', '2.5', '--min-current', '0.35', '--resolution',
       '0.02', '--accel', '2500'], 'B'),
     (['current', '--motor', 'ab', '--per-motor'], 'AB'),

@@ -249,9 +249,16 @@ def show_of_both(monkeypatch, tmp_path, sweeps: list, b: dict = TUNED):
     sweeps = iter(sweeps)
     monkeypatch.setattr(demo_module, '_sweep', lambda *a, **kw: next(sweeps))
     sent = []
+
+    def dump(self, script):
+        if 'REGISTER=GCONF' in script:
+            return ['GCONF: 00000004 en_spreadcycle=1']
+        fields = TUNED if 'stepper_x' in script else b
+        return ['CHOPCONF: 00000000 ' + ' '.join('%s=%s' % item for item in fields.items())]
+
     kl = type('K', (), {'gcode': lambda self, s: sent.append(s),
                         'request': lambda self, *args: LIVE,
-                        'gcode_output': lambda self, s: [],
+                        'gcode_output': dump,
                         'subscribe_accel': lambda self, chip: None,
                         'settings': lambda self: {},          # no driver sections: guard idle
                         'is_printing': lambda self: False})()
@@ -888,3 +895,12 @@ def test_the_defaults_round_takes_the_driver_stock_tpfd_and_its_limits():
     with pytest.raises(RunStopped, match='DEFAULT=tbl2_toff4_hstrt7_hend9: hstrt \\+ hend'):
         demo_module.before_registers(Namespace(default=tmc.Chopper(2, 4, 7, 9)), tmc.DRIVERS['2660'])
 
+
+@pytest.mark.parametrize('flag, value', [
+    ('trim', '-0.25'), ('trim', '0.5'), ('trim', '0.6'), ('trim', 'nan'),
+    ('trim', 'inf'), ('iterations', '0'), ('rounds', '0'), ('repeats', '-1'),
+    ('accel', 'nan'), ('measure-time', '0')])
+def test_demo_rejects_an_invalid_measurement_before_connecting(flag, value, capsys):
+    with pytest.raises(SystemExit) as failure:
+        build_parser().parse_args(['demo', '--' + flag, value])
+    assert failure.value.code == 2 and '--' + flag in capsys.readouterr().err

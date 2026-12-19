@@ -134,9 +134,9 @@ def test_a_demo_of_a_rail_plays_both_sets_on_every_driver_and_puts_the_printer_b
     assert front.moves == []                                # no FORCE_MOVE
     assert not [line for script in front.scripts for line in script.split('\n')
                 if line.startswith('SET_STEPPER_ENABLE') and line.endswith('ENABLE=0')]
-    # each driver of the rail read once for registers set live (refuse_set_live)
+    # Read each driver before motion and verify the restored registers before the final G28.
     assert [line for script in front.scripts for line in script.split('\n')
-            if line.startswith('DUMP_TMC') and line.endswith('CHOPCONF')] == [
+            if line.startswith('DUMP_TMC') and line.endswith('CHOPCONF')] == 2 * [
         'DUMP_TMC STEPPER=%s REGISTER=CHOPCONF' % section.split()[1]
         for section in rail_sections(printer, axis)]
     root = demo_root()
@@ -579,7 +579,7 @@ def test_a_demo_report_of_both_motors_says_once_to_sync_the_pair_it_skipped_befo
 
 
 @pytest.mark.parametrize('source', SOURCES)
-def test_a_demo_of_a_rail_with_no_speed_to_reuse_reads_its_drivers_once(source, monkeypatch):
+def test_a_rail_demo_checks_each_driver_before_the_scan_and_after_restore(source, monkeypatch):
     # before the resonance scan, which ends on the registers of the config
     require(source)
     front = klipper_front.Front(source, tuned_cfg(awd_cfg('meijjaa'), '5160'))
@@ -588,7 +588,7 @@ def test_a_demo_of_a_rail_with_no_speed_to_reuse_reads_its_drivers_once(source, 
     assert run_demo(front, monkeypatch, ['--motor', 'a', '--rounds', '1', '--repeats', '1']) == 0
     assert_clean(front)
     assert [line for script in front.scripts for line in script.split('\n')
-            if line.startswith('DUMP_TMC') and line.endswith('CHOPCONF')] == [
+            if line.startswith('DUMP_TMC') and line.endswith('CHOPCONF')] == 2 * [
         'DUMP_TMC STEPPER=%s REGISTER=CHOPCONF' % stepper for stepper in ('stepper_x', 'stepper_x1')]
 
 

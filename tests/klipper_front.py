@@ -278,6 +278,7 @@ class Stepper:
     def __init__(self, name: str):
         self.name = name
         self.active_callbacks = []
+        self.commanded = self.mcu = 0.
 
     def get_name(self, short=False):
         if short and self.name.startswith('stepper_'):
@@ -296,7 +297,10 @@ class Stepper:
         return False, 0
 
     def get_mcu_position(self, *args):
-        return 0
+        return round(self.mcu)
+
+    def get_commanded_position(self):
+        return self.commanded
 
     def mcu_to_commanded_position(self, position):
         return 0.
@@ -420,14 +424,36 @@ class Kinematics:
                 raise move.move_error()
         for index in range(3):
             self.head[index] += move.axes_d[index]
+        self.count_steps(move.axes_d[:3], move.end_pos)
         self.front.step(self.front.turned(move.axes_d[:3]))
+
+    def get_steppers(self):
+        return [self.front.steppers[name] for axis in 'xyz' for name in self.front.rail(axis)]
+
+    def calc_position(self, positions):
+        x, y, z = (positions.get('stepper_' + axis, 0.) for axis in 'xyz')
+        return [(x + y) / 2, (x - y) / 2, z] if self.front.coupled else [x, y, z]
+
+    def count_steps(self, delta, newpos):
+        # MCU steps count commanded motion through homing, independently of position resets.
+        for axis, distance, target in zip('xyz', self.front.signed_belts(delta),
+                                          self.front.signed_belts(newpos[:3])):
+            for name in self.front.rail(axis):
+                stepper = self.front.steppers[name]
+                stepper.mcu += distance / self.front.microstep(axis)
+                stepper.commanded = target
 
     def set_position(self, newpos, homing_axes=''):
         """A homing puts the head where Klipper counts it; SET_KINEMATIC_POSITION only
         changes the count."""
         axes = ''.join('xyz'[axis] if isinstance(axis, int) else axis for axis in homing_axes)
+        delta = [0., 0., 0.]
         if self.front.homing:
-            self.head = list(newpos[:3])
+            for axis in axes:
+                index = 'xyz'.index(axis)
+                delta[index] = newpos[index] - self.head[index]
+                self.head[index] = newpos[index]
+        self.count_steps(delta, newpos)
         self.homed += ''.join(axis for axis in axes if axis not in self.homed)
 
     def clear_homing_state(self, axes):
@@ -787,10 +813,15 @@ class Front:
     def belts(self, head) -> dict:
         """How far (or how fast) each rail's belt runs for the head's x, y, z: CoreXY's X
         rail runs x+y, its Y rail x-y (corexy.py)."""
+        return {axis: abs(belt) for axis, belt in zip('xyz', self.signed_belts(head))}
+
+    @property
+    def coupled(self):
+        return self.fileconfig.get('printer', 'kinematics').endswith(('corexy', 'hbot'))
+
+    def signed_belts(self, head):
         x, y, z = head
-        if self.fileconfig.get('printer', 'kinematics').endswith(('corexy', 'hbot')):
-            return {'x': abs(x + y), 'y': abs(x - y), 'z': abs(z)}
-        return {'x': abs(x), 'y': abs(y), 'z': abs(z)}
+        return (x + y, x - y, z) if self.coupled else (x, y, z)
 
     def microstep(self, axis: str) -> float:
         """How far the belt of an axis's rail runs on one microstep."""
@@ -896,6 +927,9 @@ class Front:
         self.scripts.append(script)
         try:
             self.gcode.run_script(script)
+            if script.startswith('SET_HEATER_TEMPERATURE HEATER=extruder TARGET=') and (
+                    self.printer.objects['extruder'].target_temp > 0):
+                self.printer.reactor.pause(self.printer.reactor.monotonic() + 1.)
             return None
         except self.printer.command_error as why:
             return str(why)

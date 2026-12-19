@@ -52,3 +52,8 @@ def test_transients_counts_real_clicks_only():
     result = transients(spiky)
     assert result['clicks'] == 1
     assert result['peak_ratio'] > 15
+
+
+def test_a_trimmed_capture_needs_two_samples_for_a_duration():
+    with pytest.raises(ValueError, match='two'):
+        vibration_score(np.zeros((3, 4)), 0.49)

@@ -11,12 +11,12 @@ import math
 from . import tmc
 from .collect import (ForceMove, GantryUnhomed, Hardware, RegistersStuck, RunStopped,
                       ThermalGuard, autotune_goal,
-                      driver_of, exit_spreadcycle, gear_factor, home_xy, motor_label, rail_steppers,
-                      rail_twins, refuse_after_shutdown, refuse_blind_z_hop, refuse_if_printing,
+                      confirm_home_registers, driver_of, exit_spreadcycle, gear_factor, home_xy, motor_label,
+                      rail_steppers, rail_twins, refuse_after_shutdown, refuse_blind_z_hop, refuse_if_printing,
                       restore_chopper, restore_drivers, run_restore,
                       set_rail_fields, travel_for, xy_driver_sections)
 from .current import (accel_along, axis_limits, belt_cap, config_limits, free_strokes, live_limits,
-                      stress_vector, velocity_caps, velocity_needs)
+                      motion_restores, stress_vector, velocity_caps, velocity_needs)
 from .klippy import Klippy, KlippyError
 
 KINEMATICS = ('cartesian', 'limited_cartesian', 'corexy', 'limited_corexy')
@@ -434,7 +434,7 @@ class RailMove:
         self.guard.preflight()
         try:
             self.limits = limits = live_limits(kl)
-            self.restores.append(lambda: kl.gcode('M204 S%s' % limits['max_accel']))
+            self.restores.extend(motion_restores(kl, limits))
             self.clear_mesh()
             self.home()
             freed = len(self.restores)
@@ -523,6 +523,8 @@ class RailMove:
                 restore_chopper(kl, drive)
             for drive in self.drives:
                 exit_spreadcycle(kl, drive)
+            for drive in self.drives:
+                confirm_home_registers(kl, drive)
             for step in self.freed:
                 step()
         except KlippyError as failure:

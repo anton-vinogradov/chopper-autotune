@@ -6,7 +6,7 @@ import pytest
 from chopper_autotune import analyze, cli, dataset
 from chopper_autotune.analyze import run_save, run_save_currents
 from chopper_autotune.moonraker import MoonrakerError
-from test_save import A, AUTOSAVE, B, BEFORE_SAVE, E, EXTRA_CFG, X, Y, FakeMoonraker, console, read
+from test_save import A, AUTOSAVE, B, BEFORE_SAVE, E, EXTRA_CFG, X, Y, FakeMoonraker, console, extruder_for, read
 
 
 @pytest.fixture
@@ -17,7 +17,7 @@ def series(monkeypatch):
     run_save_currents(mk, [('2209', 'stepper_x', 0.8)])
     mk.files['printer.cfg'] += AUTOSAVE
     run_save(mk, [(X, A), (Y, B)])
-    run_save(mk, [], {'driver': '2209', 'fields': E.fields()})
+    run_save(mk, [], extruder_for(mk))
     run_save_currents(mk, [('2209', 'stepper_x', 0.7)])
     mk.scripts.clear()
     mk.uploads.clear()
@@ -275,7 +275,7 @@ def test_an_old_single_save_is_the_first_known_step(legacy, another_save):
 def test_closing_a_series_keeps_new_measurements_on_an_already_restored_axis(legacy, extruder):
     cli.main(['restore', 'BACKUP=1'])
     if extruder:
-        run_save(legacy, [], {'driver': '2209', 'fields': E.fields()})
+        run_save(legacy, [], extruder_for(legacy))
     current = dataset.RESULTS_HOME / 'current.json'
     current.write_text('{"A": {"recommended": 0.9}}')
     restored = analyze.last_restore('A')

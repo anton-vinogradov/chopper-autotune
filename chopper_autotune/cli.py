@@ -56,7 +56,7 @@ def _save_motors(text: str) -> str:
 
 
 def _speed(text: str) -> int:
-    """SPEED of TUNE and DEMO: one motor's resonance speed, whole mm/s as a scan finds it."""
+    """One speed or speed increment in whole mm/s."""
     try:
         value = int(text)
     except ValueError:
@@ -90,6 +90,27 @@ def _max_hysteresis(text: str) -> int:
     if value > tmc.HYST_CAP:
         raise argparse.ArgumentTypeError('expected %d at most, the datasheet maximum'
                                          % tmc.HYST_CAP)
+    return value
+
+
+def _count(text: str) -> int:
+    value = int(text)
+    if value < 1:
+        raise argparse.ArgumentTypeError('expected a whole number of at least 1')
+    return value
+
+
+def _positive(text: str) -> float:
+    value = float(text)
+    if not 0 < value < float('inf'):
+        raise argparse.ArgumentTypeError('expected a finite value above zero')
+    return value
+
+
+def _trim(text: str) -> float:
+    value = float(text)
+    if not 0 <= value < 0.5:
+        raise argparse.ArgumentTypeError('expected a fraction from 0 up to but excluding 0.5')
     return value
 
 
@@ -300,7 +321,7 @@ def build_parser() -> argparse.ArgumentParser:
     u.add_argument('--tpfd', type=_tpfd, default=tmc.SEARCH_SPACE.tpfd,
                    help='TPFD range (TMC2240/5160 only), default %s' % tmc.SEARCH_SPACE.tpfd.text())
     add_hearing(u)
-    u.add_argument('--accel', type=float, default=None,
+    u.add_argument('--accel', type=_positive, default=None,
                    help='acceleration of the speed scan and the register search, '
                         'default printer max_accel / 10 (can be higher on a two-motor axis, '
                         'see README)')
@@ -331,9 +352,9 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument('--iterations', type=int, default=1, help='repeats per combination, default 1')
     c.add_argument('--validate', type=int, default=3,
                    help='re-measure top N candidates with extra runs before recommending (0 = off)')
-    c.add_argument('--measure-time', type=float, default=1.25, help='cruise time per move in seconds')
-    c.add_argument('--accel', type=float, default=None, help='acceleration, default printer max_accel / 10 (can be higher on a two-motor axis, see README)')
-    c.add_argument('--trim', type=float, default=None,
+    c.add_argument('--measure-time', type=_positive, default=1.25, help='cruise time per move in seconds')
+    c.add_argument('--accel', type=_positive, default=None, help='acceleration, default printer max_accel / 10 (can be higher on a two-motor axis, see README)')
+    c.add_argument('--trim', type=_trim, default=None,
                    help='guard fraction of the cruise window (stream, default 0.1); '
                         'with --csv: fraction of the whole capture (default 0.25)')
     c.add_argument('--dataset', default=None, help='dataset directory; pass an existing one to resume')
@@ -352,10 +373,10 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument('--max-speed', type=int, default=120)
     f.add_argument('--step', type=int, default=2, help='speed increment in mm/s, default 2')
     f.add_argument('--iterations', type=int, default=1)
-    f.add_argument('--measure-time', type=float, default=1.0,
+    f.add_argument('--measure-time', type=_positive, default=1.0,
                    help='target cruise time per move; shrinks at high speeds to fit the axis')
-    f.add_argument('--accel', type=float, default=None, help='acceleration, default printer max_accel / 10 (can be higher on a two-motor axis, see README)')
-    f.add_argument('--trim', type=float, default=None)
+    f.add_argument('--accel', type=_positive, default=None, help='acceleration, default printer max_accel / 10 (can be higher on a two-motor axis, see README)')
+    f.add_argument('--trim', type=_trim, default=None)
     f.add_argument('--dataset', default=None, help='dataset directory; pass an existing one to resume')
     add_raw(f, default=False)
     f.add_argument('--dry-run', action='store_true')
@@ -374,11 +395,11 @@ def build_parser() -> argparse.ArgumentParser:
                     help='your usual print speed (mm/s): flags whether it sits on a resonance '
                          'and names the quieter speeds nearby')
     mp.add_argument('--iterations', type=int, default=1)
-    mp.add_argument('--measure-time', type=float, default=1.0,
+    mp.add_argument('--measure-time', type=_positive, default=1.0,
                     help='target cruise time per move; shrinks at high speeds to fit the axis')
-    mp.add_argument('--accel', type=float, default=None,
+    mp.add_argument('--accel', type=_positive, default=None,
                     help='acceleration, default printer max_accel / 4 (reaches print speeds)')
-    mp.add_argument('--trim', type=float, default=None)
+    mp.add_argument('--trim', type=_trim, default=None)
     mp.add_argument('--dataset', default=None, help='dataset directory; pass an existing one to resume')
     add_raw(mp, default=False)
     mp.add_argument('--dry-run', action='store_true')
@@ -417,26 +438,26 @@ def build_parser() -> argparse.ArgumentParser:
                    help='the "before" config as tbl,toff,hstrt,hend (default: the driver\'s Klipper stock registers)')
     d.add_argument('--report', action='store_true',
                    help='measured numbers (defaults vs tuned, Nx quieter) instead of the audible showcase')
-    d.add_argument('--iterations', type=int, default=4,
+    d.add_argument('--iterations', type=_count, default=4,
                    help='--report: rounds, default 4. Each round measures the defaults and the '
                         'tuned registers. Use an even count. If the vibration rises during the '
                         'run, an odd count makes the tuned registers look worse than they are '
                         '(see README)')
-    d.add_argument('--rounds', type=int, default=4,
+    d.add_argument('--rounds', type=_count, default=4,
                    help='showcase: rounds, default 4; each round plays the defaults and the '
                         'tuned registers. Use an even count. With an odd count, vibration that '
                         'rises during the run makes the tuned registers look worse than they '
                         'are (see README)')
-    d.add_argument('--repeats', type=int, default=4, help='showcase: moves per config per round, default 4')
-    d.add_argument('--measure-time', type=float, default=1.0,
+    d.add_argument('--repeats', type=_count, default=4, help='showcase: moves per config per round, default 4')
+    d.add_argument('--measure-time', type=_positive, default=1.0,
                    help='target cruise time per move in seconds, default 1.0; shrinks at high '
                         'speeds to fit the axis. Used with --motor a or b, or with --report. In the '
                         'show of both motors on a two-motor axis, a longer --measure-time can also '
                         'raise the default acceleration (see README)')
-    d.add_argument('--accel', type=float, default=None,
+    d.add_argument('--accel', type=_positive, default=None,
                    help='acceleration, default printer max_accel / 10 (can be higher on a '
                         'two-motor axis, see README)')
-    d.add_argument('--trim', type=float, default=None)
+    d.add_argument('--trim', type=_trim, default=None)
     d.add_argument('--socket', default=None)
     d.add_argument('--dry-run', action='store_true')
 
@@ -529,11 +550,11 @@ def build_parser() -> argparse.ArgumentParser:
                      help='positive search floor in amps up to the lowest selected run_current, default 0.3')
     cur.add_argument('--resolution', type=float, default=0.05,
                      help='threshold resolution in amps, at least 0.001, default 0.05')
-    cur.add_argument('--accel', type=float, default=None,
+    cur.add_argument('--accel', type=_positive, default=None,
                      help='stress acceleration, default the printer\'s own: max_accel, on Kalico\'s '
                           'limited_* what the per-axis limits give the stroke')
     cur.add_argument('--save', action='store_true',
-                     help='write the recommended run_current into the config and restart')
+                     help='show the reviewed save command for run_current (no automatic write)')
     cur.add_argument('--socket', default=None)
     cur.add_argument('--url', default='http://127.0.0.1:7125')
     cur.add_argument('--dry-run', action='store_true')
@@ -565,12 +586,12 @@ def build_parser() -> argparse.ArgumentParser:
     env = sub.add_parser('envelope', help='motor torque ceiling: top speed and acceleration '
                                           'before skipped steps, at the configured run current')
     add_motor(env, True, 'motor a/b/ab (a=stepper_x, b=stepper_y); default ab')
-    env.add_argument('--min-speed', type=int, default=150, help='speed ladder start in mm/s, default 150')
-    env.add_argument('--max-speed', type=int, default=350, help='speed ladder end in mm/s, default 350')
-    env.add_argument('--step', type=int, default=50, help='speed ladder increment in mm/s, default 50')
-    env.add_argument('--accel-probe-speed', type=int, default=150,
+    env.add_argument('--min-speed', type=_speed, default=150, help='speed ladder start in mm/s, default 150')
+    env.add_argument('--max-speed', type=_speed, default=350, help='speed ladder end in mm/s, default 350')
+    env.add_argument('--step', type=_speed, default=50, help='speed ladder increment in mm/s, default 50')
+    env.add_argument('--accel-probe-speed', type=_speed, default=150,
                      help='fixed speed for the acceleration sweep in mm/s, default 150')
-    env.add_argument('--accel', type=float, default=None,
+    env.add_argument('--accel', type=_positive, default=None,
                      help='speed-sweep acceleration and accel-ladder base, default the printer\'s '
                           'own: max_accel, on Kalico\'s limited_* what the per-axis limits give '
                           'the stroke')

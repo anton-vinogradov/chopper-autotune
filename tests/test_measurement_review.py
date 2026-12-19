@@ -119,7 +119,7 @@ def test_measurement_review_expires_after_a_slope_change(monkeypatch, kind, pin,
     cfg = printer_cfg(driver='2240', extra=hotend)
     mk = klipper_front.FrontMoonraker(SOURCES[-1], cfg)
     monkeypatch.setattr(analyze, 'Moonraker', lambda url: mk)
-    record = measure(mk, kind)
+    record = measure(mk, kind, *(['--hend', '2'] if kind == 'extruder' else []))
     option = 'uart_pin: ' + pin
     mk.files['printer.cfg'] = cfg.replace(option, option + '\ndriver_SLOPE_CONTROL: 3')
     with pytest.raises(SystemExit, match='slope_control on motor ' + motor):
@@ -205,3 +205,131 @@ def test_invalid_current_search_stops_before_moving(printer, param, value):
     with pytest.raises(SystemExit, match=param.upper().replace('-', '_')):
         measure(printer, 'current', '--' + param, value)
     assert not printer.front.scripts and not review.path().exists()
+
+
+@pytest.mark.parametrize('immediate', [False, True])
+def test_equal_vibration_keeps_owner_outside_the_grid(printer, monkeypatch, immediate):
+    # The edge penalty and hearing can separate scores even on identical measurements.
+    cfg = printer_cfg(extra=TUNED_HOTEND.replace('TOFF: 4', 'TOFF: 5'))
+    mk = klipper_front.FrontMoonraker(printer.source, cfg)
+    monkeypatch.setattr('chopper_autotune.moonraker.Moonraker', lambda url: mk)
+    monkeypatch.setattr(mk.front, 'vibration', lambda move: 100.)
+    record = measure(mk, 'extruder', *(['--save'] if immediate else []))
+    assert not mk.uploads and not mk.restarts
+    assert not record.get('motors')
+    assert extruder.load_winner_state()['fields']['toff'] == 5
+
+
+def test_extruder_needs_no_x_driver(printer):
+    cfg = re.sub(r'\[tmc2209 stepper_x\][^\[]+', '', printer_cfg(extra=HOTEND))
+    mk = klipper_front.FrontMoonraker(printer.source, cfg)
+    assert measure(mk, 'extruder')['motors'] == 'E'
+
+
+@pytest.mark.parametrize('during_heat', [False, True])
+def test_extruder_leaves_temporary_registers_alone(printer, monkeypatch, during_heat):
+    front = printer.front
+    change = 'SET_TMC_FIELD STEPPER=extruder FIELD=toff VALUE=5'
+    if during_heat:
+        wait = extruder.wait_for_heat
+
+        def change_during_heat(*args):
+            wait(*args)
+            front.run(change)
+
+        monkeypatch.setattr(extruder, 'wait_for_heat', change_during_heat)
+    else:
+        front.run(change)
+    with pytest.raises(collect.RunStopped, match='TOFF'):
+        measure(printer, 'extruder')
+    assert front.chips['tmc2209 extruder'].chopper()['toff'] == 5
+    assert not front.moves and not front.printer.objects['extruder'].target_temp
+    if not during_heat:
+        assert not any('SET_HEATER_TEMPERATURE' in s for s in front.scripts)
+
+
+def test_overflow_aborts_the_extruder_and_retires_the_previous_winner(printer, monkeypatch):
+    assert measure(printer, 'extruder')['motors'] == 'E'
+    stream = extruder.capture_stream
+    calls = []
+
+    def lost(hw, *args, **kwargs):
+        data = stream(hw, *args, **kwargs)
+        calls.append(True)
+        hw.kl.overflows += 1
+        return data
+
+    monkeypatch.setattr(extruder, 'capture_stream', lost)
+    with pytest.raises(collect.RunStopped, match='overflow'):
+        measure(printer, 'extruder')
+    assert len(calls) == 1 and not printer.front.printer.objects['extruder'].target_temp
+    assert not review.path().exists() and extruder.load_winner_state() is None
+    assert main(['save', 'MOTOR=E']) == 0
+    assert not printer.uploads and not printer.restarts
+
+
+@pytest.mark.parametrize('change', ['legacy', 'incomplete', 'current', 'file'])
+def test_unreviewed_extruder_save_requires_the_same_complete_comparison(printer, monkeypatch, change):
+    record = measure(printer, 'extruder')
+    state = extruder.load_winner_state()
+    if change == 'legacy':
+        state = {'driver': state['driver'], 'fields': state['fields']}
+        dataset.save_json(extruder.STATE, state)
+        command = review.publish_measurement('extruder', printer.settings(), 'E', state, record['lines'])
+        with pytest.raises(SystemExit, match='comparison'):
+            main(['save', *command.split()[1:]])
+    elif change == 'incomplete':
+        state['comparison'][0]['magnitudes'].pop()
+        dataset.save_json(extruder.STATE, state)
+    elif change == 'current':
+        settings = printer.settings()
+        settings['tmc2209 extruder']['run_current'] = .7
+        monkeypatch.setattr(printer, 'settings', lambda: settings)
+    else:
+        printer.files['printer.cfg'] = printer.files['printer.cfg'].replace('run_current: 0.5',
+                                                                          'run_current: 0.7')
+    with pytest.raises(SystemExit, match='comparison|run_current'):
+        main(['save', 'MOTOR=E'])
+    assert not printer.uploads and not printer.restarts
+
+
+@pytest.mark.parametrize('fault', ['loaded config', 'pending edit', 'result', None])
+def test_extruder_auto_save_checks_the_same_result_after_cleanup(printer, monkeypatch, fault):
+    monkeypatch.setattr('chopper_autotune.moonraker.Moonraker', lambda url: printer)
+    original = analyze.active_config_files
+
+    def files(mk):
+        if fault == 'pending edit':
+            mk.files['printer.cfg'] = mk.files['printer.cfg'].replace('run_current: 0.5', 'run_current: 0.7')
+        elif fault == 'result':
+            dataset.save_json(extruder.STATE, {})
+        return original(mk)
+
+    if fault == 'loaded config':
+        settings = printer.settings()
+        settings['extruder']['microsteps'] = 32
+        monkeypatch.setattr(printer, 'settings', lambda: settings)
+    monkeypatch.setattr(analyze, 'active_config_files', files)
+    if fault:
+        with pytest.raises(SystemExit, match='microsteps|run_current|review expired'):
+            measure(printer, 'extruder', '--save')
+        assert not printer.uploads and not printer.restarts
+    else:
+        assert not measure(printer, 'extruder', '--save')
+        assert printer.restarts == 1 and printer.settings()['tmc2209 extruder']['driver_toff'] == 4
+
+
+def test_stopping_during_the_next_heat_retires_the_previous_extruder_result(printer, monkeypatch):
+    assert measure(printer, 'extruder')['motors'] == 'E'
+
+    def stop(*args):
+        raise SystemExit(143)
+
+    monkeypatch.setattr(extruder, 'wait_for_heat', stop)
+    with pytest.raises(SystemExit) as stopped:
+        measure(printer, 'extruder')
+    assert stopped.value.code == 143
+    assert not review.path().exists() and extruder.load_winner_state() is None
+    assert not printer.front.printer.objects['extruder'].target_temp
+    assert main(['save', 'MOTOR=E']) == 0
+    assert not printer.uploads and not printer.restarts
