@@ -4,7 +4,7 @@ from __future__ import annotations
 import json
 import math
 
-from . import dataset, review
+from . import dataset, review, verification_report
 
 
 def run_id(run: dict) -> str:
@@ -100,10 +100,11 @@ def finish(plan: dict, result: dict, previous: dict):
     unfinished = set(previous.get('unfinished', []))
     if 'incomplete' not in result['issues']:
         unfinished.difference_update(plan['speeds'])
-    _store(plan, issues, unfinished, lower=result['outcome'] == 'lower')
+    _store(plan, issues, unfinished, lower=result['outcome'] == 'lower',
+           spread=verification_report.panel_lines(result))
 
 
-def _store(plan: dict, issues: list, unfinished: set, revision: str | None = None, *, lower=False):
+def _store(plan: dict, issues: list, unfinished: set, revision: str | None = None, *, lower=False, spread=None):
     motor, key = plan['motor'], plan['run']
     pending = dataset.load_json(review.path())
     if not isinstance(pending, dict) or pending.get('id') != plan['tune']:
@@ -140,6 +141,17 @@ def _store(plan: dict, issues: list, unfinished: set, revision: str | None = Non
     else:
         passed.pop(motor, None)
     panel['verify_lower'] = passed
+    # Display only the latest measurements. An older warning may still be in force.
+    lines = pending.get('verify_repeatability')
+    lines = dict(lines) if isinstance(lines, dict) else {}
+    if spread:
+        lines[motor] = spread
+    else:
+        lines.pop(motor, None)
+    if lines:
+        panel['verify_repeatability'] = lines
+    else:
+        panel.pop('verify_repeatability', None)
     if revision:
         panel['verify_revision'] = revision
     if pending != panel:

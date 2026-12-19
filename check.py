@@ -11,7 +11,7 @@ from pathlib import Path
 if __name__ == '__main__':
     sys.dont_write_bytecode = True
 
-from chopper_autotune import __version__, check_host, check_results, tmc, verification_report
+from chopper_autotune import __version__, check_host, check_results, repeats, tmc, verification_report
 from chopper_autotune.dataset import RESULTS_HOME, written
 
 
@@ -132,6 +132,8 @@ def show_run(run):
                              else 'custom Demo baseline')
             print('  %(speed)d mm/s %(direction)s vs %(reference)s: %(change_pct)+.1f%% mean '
                   '(%(pairs)d pairs)' % dict(row, reference=reference))
+            if 'repeatability' in row:
+                print('    Range vs %s %s' % (reference, repeats.describe(row['repeatability'])))
         if run.get('whine_risk'):
             print('  Estimated whine risk:', ', '.join(
                 name for name, risk in run['whine_risk'].items() if risk) or 'none flagged')

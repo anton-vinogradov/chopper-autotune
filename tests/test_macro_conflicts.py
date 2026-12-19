@@ -751,6 +751,7 @@ def test_the_panel_saves_the_tune_it_showed_and_displays_the_loaded_result_after
     tune_through(review_printer, monkeypatch, _gcode_args(params, boolean_flags(build_parser())))
     buttons_of(panel)['Results'].tap()
     assert panel.status.markup.count('60 mm/s') == 2 and '4/4' in panel.status.markup
+    assert panel.status.markup.count('Range vs yours: forward') == 2
     buttons_of(panel)['Keep settings'].tap()
     assert len(panel.sent) == 1 and not review_printer.uploads and not review_printer.restarts
     buttons_of(panel)['Results'].tap()
@@ -799,6 +800,17 @@ def test_verify_warnings_precede_tune_in_results_and_the_save_question(built_pan
     (command, confirm), = panel.sent
     assert confirm.startswith(warnings) and 'anyway' in confirm and 'restart Klipper' in confirm
     assert command == 'CHOPPER_SAVE MOTOR=AB REVIEW=' + tune_review.warning_id(review)
+
+
+@pytest.mark.parametrize('bad', [[], {'B': 'bad'}, {'B': ['bad', None]}, {'B': ['bad\nline']}])
+def test_bad_repeatability_details_cannot_hide_a_verify_warning(built_panel, tmp_path, bad):
+    panel = built_panel('')
+    warning = 'Verify B was inconclusive. Keep your settings for now.'
+    review = dict(REVIEW, verify_warnings={'B': warning}, verify_repeatability=bad)
+    (tmp_path / 'review.json').write_text(json.dumps(review))
+    buttons_of(panel)['Results'].tap()
+    assert warning in panel.status.markup and 'bad' not in panel.status.markup
+    assert 'Save B' in buttons_of(panel)
 
 
 def test_a_repeat_with_the_same_warning_uses_a_new_confirmation_code(built_panel, tmp_path):
@@ -855,8 +867,29 @@ def test_results_show_only_the_motors_and_speeds_that_passed_verify(
     capsys.readouterr()
     verify_worse_return(verify_printer, capsys)
     buttons_of(tune_panel)['Results'].tap()
-    assert success in tune_panel.status.markup and '50 mm/s reverse' in tune_panel.status.markup
+    assert success in tune_panel.status.markup
+    assert 'Vibration rose at 50 mm/s reverse' in tune_panel.status.markup
     assert 'Only one speed' not in tune_panel.status.markup
+
+
+def test_results_show_the_latest_ranges_per_motor_without_losing_a_warning(tune_panel, verify_printer, capsys):
+    verify_worse_return(verify_printer, capsys)
+    assert main(preview(['verify', 'MOTOR=B', 'SPEEDS=50'])) == 0
+    assert main(preview(['verify', 'MOTOR=A', 'SPEEDS=25'])) == 0
+    buttons_of(tune_panel)['Results'].tap()
+    summary, ranges = tune_panel.status.markup.split('Latest Verify A. Repeatability')
+    a, b = ranges.split('Latest Verify B. Repeatability')
+    assert 'Vibration rose at 50 mm/s reverse' in summary
+    assert '50 mm/s' not in a and '25 mm/s' not in b
+    for lines, speeds in ((a, [25, 60]), (b, [50, 60])):
+        assert lines.count('Range vs original') == 4
+        for speed in speeds:
+            assert f'{speed} mm/s forward' in lines and f'{speed} mm/s reverse' in lines
+    expected = tune_review.warning_id(tune_panel.review)
+    buttons_of(tune_panel)['Save AB'].tap()
+    (command, confirm), = tune_panel.sent
+    assert command == 'CHOPPER_SAVE MOTOR=AB REVIEW=' + expected
+    assert '50 mm/s reverse' in confirm and 'Repeatability' not in confirm
 
 
 def test_new_verify_warning_replaces_a_previous_success(tune_panel, verify_printer, capsys):
@@ -867,7 +900,7 @@ def test_new_verify_warning_replaces_a_previous_success(tune_panel, verify_print
     capsys.readouterr()
     verify_worse_return(verify_printer, capsys)
     buttons_of(tune_panel)['Results'].tap()
-    assert '50 mm/s reverse' in tune_panel.status.markup
+    assert 'Vibration rose at 50 mm/s reverse' in tune_panel.status.markup
     assert 'Lower vibration' not in tune_panel.status.markup
 
 
@@ -878,7 +911,7 @@ def test_verify_after_opening_results_requires_reading_the_warning_before_save(
     buttons_of(tune_panel)['Save AB'].tap()
     assert not tune_panel.sent and 'Reopen Results' in tune_panel.status.markup
     buttons_of(tune_panel)['Results'].tap()
-    assert '50 mm/s reverse' in tune_panel.status.markup and change in tune_panel.status.markup
+    assert f'Vibration rose at 50 mm/s reverse ({change})' in tune_panel.status.markup
     buttons_of(tune_panel)['Save AB'].tap()
     (command, confirm), = tune_panel.sent
     assert '50 mm/s reverse' in confirm and change in confirm

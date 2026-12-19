@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from statistics import mean
 
-from . import dataset, tmc
+from . import dataset, repeats, tmc
 
 FIXED_TPFD = 'defaults (TPFD unchanged)'
 REFERENCES = {'yours', 'defaults', FIXED_TPFD, 'candidate'}
@@ -62,6 +62,20 @@ def comparison(rounds, chosen, current, stock) -> dict:
             sum(a['magnitudes'][i] < b['magnitudes'][i] for a, b in zip(rounds[chosen], rounds[current]))
             for i in (0, 1)]
     return result
+
+
+def tune_ranges(rounds, chosen, final, records):
+    """Tune has one speed. Prefer the owner's registers when several comparisons are available."""
+    label, fields = next(iter(final['references'].items()))
+    other = tmc.Chopper(**fields)
+    baselines = [row for row in records if row.get('kind') == 'baseline']
+    floor = repeats.noise_floor(baselines[0]) if len(baselines) == 1 else None
+    stats = dict(reference=label)
+    for index, direction in enumerate(('forward', 'reverse')):
+        selected = [row['magnitudes'][index] for row in rounds[chosen]]
+        reference = [row['magnitudes'][index] for row in rounds[other]]
+        stats[direction] = repeats.compare(selected, reference, floor)
+    return stats
 
 
 def compared(manifest: dict) -> bool:
@@ -127,6 +141,12 @@ def result_line(manifest: dict, motor: str, managed: bool) -> str:
     if 'directions' in result:
         line += '. Mean vs yours by direction: forward %+.1f%%, reverse %+.1f%%' % tuple(
             result['directions'])
+    ranges = result.get('repeatability')
+    if ranges:
+        line += '. Range vs %s: forward %s, reverse %s' % (
+            ranges['reference'], repeats.describe(ranges['forward']), repeats.describe(ranges['reverse']))
+    else:
+        line += '. No paired final rounds to assess repeatability'
     if managed:
         line += '. Managed by klipper_tmc_autotune'
     elif not ours:

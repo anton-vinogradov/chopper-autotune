@@ -1874,8 +1874,10 @@ def report_winner(hw: Hardware, ds: Dataset, args, screen: Screen, top: int,
         result['final_rounds'] = report_directions(rounds, speeds, chosen, current, stock, best,
                                                   custom)
     if getattr(args, 'for_tune', False):
-        from .review import comparison
+        from .review import comparison, tune_ranges
         comparison_data = comparison(rounds, chosen, current, stock)
+        if rounds and result['final_rounds']['references']:
+            comparison_data['repeatability'] = tune_ranges(rounds, chosen, result['final_rounds'], ds.records())
         if not comparison_data['current']:
             _, reason = block_rivals(hw, args)
             comparison_data['skipped'] = reason or 'no other registers to compare'

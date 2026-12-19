@@ -796,6 +796,8 @@ class Panel(ScreenPanel):
                     motor, ", ".join(map(str, speeds))) + "\n\n" + text
             if review.get("verify_warnings"):
                 text = self.verify_warnings(review) + "\n\n" + text
+            verified = review.get("verify_lower", {}).keys() | review.get("verify_warnings", {}).keys()
+            repeatability = review.get("verify_repeatability")
             if "kind" in review and review["motors"] and not self.pending_matches(review):
                 text = _("Settings changed since the measurement. Measure again before saving.") + "\n\n" + text
                 review = None
@@ -809,12 +811,19 @@ class Panel(ScreenPanel):
                 if changed:
                     advice = _("Settings changed for %s since Tune. Repeat Tune before saving.") % changed
                     text = advice + "\n\n" + text
-                verified = review.get("verify_lower", {}).keys() | review.get("verify_warnings", {}).keys()
                 for motor, count in review.get("verify_speed_counts", {}).items():
                     if (count == 1 and motor not in verified and motor not in changed
                             and self.verify_supported(motor)):
                         text += "\n\n" + _("Only one speed for %s. Add another motor speed in the "
                                            "console with CHOPPER_VERIFY MOTOR=%s SPEEDS=…") % (motor, motor)
+            # Warnings can cover earlier speeds. The ranges describe only the latest check.
+            if isinstance(repeatability, dict):
+                for motor in sorted(verified):
+                    lines = repeatability.get(motor)
+                    if (isinstance(lines, list) and lines
+                            and all(isinstance(line, str) and line.strip() and line.isprintable()
+                                    for line in lines)):
+                        text += "\n\n" + _("Latest Verify %s. Repeatability") % motor + "\n" + "\n".join(lines)
         self.show_summary(text, review if review and review["motors"] else None, changed=changed)
 
     def can_verify(self, motor):

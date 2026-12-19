@@ -194,6 +194,10 @@ def test_the_owners_result_is_distinct_from_the_gain_over_defaults(printer, monk
     folder, _ = next(analyze.motor_runs('x'))
     comparisons = check_results.summarize(folder)['final_comparisons']
     assert [row['reference'] for row in comparisons] == ['yours', 'defaults'] * 2
+    assert 'Range vs yours: forward' in line
+    stored = dataset.Dataset.open(folder).manifest()['tune_comparison']['repeatability']
+    for point in comparisons[::2]:
+        assert point['repeatability'] == stored[point['direction']]
     assert [row['change_pct'] for row in comparisons] == pytest.approx([-25.9, -20] * 2, abs=.11)
     assert save(result()) == 0
 
