@@ -73,7 +73,8 @@ class StatusKl:
     def gcode_output(self, script):
         if 'REGISTER=GCONF' in script:
             return ['GCONF: 00000004 en_spreadcycle=1']
-        if script == 'DUMP_TMC STEPPER=stepper_x REGISTER=CHOPCONF':
+        if script in ('DUMP_TMC STEPPER=stepper_x REGISTER=CHOPCONF',
+                      'DUMP_TMC STEPPER=stepper_y REGISTER=CHOPCONF'):
             return ['// CHOPCONF: 00400053 toff=3 hstrt=5 tpfd=4']
         return []
 

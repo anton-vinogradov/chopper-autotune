@@ -15,6 +15,8 @@ For commands that move the printer, use positive, finite values for `ACCEL` and 
 
 **Registers.** Klipper defaults depend on the driver model. The loaded configuration includes your overrides. The live registers are what the chip uses now and can differ after `APPLY=1` or another tool’s changes. A candidate is a set under test. Selecting it in a report leaves the loaded configuration unchanged.
 
+**Temporary TOFF.** A single-motor test with `FORCE_MOVE` can switch both X and Y off. Without a dedicated `enable_pin`, Klipper restores the configured `TOFF` the next time it enables the motor. Verify, Tune, Collect, Find Speed, Demo and Map check both axes before enabling the motors for these tests. If the run stops because a temporary `TOFF` would be lost, check the named stepper. To keep the value, update the config before restarting Klipper. To discard it, restart without saving. Leave the registers unchanged throughout the test.
+
 ## CHOPPER_TUNE
 
 > **First run.** Leave `SAVE=1` out so you can [review the result](../README.md#review) first. If the speed scan or search fails, or final validation is incomplete, `CHOPPER_TUNE SAVE=1` saves no motors from that run.
@@ -183,6 +185,8 @@ Verify flags a direction if any reading with your registers is at or below the 9
 
 **Stopping and recovery.** Use [`CHOPPER_STOP`](#chopper_stop). Verify tries to restore your original registers and driver mode even on a stop. If it cannot confirm the restore, check the driver with `DUMP_TMC` and [recover axis positions](SETUP.md#homing-and-driver-temperature) before continuing. A mismatch with the loaded settings blocks motion before the test. Verify requires one motor on the selected axis, free of klipper_tmc_autotune control. It checks both axes before homing, so a TMC2660 on either X or Y rules out Verify.
 
+Verify checks for an unhomed Z with Z hop enabled and for hot drivers. If either check fails, the previous report and Save warnings stay in place. Follow the [recovery steps](SETUP.md#homing-and-driver-temperature), then preview a new plan. An interruption during XY homing already blocks Save.
+
 Verify leaves the config untouched and Klipper running. [The read-only check](CHECK.md) can replay the latest `verification.json`. [Save](#chopper_save) tracks warnings for each motor and Tune result separately. Checking B or previewing a plan leaves A’s warning in place. A repeat with `Lower vibration` clears warnings only at the speeds it tested. A new Tune starts without the old warnings. Keep the `verify/` folder beside `review.json`. It holds the warnings for each run. For checks made before this update, read the original Verify result before saving.
 
 ## CHOPPER_DEMO
@@ -229,7 +233,7 @@ The show of both motors refuses only when the config gives both motors the same 
 
 - To save anyway, use the complete new command from the refusal or confirm the warning in **Results**. The new `REVIEW` code covers those motors, that Tune result and the warnings shown. Previewing keeps the code valid. Starting another Verify expires it. If there is no confirmation command, check **Results** or repeat Tune. Removing `REVIEW` or using `CHOPPER_ANALYZE SAVE=1` cannot bypass the stop for that candidate.
 - **An inconclusive Verify warns but allows saving.** Check the preview first. A previous increase still blocks the original Save command.
-- **If Verify stopped without recording a result**, Save stops too. Check `verify.log`, the driver settings and available disk space. Follow the [recovery steps](#chopper_verify) before repeating the check at the listed speeds.
+- **If Save reports `Verify A did not finish` or `Verify B did not finish`, it blocks the write.** Check `verify.log`, the driver settings and available disk space. Follow the [recovery steps](#chopper_verify) before repeating the check at the listed speeds.
 - [Automatic saving in Tune](#chopper_tune) checks both directions at one speed. It never starts Verify on its own.
 
 **`CHOPPER_SAVE` without parameters previews A, B and E.** It leaves the files untouched and Klipper running. If a macro uses this command to save, add `MOTOR`. Use `CHOPPER_SAVE MOTOR=AB` for both gantry motors, `MOTOR=E` for the extruder or `MOTOR=ABE` to include all three. For one gantry motor, use `MOTOR=A` or `MOTOR=B`. With `REVIEW`, always include the matching `MOTOR`.

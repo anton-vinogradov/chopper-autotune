@@ -251,11 +251,12 @@ def _check_setup(hw, plan):
             raise collect.RunStopped('Check live slope_control on ' + hw.stepper)
 
 
-def _preflight(hw, plan, original):
+def _preflight(hw, plan, original, motion):
     _check_setup(hw, plan)
     _check_driver(hw, plan, original, bool(hw.stealth), before=True)
     hw.kl.subscribe_accel(hw.accel_chip)
     collect.refuse_if_printing(hw.kl)
+    motion.preflight()
 
 
 def _measure(hw, plan, motion, original, candidate, screen):
@@ -265,8 +266,6 @@ def _measure(hw, plan, motion, original, candidate, screen):
                            measure_time=plan['measure_time'])
     records = []
     accel = plan['accel']
-    collect.refuse_if_printing(kl)
-    motion.prepare()
     # Custom homing macros may change the driver current or step settings.
     # No test registers have been written yet.
     _check_setup(hw, plan)
@@ -341,13 +340,20 @@ def run_verify(args):
             raise SystemExit(STALE)
         collect.refuse_if_printing(kl)
         review.consume_record(preview, STALE, path)
-        # APPLY can leave different registers on the driver. Consume this plan
-        # but keep the last report and warnings until we can start moving.
-        _preflight(hw, plan, original)
-        previous = verify_save.begin(plan, args.review)
         report = dataset.RESULTS_HOME / 'verification.json'
-        report.unlink(missing_ok=True)
         screen = collect.Screen(kl, hw.display)
+        _preflight(hw, plan, original, motion)
+        try:
+            collect.refuse_if_printing(kl)
+            # Even a stop during the first G28 must block Save.
+            previous = verify_save.begin(plan, args.review)
+            report.unlink(missing_ok=True)
+            motion.park()
+        except collect.PrinterBusy:
+            raise  # A print that started during the temperature poll owns the motors.
+        except BaseException:
+            collect.run_restore(lambda: collect.release_gantry(kl))
+            raise
         records = _measure(hw, plan, motion, original, candidate, screen)
         result = verification_report.summarize(records, plan['speeds'], original, candidate)
         for line in result['lines']:

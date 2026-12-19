@@ -2,7 +2,7 @@
 import pytest
 
 import klipper_front
-from chopper_autotune import analyze, collect, dataset, klippy, verify
+from chopper_autotune import analyze, collect, dataset, klippy, tmc, verify
 from chopper_autotune.cli import main
 from chopper_autotune.klippy import Klippy, KlippyError
 from chopper_autotune.verification_report import replay
@@ -309,6 +309,111 @@ def test_apply_cannot_erase_an_earlier_verify_warning_before_motion(printer, mon
     assert not printer.uploads
 
 
+@pytest.mark.parametrize('refusal', ['unhomed Z', 'hot driver'])
+def test_preflight_refusal_keeps_the_last_report_and_save_warning(printer, monkeypatch, capsys, refusal):
+    save, change = verify_worse_return(printer, capsys)
+    report = dataset.RESULTS_HOME / 'verification.json'
+    previous = report.read_bytes()
+    front = printer.front
+    if refusal == 'unhomed Z':
+        front.fileconfig.add_section('safe_z_home')
+        front.fileconfig.set('safe_z_home', 'z_hop', '5')
+        front.fileconfig.set('safe_z_home', 'home_xy_position', '125,125')
+        printer.gcode('M18')
+        failure = collect.ZNotHomed
+    else:
+        status = Klippy.status
+
+        def too_hot(client):
+            state = status(client)
+            if SECTION in state:
+                state[SECTION]['drv_status'] = {'otpw': 1}
+            return state
+
+        monkeypatch.setattr(Klippy, 'status', too_hot)
+        failure = collect.DriverTooHot
+    front.moves.clear()
+    front.homings.clear()
+    front.head_moves.clear()
+    command = preview(PLAN)
+    with pytest.raises(failure):
+        main(command)
+    assert not front.moves and not front.homings and not front.head_moves
+    assert not (dataset.RESULTS_HOME / 'verify-plan.json').exists()
+    assert report.read_bytes() == previous
+    capsys.readouterr()
+    assert main(save + ['DRY_RUN=1']) == 0
+    assert any('50 mm/s reverse' in line and change in line
+               for line in capsys.readouterr().out.splitlines())
+
+
+def test_a_print_started_during_the_driver_poll_prevents_homing(printer, monkeypatch):
+    front = printer.front
+    command = preview(PLAN)
+    printer.gcode('M18')
+
+    def started(client):
+        return front.status({'stepper_enable': None})['stepper_enable']['steppers']['stepper_x']
+
+    monkeypatch.setattr(Klippy, 'is_printing', started)
+    with pytest.raises(collect.PrinterBusy):
+        main(command)
+    assert not front.homings and not front.moves
+    # A running print owns the motors.
+    assert front.status({'stepper_enable': None})['stepper_enable']['steppers']['stepper_x']
+    assert not dataset.load_json(dataset.RESULTS_HOME / 'review.json').get('verify_unfinished')
+
+
+@pytest.mark.parametrize('failure', ['stop during driver poll', 'stop during print check', 'warning storage'])
+def test_interrupted_start_releases_the_motors_enabled_for_the_temperature_check(
+        printer, monkeypatch, failure):
+    front = printer.front
+    command = preview(PLAN)
+    printer.gcode('M18')
+
+    def interrupt(*args):
+        raise SystemExit(143)
+
+    if failure == 'stop during driver poll':
+        monkeypatch.setattr(collect.time, 'sleep', interrupt)
+        reason = '143'
+    elif failure == 'stop during print check':
+        def check(client):
+            if client.stepper_states()['stepper_x']:
+                interrupt()
+            return False
+
+        monkeypatch.setattr(Klippy, 'is_printing', check)
+        reason = '143'
+    else:
+        monkeypatch.setattr(dataset, 'save_json', lambda *args: None)
+        reason = 'store the Verify warning'
+    with pytest.raises(SystemExit, match=reason):
+        main(command)
+    assert not front.moves and not front.homings
+    assert any('SET_STEPPER_ENABLE STEPPER=stepper_x ENABLE=1' in script for script in front.scripts)
+    enabled = front.status({'stepper_enable': None})['stepper_enable']['steppers']
+    assert not enabled['stepper_x'] and not enabled['stepper_y']
+
+
+def test_stop_at_initial_homing_blocks_save(printer, monkeypatch):
+    save = save_from_tune(printer)
+    send = Klippy.gcode
+
+    def stop_after_homing(client, script):
+        send(client, script)
+        if script.startswith('G28 X Y'):
+            raise SystemExit(143)
+
+    monkeypatch.setattr(Klippy, 'gcode', stop_after_homing)
+    with pytest.raises(SystemExit, match='143'):
+        main(preview(PLAN))
+    assert printer.front.homings and not printer.front.moves
+    with pytest.raises(SystemExit, match='Verify A did not finish'):
+        main(save)
+    assert not printer.uploads and not printer.restarts
+
+
 def test_a_failed_repeat_does_not_replace_an_observed_increase(printer, monkeypatch, capsys):
     save, change = verify_worse_return(printer, capsys)
     command = preview(PLAN)
@@ -392,19 +497,42 @@ def test_homing_that_leaves_the_motor_at_a_lower_current_cancels_the_comparison(
     assert not (dataset.RESULTS_HOME / 'verification.json').exists()
 
 
-def test_klipper_can_disable_a_driver_without_an_enable_pin_between_tune_and_verify(monkeypatch):
-    cfg = printer_cfg().replace('enable_pin: !P20\n', '')
+def tune_a_without_enable_pin(monkeypatch, stepper):
+    pin = 'P20' if stepper == 'stepper_x' else 'P21'
+    cfg = printer_cfg().replace('enable_pin: !%s\n' % pin, '')
     mk = connect_printer(monkeypatch, SOURCES[-1], cfg)
-    front = tune_through(mk, monkeypatch, [
+    tune_through(mk, monkeypatch, [
         '--motor', 'a', '--speed', '60', '--no-raw', '--tbl', '2', '--toff', '3:4',
         '--hstrt', '5', '--hend', '0:3'])
+    return mk
+
+
+@pytest.mark.parametrize('stepper', ['stepper_x', 'stepper_y'])
+def test_klipper_can_disable_a_driver_without_an_enable_pin_between_tune_and_verify(monkeypatch, stepper):
+    mk = tune_a_without_enable_pin(monkeypatch, stepper)
+    front = mk.front
     original = chips(front)
-    mk.gcode('SET_STEPPER_ENABLE STEPPER=stepper_x ENABLE=0')
-    assert chips(front)[SECTION]['toff'] == 0
+    mk.gcode('SET_STEPPER_ENABLE STEPPER=%s ENABLE=0' % stepper)
+    assert chips(front)['tmc2209 ' + stepper]['toff'] == 0
     start = len(front.moves)
     assert main(preview(PLAN)) == 0
     assert len(front.moves) - start == 48 and chips(front) == original
     assert_clean(front)
+
+
+def test_verify_a_preserves_b_temporary_toff_even_when_warning_storage_fails(monkeypatch):
+    mk = tune_a_without_enable_pin(monkeypatch, 'stepper_y')
+    command = preview(PLAN)
+    analyze.run_apply(mk, '2209', ['stepper_y'], tmc.Chopper(2, 5, 4, 3))
+    front = mk.front
+    chip = front.chips['tmc2209 stepper_y']
+    assert chip.field('toff') == 5
+    front.scripts.clear()
+    monkeypatch.setattr(dataset, 'save_json', lambda *args: None)
+    with pytest.raises(collect.RunStopped, match='stepper_y.*TOFF=5'):
+        main(command)
+    assert not any('SET_STEPPER_ENABLE' in script or 'G28' in script for script in front.scripts)
+    assert chip.field('toff') == 5
 
 
 def stop_on_first_candidate_move(front, monkeypatch):
