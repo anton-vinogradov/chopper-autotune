@@ -84,4 +84,14 @@ as_pi bash "$repo/install.sh"
 [ -e "$config/chopper_force_move.cfg" ] || { echo "FAIL: removed a [force_move] file main.cfg includes"; exit 1; }
 [ "$(grep -cx '\[include chopper_autotune.cfg\]' "$config/printer.cfg")" = 1 ]
 [ "$(grep -cx '\[update_manager chopper-autotune\]' "$config/moonraker.conf")" = 1 ]
+printf '[another_service]\nkey: keep\n' >> "$config/moonraker.conf"
+as_pi bash "$repo/uninstall.sh"
+as_pi bash "$repo/uninstall.sh"
+grep -qx 'key: keep' "$config/moonraker.conf"
+grep -qx 'kinematics: corexy' "$config/printer.cfg"
+[ ! -L "$config/chopper_autotune.cfg" ]
+[ -f "$config/chopper_force_move.cfg" ]
+[ -f "$home/klipper/klippy/extras/gcode_shell_command.py" ]
+[ -d "$config/chopper-autotune/datasets" ]
+
 echo "install smoke test passed: $(grep ^PRETTY_NAME= /etc/os-release) $(uname -m)"

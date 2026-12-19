@@ -16,6 +16,16 @@
   - sanity check before tuning: `ACCELEROMETER_QUERY` returns readings and `MEASURE_AXES_NOISE` stays around or below ~100;
   - unlike Klipper's own shaper tools, chopper-autotune does **not** need numpy inside klippy-env — samples are streamed out and processed in the tool's own venv.
 
+## Installation and removal
+
+Install and update only while idle. The macros use `~/chopper-autotune`. If you cloned elsewhere, make that path a symlink to your checkout. The installer looks for `~/klipper/klippy` or `~/kalico/klippy`. If both exist, select the active one. For example, for Kalico run `KLIPPY_DIR="$HOME/kalico/klippy" bash ~/chopper-autotune/install.sh`.
+
+After updating, run the installer again to refresh the bundled `gcode_shell_command.py`. It updates the original unmodified copy. If it prints a `diff -u` command, your version stays in place. Compare it before making any manual changes. Other macros may depend on it. Keeping an older module may cut off long plans in the console.
+
+To uninstall, run `bash ~/chopper-autotune/uninstall.sh`. Keep the repo until you have checked all remaining includes. Datasets and the shared shell module stay in place. If you customized the Chopper menu or update section, save a copy and remove that section yourself before retrying.
+
+Read the messages before restarting. Neither script restarts services. When idle, restart Klipper, Moonraker and KlipperScreen if installed. On a standard systemd host run `sudo systemctl restart klipper moonraker` and, if applicable, `sudo systemctl restart KlipperScreen`. After installation check `CHOPPER_STATUS` and the More menu on the screen.
+
 ## Usage
 
 Wait for the print to finish. A paused print still counts as busy. Before moving, heating, applying registers or writing the config, the tools check the job state. If the check fails, they stop. For `cannot check print state`, check Klipper and Moonraker, then retry when the printer is idle.
