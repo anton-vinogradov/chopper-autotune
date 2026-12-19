@@ -3,7 +3,8 @@ import json
 
 import pytest
 
-from test_macro_conflicts import built_panel, buttons_of, panel_module
+from test_macro_conflicts import (built_panel, buttons_of, panel_module, request_undo,
+                                  request_verify, verify_panel)
 
 
 @pytest.mark.parametrize('bad', [
@@ -137,6 +138,81 @@ def test_tune_follows_autotune_profiles_and_the_actual_drivers_on_each_axis(
     assert built_panel(rail).step_states()['Tune']
     assert not built_panel(rail.replace('silent', 'performance')).step_states()['Tune']
     assert not built_panel(cfg + profile).step_states()['Tune']
+
+
+@pytest.mark.parametrize('change', ['run_current: 0.6', 'driver_TOFF: 6', 'interpolate: False'])
+def test_tune_settings_changed_on_a_leave_only_b_available_to_verify(
+        verify_panel, built_panel, change, monkeypatch, capsys):
+    from test_klipper_front import SOURCES
+    from test_verify_front import connect_printer
+    _, printer = verify_panel
+    cfg = printer.files['printer.cfg']
+    if change.startswith('run_current'):
+        cfg = cfg.replace('run_current: 0.8', change, 1)
+    else:
+        cfg = cfg.replace('[tmc2209 stepper_x]', '[tmc2209 stepper_x]\n' + change)
+    restarted = connect_printer(monkeypatch, SOURCES[-1], cfg)
+    panel = built_panel(cfg)
+    buttons_of(panel)['Results'].tap()
+    buttons = buttons_of(panel)
+    assert 'Save AB' not in buttons and 'Verify A' not in buttons
+    assert 'Settings changed for A' in panel.status.markup
+    assert {'Stop', 'Keep settings', 'Verify B'} <= buttons.keys()
+    request_verify(panel, 'B', capsys)
+    assert not restarted.front.moves and not restarted.uploads
+
+
+@pytest.mark.parametrize('action', ['Save AB', 'Verify A'])
+def test_tune_action_rechecks_loaded_settings_after_results_open(verify_panel, built_panel, action):
+    panel, printer = verify_panel
+    cfg = printer.files['printer.cfg'].replace('microsteps: 16', 'microsteps: 32', 1)
+    panel._screen.printer = built_panel(cfg).printer
+    buttons_of(panel)[action].tap()
+    assert not panel.sent
+    assert 'Reopen Results' in panel.status.markup
+
+
+def test_tune_save_checks_every_driver_on_the_rail(built_panel, monkeypatch, panel_module):
+    from chopper_autotune import review
+    from test_klipper_front import SOURCES, awd_cfg
+    from test_rail import resonance_at, tune_through
+    from test_tune_review import COMPARE_TOFF
+    from test_verify_front import connect_printer
+    cfg = awd_cfg('voron-2209')
+    printer = connect_printer(monkeypatch, SOURCES[-1], cfg)
+    resonance_at(monkeypatch)
+    tune_through(printer, monkeypatch, COMPARE_TOFF)
+    monkeypatch.setattr(panel_module, 'REVIEW', review.path())
+    panel = built_panel(cfg)
+    buttons_of(panel)['Results'].tap()
+    assert 'Save AB' in buttons_of(panel)
+    changed = cfg.replace('[tmc2209 stepper_y1]', '[tmc2209 stepper_y1]\ndriver_TOFF: 5')
+    panel = built_panel(changed)
+    buttons_of(panel)['Results'].tap()
+    assert 'Save AB' not in buttons_of(panel)
+    assert 'Settings changed for B' in panel.status.markup
+
+
+def test_invalid_undo_preview_keeps_advanced_after_reopening_restore(built_panel, tmp_path):
+    panel = built_panel('')
+    request_undo(panel)
+    buttons_of(panel)['Restore'].tap()
+    (tmp_path / 'restore-preview.json').write_text('{')
+    panel.process_update('notify_gcode_response', 'Chopper: Undo all ready')
+    assert 'Cannot read the preview' in panel.status.markup
+    buttons_of(panel)['Advanced'].tap()
+    assert {'Back', 'Current', 'Stop'} <= buttons_of(panel).keys()
+
+
+def test_incomplete_tune_snapshot_cannot_offer_a_save(built_panel, tmp_path):
+    panel = built_panel('[stepper_x]\nmicrosteps: 16\n[tmc2209 stepper_x]\nrun_current: 0.8\n')
+    incomplete = dict(driver='2209', settings={
+        'stepper_x': dict(run_current=0.8, microsteps=16, interpolate=True)})
+    record = dict(id='1234567812345678', lines=['Measured'], motors='A', tune_settings={'A': incomplete})
+    (tmp_path / 'review.json').write_text(json.dumps(record))
+    buttons_of(panel)['Results'].tap()
+    assert 'Measured' in panel.status.markup
+    assert not {'Save A', 'Verify A'} & buttons_of(panel).keys()
 
 
 @pytest.mark.parametrize('kind, motor, stepper, cfg', [

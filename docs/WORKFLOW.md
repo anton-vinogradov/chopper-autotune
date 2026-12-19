@@ -56,6 +56,8 @@ With [KlipperScreen](https://github.com/KlipperScreen/KlipperScreen) installed, 
 
 In **Loaded settings**, an asterisk means Klipper filled in omitted registers with driver defaults. **✓ Tune** means both motors finished the comparison, even if the defaults won. Check the loaded values separately. After restart the Tune mark disappears if the current, autotune profile or number of drivers on either axis has changed. **✓ Extruder** requires the recorded winner and its measurement settings to match the loaded config.
 
+**Results** checks each motor against the settings Klipper has loaded. For example, if you change A’s current or registers and restart Klipper, **Save AB** and **Verify A** disappear. You can still use **Verify B** if B’s settings match. Repeat **Tune** before saving. For older results without a settings snapshot, the panel leaves the buttons visible. The commands still check the settings.
+
 While a command runs, the panel blocks another start. **Stop** stays available. If settings changed after Current or Extruder, review the loaded values and repeat that measurement before saving.
 
 Verify is available for a changed, unsaved Tune result on a supported motor with at least two speeds. The panel needs the original `CHOPPER_VERIFY` macro and `verify.sh` for the preview. If the dialog does not open, tap **Results** again or check the console. Use the console to set your own speeds.
@@ -74,7 +76,9 @@ If **⚠ Map** appears, [check for a macro conflict](SETUP.md#macro-name-conflic
 
 **Current** and **Extruder** leave the config unchanged. Saving in **Results** requires a separate confirmation and no further moves or heating.
 
-With sensorless homing on X or Y, **Current** and **Envelope** show ✗. Both need a physical switch to check for lost steps. With multiple motors on X or Y, **Current** shows ✗. If one axis has multiple motors, ✗ marks only that choice in **Map**. With multiple motors on both axes, ✗ marks **Map** itself ([#129](https://github.com/anton-vinogradov/chopper-autotune/issues/129)). Tap a marked button for the reason. No command runs. If you skip Current, one Tune is enough.
+**Current** and **Envelope** need repeatable homing with physical switches on X and Y. Both show ✗ for sensorless homing, a custom `G28`, `homing_override`, `ratos_homing`, `dual_carriage` or Beacon homing.
+
+With multiple motors on X or Y, **Current** shows ✗. If one axis has multiple motors, ✗ marks only that choice in **Map**. With multiple motors on both axes, ✗ marks **Map** itself ([#129](https://github.com/anton-vinogradov/chopper-autotune/issues/129)). Tap a marked button for the reason. No command runs. If you skip Current, one Tune is enough.
 
 ### Other controls
 
