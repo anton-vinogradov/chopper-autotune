@@ -21,11 +21,18 @@ class ShellCommand:
         self.timeout = config.getfloat('timeout', 2., above=0.)
         self.verbose = config.getboolean('verbose', True)
         self.proc_fd = None
+        self.handler = None
         self.partial_output = ""
         self.gcode.register_mux_command(
             "RUN_SHELL_COMMAND", "CMD", self.name,
             self.cmd_RUN_SHELL_COMMAND,
             desc=self.cmd_RUN_SHELL_COMMAND_help)
+
+    def _stop_output(self):
+        if self.handler is not None:
+            self.printer.get_reactor().unregister_fd(self.handler)
+            self.handler = None
+        self.proc_fd = None
 
     def _process_output(self, eventtime):
         if self.proc_fd is None:
@@ -37,9 +44,11 @@ class ShellCommand:
         except OSError:
             logging.exception("shell_command: reading %s failed", self.name)
             self.gcode.respond_info("Command {%s} output incomplete" % self.name)
-            self.proc_fd = None
+            self._stop_output()
             return False
         if not data:
+            # A closed pipe stays readable even if the child is still running.
+            self._stop_output()
             return False
         lines, newline, self.partial_output = (
             self.partial_output + self.decoder.decode(data)).rpartition('\n')
@@ -59,6 +68,13 @@ class ShellCommand:
         if tail:
             self.gcode.respond_info(tail)
 
+    def _wait(self, proc, reactor, timeout):
+        eventtime = reactor.monotonic()
+        endtime = eventtime + timeout
+        while eventtime < endtime and proc.poll() is None:
+            eventtime = reactor.pause(min(eventtime + .05, endtime))
+        return proc.poll()
+
     cmd_RUN_SHELL_COMMAND_help = "Run a linux shell command"
 
     def cmd_RUN_SHELL_COMMAND(self, params):
@@ -73,7 +89,6 @@ class ShellCommand:
             logging.exception(
                 "shell_command: Command {%s} failed" % (self.name))
             raise self.gcode.error("Error running command {%s}" % (self.name))
-        hdl = None
         try:
             if self.verbose:
                 self.proc_fd = proc.stdout.fileno()
@@ -81,14 +96,16 @@ class ShellCommand:
                 self.decoder = codecs.getincrementaldecoder('utf-8')(errors='replace')
                 self.partial_output = ""
                 self.gcode.respond_info("Running Command {%s}...:" % self.name)
-                hdl = reactor.register_fd(self.proc_fd, self._process_output)
-            eventtime = reactor.monotonic()
-            endtime = eventtime + self.timeout
-            while eventtime < endtime and proc.poll() is None:
-                eventtime = reactor.pause(eventtime + .05)
-            status = proc.poll()
+                self.handler = reactor.register_fd(self.proc_fd, self._process_output)
+            status = self._wait(proc, reactor, self.timeout)
             if status is None:
                 proc.terminate()
+                # Give the child a chance to clean up. Never block Klipper on wait().
+                if self._wait(proc, reactor, 1.) is None:
+                    proc.kill()
+                    if self._wait(proc, reactor, 1.) is None:
+                        logging.error("shell_command: Command {%s} pid %d still running after kill",
+                                      self.name, proc.pid)
             if self.verbose:
                 self._finish_output()
                 if status is None:
@@ -99,9 +116,7 @@ class ShellCommand:
                     msg = "finished"
                 self.gcode.respond_info("Command {%s} %s" % (self.name, msg))
         finally:
-            if hdl is not None:
-                reactor.unregister_fd(hdl)
-            self.proc_fd = None
+            self._stop_output()
             if proc.stdout is not None:
                 proc.stdout.close()
 

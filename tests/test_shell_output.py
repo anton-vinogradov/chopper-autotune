@@ -1,10 +1,13 @@
 """Read the child's entire response, even when it exits before the reactor runs."""
 import importlib.util
 import os
+import select
 from pathlib import Path
 import sys
 import time
 from types import SimpleNamespace
+
+import pytest
 
 # Klipper loads this file from extras. It is not part of the Python package.
 spec = importlib.util.spec_from_file_location('shell', Path(__file__).resolve().parents[1]
@@ -22,6 +25,7 @@ class Reactor:
         return fd
 
     def unregister_fd(self, fd):
+        assert self.callback is not None
         self.callback = None
 
     def pause(self, until):
@@ -74,3 +78,58 @@ def test_read_failure_reports_the_problem_and_releases_the_pipe(monkeypatch, cap
     assert 'test read failed' in caplog.text
     assert 'incomplete' in ''.join(lines)
     assert reactor.callback is None
+
+
+@pytest.mark.parametrize('error', [False, True])
+def test_closed_pipe_stops_waking_the_reactor_before_the_child_exits(monkeypatch, error):
+    cmd, lines, reactor = command("import os, time; os.close(1); os.close(2); time.sleep(.2)")
+    if error:
+        read = os.read
+
+        def fail(fd, size):
+            if fd == cmd.proc_fd:
+                raise OSError('pipe failed')
+            return read(fd, size)
+
+        monkeypatch.setattr(os, 'read', fail)
+    pause = reactor.pause
+    detached = []
+
+    def on_ready(until):
+        if reactor.callback:
+            assert select.select([cmd.proc_fd], [], [], 2)[0]
+            reactor.callback(until)
+            detached.append(reactor.callback is None)
+        return pause(until)
+
+    reactor.pause = on_ready
+    cmd.cmd_RUN_SHELL_COMMAND({})
+    assert detached == [True]
+    assert ('output incomplete' in ''.join(lines)) == error
+
+
+def test_timeout_yields_to_the_reactor_and_reaps_a_child_that_ignores_terminate(monkeypatch):
+    cmd, _, reactor = command('', verbose=False)
+    clock = [0.]
+    events = []
+
+    def pause(until):
+        clock[0] = until
+        events.append('yield')
+        assert len(events) < 200
+        return until
+
+    def poll():
+        if 'kill' in events:
+            events.append('reaped')
+            return -9
+
+    child = SimpleNamespace(stdout=None, poll=poll, terminate=lambda: events.append('terminate'),
+                            kill=lambda: events.append('kill'))
+    monkeypatch.setattr(shell.subprocess, 'Popen', lambda *args, **kwargs: child)
+    reactor.monotonic = lambda: clock[0]
+    reactor.pause = pause
+    cmd.cmd_RUN_SHELL_COMMAND({})
+    assert events[events.index('terminate') + 1] == 'yield'
+    assert 'kill' in events
+    assert events[-1] == 'reaped'
