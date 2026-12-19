@@ -889,3 +889,43 @@ def test_bad_sensor_data_in_one_final_direction_prevents_a_recommendation(
     assert Dataset.open(root).manifest()['cleanup_complete']
     with pytest.raises(SystemExit, match='incomplete'):
         tune.winner_of(root)
+
+
+def test_interrupted_descent_reuses_the_clamped_seed_and_candidate_order(
+        stub_printer, monkeypatch, tmp_path):
+    seed = Dataset.create(tmp_path / 'seed', {})
+    seed.append(dict(id='best', kind='move', status='ok', tbl=2, toff=7, hstrt=0, hend=0,
+                     score=dict(median_magnitude=100.)))
+    base = ['collect', '--speed', '58', '--search', 'descent', '--tbl', '2', '--toff', '1:6',
+            '--hstrt', '0', '--hend', '0', '--validate', '0', '--yes', '--no-raw']
+
+    def run(name, *extra):
+        args = build_parser().parse_args(base + ['--dataset', str(tmp_path / name), *extra])
+        return collect_module.collect(stub_printer.kl(), args)[0]
+
+    assert run('uninterrupted', '--seed-from', str(seed.root)) == 0
+    original = Dataset.open(tmp_path / 'uninterrupted')
+    assert original.moves()[0]['toff'] == 6
+    measure = collect_module.run_measurement
+
+    def stop_after_pair(hw, ds, *args):
+        if len(ds.moves()) >= 2:
+            raise KeyboardInterrupt
+        return measure(hw, ds, *args)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(collect_module, 'run_measurement', stop_after_pair)
+        with pytest.raises(KeyboardInterrupt):
+            run('stopped', '--seed-from', str(seed.root))
+    seed.root.rename(tmp_path / 'archived')
+    resumed = Dataset.open(tmp_path / 'stopped')
+    before = resumed.manifest()
+    assert before['descent_start']['toff'] == 6
+    for option, value in [('--toff', '1:5'), ('--trim', '0.2'), ('--iterations', '2'),
+                          ('--search', 'grid'), ('--audible-weight', '1.0')]:
+        with pytest.raises(SystemExit, match='interrupted descent'):
+            run('stopped', option, value)
+        assert resumed.manifest() == before
+    assert run('stopped') == 0
+    assert [m['id'] for m in resumed.moves()] == [m['id'] for m in original.moves()]
+    assert resumed.manifest()['winner'] == original.manifest()['winner']
