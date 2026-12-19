@@ -28,7 +28,7 @@ python3 ~/chopper-autotune/check.py
 
 [Read the results or check a saved run offline](docs/CHECK.md). Before the first run, `No saved runs found` is normal. If X/Y settings are missing, check Klipper and Moonraker before continuing. To share a report, add `--report` and inspect the new file in your home directory before attaching it.
 
-Already installed? [Check the macros before the first run](#usage).
+After an update, [run the installer again](#install) to refresh the copy of `gcode_shell_command.py`. If you already installed this version and restarted the services, [check the macros](#usage).
 
 ## Install
 

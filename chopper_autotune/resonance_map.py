@@ -1,19 +1,11 @@
-"""Resonance map: vibration versus speed, on the registers you actually print with.
+"""Map one motor's vibration by belt speed, using its live chopper registers.
 
-Where `find-speed` scans on stock registers to expose the peak it needs for tuning,
-this scans on the CURRENT (tuned) registers — the vibration you actually feel — over a
-wide range, and reports which speeds ring (avoid cruising steadily there) versus which
-are quiet.
-
-Honesty first: a constant-velocity accelerometer sweep measures the motor/chopper
-vibration signature, NOT your top print speed. The real speed ceiling is the hotend's
-flow rate (thermal, ~10-15 mm3/s stock) and, for accel-driven ringing, the input shaper
-(SHAPER_CALIBRATE). The motor's torque ceiling — measured separately by CHOPPER_ENVELOPE —
-sits far above any speed the machine commands. So this map answers "where is it quiet?",
-not "how fast should I print?".
+Print moves can engage different belts at different speeds. The sweep measures
+neither print quality nor a safe speed limit for the head or hotend.
 """
 from __future__ import annotations
 
+import math
 import os
 import time
 from datetime import datetime
@@ -21,24 +13,25 @@ from pathlib import Path
 
 from . import __version__
 from .collect import (OVERHEAD_CSV_SEC, OVERHEAD_STREAM_SEC, ForceMove, Screen, check_motor_settings,
-                      confirmed, default_dataset_root, detect_hardware, enter_spreadcycle,
+                      confirmed, coupled_xy, default_dataset_root, detect_hardware, enter_spreadcycle,
                       exit_spreadcycle, fit_row, live_chopper, measure_baseline, now, refuse_if_printing,
                       refuse_multi_motor, report_motor_settings, run_restore)
 from .dataset import Dataset, load_json, save_json, scan_id, valid_move
 from .find_speed import (build_curve, build_speed_plan, find_peaks, find_valleys, planned_ids,
-                         refuse_a_failed_scan, run_sweep, smooth, write_report)
+                         refuse_a_failed_scan, run_sweep, write_report)
 from .klippy import Klippy, find_socket
 
 BAR_WIDTH = 32
 NEAR_WINDOW = 40            # mm/s around a target speed to look for a quieter alternative
 QUIETER_MARGIN = 0.05       # an alternative must be at least this much quieter to bother suggesting
 STATE = os.path.expanduser('~/printer_data/config/chopper-autotune/map.json')
+MAP_METHOD = 'unsmoothed_median'
 
 
 def save_state(motor: str, peaks: 'list[int]', dips: 'list[int]', advice: 'str | None'):
-    """Older versions also saved partial maps. Only a complete one can guide print speed."""
-    save_json(STATE, {motor: {'complete': True, 'peaks': peaks, 'dips': dips, 'advice': advice}},
-              merge=True)
+    """A and B may have been measured by different versions of Map."""
+    entry = dict(complete=True, method=MAP_METHOD, peaks=peaks, dips=dips, advice=advice)
+    save_json(STATE, {motor: entry}, merge=True)
 
 
 def clear_state(motor: str):
@@ -115,6 +108,41 @@ def quieter_alternatives(curve: 'list[tuple[int, float]]', target: int,
     return at, best(below), best(above)
 
 
+def speed_advice(hw, curve: list, target: int) -> tuple[str, str]:
+    """Report the nearest measured speed. Never extrapolate past the measured range."""
+    at, below, above = quieter_alternatives(curve, target)
+    low, high = curve[0][0], curve[-1][0]
+    print('Motor %s only. Speeds are in mm/s.' % hw.motor)
+    if coupled_xy(hw.kinematics):
+        print('A straight X or Y move at %d mm/s drives both belts at %d mm/s. '
+              'At 45 degrees one belt runs at %.1f mm/s and the other stops. '
+              'The active belt depends on which diagonal you print.'
+              % (target, target, target * math.sqrt(2)))
+    if not low <= target <= high:
+        text = '%d outside %d-%d' % (target, low, high)
+        print('%s. The nearest measurement is %d mm/s. Extend the map to check this speed.'
+              % (text, at[0]))
+        return text, '%s out of range' % hw.motor
+    text = ('%d requested, ' % target if target != at[0] else '') + '%d measured' % at[0]
+    print('%s. Vibration at %d mm/s was %.0f.' % (text, at[0], at[1]))
+    options = [alt for alt in (below, above) if alt]
+    if options:
+        print('Quieter than %d mm/s on this motor: %s'
+              % (at[0], ', '.join('%d mm/s (%.0f, %+.0f%%)' % (s, m, (m / at[1] - 1) * 100)
+                                 for s, m in options)))
+        speeds = '/'.join(str(s) for s, _ in options)
+        text += ', quieter ' + speeds
+    else:
+        print('No nearby sample had at least %.0f%% lower vibration.' % (100 * QUIETER_MARGIN))
+    if target != at[0]:
+        short = '%s req%d at%d' % (hw.motor, target, at[0])
+    elif options:
+        short = '%s %d>%s' % (hw.motor, target, speeds)
+    else:
+        short = '%s %d measured' % (hw.motor, target)
+    return text, short
+
+
 def run_resonance_map(args) -> int:
     kl = Klippy(find_socket(args.socket)).connect()
     try:
@@ -142,7 +170,7 @@ def resonance_map(kl: Klippy, args) -> int:
     n_moves = len(plan) * args.iterations * 2
     overhead = OVERHEAD_CSV_SEC if args.csv else OVERHEAD_STREAM_SEC
     eta = sum(2 * (cruise + 2 * speed / accel + overhead) * args.iterations for speed, cruise in plan)
-    print('Resonance map on motor %s at the CURRENT registers (what you print with), '
+    print('Resonance map on motor %s in spreadCycle at live registers, '
           'accel %.0f' % (hw.motor, accel))
     print('Plan: %d speeds (%d..%d step %d) -> %d moves, capture %s, ETA %dm %02ds'
           % (len(plan), plan[0][0], plan[-1][0], args.step, n_moves, args.source, eta // 60, eta % 60))
@@ -233,33 +261,24 @@ def resonance_map(kl: Klippy, args) -> int:
                      % hw.motor, '%s map failed' % hw.motor)
         return 2
 
-    smoothed = smooth([magnitude for _, magnitude in curve])
-    peaks = find_peaks(smoothed)
-    valleys = find_valleys(smoothed)
+    # Three-point smoothing can invert alternating high and low speeds. Use the
+    # same per-speed medians for the markers, the bars and the alternatives.
+    magnitudes = [magnitude for _, magnitude in curve]
+    peaks = find_peaks(magnitudes)
+    valleys = find_valleys(magnitudes)
     write_report(curve, peaks, title, path)
 
     print('\n=== Resonance map: motor %s @ current registers ===' % hw.motor)
     print('\n'.join(render_map(curve, peaks, valleys)))
     if peaks:
-        print('\nResonance peaks (cause VFAs — avoid steady cruising here): %s'
+        print('\nMotor vibration peaks (possible VFA risk): %s'
               % ', '.join('%d mm/s' % curve[i][0] for i in peaks))
     if valleys:
         print('Quiet cruise speeds (dips between resonances): %s'
               % ', '.join('%d mm/s' % curve[i][0] for i in valleys))
     advice = None
     if args.print_speed:
-        at, below, above = quieter_alternatives(curve, args.print_speed)
-        options = [alt for alt in (below, above) if alt]
-        alts = ['%d mm/s (%.0f, %+.0f%%)' % (s, m, (m / at[1] - 1) * 100)
-                for s, m in options]
-        if alts:
-            print('\nYour print speed %d mm/s measures %.0f — quieter nearby: %s'
-                  % (args.print_speed, at[1], ', '.join(alts)))
-            advice = '%d→%s' % (args.print_speed, '/'.join(str(s) for s, _ in options))
-        else:
-            print('\nYour print speed %d mm/s (%.0f) is already in a quiet spot — no nearby '
-                  'speed runs meaningfully quieter.' % (args.print_speed, at[1]))
-            advice = '%d ok' % args.print_speed
+        advice, short = speed_advice(hw, curve, args.print_speed)
     peak_speeds = [curve[i][0] for i in peaks]
     dip_speeds = [curve[i][0] for i in valleys]
     save_state(hw.motor, peak_speeds, dip_speeds, advice)   # the panel's Results shows these
@@ -269,11 +288,9 @@ def resonance_map(kl: Klippy, args) -> int:
         ','.join(str(s) for s in dip_speeds) or '—',
         ' · %s' % advice if advice else ''),
         # PRINT_SPEED asked a question: its answer first
-        '%s %s' % (hw.motor, advice) if advice
+        short if advice
         else fit_row('%s pk' % hw.motor, [str(s) for s in peak_speeds] or ['-']))
-    print('\nVFAs (fine vertical banding) come from cruising on a motor resonance — that is what '
-          'this map catches, so avoid the peaks above. It is NOT your top print speed: the motor '
-          'holds torque far past any commanded speed (CHOPPER_ENVELOPE), the real ceiling is '
-          'hotend flow, and corner ringing is the input shaper (SHAPER_CALIBRATE).')
+    print('This map shows motor vibration. Print quality also depends on the other motors, '
+          'input shaping and hotend flow. Check the suggested speeds on a print.')
     print('Report: %s (done in %dm)' % (path, (time.time() - started) // 60))
     return 0

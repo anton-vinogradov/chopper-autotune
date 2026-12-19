@@ -60,7 +60,7 @@ def test_clipped_peaks_stay_inside_both_edges_of_the_scan():
     values = [2400, 1900, 1100, 1000, 1100, 1900, 2400]
     points = peaks.checkpoints(list(enumerate(values, 20)), values, values, None)
     assert [point['speed'] for point in points] == [20, 26]
-    assert all(point['uncertain'] and 'edge' in point['reason'] for point in points)
+    assert all(point['uncertain'] and 'scan-edge maximum' in point['reason'] for point in points)
 
 
 def test_nearly_flat_curve_has_no_checkpoints():

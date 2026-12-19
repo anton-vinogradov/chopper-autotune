@@ -1,5 +1,9 @@
 # Chronicle
 
+[Quick start](../README.md) · [Method](METHOD.md) · [Command reference](COMMANDS.md) · [Русский](CHRONICLE_RU.md)
+
+These notes describe past experiments. The old `PLUCK=1` flag is obsolete. Use [`CHOPPER_BELTS`](COMMANDS.md#chopper_belts) for the current pluck test.
+
 How chopper-autotune grew from "it picks registers" into a measuring instrument
 with ears and a torque meter. This is the narrative by date; the physics and the
 numbers live in [SCIENCE.md](SCIENCE.md), and the upstream conversation in
@@ -24,7 +28,7 @@ Tags: **[measured]** on the reference printer (Ender-6 CoreXY, TMC2209, 24 V),
 | Jul 8 | Print speed | resonance map: 200 mm/s sits on a bump, 160/240 quieter — a print-speed answer |
 | Jul 8 | Mechanics | belt-diagonal comparison ships: the two CoreXY diagonals respond ~15% apart |
 | Jul 10 | Mechanics | **falsified**: heavy overtension moved the response 0 Hz (and bound the axis) — the gap is structural; tool reframed as a diagnostic |
-| Jul 10 | Mechanics | **the pluck lands it**: finger pluck + ADXL + f/2f pairing = real tension; belts measured matched (~7%) — `PLUCK=1` ships |
+| Jul 10 | Mechanics | The first pluck test estimated a tension gap of about 7% assuming matching harmonics. Its `PLUCK=1` option is obsolete. |
 | Jul 11 | Mechanics | phone-spectrograph cross-check: 102/105 Hz — the same to the hertz as the accelerometer |
 | Jul 11 | Extruder | third motor tuned: same mid-band resonance (5 mm/s filament), −26% at the peak; three motors, three different optima |
 | Jul 11 | Product | the plan ships: the panel's numbered buttons are the required sequence (belts → tune → current → re-tune → extruder), optional checks marked, undo documented |
@@ -274,9 +278,8 @@ match shipped first — and its decisive experiment **falsified the tension clai
 on this rig: the ~15 % diagonal gap turned out to be structural, not tension (a
 heavy overtension of belt B moved its response by 0 Hz and bound the mechanics
 instead). The sweep survives as a **response-asymmetry diagnostic** that knows its
-own limits — and then the **finger pluck landed the original idea**: pluck + ADXL
-+ automatic (f, 2f) pairing measures real tension (`PLUCK=1`), and the rig's
-belts came out matched within ~7 %.
+own limits. Later, we measured pluck frequencies with the accelerometer.
+Assuming matching harmonics, they implied a tension gap of about 7%.
 
 <details>
 <summary>How we got there</summary>
@@ -340,13 +343,11 @@ line — 4×101.6 — briefly claimed a 15× tension difference; the "fret test"
 check span length failed too, a finger on a rubber belt kills the ring outright),
 and the honest identifier turned out to be the **(f, 2f) pair** — the anchor
 shakes laterally at f and axially at 2f because the string's tension pulses twice
-per cycle. Hard plucks showed both belts' full pairs: **A = 101.6 Hz, B =
-105.0 Hz — tensions matched within ~7 %**, inverting the scare and confirming the
-structural-gap verdict. `CHOPPER_BELTS PLUCK=1` ships it: display-cued plucks,
-automatic f/2f pairing with lone lines flagged as suspect harmonics, tension
-ratio from f², absolute newtons with a span length. The accelerometer *can*
-measure belt tension — you just excite the right mode with a finger, and let the
-machine do the listening.
+per cycle. Hard plucks gave **A = 101.6 Hz and B = 105.0 Hz**.
+At the time we thought a pair at f and 2f identified the harmonic.
+Higher harmonics can form the same pair. Today
+[`CHOPPER_BELTS`](COMMANDS.md#chopper_belts) reports the measured
+frequencies and leaves the harmonic order open.
 
 **Jul 11 — one more field lesson: pluck where the string can sing.** An elegant
 protocol upgrade — pluck left and right of the head, one loop, equal spans, a

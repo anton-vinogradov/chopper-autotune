@@ -812,8 +812,8 @@ def test_registers_a_run_kept_are_saved_once_the_config_holds_others(runs, save)
 
 
 @pytest.mark.parametrize('manifest', [{}, {'search': 'grid', 'validate': 0}])
-def test_a_run_without_a_winner_is_not_saved_and_the_line_says_how_to_save_it(
-        runs, save, monkeypatch, manifest):
+def test_a_run_without_a_winner_links_to_analysis_without_writing(
+        runs, save, monkeypatch, manifest, capsys):
     # stopped before its finalists were re-measured, or a grid with VALIDATE=0: its rank 1
     # was measured once; an older run of the motor is not what the person meant either
     from chopper_autotune import analyze, cli
@@ -821,14 +821,19 @@ def test_a_run_without_a_winner_is_not_saved_and_the_line_says_how_to_save_it(
     root = runs('02_x', 'x', top=A, **manifest)
     mk = save('MOTOR=A')
     assert mk.uploads == [] and 'RESTART' not in mk.scripts
-    command = 'CHOPPER_ANALYZE DATASET=%s SAVE=1' % root
-    assert console(mk)[0].startswith('motor A: not saving run 02_x: it was stopped before the end, '
-                                     'or it was a full sweep')
-    assert console(mk)[0].endswith('anyway: ' + command)
-    # the command in the line saves the run's rank 1 once the person asks for it
+    command = 'CHOPPER_ANALYZE DATASET=%s' % root
+    line = console(mk)[0]
+    assert 'motor A' in line and 'Unconfirmed' in line
+    assert line.endswith(command) and 'SAVE=1' not in line and 'APPLY=1' not in line
     analyzed = FakeMoonraker({'printer.cfg': CFG_ABE})
     monkeypatch.setattr(analyze, 'Moonraker', lambda url: analyzed)
     assert cli.main(['analyze'] + command.split()[1:] + ['NO_HTML=1']) == 0
+    assert not analyzed.uploads and not analyzed.scripts
+    if manifest.get('search') == 'grid':
+        out = capsys.readouterr().out
+        assert 'Unconfirmed ranking' in out and 'Recommended for printer.cfg' not in out
+    # The owner can still request the top-ranked result explicitly.
+    assert cli.main(['analyze'] + command.split()[1:] + ['NO_HTML=1', 'SAVE=1']) == 0
     assert 'driver_TOFF: %d' % A.toff in analyzed.files['printer.cfg'].split('[tmc2209 stepper_y]')[0]
 
 

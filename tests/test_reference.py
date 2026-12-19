@@ -5,6 +5,7 @@ commands must support stopping and the startup check must cover every macro."""
 import argparse
 import os
 import re
+from pathlib import Path
 
 import pytest
 
@@ -14,7 +15,7 @@ from klipper_config import CFG, our_macros, read_like_klipper
 REPO = os.path.dirname(CFG)
 REFERENCES = ('docs/COMMANDS.md', 'docs/COMMANDS_RU.md')
 # Script and expert options may be documented outside the individual sections.
-EXPERT = {'SOCKET', 'URL', 'TRIM', 'RAW', 'CSV', 'YES'}
+EXPERT = {'SOCKET', 'URL', 'YES'}
 
 
 def read(name: str) -> str:
@@ -59,7 +60,7 @@ def macro(command: str) -> str:
 
 def parameters(command: str) -> 'list[str]':
     """The macro parameters of a command: MEASURE_TIME for --measure-time."""
-    return [flags[0][2:].replace('-', '_').upper() for flags in
+    return ['NO_RAW' if flags[0] == '--raw' else flags[0][2:].replace('-', '_').upper() for flags in
             ([flag for flag in action.option_strings if flag.startswith('--')]
              for action in commands()[command]._actions
              if not isinstance(action, argparse._HelpAction)) if flags]
@@ -79,6 +80,68 @@ def test_every_parameter_of_a_macro_is_in_its_section(reference, command):
     section = sections(read(reference))[macro(command)]
     assert [name for name in parameters(command) if name not in EXPERT
             and not re.search(r'`%s[`=]' % name, section)] == []
+
+
+@pytest.mark.parametrize('command', MACRO_COMMANDS)
+def test_macro_help_uses_parameters_the_command_accepts(command):
+    help_text = read_like_klipper(CFG).get('gcode_macro ' + macro(command), 'description')
+    assert set(re.findall(r'\b([A-Z_]+)=', help_text)) <= set(parameters(command))
+    if command == 'analyze':
+        assert 'SAVE=1' in help_text
+    if command == 'restore':
+        assert 'WHOLE_FILES=' in help_text
+
+
+@pytest.mark.parametrize('command, names', [
+    ('current', 'min_current resolution per_motor'),
+    ('envelope', 'step accel_probe_speed'),
+    ('demo', 'rounds repeats'),
+    ('map', 'min_speed max_speed step iterations measure_time'),
+    ('belts', 'plucks tolerance mu min_freq max_freq hz_per_sec'),
+    ('extruder', 'temp min_speed max_speed'),
+])
+def test_command_defaults_match_in_both_languages_and_macro_help(command, names):
+    parser = commands()[command]
+    help_text = read_like_klipper(CFG).get('gcode_macro ' + macro(command), 'description')
+    texts = [sections(read(path))[macro(command)] for path in REFERENCES]
+    for name in names.split():
+        key = name.upper()
+        value = parser.get_default(name)
+        for text in [*texts, help_text]:
+            matches = re.findall(r'\b%s=(\d+(?:\.\d+)?)\b' % key, text)
+            assert matches and float(matches[0]) == value, (command, key, value, matches)
+
+
+@pytest.mark.parametrize('suffix', ('', '_RU'))
+def test_short_show_button_documents_its_own_repeat_count(suffix):
+    show = re.search(r'CHOPPER_DEMO MOTOR=AB (ROUNDS=\d+ REPEATS=\d+)', read('klipperscreen/chopper.py'))
+    assert show.group(1) in read('docs/WORKFLOW%s.md' % suffix)
+
+
+def test_extruder_fixed_speed_is_only_the_demo_default():
+    from chopper_autotune.extruder import DEMO_SPEED
+    assert commands()['extruder'].get_default('speed') is None
+    help_text = read_like_klipper(CFG).get('gcode_macro CHOPPER_EXTRUDER', 'description')
+    texts = [sections(read(path))['CHOPPER_EXTRUDER'] for path in REFERENCES]
+    for text in [*texts, help_text]:
+        assert text.index('DEMO=1') < text.index('SPEED=%g' % DEMO_SPEED)
+
+
+def test_local_documentation_links_resolve():
+    root = Path(REPO)
+    for page in [*root.glob('README*.md'), *(root / 'docs').glob('*.md')]:
+        for link in re.findall(r'\]\(([^ )]+)', page.read_text()):
+            if ':' in link:
+                continue
+            path, _, anchor = link.partition('#')
+            target = page.parent / path if path else page
+            assert target.is_file(), (page, link)
+            if anchor:
+                text = target.read_text()
+                headings = re.findall(r'^#+ (.+)$', text, re.M)
+                anchors = {re.sub(r'[^\w -]', '', h.lower()).replace(' ', '-') for h in headings}
+                anchors.update(re.findall(r'<a (?:name|id)="([^"]+)"', text))
+                assert anchor in anchors, (page, link)
 
 
 def test_chopper_stop_reads_the_same_wherever_it_is_described():

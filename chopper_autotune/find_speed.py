@@ -173,9 +173,10 @@ def write_report(curve: 'list[tuple[int, float]]', peaks: 'list[int]', title: st
                                      mode='markers', marker=dict(size=12, color=color), name=name))
     fig.update_layout(xaxis_title='Motor speed, mm/s', xaxis_nticks=7, yaxis_title='Median magnitude',
                       legend=dict(orientation='h', yanchor='top', y=-0.30), height=380)
-    write_page(path, title, heading, lines, [
-        ('Vibration by speed', 'Points show the median of the available readings. '
-         'Peaks use the smoothed curve.', fig)])
+    note = 'Points show the median of the available readings.'
+    if not incomplete:
+        note += ' Map peaks use these medians.' if scan is None else ' Peaks use the smoothed curve.'
+    write_page(path, title, heading, lines, [('Vibration by speed', note, fig)])
 
 
 def run_find_speed(args) -> int:

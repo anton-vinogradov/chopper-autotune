@@ -152,7 +152,8 @@ def test_state_round_trips(tmp_path, monkeypatch):
     monkeypatch.setattr(belts_mod, 'STATE', str(tmp_path / 'belts.json'))
     assert load_state() is None                      # nothing yet
     save_state(156.0, 132.0)
-    assert load_state() == {'A': 156.0, 'B': 132.0}
+    assert load_state() == {'A': 156.0, 'B': 132.0, 'harmonic_order': None,
+                            'gap_pct': pytest.approx(100 / 6)}
 
 
 def test_tension_newtons():
@@ -444,7 +445,8 @@ def pluck_session(monkeypatch, home=None, hot_at=None):
                          samples_between=lambda a, b: [[a + i * 0.001, 0, 0, 0] for i in range(6000)])
     hw = SimpleNamespace(kl=kl, center=(150.0, 150.0), display=True, accel_chip='adxl345')
     dwells = lambda: [i for i, e in enumerate(events) if isinstance(e, str) and re.match(r'G4 P\d+', e)]
-    return events, dwells, lambda: belts_mod.pluck_mode(kl, hw, SimpleNamespace(dry_run=False, plucks=2))
+    args = SimpleNamespace(dry_run=False, plucks=2, tolerance=5., span=30., mu=7.7)
+    return events, dwells, lambda: belts_mod.pluck_mode(kl, hw, args)
 
 
 def test_every_second_of_the_pluck_session_is_checked(monkeypatch):
@@ -653,3 +655,63 @@ def test_a_sweep_whose_console_fence_was_lost_still_finds_its_file(monkeypatch, 
     sweep_run(monkeypatch, tmp_path, {'accel_chip': 'adxl345'}, captures=captures,
               console=ConsoleFenceLost('console fence BEGIN not seen (256 console lines captured)'))
     assert captures == [CAPTURE % 'A', CAPTURE % 'B']
+
+
+@pytest.mark.parametrize('angle', [0., np.pi / 4])
+@pytest.mark.parametrize('z, expected', [(0., 'X'), (7., '?')])
+def test_machine_axis_fraction_counts_vertical_energy(angle, z, expected):
+    ex = np.array([np.cos(angle), 0., np.sin(angle)])
+    ey = np.array([0., 1., 0.])
+    ez = np.cross(ex, ey)
+    t = np.arange(3840) / 3200.
+    acc = np.sin(2 * np.pi * 110. * t[:, None]) * (ex + z * ez)
+    peak = belts_mod._window_tones(acc, 3200., (40., 1000.), 1, (ex, ey))[0]
+    assert peak[2] == pytest.approx(1. / (1. + z ** 2))
+    assert belts_mod.polar_class(peak) == expected
+
+
+def pluck_pair(monkeypatch, a, b):
+    _, _, run = pluck_session(monkeypatch)
+    windows = iter([[], a, a, b, b])
+    monkeypatch.setattr(belts_mod, 'pluck_tones', lambda *args, **kwargs: next(windows))
+    return run()
+
+
+@pytest.mark.parametrize('a, b, expected', [
+    (100., 105., 'within'), (105., 100., 'within'),
+    (100., 106., 'outside'), (106., 100., 'outside')])
+def test_pluck_tolerance_compares_frequency_gap_in_either_order(monkeypatch, capsys, a, b, expected):
+    assert pluck_pair(monkeypatch, [(a, 90.)], [(b, 100.)]) == 0
+    text = capsys.readouterr().out
+    assert expected + ' 5% tolerance' in text
+    assert 'Harmonic unknown' in text and 'looser' not in text
+    state = load_state()
+    assert state['harmonic_order'] is None and state['gap_pct'] == pytest.approx(gap_pct(a, b))
+
+
+@pytest.mark.parametrize('power', [30., 300.])
+def test_repeated_octaves_keep_the_measured_lower_pair_when_amplitude_changes(monkeypatch, capsys, power):
+    a = [(110., power, .9, .1), (220., 100., .1, .9), (345., 345.)]
+    b = [(111., power, .9, .1), (222., 100., .1, .9)]
+    assert pluck_pair(monkeypatch, a, b) == 0
+    state = load_state()
+    assert (state['A'], state['B']) == (110., 111.)
+    text = capsys.readouterr().out
+    assert 'Harmonic unknown' in text and 'If fundamental' in text and 'If second harmonic' in text
+
+
+def test_different_harmonics_do_not_reuse_an_old_pluck_result(monkeypatch):
+    save_state(100., 101.)
+    with pytest.raises(SystemExit, match='no matching'):
+        pluck_pair(monkeypatch, [(110., 130.)], [(220., 130.)])
+    assert load_state() is None
+
+
+@pytest.mark.parametrize('options', [['--plucks', '1'], ['--span', '0'], ['--span', '30', '--mu', 'nan'],
+                                     ['--tolerance', 'inf']])
+def test_unusable_pluck_settings_stop_before_parking(monkeypatch, options):
+    from types import SimpleNamespace
+    from chopper_autotune.cli import build_parser
+    monkeypatch.setattr(belts_mod, 'detect_hardware', lambda *a, **kw: SimpleNamespace(kinematics='corexy'))
+    with pytest.raises(SystemExit, match='PLUCKS|TOLERANCE|SPAN'):
+        belts_mod.belts(SimpleNamespace(settings=lambda: {}), build_parser().parse_args(['belts', *options]))

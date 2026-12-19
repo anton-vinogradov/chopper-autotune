@@ -158,8 +158,16 @@ def review_id(lines: list, runs: list) -> str:
 
 def publish(lines: list, runs: list, unchanged: dict | None = None) -> str:
     from .collect import run_motors
+    from .peaks import add_speeds
     token = review_id(lines, runs)
     record = {'id': token, 'motors': run_motors(runs), 'lines': lines, 'verify_warnings': {}}
+    counts = {}
+    for motor, run in zip(record['motors'], runs):
+        source = run.get('verification')
+        if source and not source.get('incomplete') and len(run['speeds']) == 1:
+            counts[motor] = len(add_speeds(source['checkpoints'], run['speeds'][0]))
+    if counts:
+        record['verify_speed_counts'] = counts
     if unchanged:
         # Verify can explain these results without adding them to the Save command.
         record['unchanged'] = unchanged

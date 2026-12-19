@@ -54,11 +54,13 @@ def test_map_macro_args_translate():
 
 
 def test_map_state_round_trips():
-    map_mod.save_state('A', [140, 210], [170], '200→160/240')
+    map_mod.save_state('A', [140, 210], [170], '200 measured, quieter 160/240')
     map_mod.save_state('B', [95], [], None)          # a second motor merges, not replaces
     state = load_json(map_mod.STATE)
-    assert state['A'] == {'complete': True, 'peaks': [140, 210], 'dips': [170], 'advice': '200→160/240'}
-    assert state['B'] == {'complete': True, 'peaks': [95], 'dips': [], 'advice': None}
+    assert state['A'] == {'complete': True, 'method': 'unsmoothed_median', 'peaks': [140, 210],
+                          'dips': [170], 'advice': '200 measured, quieter 160/240'}
+    assert state['B'] == {'complete': True, 'method': 'unsmoothed_median', 'peaks': [95],
+                          'dips': [], 'advice': None}
 
 
 @pytest.mark.parametrize('defect', ['failed', 'missing', 'overflow', 'duplicate', 'wrong_direction',
@@ -257,14 +259,18 @@ def test_a_map_refuses_to_leave_a_stale_result(stub_printer, monkeypatch):
     assert not stub_printer.log
 
 
-def test_the_envelope_uses_only_complete_maps(monkeypatch, capsys):
+@pytest.mark.parametrize('previous', [
+    {}, {'complete': True}, {'complete': True, 'method': 'unknown'},
+    {'complete': False, 'method': map_mod.MAP_METHOD},
+])
+def test_the_envelope_uses_only_complete_maps_with_known_peaks(monkeypatch, capsys, previous):
     from types import SimpleNamespace
 
     from chopper_autotune import envelope
     from test_thermal import StatusKl, hardware
 
-    save_json(map_mod.STATE, {'A': {'peaks': [110], 'dips': [90], 'advice': '110→90'}})
-    map_mod.save_state('B', [95], [80], '95→80')
+    save_json(map_mod.STATE, {'A': {'peaks': [110], 'dips': [90], 'advice': '110→90', **previous}})
+    map_mod.save_state('B', [95], [80], '95 measured, quieter 80')
     monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0)
     monkeypatch.setattr(envelope, 'detect_hardware', lambda kl, axis, accel=False: hardware(kl))
     monkeypatch.setattr(envelope, 'Referee', lambda *a: SimpleNamespace(
@@ -273,5 +279,61 @@ def test_the_envelope_uses_only_complete_maps(monkeypatch, capsys):
     monkeypatch.setattr(envelope, 'exit_spreadcycle', lambda *a: None)
     envelope.envelope(StatusKl(), build_parser().parse_args(['envelope', '--yes']))
     out = capsys.readouterr().out
-    assert 'cruise in the dips (80), avoid the VFA peaks (95) — 95→80' in out
+    assert 'Map B: peaks 95, dips 80 mm/s' in out
+    assert 'CHOPPER_MAP' in out and 'CHOPPER_FIND_SPEED' not in out
+    assert 'Map A:' not in out
     assert '110→90' not in out
+
+
+@pytest.mark.parametrize('requested, summary', [
+    (60, '60 measured'), (64, '64 requested, 60 measured'),
+    (19, '19 outside 20-100'), (101, '101 outside 20-100')])
+def test_map_labels_the_sample_and_limits_advice_to_the_measured_motor(
+        stub_printer, capsys, requested, summary):
+    args = build_parser().parse_args(['map', '--yes', '--max-speed', '100', '--print-speed', str(requested)])
+    assert map_mod.resonance_map(stub_printer.kl(), args) == 0
+    text = capsys.readouterr().out
+    advice = load_json(map_mod.STATE)['A']['advice']
+    assert advice.startswith(summary) and summary in text
+    assert 'Motor A only' in text
+    if 'outside' in summary:
+        assert 'quieter' not in advice and 'nearest' in text
+    if requested == 64:
+        assert 'M117 A req64 at60' in stub_printer.log
+        assert '64 mm/s measures' not in text and '64 ok' not in text
+
+
+def test_corexy_map_explains_the_direction_of_the_print_move(stub_printer, capsys):
+    args = build_parser().parse_args(['map', '--yes', '--max-speed', '100', '--print-speed', '150'])
+    assert map_mod.resonance_map(stub_printer.kl(), args) == 0
+    text = capsys.readouterr().out
+    assert 'both belts at 150 mm/s' in text and '212' in text and 'which diagonal' in text
+
+
+def test_map_rejects_nonpositive_print_speed():
+    with pytest.raises(SystemExit):
+        build_parser().parse_args(['map', '--print-speed', '0'])
+
+
+def test_map_and_replay_keep_peaks_on_the_high_readings_when_adjacent_speeds_alternate(
+        stub_printer, monkeypatch, capsys):
+    from chopper_autotune import find_speed
+
+    def alternating(hw, ds, args, record, speed, *unused):
+        magnitude = 1600 if speed // 10 % 2 else 1000
+        record.update(status='ok', score={'median_magnitude': magnitude})
+        ds.append(record)
+        return record
+
+    monkeypatch.setattr(find_speed, 'measure_move', alternating)
+    args = build_parser().parse_args(['map', '--yes', '--max-speed', '100', '--print-speed', '50'])
+    assert map_mod.resonance_map(stub_printer.kl(), args) == 0
+    state = load_json(map_mod.STATE)['A']
+    assert state['peaks'] == [30, 50, 70, 90]
+    assert state['dips'] == [40, 60, 80]
+    assert '60 mm/s (1000' in capsys.readouterr().out
+    root = stub_printer.roots[0]
+    replay = check_results.summarize(root)
+    assert replay['peaks'] == state['peaks']
+    assert [point['speed'] for point in replay['checkpoints']] == state['peaks']
+    assert 'Peaks at 30, 50, 70, 90 mm/s' in (root / 'report.html').read_text()

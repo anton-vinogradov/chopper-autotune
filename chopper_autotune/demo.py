@@ -656,7 +656,7 @@ def write_state(axis: str, tuned: tmc.Chopper, quieter: 'float | None',
                 speed: 'int | None' = None, custom: bool = False):
     """The panel matches an individual result to its registers. A custom DEMO
     reference cannot supply the panel's comparison against Klipper defaults."""
-    from .dataset import RESULTS_HOME, save_json
+    from .dataset import RESULTS_HOME, load_json, save_json
     # Keep the ratio until the panel converts it to a percentage. Rounding
     # 1173/3428 to 0.34 first turns a 192% increase into 194% (#180).
     entry = {'regs': '/'.join(str(v) for v in tuned.fields().values()), 'own': True,
@@ -665,7 +665,11 @@ def write_state(axis: str, tuned: tmc.Chopper, quieter: 'float | None',
         entry['speed'] = speed
     if custom:
         entry['custom'] = True
-    save_json(RESULTS_HOME / 'state.json', {axis: entry}, merge=True)
+    path = RESULTS_HOME / 'state.json'
+    previous = load_json(path).get(axis)
+    if isinstance(previous, dict) and previous.get('tune'):
+        entry['tune'] = previous['tune']
+    save_json(path, {axis: entry}, merge=True)
 
 
 def _showcase(kl, hw, args, ds, configs, speed, travel, accel, motion, screen):

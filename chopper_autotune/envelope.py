@@ -428,23 +428,20 @@ def envelope(kl: Klippy, args) -> int:
                   % (rec['max_accel'],
                      verdict_now(rec['now_accel'], rec['max_accel'],
                                  over='above the motor margin'), MARGIN))
-        from .resonance_map import STATE as MAP_STATE
+        from .resonance_map import MAP_METHOD, STATE as MAP_STATE
         from .dataset import load_json
-        vfa = load_json(MAP_STATE)
-        motors_map = {m: v for m, v in vfa.items() if isinstance(v, dict) and v.get('complete') is True}
-        if motors_map:
-            dips = sorted({s for v in motors_map.values() for s in v.get('dips', [])})
-            peaks = sorted({s for v in motors_map.values() for s in v.get('peaks', [])})
-            advice = '; '.join('%s' % v['advice'] for v in motors_map.values() if v.get('advice'))
-            print('slicer print speed: good quality = whatever the hotend flow allows (the '
-                  'belts hold %g+ mm/s, VFA banding is the only motion-side cost); crisp '
-                  'walls = cruise in the dips (%s), avoid the VFA peaks (%s)%s'
-                  % (rec['belt_ceiling'], ', '.join(map(str, dips)) or '?',
-                     ', '.join(map(str, peaks)) or '-', ' — %s' % advice if advice else ''))
-        else:
-            print('slicer print speed: good quality = whatever the hotend flow allows (the '
-                  'belts hold %g+ mm/s); for crisp walls run CHOPPER_MAP PRINT_SPEED=<yours> '
-                  '(which cruise speeds ring = VFA)' % rec['belt_ceiling'])
+        maps = load_json(MAP_STATE)
+        for motor in ('A', 'B'):
+            entry = maps.get(motor) if isinstance(maps, dict) else None
+            if (not isinstance(entry, dict) or entry.get('complete') is not True
+                    or entry.get('method') != MAP_METHOD):
+                continue
+            peaks, dips = entry.get('peaks'), entry.get('dips')
+            if not all(isinstance(speeds, list) and all(type(v) is int and v > 0 for v in speeds)
+                       for speeds in (peaks, dips)):
+                continue
+            print('Map %s: peaks %s, dips %s mm/s (belt speeds)'
+                  % (motor, ', '.join(map(str, peaks)) or '-', ', '.join(map(str, dips)) or '-'))
         if rec['print_accel']:
             crisp = (' (crisp detail: <=%d, smoothing under %.2f mm)'
                      % (rec['print_accel_crisp'], CRISP_SMOOTHING)
@@ -461,7 +458,6 @@ def envelope(kl: Klippy, args) -> int:
         finale += ' · AWD: approximate (#129)'
     if finale:
         screen.final(finale, short)
-    print('\nThis is the motor (torque) limit only. For which speeds are quiet vs ringy, '
-          'run CHOPPER_FIND_SPEED; and the real top-speed limit is usually the hotend flow '
-          'rate, which is not a motion measurement.')
+    print('The envelope tests motor torque. Run CHOPPER_MAP for vibration by belt speed on '
+          'each supported motor. Check hotend flow separately.')
     return 0

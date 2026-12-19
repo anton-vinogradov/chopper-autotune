@@ -368,7 +368,7 @@ def autotune_advice(settings: dict, driver_name: str, *steppers: str) -> str:
                 'remove %s, restart Klipper, then tune it again with SAVE=1, or save '
                 'a result already measured (CHOPPER_SAVE; CHOPPER_EXTRUDER SAVE_LAST=1 for the '
                 'extruder): a TMC%s has no CoolStep, so autotune did not change its current. '
-                'README: With klipper_tmc_autotune' % (sections, sections, driver_name))
+                'docs/SETUP.md: With klipper_tmc_autotune' % (sections, sections, driver_name))
     carry = [(stepper, autotune_carry_over(settings, driver_name, stepper)) for stepper in steppers]
     sets = ' and '.join('in [tmc%s %s] set %s' % (driver_name, stepper, ', '.join(lines))
                         for stepper, lines in carry if lines)
@@ -378,7 +378,7 @@ def autotune_advice(settings: dict, driver_name: str, *steppers: str) -> str:
             'sensorless, re-tune the StallGuard threshold it homes on before anything else: the '
             'value comes from the autotune section (or its default) and ran under autotune\'s '
             'CoolStep and PWM, which go with the section, so it is only a starting point; 4) '
-            'tune again%s. README: With klipper_tmc_autotune'
+            'tune again%s. docs/SETUP.md: With klipper_tmc_autotune'
             % (sections,
                sets + ' (autotune sets these; replace any such line already there)' if sets
                else 'nothing to carry over',
@@ -397,7 +397,7 @@ def autotune_refusal(driver_name: str, *steppers: str, settings: 'dict | None' =
 
 AUTOTUNE_MEASURED = ('klipper_tmc_autotune managed the motor during the run, and its CoolStep '
                      'lowers the current under load, while the chopper optimum depends on the '
-                     'current: tune again once autotune is off for this motor (README: With '
+                     'current: tune again once autotune is off for this motor (docs/SETUP.md: With '
                      'klipper_tmc_autotune; a sensorless motor needs its homing re-tuned first)')
 
 
@@ -2141,12 +2141,20 @@ def what_next(kl: Klippy, ds: Dataset, mk):
     tell_next(kl, hear_and_save(settings, ds, mk))
 
 
+def unconfirmed_advice(path: Path) -> str:
+    from .cli import command_line
+    return ('Unconfirmed ranking. Review the measurements without changing settings: '
+            + command_line('analyze', dataset_opt=str(path)))
+
+
 def hear_and_save(settings: dict, ds: Dataset, mk) -> 'list[str]':
     """How to hear and keep what a run found; none when it measured nothing or has nothing
     to save (worth_saving)."""
     manifest = ds.manifest()
     if validation_incomplete(manifest) or not ds.ranking_moves() or not worth_saving(settings, [manifest], mk):
         return []
+    if not manifest.get('winner'):
+        return [unconfirmed_advice(ds.root)]
     from .cli import command_line
     # without MOTOR= ANALYZE takes the newest run of any motor
     return ['To hear the registers this run found, set them live: '

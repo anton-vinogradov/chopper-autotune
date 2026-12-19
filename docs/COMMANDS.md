@@ -9,7 +9,11 @@
 
 At the start of a speed scan, register search, map or demo, the log shows the `run_current`, `microsteps` and `interpolate` settings Klipper loaded for each motor involved. For TMC2240 drivers it also shows the configured `slope_control` (SC). If a recorded value has changed since a run you want to resume, start a new run without `DATASET=`. For older runs without these fields, check the conditions yourself. [Check the settings in a report](CHECK.md).
 
+**Speeds in mm/s.** For A and B the scan, Tune, Collect, Verify, Current and Envelope use belt speed. Map uses the same scale for measurements. Its `PRINT_SPEED` is toolhead speed. For E, `SPEED` is filament feed speed.
+
 For commands that move the printer, use positive, finite values for `ACCEL` and `MEASURE_TIME`. If you set `TRIM`, use a fraction from 0 up to but excluding 0.5. The tool trims this fraction from each end of the measurement window.
+
+**Registers.** Klipper defaults depend on the driver model. The loaded configuration includes your overrides. The live registers are what the chip uses now and can differ after `APPLY=1` or another tool’s changes. A candidate is a set under test. Selecting it in a report leaves the loaded configuration unchanged.
 
 ## CHOPPER_TUNE
 
@@ -56,7 +60,7 @@ If a motor has no clear peak, tuning skips it and continues with the next motor.
 | `MOTOR` | `AB` | `A`, `B`, or `AB` = both (A = `stepper_x`, B = `stepper_y`), the second seeded with the first one's winner; `x`/`y`/`xy` also accepted |
 | `SPEED` | auto | skip the resonance scan and tune at this speed, mm/s. Needs `MOTOR=A` or `MOTOR=B`, since each motor has its own resonance speed |
 | `SAVE` | `0` | `1` requests automatic saving. If all changes pass the checks above, Tune backs up the config, writes the changes and restarts Klipper |
-| `ITERATIONS` | `1` | repeats per candidate — raise on noisy mechanics |
+| `ITERATIONS` | `1` | repeats per candidate, at least 1. Increase on noisy machines |
 | `TBL` / `TOFF` / `HSTRT` / `HEND` | `1:3` / `1:8` / `0:7` / `0:15` | register ranges (`lo:hi` or a single value) |
 | `TPFD` | `0:15` | TPFD range, TMC2240/5160 only |
 | `MAX_HYSTERESIS` | `15` | the highest effective hysteresis the run tries; `16` is the datasheet maximum |
@@ -64,6 +68,7 @@ If a motor has no clear peak, tuning skips it and continues with the next motor.
 | `AUDIBLE_WEIGHT` | `0.25` | score penalty for an audible combo |
 | `SKIP_AUDIBLE` | `0` | never try or recommend an audible combo, instead of just penalizing it |
 | `ACCEL` | `max_accel/10` | acceleration of the speed scan and the register search moves; on an axis with two motors the default can be higher ([why](AWD.md#two-motors-on-one-axis-awd)) |
+| `CSV` | `0` | `CSV=1` uses Klipper CSV capture for both stages. [Multi-motor axes](AWD.md) require streaming |
 | `NO_RAW` | register search only | set `0` to keep raw samples for both stages or `1` to disable raw storage throughout the run |
 | `DRY_RUN` | `0` | print the plan, its ranges and the ETA, do not move anything |
 
@@ -94,8 +99,12 @@ Open `report.html` in the scan folder shown in `find-speed.log`. It lists the tu
 | `MEASURE_TIME` | `1.0` | target cruise seconds per move (shrinks at high speeds to fit the axis) |
 | `ACCEL` | `max_accel/10` | move acceleration; on an axis with two motors the default can be higher ([why](AWD.md#two-motors-on-one-axis-awd)) |
 | `DATASET` | new | pass an existing directory to resume it |
+| `CSV` | `0` | `CSV=1` uses Klipper CSV capture instead of streaming |
+| `TRIM` | `0.1` | fraction excluded at each end of the cruise window. CSV defaults to `0.25` of the full capture at each end |
 | `NO_RAW` | `1` | set `0` to keep raw accelerometer samples alongside the scores and plot |
 | `DRY_RUN` | `0` | plan and ETA only |
+
+A `peak` is an interior maximum whose prominence reaches 15% of the smoothed scan’s range. Verify also checks smaller local maxima (`weak peak`) that stand out by at least 15% of their own height. A `scan-edge maximum` lacks data on one side. Its true peak may lie outside the scan.
 
 ## CHOPPER_COLLECT
 
@@ -115,7 +124,7 @@ After a successful search with a new result to save, the console and `collect.lo
 | `MAX_HYSTERESIS` | `15` | the highest effective hysteresis the run tries, as in `CHOPPER_TUNE` |
 | `SEED_FROM` | — | start the descent from another dataset's winner (fast second motor); when that winner is outside the ranges, the descent starts from the nearest combination inside them |
 | `AUDIBLE_KHZ` / `AUDIBLE_WEIGHT` / `SKIP_AUDIBLE` | `30` / `0.25` / `0` | the audible limit, its penalty, and skipping instead, as in `CHOPPER_TUNE` |
-| `ITERATIONS` | `1` | repeats per combination |
+| `ITERATIONS` | `1` | repeats per combination, at least 1 |
 | `VALIDATE` | `3` | recheck the top N candidates until the top N holds, for up to four rounds. The best rechecked candidate enters the final comparison as in [`CHOPPER_TUNE`](#chopper_tune). With `0` the run skips rechecks and the comparison and claims no gain |
 | `MEASURE_TIME` | `1.25` | cruise seconds per move |
 | `ACCEL` | `max_accel/10` | move acceleration; on an axis with two motors the default can be higher ([why](AWD.md#two-motors-on-one-axis-awd)) |
@@ -128,6 +137,8 @@ After a successful search with a new result to save, the console and `collect.lo
 ## CHOPPER_ANALYZE
 
 Register searches use the same pairs as [Collect](#chopper_collect). Recomputing from raw data cannot recover lost samples. If the dataset contains two successful readings for the same move, start a new run without `DATASET=`. When the dataset records a final comparison plan, confirming the winner requires every move in that plan.
+
+After `SEARCH=grid VALIDATE=0` the top-ranked result has no final check. Review it first with `CHOPPER_ANALYZE DATASET=<folder>`. Without `APPLY=1` or `SAVE=1` this leaves the printer and its configuration unchanged.
 
 If `manifest.json` specifies a positive `validate` and has no `winner`, validation is incomplete. You can inspect the ranking. The tool blocks `APPLY=1` and `SAVE=1`. Resume the register search with a positive `VALIDATE` value or start a new run. Older datasets without `validate` and grid searches with `VALIDATE=0` still allow saving from the ranking. Check the original log first. An older version could record a winner even when the final comparison failed.
 
@@ -182,15 +193,17 @@ The default `TRIM` is `0.25` for both motors together and `0.1` for a single mot
 
 A missing measurement prevents a verdict for that comparison. If the two values tie at two decimal places, the display says `same vib`. A demo dataset is for inspection only. To apply or save settings, use a completed register search.
 
-Plays the driver defaults against the saved/tuned registers, alternating so you can *hear* the difference. The display and console show which registers play: DEFAULTS or TUNED. Each round plays DEFAULTS and TUNED one after the other, and every other round TUNED goes first. The vibration can rise or fall during the show, for example from heat. With an even number of rounds, a steady rise or fall shifts the vibration of DEFAULTS and TUNED by the same amount. With an odd number, a rise makes TUNED look worse than it is, and a fall makes it look better. So keep `ROUNDS` even; with `REPORT=1`, keep `ITERATIONS` even.
+Listen to the two settings in each round. The order reverses after every round. Use an even number of rounds so a steady change in vibration, for example as the driver warms up, affects both settings equally.
 
 After each complete round, the console shows the mean vibration on DEFAULTS and on TUNED. It also shows the gain: `motor A, defaults 1040 -> tuned 1000: 1.04x less vibration`. Where TUNED vibrates more, the line ends with `1.02x more vibration`.
 
 The show of both motors gives one result for both motors together, not the gain of each motor. After that result, the console names `CHOPPER_DEMO MOTOR=A` and `CHOPPER_DEMO MOTOR=B`, with the other parameters of the show. Each plays only its motor and measures the gain of that motor.
 
-`MOTOR` (a/b, or **ab** = the default: **both motors together** in coordinated moves, like printing — a whole-printer before/after), `SPEED` (speed in mm/s; without it each motor takes the speed of its last tune), `ROUNDS` (default `4`), `REPEATS`. `SPEED` needs `MOTOR=A` or `MOTOR=B`: each motor has its own resonance speed, so with both motors the command refuses before anything moves.
+By default `MOTOR=AB` plays both motors together, using the last tuning speed of each motor when available. Omit `SPEED` for this show. Set a belt speed only with `MOTOR=A` or `MOTOR=B`. Only [Map](#chopper_map) accepts `PRINT_SPEED`.
 
-The refusal names the command that plays one motor at that speed. It names no command when klipper_tmc_autotune manages neither motor and the config gives both motors the same registers as DEFAULTS. Then it names these registers instead (see below).
+The audible show uses `ROUNDS=4` and `REPEATS=4` per setting in each round. The **Show** button requests `ROUNDS=2 REPEATS=2`. For individual motors, `TRIM` controls how much of each end of the sample window to exclude. DEFAULTS means the baseline you chose with `DEFAULT` or, if omitted, Klipper defaults. TUNED normally means the loaded registers. Demo does not select an unsaved Tune candidate.
+
+If you set `SPEED` for both motors, Demo stops before moving and names the command that plays one motor at that speed. It names no command when klipper_tmc_autotune manages neither motor and the config gives both motors the same registers as DEFAULTS. Then it names these registers instead (see below).
 
 Without `SPEED`, a motor with no tune gets a resonance scan first. Only the show of both motors together refuses to start in that case. For a motor with tuned registers, it names the command that plays only that motor; otherwise, the command that tunes the motor. When a scan finds no clear resonance, that motor does not play. The demo names the command that plays it at the speed where it vibrates most.
 
@@ -291,9 +304,11 @@ The test requires enough acceleration and travel to reach 200 mm/s. Otherwise it
 
 To save the proposed currents without repeating the test, use the [CHOPPER_SAVE](#chopper_save) command with `REVIEW` from the result. Even `CHOPPER_CURRENT SAVE=1` now stops for review. Update any macros that expect an automatic write and restart. After changing the current, repeat `CHOPPER_TUNE` and review the result. Skip that step for motors managed by klipper_tmc_autotune, which writes its own registers on startup.
 
+Defaults are `MIN_CURRENT=0.3` A, `RESOLUTION=0.05` A and `PER_MOTOR=0`.
+
 On coupled-XY both motors are written the **max** of the two recommendations, though never above each motor's own configured `run_current` (the config is each motor's rating boundary — A/B are not guaranteed identical parts): they share one kinematics and the threshold gap is mechanical drag that drifts (measured: a per-motor 0.60 A hit a speed ceiling its 0.95 A twin did not). `PER_MOTOR=1` keeps the measured split. An axis with two motors is refused for now, before anything moves ([#129](https://github.com/anton-vinogradov/chopper-autotune/issues/129)).
 
-Parameters: `MOTOR`, `MARGIN`, `MIN_CURRENT`, `RESOLUTION`, `ACCEL`, `SAVE`, `DRY_RUN`.
+Parameters: `MOTOR`, `MARGIN`, `MIN_CURRENT`, `RESOLUTION`, `PER_MOTOR`, `ACCEL`, `SAVE`, `DRY_RUN`.
 
 **Limits of the current test.** It moves without printing at belt speeds of 100, 150 and 200 mm/s. On CoreXY, 200 mm/s of belt speed in these diagonals is about 141 mm/s of toolhead speed. Nozzle contact with curled plastic or infill, and higher belt speeds, are outside the test. `MARGIN` multiplies the measured current threshold; it does not measure torque reserve against those loads. `MIN_CURRENT` sets the search floor before the margin is applied, not a separate floor on the recommendation. The recommendation never exceeds the configured current, even with a larger margin. Record your working `run_current` values before lowering them. After saving and re-tuning, verify with representative prints. If steps are lost, put those values back in the TMC sections, restart Klipper and re-tune. To undo a current change and subsequent register saves together, [preview the series](#chopper_restore).
 
@@ -309,13 +324,19 @@ The rungs are belt speeds. A rung a stroke still cannot reach at that accelerati
 
 This test moves the printer and temporarily changes motion settings. It does not save them to the configuration.
 
-Parameters: `MOTOR`, `MIN_SPEED`, `MAX_SPEED`, `STEP`, `ACCEL_PROBE_SPEED`, `ACCEL`, `DRY_RUN`.
+The default speed ladder uses `MIN_SPEED=150`, `MAX_SPEED=350` and `STEP=50` mm/s. The acceleration test uses `ACCEL_PROBE_SPEED=150` mm/s. You can also set `MOTOR`, `ACCEL` and `DRY_RUN`.
 
 ## CHOPPER_MAP
 
-The **resonance map**: vibration vs speed on the registers you actually print with, over a wide range (default `20→250` mm/s). Where `CHOPPER_FIND_SPEED` scans on *stock* registers to expose the peak it needs for tuning, this scans on the *current* (tuned) ones — the vibration you actually feel — and reports the **resonance peaks** (cruising there causes **VFAs**, the fine vertical banding) and the **quiet dips** between them, as a bar table plus an HTML plot. Pass `PRINT_SPEED=` and it tells you whether your speed sits on a resonance and names the quieter speeds nearby. Honest scope: a constant-velocity sweep measures the motor/chopper vibration signature, **not** your top print speed — the motor holds torque far past any commanded speed (`CHOPPER_ENVELOPE`), the real ceiling is hotend flow, and corner ringing is the input shaper's job (`SHAPER_CALIBRATE`).
+Map shows how vibration changes with belt speed on one motor. It identifies peaks and dips directly from the median at each measured speed. Repeat the measurement before acting on an isolated peak. It uses spreadCycle and the chip’s live chopper registers, which may differ from the loaded configuration after a temporary change. Check print quality on a test print. The map cannot establish a top print speed.
 
-Only a complete map shows peaks, dips and `PRINT_SPEED` advice in **Results**. Starting a new measurement clears this motor’s previous result. The updated panel and `CHOPPER_ENVELOPE` ignore older maps without a completion flag. You can still [inspect the saved measurements](CHECK.md).
+The defaults are `MOTOR=A`, `MIN_SPEED=20`, `MAX_SPEED=250`, `STEP=10` mm/s, `ITERATIONS=1`, `MEASURE_TIME=1.0` s and `ACCEL=max_accel/4`. Run `CHOPPER_MAP MOTOR=B` to measure the other motor.
+
+Use `PRINT_SPEED` for toolhead speed along an axis this motor drives. On CoreXY a straight X or Y move at 150 mm/s drives both belts at 150 mm/s. At the same toolhead speed on a 45° diagonal, one belt runs at 212 mm/s and the other stops. The active belt depends on the diagonal. For speeds between samples, Map shows the requested speed and the nearest measured speed. It offers no speed advice outside the measured range.
+
+Only a complete map shows peaks, dips and `PRINT_SPEED` advice in **Results**. Starting a new measurement clears this motor’s previous result.
+
+**If Results says “Repeat Map A” or “Repeat Map B”**, the panel and `CHOPPER_ENVELOPE` have skipped an older summary. Smoothing could swap peaks and dips even on a complete scan. Use [`check.py --dataset <folder>`](CHECK.md) to recalculate peaks from saved readings without moving the printer. To refresh the panel, choose **Advanced → Map** and repeat only the indicated motor’s scan.
 
 If a move is missing, check the log. Repeat `CHOPPER_MAP` with the same motor and settings and pass the run folder as `DATASET=`. The printer homes and parks before checking the live registers. Only missing moves are measured. Wait for the run to finish before reading `report.html`. An interrupted run can leave the previous report in that folder.
 
@@ -323,19 +344,28 @@ Start a new map without `DATASET=` if the settings changed or the run has duplic
 
 The scan moves the printer without editing the configuration. An axis with two motors is refused for now, before anything moves ([#129](https://github.com/anton-vinogradov/chopper-autotune/issues/129)).
 
-Parameters: `MOTOR` (`A` or `B`, one per run), `MIN_SPEED`, `MAX_SPEED`, `STEP`, `PRINT_SPEED`, `ITERATIONS`, `MEASURE_TIME` (target cruise seconds per move, default `1.0`), `ACCEL`, `DATASET` (pass an existing directory to resume it), `DRY_RUN`.
+Use `DRY_RUN=1` to preview the plan.
 
-The map saves scores and a plot by default. Use `CHOPPER_MAP NO_RAW=0` to keep the raw accelerometer samples too.
+Map saves scores and a plot by default (`NO_RAW=1`). Use `NO_RAW=0` to keep accelerometer samples. Streaming trims `TRIM=0.1` from each end of the cruise window. With `CSV=1` the default is `TRIM=0.25` at each end of the full capture.
 
 ## CHOPPER_BELTS
 
-**belt tension by guided pluck**: you pluck belt spans like guitar strings on the display's cue, and the toolhead accelerometer listens. The pluck excites the **transverse string mode** — the one that *is* tension (f ∝ √T). The ringing span shakes its anchor across the belt at f and along it at 2f (the string's tension pulses twice per cycle). Two short jogs before the plucks show the tool how the accelerometer is mounted relative to the X and Y axes. Here a line is one sharp peak in the vibration spectrum. The tool compares one line per belt, the same mode on both. If either line's vibration runs clearly along X or Y, the tool treats both as 2f and halves their frequencies. With `SPAN=` given, it does not halve them if the halved frequency would mean a tension below 2.5 N. Pluck the **longest free span** of each belt mid-span, hard. The head parks at the rear, so that is a side span on a small printer and the front span on a big one. Near-head spans are too short and stiff to ring usefully (field-tested). A belt is accepted once **two plucks agree**: the same line shows in both, within 3 % — repeatability is the control. Verdict: tension ratio (f²) between the same mode of the two belts; with `SPAN=` (plucked span length, cm) also **absolute newtons**, T = μ·(2·L·f)²; `MU=` overrides the belt's linear density (default 7.7 g/m, GT2 6 mm). `SHOW=A`/`SHOW=B` just jogs that belt — on CoreXY that diagonal moves only that belt's loop — so you can see which one is which (also the **Motor A**/**Motor B** touchscreen buttons). Both end with the gantry handed to your hands: the gantry and head motors off and the X/Y homing forgotten, since you move the head next. Z keeps holding and its homing.
+**Compare repeatable pluck frequencies on CoreXY or H-bot.** The head parks at the rear. Two short jogs identify the sensor’s X and Y directions. Wait for the cue and pluck the middle of the longest free span on each belt. Use equal lengths on identical belts. `PLUCKS=6` allows six attempts per belt. Two plucks must show a peak within 3% of each other.
 
-Parameters: `SPAN`, `MU`, `PLUCKS`, `TOLERANCE`, `SHOW`, `SWEEP`, `DRY_RUN`.
+`TOLERANCE=5` compares the absolute frequency difference with 5% of the mean. For example, 100 and 105 Hz differ by 4.88% in either order. The display and `belts.json` report the measured peaks. The tool cannot tell which harmonic produced them. **Check the peaks independently before adjusting a belt.**
 
-**CHOPPER_BELTS SWEEP=1** — the **diagonal response comparison**, kept as a *structural-change diagnostic*, not a tension gauge: it excites each belt's diagonal with Klipper's swept-sine `TEST_RESONANCES` and reports the response frequencies, the gap, and the per-belt change since the previous run. **Measured caveat:** a persistent gap can be structural asymmetry — on the reference rig a heavy overtension moved the response by 0 Hz — so it never orders "tighten belt X", and if nothing moved since the last run it says so. Use it to notice mechanics drifting over time; use the pluck (default) for tension. Needs `[resonance_tester]`; CoreXY/H-bot only.
+The relative tension estimate assumes the same harmonic on both belts. With `SPAN` in cm the log shows two estimates in newtons, one assuming the fundamental and another assuming the second harmonic. Other harmonics are possible. `MU=7.7` sets the linear density in g/m for a typical 6 mm GT2 belt.
 
-Parameters: `MIN_FREQ`, `MAX_FREQ`, `HZ_PER_SEC`, `TOLERANCE`.
+Use `SHOW=A` or `SHOW=B` to identify a belt by motion. After a pluck test or a jog the tool releases X/Y and clears their homing. Z stays enabled.
+
+`CHOPPER_BELTS SWEEP=1` compares the two diagonal responses using Klipper’s `TEST_RESONANCES`. It needs `[resonance_tester]`. The gap can come from the frame. Use changes between runs to track the response after mechanical work.
+
+Sweep defaults are `MIN_FREQ=30`, `MAX_FREQ=200` Hz and `HZ_PER_SEC=2` Hz/s.
+
+
+KlipperScreen marks **✓ Belts** only for a pluck test with measured peaks. Older versions sometimes halved the frequencies before saving. If **Results** asks you to repeat Belts, run `CHOPPER_BELTS` without `SWEEP=1`. A sweep writes `belts_sweep.json` and keeps the previous pluck result.
+
+Parameters: `SPAN`, `MU`, `PLUCKS`, `TOLERANCE`, `SHOW`, `SWEEP`, `MIN_FREQ`, `MAX_FREQ`, `HZ_PER_SEC`, `DRY_RUN`.
 
 ## CHOPPER_EXTRUDER
 
@@ -361,7 +391,7 @@ To save the displayed result without heating again, use the `CHOPPER_SAVE MOTOR=
 
 `DEMO=1` compares Klipper defaults with the tuned registers so you can hear the difference.
 
-It plays at `SPEED=`, or at 5 mm/s of filament without it: the speed where the E motor of the reference rig vibrated most. To hear the resonance of your printer, pass the speed from the tune's `Resonant filament speed` line as `SPEED=`. The show plays 2 rounds and swaps the order as `CHOPPER_DEMO` does: DEFAULTS and TUNED, then TUNED and DEFAULTS. At the end, `DEMO=1` prints the mean vibration on both and the gain, as `CHOPPER_DEMO` does: `Extruder, defaults 1040 -> tuned 1000: 1.04x less vibration`.
+Tuning scans filament feed speeds from `MIN_SPEED=1` to `MAX_SPEED=12` mm/s. Setting `SPEED` skips the scan. Only the demo defaults to `SPEED=5`. For a demo at the speed you tuned, use the value from `Resonant filament speed`. Two rounds play the settings in opposite order. The console reports their mean vibration and the change.
 
 Parameters: `TEMP`, `SPEED`, `MIN_SPEED`, `MAX_SPEED`, `TBL`, `TOFF`, `HSTRT`, `HEND`, `MAX_HYSTERESIS`, `AUDIBLE_KHZ`, `AUDIBLE_WEIGHT`, `SKIP_AUDIBLE`, `SAVE`, `SAVE_LAST`, `DEMO`, `DRY_RUN`.
 

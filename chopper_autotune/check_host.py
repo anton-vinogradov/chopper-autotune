@@ -25,8 +25,9 @@ def _mapping(value):
 def _version(value):
     # Klipper builds may append the build host's name. Keep only the git version.
     if isinstance(value, str):
-        match = re.match(r'v?[0-9]{1,4}(?:\.[0-9]{1,3}){1,2}'
-                         r'(?:-[0-9]{1,6}-g[0-9a-f]{7,12})?(?:-dirty)?(?=$|[-+])', value)
+        # Require the v prefix on four-part versions so an IPv4 address cannot match.
+        match = re.match(r'(?:v[0-9]{1,4}(?:\.[0-9]{1,3}){1,3}|[0-9]{1,4}(?:\.[0-9]{1,3}){1,2})'
+                         r'(?:-[0-9]{1,6}-g[0-9a-f]{7,40})?(?:-dirty)?(?=$|[-+])', value)
         if match:
             return match.group()
     return UNKNOWN
@@ -119,7 +120,42 @@ def _motor(stepper, driver, settings, config, status):
     }
 
 
-def snapshot() -> dict:
+def _config_sections(config):
+    """Klipper normalizes settings keys but config can retain the original case."""
+    sections = {}
+    for name, options in config.items():
+        key = name.lower()
+        if key in sections or not isinstance(options, dict):
+            sections[key] = None  # An ambiguous match cannot identify explicit options.
+        else:
+            sections[key] = {option.lower(): True for option in options}
+    return sections
+
+
+def _accelerometers(settings, warn):
+    sensors = [name for name in settings if name.partition(' ')[0] in ACCEL_SECTIONS]
+    models = {name.partition(' ')[0] for name in sensors}
+    if not isinstance(settings.get('printer'), dict):
+        return UNKNOWN, sorted(models)
+    tester = _mapping(settings.get('resonance_tester'))
+
+    def option(key):
+        value = tester.get(key)
+        return value.strip() if isinstance(value, str) else ''
+
+    chips = [chip.strip() for chip in option('accel_chips').split(',') if chip.strip()]
+    # With several Kalico sensors, a leftover accel_chip does not select one.
+    if warn and not option('accel_chip_x') and (
+            len(chips) > 1 or not chips and not option('accel_chip') and len(sensors) > 1):
+        warn('Several accelerometers. Select the sensor for each motor with '
+             'accel_chip_x and accel_chip_y in [resonance_tester].')
+    selected = (chips or [option('accel_chip')]) + [option('accel_chip_x'), option('accel_chip_y')]
+    if any(name.lower().split()[:1] == ['beacon'] for name in selected):
+        models.add('beacon')
+    return bool(models) or any(selected), sorted(models)
+
+
+def snapshot(warn=None) -> dict:
     """Return only allowlisted fields, even if a local service returns unexpected data."""
     moonraker = _version(_get('/server/info').get('moonraker_version'))
     firmware = _version(_get('/printer/info').get('software_version'))
@@ -127,16 +163,9 @@ def snapshot() -> dict:
     status = _mapping(result.get('status'))
     configfile = _mapping(status.get('configfile'))
     settings = _mapping(configfile.get('settings'))
-    config = _mapping(configfile.get('config'))
+    config = _config_sections(_mapping(configfile.get('config')))
     kinematics = _mapping(settings.get('printer')).get('kinematics')
-    accel = UNKNOWN
-    models = sorted({name.partition(' ')[0] for name in settings
-                     if name.partition(' ')[0] in ACCEL_SECTIONS})
-    if isinstance(settings.get('printer'), dict):
-        resonance = _mapping(settings.get('resonance_tester'))
-        accel = bool(models) or any(
-            isinstance(resonance.get(key), str) and resonance[key].strip()
-            for key in ('accel_chip', 'accel_chip_x', 'accel_chip_y', 'accel_chips'))
+    accel, models = _accelerometers(settings, warn)
 
     motors = {}
     query = {}
@@ -154,6 +183,8 @@ def snapshot() -> dict:
         path = '/printer/objects/query?' + urlencode(query, quote_via=quote)
         status.update(_mapping(_get(path).get('status')))
     versions = [_version(_mapping(status.get(name)).get('mcu_version')) for name in ['mcu', *mcus]]
+    if warn and kinematics in KINEMATICS and kinematics.endswith('corexz'):
+        warn('%s is not supported. The X motors also move Z.' % kinematics)
     return {
         'os': _os_info(), 'moonraker': moonraker, 'firmware': firmware,
         'mcu_versions': versions,

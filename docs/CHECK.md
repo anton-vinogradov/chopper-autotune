@@ -16,6 +16,8 @@ The check reads settings and saved measurements. It sends no G-code, moves no mo
 - Check the kinematics, drivers for `stepper_x` and `stepper_y`, microsteps, interpolation and current. `Accelerometer configured: True` means the configuration mentions a sensor. [Check its mounting and readings separately](../README.md#prerequisites).
 - `unknown` means the information is unavailable. For `No X/Y settings available`, check Klipper status in Mainsail or Fluidd and local Moonraker access. The script only makes GET requests to `127.0.0.1:7125`. A different port or required authentication can prevent access. Keep authentication enabled. You can still check saved runs.
 
+The check warns if the X motors also move Z (CoreXZ) or if it cannot choose between several accelerometers. In the latter case, check `accel_chip_x` and `accel_chip_y` in `[resonance_tester]`. Beacon appears in the sensor list only when selected there. If two section names differ only in case, the check leaves `explicit` as `unknown`.
+
 For example, `toff=5*` and `toff (reference 3)` mean the configuration specifies 5 and the tuner's reference for this driver is 3. An explicit setting can match the default and still have a star. The check cannot identify who edited a file. There is no common default for `microsteps` or `run_current`.
 
 `settings` shows what Klipper loaded at startup. `explicit` lists options present in the configuration. `different_from_tuner_defaults` gives the **reference** values for registers and interpolation where these differ. `status_run_current` comes from driver status when available. It is not a meter reading. Macros and klipper_tmc_autotune can change registers after startup. The check does not read them from the chip.

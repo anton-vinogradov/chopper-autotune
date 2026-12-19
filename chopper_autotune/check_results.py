@@ -181,15 +181,18 @@ def _scan(report, manifest, moves):
         # attempts in the counts so the owner can still see the earlier problem.
         issues.remove('failed')
     curve = [[s, statistics.median(values[s])] for s in sorted(values)]
-    peaks = [] if issues else find_peaks(smooth([m for _, m in curve]))
+    tuning = report['mode'] == 'find-speed'
+    magnitudes = [m for _, m in curve]
+    peaks = [] if issues else find_peaks(smooth(magnitudes) if tuning else magnitudes)
     report.update(curve=curve, peaks=[curve[i][0] for i in peaks], checkpoints=[],
                   replay='incomplete' if issues else 'complete')
-    if report['mode'] == 'find-speed':
+    if tuning:
         report['recommended_speed'] = None if issues else recommend(curve, peaks)
     if not issues:
         forward = [statistics.median(sides[s, 1]) for s in speeds]
         reverse = [statistics.median(sides[s, -1]) for s in speeds]
-        report['checkpoints'] = checkpoints(curve, forward, reverse, report.get('recommended_speed'))
+        report['checkpoints'] = checkpoints(curve, forward, reverse, report.get('recommended_speed'),
+                                            use_smoothed=tuning)
 
 
 def _demo_move(name, iteration, direction, rounds, repeats, report_mode):

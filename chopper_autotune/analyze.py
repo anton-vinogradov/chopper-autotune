@@ -1424,7 +1424,7 @@ def axis_choice(args, axis: str, settings: dict, since: float, runs: 'list[Path]
     first measurement does not count. settings: the config as Klipper reads it once the
     old copies are gone; loaded: Klipper's settings, what it runs; mk: the files (stays)."""
     from .cli import command_line
-    from .collect import BACK_TO_BACK_ROUNDS, motor_label, tmc_sections
+    from .collect import BACK_TO_BACK_ROUNDS, motor_label, tmc_sections, unconfirmed_advice
     from .tune import winner_of
     motor = 'motor ' + motor_label(axis)
     for path, manifest in motor_runs(axis, runs):
@@ -1439,10 +1439,8 @@ def axis_choice(args, axis: str, settings: dict, since: float, runs: 'list[Path]
         if why:
             return '%s: %s' % (motor, why), None, True
         if not winner:
-            return ('%s: not saving run %s: it was stopped before the end, or it was a full sweep '
-                    '(SEARCH=grid) with VALIDATE=0. So repeat measurements have not confirmed its '
-                    'top-ranked registers. To save them anyway: CHOPPER_ANALYZE DATASET=%s SAVE=1'
-                    % (motor, path.name, path)), None, False
+            return ('%s: not saving run %s. %s' % (motor, path.name, unconfirmed_advice(path)),
+                    None, False)
         # a rail's registers go to every section of it: the line names them
         sections = tmc_sections(driver_name, *steppers) if len(steppers) > 1 else ''
         if manifest.get('kept') and stays(mk, loaded, driver_name, steppers, winner):
@@ -1852,6 +1850,8 @@ def run_analyze(args) -> int:
         print('\nBest measured (not for saving: %s):\n' % AUTOTUNE_MEASURED)
     elif manifest.get('tune_comparison') is not None and not review.compared(manifest):
         print('\nBest measured. Not compared with your registers. Keep your settings.\n')
+    elif manifest.get('search') == 'grid' and manifest.get('validate') == 0 and not manifest.get('winner'):
+        print('\nUnconfirmed ranking. No final comparison on this grid.\n')
     elif args.save and manifest.get('verification'):
         print('\nTune candidate. Checking Verify before saving.\n')
     else:

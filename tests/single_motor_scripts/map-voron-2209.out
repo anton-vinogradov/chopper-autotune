@@ -1,6 +1,6 @@
 Driver tmc2209 on stepper_x (motor A), accelerometer adxl345, kinematics corexy, configured registers {'tbl': 1, 'toff': 4, 'hstrt': 2, 'hend': 3}
 Klipper settings for stepper_x: run_current=0.8, microsteps=16, interpolate=True
-Resonance map on motor A at the CURRENT registers (what you print with), accel 750
+Resonance map on motor A in spreadCycle at live registers, accel 750
 Plan: 3 speeds (40..60 step 10) -> 6 moves, capture stream, ETA 0m 08s
 Preparing: home XY, park at center, switch the gantry and head motors off
 Baseline noise: median magnitude 5.0
@@ -15,8 +15,7 @@ Homing
     40   ###                                 51
     50   #############                      259
     60   ################################   638
-
-VFAs (fine vertical banding) come from cruising on a motor resonance — that is what this map catches, so avoid the peaks above. It is NOT your top print speed: the motor holds torque far past any commanded speed (CHOPPER_ENVELOPE), the real ceiling is hotend flow, and corner ringing is the input shaper (SHAPER_CALIBRATE).
+This map shows motor vibration. Print quality also depends on the other motors, input shaping and hotend flow. Check the suggested speeds on a print.
 Report: <tmp>/dataset/report.html (done in 0m)
 === manifest.json ===
 {
