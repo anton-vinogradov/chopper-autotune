@@ -7,6 +7,7 @@ import pytest
 import klipper_front
 from chopper_autotune import analyze, check_results, collect, dataset, review as tune_review, tune
 from chopper_autotune.cli import build_parser, main
+from synthetic_moves import MoveNoise
 from test_klipper_front import SOURCES, assert_clean, printer_cfg, require
 from test_rail import chips, resonance_at, tune_through
 from test_verify_front import connect_printer, preview
@@ -304,7 +305,27 @@ def test_the_command_after_a_deferred_auto_save_works_once(printer, monkeypatch)
     assert printer.restarts == 1
 
 
-def test_weak_peaks_on_b_leave_both_motors_for_manual_verification(monkeypatch, capsys):
+def disturb_stream(monkeypatch, front, sensor):
+    # A stroke can arrive in several sample batches. Disturb it once after
+    # capture, leaving timestamps, gravity and readings at rest unchanged.
+    capture = collect.capture_stream
+
+    def read(hw, *args):
+        start = len(front.moves)
+        end, samples = capture(hw, *args)
+        if len(front.moves) != start:
+            assert len(front.moves) == start + 1
+            factor = sensor.read(1)
+            if factor is None:
+                raise ValueError('missing accelerometer samples')
+            samples[:, 1:3] *= factor
+        return end, samples
+
+    monkeypatch.setattr(collect, 'capture_stream', read)
+
+
+@pytest.mark.parametrize('disturbed', [False, True])
+def test_weak_peaks_on_b_leave_both_motors_for_manual_verification(monkeypatch, capsys, disturbed):
     printer = connect_printer(monkeypatch, SOURCES[-1], printer_cfg())
     front = printer.front
     before = chips(front)
@@ -322,6 +343,9 @@ def test_weak_peaks_on_b_leave_both_motors_for_manual_verification(monkeypatch, 
         return level
 
     front.vibration = vibration
+    if disturbed:
+        sensor = MoveNoise(180, scatter=.01, shared=.01, warming=.03, lost={3})
+        disturb_stream(monkeypatch, front, sensor)
     assert_clean(tune_through(printer, monkeypatch, COMPARE_TOFF + ['--save']))
     assert not printer.uploads and not printer.restarts and chips(front) == before
     review = result()
@@ -340,6 +364,11 @@ def test_weak_peaks_on_b_leave_both_motors_for_manual_verification(monkeypatch, 
     assert plan['speeds'] == [26, 50, 98]
     assert all('weak peak' in point['reason'] for point in plan['points'][:2])
     assert main(command) == 0
+    if disturbed:
+        assert sensor.moves == len(front.moves)
+        # The scan retried the same stroke after losing the third capture.
+        assert front.moves[2]['speed'] == front.moves[3]['speed']
+        assert front.moves[2]['distance'] == front.moves[3]['distance']
     with pytest.raises(SystemExit, match='Verify B.*50 mm/s'):
         save(review)
     assert not printer.uploads and not printer.restarts
