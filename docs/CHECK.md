@@ -16,7 +16,16 @@ The check reads settings and saved measurements. It sends no G-code, moves no mo
 - Check the kinematics, drivers for `stepper_x` and `stepper_y`, microsteps, interpolation and current. `Accelerometer configured: True` means the configuration mentions a sensor. [Check its mounting and readings separately](../README.md#prerequisites).
 - `unknown` means the information is unavailable. For `No X/Y settings available`, check Klipper status in Mainsail or Fluidd and local Moonraker access. The script only makes GET requests to `127.0.0.1:7125`. A different port or required authentication can prevent access. Keep authentication enabled. You can still check saved runs.
 
-The check warns if the X motors also move Z (CoreXZ) or if it cannot choose between several accelerometers. In the latter case, check `accel_chip_x` and `accel_chip_y` in `[resonance_tester]`. Beacon appears in the sensor list only when selected there. If two section names differ only in case, the check leaves `explicit` as `unknown`.
+When you use `--report`, the JSON field `host.warnings` lists codes for these two terminal warnings.
+
+| Code | What to check |
+| --- | --- |
+| `unsupported_corexz` | The X motors also move Z. Do not run X/Y tuning on this printer. |
+| `ambiguous_accelerometer` | The tuner cannot choose between sensors. Check `accel_chip_x` and `accel_chip_y` in `[resonance_tester]`. |
+
+An empty list can also mean the settings were unavailable. Older reports may omit `warnings`. With `--offline` or `--dataset`, the report omits `host` entirely.
+
+Beacon appears in the sensor list only when selected in `[resonance_tester]`. If two section names differ only in case, the check leaves `explicit` as `unknown`.
 
 For example, `toff=5*` and `toff (reference 3)` mean the configuration specifies 5 and the tuner's reference for this driver is 3. An explicit setting can match the default and still have a star. The check cannot identify who edited a file. There is no common default for `microsteps` or `run_current`.
 
@@ -63,6 +72,18 @@ The check pairs the selected settings with your original settings (`yours`), Kli
 In the JSON report, `final_comparisons` separates speeds and directions. Check `round_pct` for each round and `change_pct` for the percentage change between the two overall means. `pairs` counts matched moves. `clicks` gives counts for the two sets, or `null` if missing. For searches, `final_sets` identifies the registers. `whine_risk` flags a frequency estimate below the recorded threshold. The check cannot measure sound.
 
 `No verified final pairs` means the check cannot establish a full comparison. Look for issues above it. Older searches lack the final round markers. Keep the original result separate from the pooled averages.
+
+### Verify example
+
+In [#180](https://github.com/anton-vinogradov/chopper-autotune/issues/180#issuecomment-7788203828), motor B vibrated less at 98 mm/s but more at 50 mm/s. Readings at 26 mm/s were close to the noise floor. Here is how the current version shows the increase on the return stroke at 50 mm/s.
+
+| Where | What to look for |
+| --- | --- |
+| Klipper console | `Verify B. Keep your settings. Vibration was higher in all rounds at 50 mm/s reverse (mean +32.4%).` |
+| KlipperScreen → **Results** | `Verify B. Vibration rose at 50 mm/s reverse (+32.4%). Keep your settings.` |
+| `check.py --report` | Find `"mode": "verify"` and `"motor": "B"` in the same `runs` entry. It shows `"outcome": "keep"`. Under `comparisons`, look for `"speed": 50`, `"direction": "reverse"` and `"change_pct": 32.4`. |
+
+On the panel, tap **Keep settings** to exit without saving. The [Verify](COMMANDS.md#chopper_verify) comparison leaves the configuration unchanged.
 
 ## Share a report
 

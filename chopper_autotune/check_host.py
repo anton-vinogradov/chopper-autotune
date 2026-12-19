@@ -14,7 +14,7 @@ DISTROS = ('debian', 'raspbian', 'ubuntu', 'armbian', 'arch', 'alpine', 'fedora'
            'buildroot', 'openwrt', 'nixos', 'linuxmint', 'centos', 'rhel')
 ARCHES = ('aarch64', 'arm64', 'armv6l', 'armv7l', 'armv8l', 'x86_64', 'i686', 'riscv64')
 KINEMATICS = ('cartesian', 'corexy', 'corexz', 'hbot', 'hybrid_corexy', 'hybrid_corexz',
-              'limited_cartesian', 'limited_corexy', 'generic_cartesian', 'delta',
+              'limited_cartesian', 'limited_corexy', 'limited_corexz', 'generic_cartesian', 'delta',
               'polar', 'winch', 'deltesian')
 
 
@@ -132,7 +132,7 @@ def _config_sections(config):
     return sections
 
 
-def _accelerometers(settings, warn):
+def _accelerometers(settings, report):
     sensors = [name for name in settings if name.partition(' ')[0] in ACCEL_SECTIONS]
     models = {name.partition(' ')[0] for name in sensors}
     if not isinstance(settings.get('printer'), dict):
@@ -145,10 +145,11 @@ def _accelerometers(settings, warn):
 
     chips = [chip.strip() for chip in option('accel_chips').split(',') if chip.strip()]
     # With several Kalico sensors, a leftover accel_chip does not select one.
-    if warn and not option('accel_chip_x') and (
+    if not option('accel_chip_x') and (
             len(chips) > 1 or not chips and not option('accel_chip') and len(sensors) > 1):
-        warn('Several accelerometers. Select the sensor for each motor with '
-             'accel_chip_x and accel_chip_y in [resonance_tester].')
+        report('ambiguous_accelerometer',
+               'Several accelerometers. Select the sensor for each motor with '
+               'accel_chip_x and accel_chip_y in [resonance_tester].')
     selected = (chips or [option('accel_chip')]) + [option('accel_chip_x'), option('accel_chip_y')]
     if any(name.lower().split()[:1] == ['beacon'] for name in selected):
         models.add('beacon')
@@ -157,6 +158,13 @@ def _accelerometers(settings, warn):
 
 def snapshot(warn=None) -> dict:
     """Return only allowlisted fields, even if a local service returns unexpected data."""
+    warnings = []
+
+    def report(code, message):
+        warnings.append(code)
+        if warn:
+            warn(message)
+
     moonraker = _version(_get('/server/info').get('moonraker_version'))
     firmware = _version(_get('/printer/info').get('software_version'))
     result = _get('/printer/objects/query?configfile=config,settings&mcu=mcu_version')
@@ -165,7 +173,7 @@ def snapshot(warn=None) -> dict:
     settings = _mapping(configfile.get('settings'))
     config = _config_sections(_mapping(configfile.get('config')))
     kinematics = _mapping(settings.get('printer')).get('kinematics')
-    accel, models = _accelerometers(settings, warn)
+    accel, models = _accelerometers(settings, report)
 
     motors = {}
     query = {}
@@ -183,14 +191,15 @@ def snapshot(warn=None) -> dict:
         path = '/printer/objects/query?' + urlencode(query, quote_via=quote)
         status.update(_mapping(_get(path).get('status')))
     versions = [_version(_mapping(status.get(name)).get('mcu_version')) for name in ['mcu', *mcus]]
-    if warn and kinematics in KINEMATICS and kinematics.endswith('corexz'):
-        warn('%s is not supported. The X motors also move Z.' % kinematics)
+    if kinematics in KINEMATICS and kinematics.endswith('corexz'):
+        report('unsupported_corexz', '%s is not supported. The X motors also move Z.' % kinematics)
     return {
         'os': _os_info(), 'moonraker': moonraker, 'firmware': firmware,
         'mcu_versions': versions,
         'kinematics': kinematics if kinematics in KINEMATICS else UNKNOWN,
         'accelerometer_configured': accel,
         'accelerometer_models': models,
+        'warnings': warnings,
         'motors': [_motor(stepper, driver, settings, config, status)
                    for stepper, driver in motors.items()] or UNKNOWN,
     }
