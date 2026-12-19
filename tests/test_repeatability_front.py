@@ -76,6 +76,8 @@ def test_a_current_change_on_the_other_motor_invalidates_the_plan(printer):
 
 @pytest.mark.parametrize('cfg, reason', [
     (printer_cfg('corexz'), 'corexz'),
+    (printer_cfg('limited_cartesian'), 'limited_cartesian'),
+    (printer_cfg('limited_corexy'), 'limited_corexy'),
     (printer_cfg(driver='2660'), '2660'),
     (printer_cfg(extra='[autotune_tmc stepper_x]'), 'klipper_tmc_autotune'),
     (printer_cfg().replace('P31\n', 'P31\nstealthchop_threshold: 99999\n'), 'spreadCycle'),

@@ -39,9 +39,10 @@ def _plan(kl, args):
     collect.refuse_multi_motor(settings)
     hw = collect.detect_hardware(kl, args.axis)
     other = collect.detect_hardware(kl, 'y' if args.axis == 'x' else 'x', accel=False)
-    cartesian = hw.kinematics in ('cartesian', 'limited_cartesian')
-    if 'dual_carriage' in settings or not (cartesian or collect.coupled_xy(hw.kinematics)):
-        raise SystemExit('Repeatability requires a Cartesian or CoreXY printer with one carriage.')
+    # FORCE_MOVE cannot enforce the separate X/Y caps of Kalico's limited_* kinematics.
+    if 'dual_carriage' in settings or hw.kinematics not in ('cartesian', 'corexy', 'hbot'):
+        raise SystemExit('Repeatability requires cartesian, corexy or hbot with one carriage. '
+                         'Unsupported kinematics: %s.' % hw.kinematics)
     if settings.get('force_move', {}).get('enable_force_move') is not True:
         raise SystemExit('Repeatability requires FORCE_MOVE. Check the installation.')
     if hw.stealth:
