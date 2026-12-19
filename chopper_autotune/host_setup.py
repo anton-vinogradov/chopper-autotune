@@ -1,7 +1,6 @@
 """Install or remove the single-printer integration without restarting services."""
 from __future__ import annotations
 
-import configparser
 import glob
 import hashlib
 import os
@@ -102,15 +101,18 @@ def referenced(config, name):
             return True  # Cyclic directory links or an unexpectedly large config.
         seen.add(path)
         for line in path.read_bytes().decode('utf-8', 'replace').splitlines():
-            match = configparser.RawConfigParser.SECTCRE.match(line.partition('#')[0].strip())
-            if not match or not match['header'].lower().startswith('include '):
+            header = line.partition('#')[0].strip()
+            if not header.lower().startswith('[include ') or ']' not in header:
                 continue
-            spec = match['header'][8:].strip()
-            for found in glob.iglob(str(path.parent / spec)):
-                included = Path(found)
-                if included == target:
-                    return True
-                todo.append(included)
+            # Setup and Klipper may use different Python versions. Python 3.9
+            # ends a header at the first ], newer versions at the last one.
+            for end in {header.index(']'), header.rindex(']')}:
+                spec = header[9:end].strip()
+                for found in glob.iglob(str(path.parent / spec)):
+                    included = Path(found)
+                    if included == target:
+                        return True
+                    todo.append(included)
     return False
 
 

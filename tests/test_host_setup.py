@@ -128,7 +128,8 @@ def test_linked_config_directory_resolves_the_macro_and_keeps_custom_force_move(
     assert custom.read_text() == '[force_move]\nenable_force_move: False\n'
 
 
-@pytest.mark.parametrize('outer', ['[include extras.conf] ; more', '[include [em]*.conf]'])
+@pytest.mark.parametrize('outer', ['[include extras.conf] ; more', '[include [em]*.conf]',
+                                   '[include extras.conf] ; see [printer]'])
 def test_keep_macro_and_force_move_files_included_through_other_extensions(home, outer):
     cfg = home / 'printer_data/config'
     sub = cfg / 'more'
