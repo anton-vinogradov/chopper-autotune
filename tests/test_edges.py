@@ -295,6 +295,7 @@ def test_the_nearest_combo_keeps_to_the_driver():
 
 
 @pytest.mark.parametrize('argv, refusal', [
+    (('--toff', '0'), 'drop TOFF=0 to use the default range. Zero disables the driver.'),
     (('--tbl', '0:1', '--toff', '1'),
      'widen ranges: no combination of TBL=0:1 TOFF=1 HSTRT=0:7 HEND=0:15 fits the TMC2209 '
      'limits'),

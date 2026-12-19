@@ -200,9 +200,16 @@ def macro_key(option: str) -> str:
 def macro_reason(message: str, command: str) -> str:
     """argparse's error in the words of the macro: its parameter KEY=, not the CLI option,
     and the action first, which the display shows (failure_display)."""
+    if message == 'the following arguments are required: --speed':
+        return 'set SPEED= for ' + macro_name(command)
     option = re.fullmatch(r'argument (--[\w-]+)[^:]*: (.*)', message, re.S)
     if option:
-        return 'fix %s=: %s' % (macro_key(option.group(1)), option.group(2))
+        key = macro_key(option.group(1))
+        detail = option.group(2)
+        if detail.startswith('invalid parse value:'):
+            example = '60:80' if key == 'SPEED' else '1:3'
+            detail = 'use a number or a range such as %s=%s' % (key, example)
+        return 'fix %s=: %s' % (key, detail)
     extra = re.fullmatch(r'unrecognized arguments: (.*)', message, re.S)
     if not extra:
         return message
