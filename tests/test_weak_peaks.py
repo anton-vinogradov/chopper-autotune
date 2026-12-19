@@ -93,3 +93,44 @@ def test_invalid_requests_stop_selection(primary, extra):
     values = [100, 200, 300, 200, 100]
     with pytest.raises(ValueError, match='scanned range'):
         peaks.checkpoints(list(enumerate(values, 20)), values, values, primary, extra)
+
+
+@pytest.mark.parametrize('reverse', [False, True])
+def test_a_plateau_touching_the_scan_boundary_requires_review_from_either_side(reverse):
+    from chopper_autotune import tune
+    values = [50, 60, 40, 10, 10, 10, 40, 90, 50, 10, 10]
+    if reverse:
+        values.reverse()
+    curve = list(zip(range(20, 42, 2), values))
+    tuning = peaks.find_peaks(peaks.smooth(values))
+    primary = peaks.recommend(curve, tuning)
+    assert [curve[i][0] for i in tuning] == [26 if reverse else 34]
+    checks = peaks.checkpoints(curve, values, values, primary)
+    extra, = [point for point in checks if point['speed'] != primary]
+    assert extra['speed'] == (40 if reverse else 20)
+    assert extra['uncertain'] and 'near scan edge' in extra['reason']
+    candidate = dict(axis='x', speeds=[primary], tune_comparison=dict(
+        lower_by_direction=[4, 4], selected=[900] * 4, yours=[1000] * 4))
+    warning, _ = tune.autosave_review([candidate], {'x': dict(checkpoints=checks)})
+    assert 'No motors saved' in warning and '%s mm/s' % extra['speed'] in warning
+
+
+def test_a_lone_uncertain_tuning_peak_does_not_authorize_an_automatic_write():
+    from chopper_autotune import tune
+    values = [1000, 1000, 1000, 2200, 1000, 1000, 1000]
+    curve = list(enumerate(values, 20))
+    primary = peaks.recommend(curve, peaks.find_peaks(peaks.smooth(values)))
+    checks = peaks.checkpoints(curve, values, values, primary)
+    candidate = dict(axis='x', speeds=[primary], tune_comparison=dict(
+        lower_by_direction=[4, 4], selected=[900] * 4, yours=[1000] * 4))
+    warning, _ = tune.autosave_review([candidate], {'x': dict(checkpoints=checks)})
+    assert 'No motors saved' in warning and 'uncertain' in warning
+
+
+def test_a_weak_interior_hump_is_not_a_recommendation_above_a_dominant_edge():
+    values = [100, 100, 260, 360, 260, 100, 100, 210, 550, 940]
+    for raw in (values, values[::-1]):
+        curve = list(enumerate(raw, 30))
+        tuning = peaks.find_peaks(peaks.smooth(raw))
+        assert tuning
+        assert peaks.recommend(curve, tuning) is None

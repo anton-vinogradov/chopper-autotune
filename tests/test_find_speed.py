@@ -318,3 +318,98 @@ def test_a_map_asked_about_a_print_speed_answers_it_on_the_display(stub_printer,
         ['map', '--axis', 'x', '--yes', '--no-raw', '--print-speed', '50']))
     shown = [line[len('M117 '):] for line in stub_printer.log if line.startswith('M117 ')]
     assert re.match(r'^A 50( ok|>\d)', shown[-1]), shown[-1]
+
+
+@pytest.mark.parametrize('stop_at', [84, 150])
+def test_resume_finishes_the_recorded_extension_before_choosing_another(
+        stub_printer, monkeypatch, tmp_path, stop_at, capsys):
+    from chopper_autotune import check_results, find_speed
+    from chopper_autotune.cli import build_parser
+
+    def scan(*extra):
+        args = build_parser().parse_args(['find-speed', '--axis', 'x', '--yes',
+                                          '--dataset', str(tmp_path), *extra])
+        return find_speed.scan(stub_printer.kl(), args)
+
+    measured = []
+    def move(hw, ds, args, record, speed, *rest):
+        if speed == stop_at:
+            raise KeyboardInterrupt
+        measured.append(record['id'])
+        record.update(status='ok', score={'median_magnitude': max(100, 3000 - (
+            20 if speed < 140 else 100) * abs(speed - 140))})
+        ds.append(record)
+    monkeypatch.setattr(find_speed, 'measure_move', move)
+    with pytest.raises(KeyboardInterrupt):
+        scan()
+    assert 'additional moves' in capsys.readouterr().out
+    ds = Dataset.open(tmp_path)
+    assert ds.manifest()['speeds'][-1] == (120 if stop_at == 84 else 160)
+    before = len(measured)
+    stop_at = None
+    with pytest.raises(SystemExit, match='new dataset'):
+        scan('--iterations', '2')
+    if ds.manifest()['speeds'][-1] == 160:
+        with monkeypatch.context() as patch:
+            patch.setattr(find_speed, 'fit_max_speed', lambda *args: 140)
+            with pytest.raises(SystemExit, match='motion limits'):
+                scan()
+    assert len(measured) == before
+    assert scan() == (0, 138, 140)  # smoothing shifts the asymmetric peak one step
+    result = check_results.summarize(tmp_path)
+    assert result['replay'] == 'complete' and result['quality']['missing'] == 0
+    assert result['issues'] == [] and result['curve'][-1][0] == 160
+    assert len(measured) == len(set(measured)) == 142
+    assert ds.manifest()['initial_speeds'][-1] == 120
+    assert ds.manifest()['speeds'][-1] == 160
+    assert 'Could not verify the scan' not in (tmp_path / 'report.html').read_text()
+    ds.update_manifest(speeds=ds.manifest()['speeds'][:-1])
+    with pytest.raises(SystemExit, match='outside_plan'):
+        scan()
+    assert len(measured) == 142
+
+
+@pytest.mark.parametrize('tail', [[300, 500, 400], [300, 500, 500], [300, 300, 500]])
+def test_a_falling_flat_or_isolated_high_tail_never_adds_moves(tail):
+    from chopper_autotune.find_speed import rising_at_edge
+    assert not rising_at_edge(list(zip([116, 118, 120], tail)), max_speed=120, step=2)
+
+
+def test_a_dominant_edge_holds_a_weak_interior_peak_without_extending_the_scan(
+        stub_printer, monkeypatch, tmp_path, capsys):
+    from chopper_autotune import check_results, find_speed
+    from chopper_autotune.cli import build_parser
+
+    def move(hw, ds, args, record, speed, *rest):
+        magnitudes = [100, 100, 260, 360, 260, 100, 100, 210, 550, 940]
+        record.update(status='ok', score={'median_magnitude': magnitudes[speed - 30]})
+        ds.append(record)
+
+    monkeypatch.setattr(find_speed, 'measure_move', move)
+    args = build_parser().parse_args(['find-speed', '--axis', 'x', '--yes',
+                                      '--dataset', str(tmp_path), '--min-speed', '30',
+                                      '--max-speed', '39', '--step', '1'])
+    assert find_speed.scan(stub_printer.kl(), args) == (0, None, 39)
+    assert 'too weak compared with the edge' in capsys.readouterr().out
+    report = check_results.summarize(tmp_path)
+    assert report['recommended_speed'] is None and report['quality']['ok'] == 20
+    assert 'No clear resonance peak' in (tmp_path / 'report.html').read_text()
+
+
+def test_a_missing_record_stops_a_rising_scan_before_the_extension(
+        stub_printer, monkeypatch, tmp_path):
+    from chopper_autotune import check_results, find_speed
+    from chopper_autotune.cli import build_parser
+
+    def move(hw, ds, args, record, speed, *rest):
+        record.update(status='ok', score={'median_magnitude': speed * 10})
+        if speed != 84 or record['direction'] != 1:
+            ds.append(record)
+
+    monkeypatch.setattr(find_speed, 'measure_move', move)
+    args = build_parser().parse_args(['find-speed', '--yes', '--dataset', str(tmp_path)])
+    assert find_speed.scan(stub_printer.kl(), args) == (2, None, None)
+    report = check_results.summarize(tmp_path)
+    assert report['curve'][-1][0] == 120
+    assert report['issues'] == ['missing'] and report['recommended_speed'] is None
+    assert 'Incomplete measurements' in (tmp_path / 'report.html').read_text()

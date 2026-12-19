@@ -109,6 +109,9 @@ def autosave_review(changed: list[dict], scans: dict) -> tuple[str, list[str]]:
         if scan.get('incomplete'):
             reasons.append('Motor %s — could not confirm the scan results. Repeat Tune.' % motor)
             continue
+        if any(point['speed'] == run['speeds'][0] and point.get('uncertain')
+               for point in scan['checkpoints']):
+            reasons.append('Motor %s — the peak at %d mm/s is uncertain.' % (motor, run['speeds'][0]))
         extra = [str(point['speed']) for point in scan['checkpoints']
                  if point['speed'] != run['speeds'][0]]
         if extra:
