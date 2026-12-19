@@ -25,7 +25,7 @@ from .collect import (MOVE_MARGIN, Hardware, RunStopped, Screen, ThermalGuard, c
                       run_measurement, set_rail_fields, tell_next, travel_for,
                       untouched_autotune)
 from .current import (accel_along, axis_limits, check_xy_path, free_strokes, live_limits,
-                      velocity_caps)
+                      motion_restores, velocity_caps)
 from .dataset import Dataset, valid_move
 from .klippy import Klippy, KlippyError, find_socket
 from .metrics import vibration_score
@@ -357,7 +357,7 @@ def showcase_together(kl, args) -> int:
     if peak < feed:
         print('Short stroke. Belt speeds peak at A %.1f and B %.1f mm/s, below the recorded speeds.'
               % (speed['x'] * peak / feed, speed['y'] * peak / feed))
-    restores = []
+    restores = motion_restores(kl, limits)
     for line in same_rounds:
         screen.tell(line)
     try:
@@ -367,8 +367,7 @@ def showcase_together(kl, args) -> int:
         results = _play(kl, hw, args, tuned, default, screen,
                         lambda: _sweep(board, speed, actual, span, args, guard.check))
     finally:
-        restore_drivers(kl, [hw[axis] for axis in MOTORS],
-                        lambda: kl.gcode('M204 S%s' % limits['max_accel']), *restores)
+        restore_drivers(kl, [hw[axis] for axis in MOTORS], *restores)
     return _verdict(kl, args, results, screen, tuned, default)
 
 

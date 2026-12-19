@@ -477,7 +477,7 @@ def test_mid_run_rehome_releases_other_motors_but_keeps_z():
 
     from chopper_autotune.collect import PARK_INTERVAL_MOVES, make_parker, park
     scripts = []
-    kl = SimpleNamespace(gcode=scripts.append, settings=lambda: {},
+    kl = SimpleNamespace(gcode=scripts.append, settings=lambda: {}, absolute_coordinates=lambda: True,
                          stepper_states=lambda: {'stepper_x': True, 'stepper_y': True,
                                                  'stepper_z': True, 'extruder': True})
     hw = SimpleNamespace(center=(130.0, 130.0), axis_span=260.0)
@@ -500,7 +500,7 @@ def test_park_moves_to_the_center_in_absolute_coordinates():
 
     from chopper_autotune.collect import park
     scripts = []
-    kl = SimpleNamespace(gcode=scripts.append, settings=lambda: {})
+    kl = SimpleNamespace(gcode=scripts.append, settings=lambda: {}, absolute_coordinates=lambda: True)
     park(kl, SimpleNamespace(center=(130.0, 130.0)), release=False)
     lines = scripts[-1].split('\n')
     assert lines.index('G90') < lines.index('G0 X130.0 Y130.0 F6000')

@@ -1039,8 +1039,13 @@ def now() -> str:
 
 def park(kl: Klippy, hw: Hardware, release: bool = True):
     # G90: a macro may have left relative moves on, and G0 would then move by the center
-    home_xy(kl, 'G28 X Y\nG90\nG0 X%.1f Y%.1f F6000\nM400' % hw.center
-            + ('\n' + motors_off_but_z(kl) if release else ''))
+    absolute = kl.absolute_coordinates()
+    try:
+        home_xy(kl, 'G28 X Y\nG90\nG0 X%.1f Y%.1f F6000\nM400' % hw.center
+                + ('\n' + motors_off_but_z(kl) if release else ''))
+    finally:
+        if not absolute:
+            kl.gcode('G91')
 
 
 def refuse_if_printing(printer, action: str = 'not moving anything'):
@@ -1115,9 +1120,18 @@ def run_restore(*steps, home: 'Klippy | None' = None, after=(), resync: str = ''
                      % failures[0])
 
 
+def confirm_home_registers(kl: Klippy, hw: Hardware, observed: 'dict | None' = None):
+    original = observed or tmc.baseline_chopper(hw.baseline, default=hw.driver.default).fields()
+    if live_chopper(kl, hw.stepper, hw.driver) != original:
+        raise GantryUnhomed('Cannot confirm the original registers on %s. Check DUMP_TMC before homing.'
+                            % hw.stepper)
+
+
 def restore_drivers(kl: Klippy, drives, *limits, after=(), resync: str = ''):
     return run_restore(*[lambda drive=drive: restore_chopper(kl, drive) for drive in drives],
                        *[lambda drive=drive: exit_spreadcycle(kl, drive) for drive in drives],
+                       *[lambda drive=drive: confirm_home_registers(kl, drive)
+                         for drive in drives if drive.settled],
                        *limits, home=kl, after=after, resync=resync)
 
 
@@ -1298,6 +1312,10 @@ def exit_spreadcycle(kl: Klippy, hw: Hardware):
     if hw.stealth:
         field, _, restore = hw.stealth
         kl.gcode(tmc.set_fields_script(hw.stepper, {field: restore}))
+    if (hw.settled and hw.driver.spreadcycle_switch
+            and live_stealth(kl, hw.stepper, hw.driver) != bool(hw.stealth)):
+        raise GantryUnhomed('Cannot confirm the original driver mode on %s. Check DUMP_TMC before homing.'
+                            % hw.stepper)
 
 
 def capture_stream(hw: Hardware, script: str, duration: float,
@@ -1461,10 +1479,9 @@ def repark(kl: Klippy, hw: Hardware):
         else:
             original = live_chopper(kl, hw.stepper, hw.driver)
         exit_spreadcycle(kl, hw)
-        if not original or (hw.candidate and live_chopper(kl, hw.stepper, hw.driver) != original):
+        if not original:
             raise GantryUnhomed('Cannot confirm the original registers. Check DUMP_TMC before homing.')
-        if hw.driver.spreadcycle_switch and live_stealth(kl, hw.stepper, hw.driver) != bool(hw.stealth):
-            raise GantryUnhomed('Cannot confirm the original driver mode. Check DUMP_TMC before homing.')
+        confirm_home_registers(kl, hw, original)
         try:
             park(kl, hw)
         except (KlippyError, ValueError, TimeoutError, OSError) as failure:

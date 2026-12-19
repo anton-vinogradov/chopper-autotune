@@ -34,6 +34,9 @@ class SafeZHomeKl:
     def homed_axes(self):
         return ''.join(axis for axis in 'xyz' if axis in self.homed)
 
+    def absolute_coordinates(self):
+        return True
+
     def stepper_states(self):
         return {'stepper_x': True, 'stepper_y': True, 'stepper_z': True, 'extruder': True}
 

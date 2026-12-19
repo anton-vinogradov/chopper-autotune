@@ -813,6 +813,27 @@ def test_a_write_around_a_re_home_that_fails_stops_the_run(source, write, times,
 
 
 @pytest.mark.parametrize('source', SOURCES)
+def test_a_twin_silently_keeps_the_candidate_at_the_retry_homing(source, tmp_path):
+    require(source)
+    front = klipper_front.Front(source, own_cfg('meijjaa'))
+    kl = running_client(front, {5})
+    send = kl.gcode
+
+    def ignore_restore(script):
+        if script != tmc.set_fields_script('stepper_x1', OWN_X1):
+            send(script)
+    kl.gcode = ignore_restore
+    try:
+        with pytest.raises(rail.GantryUnhomed, match='original registers on stepper_x1'):
+            collect.collect(kl, build_parser().parse_args(RUNS['collect'][1] + [
+                '--axis', 'x', '--validate', '0', '--dataset', str(tmp_path / 'grid')]))
+    finally:
+        kl.close()
+    assert len(front.homings) == 1
+    assert front.status({'toolhead': ['homed_axes']})['toolhead']['homed_axes'] == ''
+
+
+@pytest.mark.parametrize('source', SOURCES)
 @pytest.mark.parametrize('loaded, back', [('default', 'default'), ('adaptive-1F', '')])
 def test_a_loaded_bed_mesh_is_cleared_for_the_run_and_its_profile_loaded_back(
         source, loaded, back, tmp_path, capsys):

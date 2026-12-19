@@ -43,6 +43,9 @@ class StatusKl:
     def settings(self):
         return self._settings
 
+    def absolute_coordinates(self):
+        return True
+
     def stepper_states(self):
         return {'stepper_x': True, 'stepper_y': True, 'stepper_z': True, 'extruder': False}
 
@@ -58,6 +61,8 @@ class StatusKl:
                            'gcode_move': {'speed_factor': 1.0}}}
 
     def gcode_output(self, script):
+        if 'REGISTER=GCONF' in script:
+            return ['GCONF: 00000004 en_spreadcycle=1']
         if script == 'DUMP_TMC STEPPER=stepper_x REGISTER=CHOPCONF':
             return ['// CHOPCONF: 00400053 toff=3 hstrt=5 tpfd=4']
         return []
@@ -299,7 +304,7 @@ def test_a_stop_after_a_motor_of_the_envelope_is_not_swallowed(tmp_path, monkeyp
 
     def gcode(script):
         real_gcode(script)
-        if script == 'M204 S3000' and not motors:
+        if script == 'M204 S3000.0' and not motors:
             motors.append('A')
             raise SystemExit(143)                   # CHOPPER_STOP right after motor A
     kl.gcode = gcode
@@ -325,12 +330,12 @@ def test_an_interrupted_current_restore_saves_nothing(tmp_path, monkeypatch, fau
     monkeypatch.setattr(analyze_mod, 'run_save_currents', lambda mk, items, *rest: saved.append(items))
     if fault == 'z-lost':
         kl._settings = dict(SETTINGS, safe_z_home={'z_hop': 10})
-        kl.homed_axes = lambda: '' if 'M204 S3000' in kl.scripts else 'xyz'
+        kl.homed_axes = lambda: '' if 'M204 S3000.0' in kl.scripts else 'xyz'
     real_gcode = kl.gcode
 
     def gcode(script):
         real_gcode(script)
-        if fault == 'stop' and script == 'M204 S3000':
+        if fault == 'stop' and script == 'M204 S3000.0':
             raise SystemExit(143)
         if fault == 'current-write-error' and script.startswith('SET_TMC_CURRENT'):
             raise collect_mod.KlippyError('current write failed')
@@ -346,7 +351,7 @@ def test_an_interrupted_current_restore_saves_nothing(tmp_path, monkeypatch, fau
         assert 'current write failed' in str(error.value)
     else:
         assert 'Z not homed' in str(error.value)
-    assert 'M204 S3000' in kl.scripts
+    assert 'M204 S3000.0' in kl.scripts
     assert 'G28 X Y' not in kl.scripts
     assert gantry_released(kl.scripts[-1], cycle=True)
 

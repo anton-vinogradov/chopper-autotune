@@ -266,10 +266,19 @@ def live_limits(kl: Klippy) -> dict:
     100%)."""
     status = kl.request('objects/query', {'objects': {
         'toolhead': ['max_velocity', 'max_accel', 'minimum_cruise_ratio'],
-        'gcode_move': ['speed_factor', 'homing_origin']}})['status']
+        'gcode_move': ['speed_factor', 'homing_origin', 'absolute_coordinates']}})['status']
     move = status['gcode_move']
     return dict(status['toolhead'], speed_factor=move['speed_factor'],
+                absolute_coordinates=move.get('absolute_coordinates', True),
                 xy_offset=move.get('homing_origin', (0., 0.))[:2])
+
+
+def motion_restores(kl: Klippy, limits: dict) -> list:
+    """Register the way back before the first G28 and G90, even on a Stop."""
+    steps = [lambda: kl.gcode('M204 S%s' % limits['max_accel'])]
+    if not limits['absolute_coordinates']:
+        steps.append(lambda: kl.gcode('G91'))
+    return steps
 
 
 def check_xy_path(kl: Klippy, settings: dict, limits: dict):
@@ -301,7 +310,7 @@ def free_strokes(kl: Klippy, settings: dict, limits: dict, restores: list):
                                      % limits['minimum_cruise_ratio']))
     kl.gcode('SET_VELOCITY_LIMIT MINIMUM_CRUISE_RATIO=0')
     if limits['speed_factor'] != 1:
-        restores.append(lambda: kl.gcode('M220 S%g' % (limits['speed_factor'] * 100)))
+        restores.append(lambda: kl.gcode('M220 S%s' % (limits['speed_factor'] * 100)))
         kl.gcode('M220 S100')
     if 'input_shaper' in settings:
         freqs = shaper_freqs(kl)
@@ -432,7 +441,7 @@ def current_tune(kl: Klippy, args) -> int:
     recommended, thresholds = {}, {}
     refuse_blind_z_hop(kl, settings)
     guard.preflight()
-    restores = []
+    restores = motion_restores(kl, limits)
     try:
         home_xy(kl, 'G28 X Y\nG90')
         free_strokes(kl, settings, limits, restores)
@@ -478,7 +487,6 @@ def current_tune(kl: Klippy, args) -> int:
         run_restore(
             *[lambda m=m: kl.gcode('SET_TMC_CURRENT STEPPER=stepper_%s CURRENT=%r'
                                    % (m, configured[m])) for m in motors],
-            lambda: kl.gcode('M204 S%.0f' % limits['max_accel']),
             *restores, home=kl)
 
     unified = unify_recommendation(recommended, configured, coupled_xy(board.kinematics),

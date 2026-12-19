@@ -254,3 +254,20 @@ def test_no_abbreviation_passes_for_apply_or_save(argv):
     with pytest.raises(SystemExit):
         parser.parse_args(_gcode_args(['analyze'] + argv, boolean_flags(parser)))
 
+
+
+@pytest.mark.parametrize('command', ['tune', 'collect', 'find-speed', 'map'])
+@pytest.mark.parametrize('accel', ['-1000', '0', 'nan', 'inf'])
+def test_invalid_acceleration_stops_before_planning_moves(command, accel, capsys):
+    argv = _gcode_args([command, 'ACCEL=' + accel, 'DRY_RUN=1'], FLAGS)
+    with pytest.raises(SystemExit) as error:
+        build_parser().parse_args(argv)
+    assert error.value.code == 2 and '--accel: expected a finite value' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('command', ['collect', 'find-speed', 'map'])
+@pytest.mark.parametrize('option, value', [('trim', '-0.25'), ('trim', '0.5'), ('measure-time', 'nan')])
+def test_invalid_window_stops_before_collecting_samples(command, option, value, capsys):
+    with pytest.raises(SystemExit) as error:
+        build_parser().parse_args([command, '--' + option, value])
+    assert error.value.code == 2 and '--' + option + ': expected' in capsys.readouterr().err

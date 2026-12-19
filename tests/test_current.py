@@ -152,7 +152,7 @@ def test_the_pattern_refuses_what_its_strokes_cannot_carry(monkeypatch, max_acce
                             '// shaper_type_y:ei shaper_freq_y:35.500 damping_ratio_y:0.100000'],
      ['SET_VELOCITY_LIMIT MINIMUM_CRUISE_RATIO=0', 'M220 S100',
       'SET_INPUT_SHAPER SHAPER_FREQ_X=0 SHAPER_FREQ_Y=0'],
-     ['SET_VELOCITY_LIMIT MINIMUM_CRUISE_RATIO=0.35', 'M220 S80',
+     ['SET_VELOCITY_LIMIT MINIMUM_CRUISE_RATIO=0.35', 'M220 S80.0',
       'SET_INPUT_SHAPER SHAPER_FREQ_X=40.000 SHAPER_FREQ_Y=35.500']),
 ])
 def test_the_strokes_run_free_and_everything_comes_back(settings, answers, freed, restored):
@@ -353,3 +353,12 @@ def test_bisection_stops_when_rounding_cannot_pick_another_current():
         pytest.fail('tested an endpoint again at %g A' % current)
 
     assert bisect_threshold(holds, .3, .301, .001) == .301
+
+
+@pytest.mark.parametrize('command', ['current', 'envelope'])
+@pytest.mark.parametrize('accel', ['nan', 'inf', '0', '-1'])
+def test_stress_rejects_nonpositive_or_nonfinite_accel_before_motion(command, accel, capsys):
+    from chopper_autotune.cli import build_parser
+    with pytest.raises(SystemExit) as failure:
+        build_parser().parse_args([command, '--accel', accel])
+    assert failure.value.code == 2 and '--accel' in capsys.readouterr().err

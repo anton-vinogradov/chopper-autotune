@@ -16,7 +16,7 @@ from .collect import (KLIPPY_DIR, Screen, ThermalGuard, confirmed, coupled_xy, d
                       run_restore)
 from .current import (SLIP_HEAD_MM, Referee, accel_along, planned_limits, belt_cap, belt_top,
                       check_xy_path, free_strokes,
-                      keep_axis_limits, lift_axis_limits, live_limits, stress_vector,
+                      keep_axis_limits, lift_axis_limits, live_limits, motion_restores, stress_vector,
                       stroke_accel, stroke_peak, velocity_caps, velocity_needs)
 from .dataset import save_json
 from .klippy import Klippy, find_socket
@@ -301,7 +301,7 @@ def envelope(kl: Klippy, args) -> int:
     speed_holds, accel_holds = {}, {}
     refuse_blind_z_hop(kl, settings)
     guard.preflight()
-    restores, shorts, skipped = [], {}, False
+    restores, shorts, skipped = motion_restores(kl, limits), {}, False
     try:
         home_xy(kl, 'G28 X Y\nG90')
         free_strokes(kl, settings, limits, restores)
@@ -339,7 +339,7 @@ def envelope(kl: Klippy, args) -> int:
                 lambda a: stress_burst(kl, board, m, vec, args.accel_probe_speed, a, span, guard.check)
                 or guard.check() or skips(ref.slipped()),
                 lambda a, sk: report(a, sk, 'mm/s2'))
-            kl.gcode('M204 S%.0f' % limits['max_accel'])
+            kl.gcode('M204 S%s' % limits['max_accel'])
             restores[-1]()
             restores.pop()
             print(' => speed: %s' % verdict(s_hold, s_skip, 'mm/s'))
@@ -351,7 +351,7 @@ def envelope(kl: Klippy, args) -> int:
             if short:
                 shorts[label] = short
     finally:
-        run_restore(lambda: kl.gcode('M204 S%.0f' % limits['max_accel']), *restores, home=kl)
+        run_restore(*restores, home=kl)
 
     finale = short = ''
     if achieved:

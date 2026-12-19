@@ -9,6 +9,8 @@
 
 At the start of a speed scan, register search, map or demo, the log shows the `run_current`, `microsteps` and `interpolate` settings Klipper loaded for each motor involved. For TMC2240 drivers it also shows the configured `slope_control` (SC). If a recorded value has changed since a run you want to resume, start a new run without `DATASET=`. For older runs without these fields, check the conditions yourself. [Check the settings in a report](CHECK.md).
 
+For commands that move the printer, use positive, finite values for `ACCEL` and `MEASURE_TIME`. If you set `TRIM`, use a fraction from 0 up to but excluding 0.5. The tool trims this fraction from each end of the measurement window.
+
 ## CHOPPER_TUNE
 
 > **First run.** Leave `SAVE=1` out so you can [review the result](../README.md#review) first. If the speed scan or search fails, or final validation is incomplete, `CHOPPER_TUNE SAVE=1` saves no motors from that run.
@@ -173,6 +175,8 @@ Verify flags a direction if any reading with your registers is at or below the 9
 Verify leaves the config untouched and Klipper running. [The read-only check](CHECK.md) can replay the latest `verification.json`. [Save](#chopper_save) tracks warnings for each motor and Tune result separately. Checking B or previewing a plan leaves A’s warning in place. A repeat with `Lower vibration` clears warnings only at the speeds it tested. A new Tune starts without the old warnings. Keep the `verify/` folder beside `review.json`. It holds the warnings for each run. For checks made before this update, read the original Verify result before saving.
 
 ## CHOPPER_DEMO
+
+Use a `TRIM` fraction of at least 0 and less than 0.5. Set `ROUNDS`, `REPEATS` and `ITERATIONS` to positive integers.
 
 The default `TRIM` is `0.25` for both motors together and `0.1` for a single motor. For example, `TRIM=0.1` drops the first and last 10% of each sample window. The joint show temporarily sets `M220 S100` and `minimum_cruise_ratio=0`, disables input shaping and restores the previous settings afterward. With one motor per axis, clear any X/Y offset and active bed mesh first. Save the mesh before clearing it if you need it again. If the stroke is too short to reach the recorded speeds, check the estimated peak speeds in the log.
 

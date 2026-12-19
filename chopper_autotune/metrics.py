@@ -24,6 +24,8 @@ def window(data: np.ndarray, start: float, end: float) -> np.ndarray:
 
 def vibration_score(data: np.ndarray, trim_fraction: float = 0.25) -> dict:
     steady = trim(data, trim_fraction)
+    if len(steady) < 2:
+        raise ValueError('fewer than two samples remain after trimming')
     t = steady[:, 0]
     accel = steady[:, 1:] - steady[:, 1:].mean(axis=0)
     magnitude = np.linalg.norm(accel, axis=1)

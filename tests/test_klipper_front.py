@@ -175,7 +175,7 @@ def run_tool(front, tool, argv):
         kl.close()
 
 
-AT_RUNTIME = 'M204 S5000\nM220 S50\nSET_VELOCITY_LIMIT MINIMUM_CRUISE_RATIO=0.3'
+AT_RUNTIME = 'G91\nM204 S4500.75\nM220 S50.123456\nSET_VELOCITY_LIMIT MINIMUM_CRUISE_RATIO=0.3'
 
 
 def limits_in_force(front) -> dict:
@@ -312,6 +312,24 @@ def test_the_map_runs_on_the_registers_in_use(source, tmp_path):
     assert {move['speed'] for move in front.moves} == {40, 50, 60, 70, 80}
     assert all(move['chips']['tmc2209 stepper_x'] == tuned for move in front.moves)
     assert chip.chopper() == tuned
+
+
+@pytest.mark.parametrize('source', SOURCES)
+def test_a_map_never_homes_on_an_unrestored_driver_mode(source, tmp_path):
+    from chopper_autotune.resonance_map import resonance_map
+    require(source)
+    cfg = printer_cfg().replace('uart_pin: P30', 'uart_pin: P30\nstealthchop_threshold: 999999')
+    front = klipper_front.Front(source, cfg)
+    run = front.run
+
+    def ignore_restore(script):
+        return run(script.replace('FIELD=en_spreadcycle VALUE=0', 'FIELD=en_spreadcycle VALUE=1'))
+    front.run = ignore_restore
+    with pytest.raises(collect.RegistersStuck, match='original driver mode'):
+        run_tool(front, resonance_map, ['map', '--axis', 'x', '--min-speed', '40', '--max-speed', '60',
+                                        '--step', '10', '--yes', '--dataset', str(tmp_path / 'map')])
+    assert len(front.homings) == 1 and front.moves
+    assert front.status({'toolhead': ['homed_axes']})['toolhead']['homed_axes'] == ''
 
 
 @pytest.mark.parametrize('source', SOURCES)
@@ -571,6 +589,8 @@ def test_a_stop_mid_rung_puts_the_exact_current_back(source):
     front = klipper_front.Front(source, printer_cfg().replace('run_current: 0.8',
                                                              'run_current: 0.566'))
     chip = front.chips['tmc2209 stepper_x']
+    front.run(AT_RUNTIME)
+    limits = limits_in_force(front)
     configured = chip.field('irun')
     real_write = chip.set_register
 
@@ -585,6 +605,7 @@ def test_a_stop_mid_rung_puts_the_exact_current_back(source):
     assert min(chip.fields.get_field('irun', value, 'IHOLD_IRUN')
                for register, value in chip.writes if register == 'IHOLD_IRUN') < configured
     assert chip.field('irun') == configured
+    assert limits_in_force(front) == limits
 
 
 @pytest.mark.parametrize('source', SOURCES)
@@ -848,18 +869,21 @@ def test_a_run_asks_to_proceed_only_at_a_terminal(source, module, tool, argv, te
 
 
 @pytest.mark.parametrize('source', SOURCES)
-@pytest.mark.parametrize('stuck', [None, 'original', 'candidate'])
+@pytest.mark.parametrize('stuck', [None, 'original', 'candidate', 'final'])
 def test_force_rehome_restores_then_checks_the_candidate(source, monkeypatch, tmp_path, stuck):
     require(source)
     monkeypatch.setattr(collect, 'PARK_INTERVAL_MOVES', 2)
     cfg = printer_cfg().replace('uart_pin: P30', 'uart_pin: P30\nstealthchop_threshold: 999999')
     front = klipper_front.Front(source, cfg)
+    front.run('G91')
     run = front.run
     others = []
 
     def change(script):
         out = run(script)
         if 'G28 X Y' in script and len(front.homings) == 2:
+            run('SET_TMC_FIELD STEPPER=stepper_x FIELD=toff VALUE=5')
+        if stuck == 'final' and len(front.homings) == 2 and 'FIELD=toff VALUE=3' in script:
             run('SET_TMC_FIELD STEPPER=stepper_x FIELD=toff VALUE=5')
         if stuck == 'original' and len(front.moves) == 2 and 'FIELD=toff VALUE=3' in script:
             run('SET_TMC_FIELD STEPPER=stepper_x FIELD=toff VALUE=5')
@@ -872,6 +896,13 @@ def test_force_rehome_restores_then_checks_the_candidate(source, monkeypatch, tm
     args = ['collect', '--axis', 'x', '--speed', '60', '--tbl', '1:1', '--toff', '4:4',
             '--hstrt', '4:4', '--hend', '3:3', '--iterations', '2', '--validate', '0',
             '--yes', '--no-raw', '--dataset', str(tmp_path / 'grid')]
+    if stuck == 'final':
+        with pytest.raises(collect.RegistersStuck, match='original registers'):
+            run_tool(front, collect.collect, args)
+        assert [h['chips']['tmc2209 stepper_x']['toff'] for h in front.homings] == [3, 3]
+        assert not json.loads((tmp_path / 'grid' / 'manifest.json').read_text())['cleanup_complete']
+        assert front.status({'toolhead': ['homed_axes']})['toolhead']['homed_axes'] == ''
+        return
     if stuck == 'original':
         with pytest.raises(collect.GantryUnhomed, match='original registers'):
             run_tool(front, collect.collect, args)
@@ -889,6 +920,7 @@ def test_force_rehome_restores_then_checks_the_candidate(source, monkeypatch, tm
     assert original == mid == last
     assert [m['chips']['tmc2209 stepper_x']['toff'] for m in front.moves] == [4] * (2 if stuck else 4)
     assert others == [False] * len(front.moves)
+    assert not limits_in_force(front)['absolute_coordinates']
 
 
 @pytest.mark.parametrize('source', SOURCES)
