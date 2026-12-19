@@ -32,6 +32,7 @@ class StatusKl:
         self._settings = settings
         self.queries = []
         self.scripts = []
+        self.amps = {}
 
     def subscribe_status(self, objects):
         self.queries.append(objects)
@@ -54,9 +55,18 @@ class StatusKl:
 
     def gcode(self, script):
         self.scripts.append(script)
+        if script.startswith('SET_TMC_CURRENT'):
+            _, motor, amps = script.split()
+            self.amps[motor[-1]] = float(amps.split('=')[1])
 
     def request(self, method, params=None):
-        # the live limits at Klipper's defaults: objects/query of toolhead and gcode_move
+        from chopper_autotune.current import expected_current
+        if any('run_current' in (fields or []) for fields in params['objects'].values()):
+            status = {}
+            for name in params['objects']:
+                value = expected_current('2240', self._settings[name], self.amps.get(name[-1]))
+                status[name] = {'run_current': value}
+            return {'status': status}
         return {'status': {'toolhead': {'max_velocity': 500.0, 'max_accel': 3000.0, 'minimum_cruise_ratio': 0.5},
                            'gcode_move': {'speed_factor': 1.0}}}
 
@@ -266,9 +276,14 @@ def test_the_envelope_calls_a_short_ladder_untested_only_without_a_skip(tmp_path
 
     import chopper_autotune.envelope as env
     kl = StatusKl()
-    kl.request = lambda method, params=None: {'status': {
-        'toolhead': {'max_velocity': 200.0, 'max_accel': 3000.0, 'minimum_cruise_ratio': 0.5},   # set at runtime
-        'gcode_move': {'speed_factor': 1.0}}}
+    request = kl.request
+
+    def limited(method, params=None):
+        reply = request(method, params)
+        if 'toolhead' in reply['status']:
+            reply['status']['toolhead']['max_velocity'] = 200.0
+        return reply
+    kl.request = limited
     monkeypatch.setattr(env, 'detect_hardware', lambda kl_, axis, accel=False: hardware(kl_))
     burst = {}
 

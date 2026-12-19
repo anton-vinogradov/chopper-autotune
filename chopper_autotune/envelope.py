@@ -15,7 +15,7 @@ from .collect import (KLIPPY_DIR, Screen, ThermalGuard, confirmed, coupled_xy, d
                       rail_twins, refuse_blind_z_hop, refuse_corexz, refuse_if_printing,
                       run_restore)
 from .current import (SLIP_HEAD_MM, Referee, accel_along, planned_limits, belt_cap, belt_top,
-                      check_xy_path, free_strokes,
+                      check_currents, check_xy_path, expected_currents, free_strokes,
                       keep_axis_limits, lift_axis_limits, live_limits, motion_restores, stress_vector,
                       stroke_accel, stroke_peak, velocity_caps, velocity_needs)
 from .dataset import save_json
@@ -242,6 +242,8 @@ def awd_note(settings: dict, motors: 'list[str]') -> str:
 
 def envelope(kl: Klippy, args) -> int:
     from .collect import motor_label
+    if args.min_speed > args.max_speed:
+        raise SystemExit('MIN_SPEED must not exceed MAX_SPEED. Nothing moved.')
     motors = ['x', 'y'] if args.axis == 'xy' else [args.axis]
     hw = {m: detect_hardware(kl, m, accel=False) for m in motors}
     board = hw[motors[0]]
@@ -291,7 +293,8 @@ def envelope(kl: Klippy, args) -> int:
 
     refuse_if_printing(kl)
     check_xy_path(kl, settings, limits)
-    ref = Referee(kl, settings, limits)
+    expected = expected_currents(settings)
+    ref = Referee(kl, settings, limits, expected)
     print('Experimental XY homing check. Skips can cancel within a set of strokes.')
     screen = Screen(kl, board.display)
     guard = ThermalGuard(kl, settings)
@@ -301,6 +304,7 @@ def envelope(kl: Klippy, args) -> int:
     speed_holds, accel_holds = {}, {}
     refuse_blind_z_hop(kl, settings)
     guard.preflight()
+    check_currents(kl, expected)
     restores, shorts, skipped = motion_restores(kl, limits), {}, False
     try:
         home_xy(kl, 'G28 X Y\nG90')
@@ -351,7 +355,7 @@ def envelope(kl: Klippy, args) -> int:
             if short:
                 shorts[label] = short
     finally:
-        run_restore(*restores, home=kl)
+        run_restore(*restores, lambda: check_currents(kl, expected), home=kl)
 
     finale = short = ''
     if achieved:

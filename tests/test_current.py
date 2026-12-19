@@ -362,3 +362,14 @@ def test_stress_rejects_nonpositive_or_nonfinite_accel_before_motion(command, ac
     with pytest.raises(SystemExit) as failure:
         build_parser().parse_args([command, '--accel', accel])
     assert failure.value.code == 2 and '--accel' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('reported', [None, float('nan'), '0.8', True])
+def test_unreadable_current_cannot_confirm_a_restore(reported):
+    from types import SimpleNamespace
+    from chopper_autotune.collect import GantryUnhomed
+    from chopper_autotune.current import check_currents
+    name = 'tmc2209 stepper_x'
+    kl = SimpleNamespace(request=lambda *args: {'status': {name: {'run_current': reported}}})
+    with pytest.raises(GantryUnhomed, match='Cannot confirm run_current'):
+        check_currents(kl, {name: 0.8})

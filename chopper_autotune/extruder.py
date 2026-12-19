@@ -21,6 +21,7 @@ from .collect import (RunStopped, Screen, autotune_advice, autotune_goal, autotu
                       capture_stream, confirmed, live_stealth, managed_registers,
                       refuse_autotune_save, refuse_if_printing, refuse_nothing_to_try, round_order,
                       run_restore, show_candidate, unexpected_stealth, wake_stepper)
+from .current import check_reported_currents, expected_current
 from .dataset import load_json, save_json, valid_magnitude
 from .klippy import Klippy, KlippyError, find_socket
 from .metrics import transients, vibration_score
@@ -75,11 +76,21 @@ def extruder_hardware(kl: Klippy, target: float) -> ExtruderHardware:
     return ExtruderHardware(kl, target, chip, 'display_status' in kl.object_list())
 
 
-def check_live(kl: Klippy, driver: tmc.Driver, configured: dict):
-    """Check before heat and again after enabling. Managed drivers are read after enable."""
-    if autotune_goal(kl.settings(), 'extruder') is not None:
+def check_live(kl: Klippy, driver: tmc.Driver, baseline: dict, restored_stealth: 'bool | None' = None):
+    """Check the current even when klipper_tmc_autotune supplies the chopper registers.
+    On exit compare with the baseline captured after enabling the motor."""
+    settings = kl.settings()
+    section = 'tmc%s extruder' % driver.name
+    check_reported_currents(kl, {section: expected_current(driver.name, settings[section])})
+    original = tmc.baseline_chopper(baseline, default=driver.default)
+    if restored_stealth is not None:
+        if collect.live_chopper(kl, 'extruder', driver) != original.fields():
+            raise RunStopped('Cannot confirm the original extruder registers. Check DUMP_TMC STEPPER=extruder.')
+        if driver.spreadcycle_switch and live_stealth(kl, 'extruder', driver) != restored_stealth:
+            raise RunStopped('Cannot confirm the original extruder mode. Check DUMP_TMC STEPPER=extruder.')
         return
-    original = tmc.baseline_chopper(configured, default=driver.default)
+    if autotune_goal(settings, 'extruder') is not None:
+        return
     live = collect.chopper_before_motion(kl, 'extruder', original)
     if live is None:
         raise RunStopped('Cannot read CHOPCONF. Check DUMP_TMC STEPPER=extruder before tuning.')
@@ -344,7 +355,11 @@ def restore_extruder(kl: Klippy, driver: tmc.Driver, baseline: dict, stealth, un
         if not untouched and stealth:
             kl.gcode(tmc.set_fields_script('extruder', {stealth[0]: stealth[2]}))
 
-    run_restore(lambda: heater_off(kl), registers, mode,
+    def verify():
+        if not untouched:
+            check_live(kl, driver, baseline, bool(stealth))
+
+    run_restore(lambda: heater_off(kl), registers, mode, verify,
                 lambda: kl.gcode('SET_STEPPER_ENABLE STEPPER=extruder ENABLE=0'))
 
 

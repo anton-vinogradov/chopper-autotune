@@ -285,6 +285,8 @@ Estimate `run_current` for each motor with free-air moves at belt speeds up to 2
 
 **Current and Envelope use an experimental check for lost steps.** Both axes need physical endstops and standard XY homing. Clear any X/Y offset and active bed mesh first. Save the mesh before clearing it if needed. The test refuses `homing_override` and sensorless homing. Clear the bed and watch the printer. After each set of strokes the tool runs `G28 X Y` and compares step counters. Only residual position loss is detectable. Skips in opposite directions can cancel. Stop and check the endstops if homing is inconsistent. [How the check works](SCIENCE.md).
 
+Both tests check `run_current` for all X/Y drivers before moving. Even with `MOTOR=A`, homing moves both axes. If Klipper reports a different value, check for temporary overrides such as `SET_TMC_CURRENT`. Restore the configured current before retrying. To keep a temporary setting, update your config first and restart Klipper. Current also checks each test setting and its restoration before homing. The check accounts for driver rounding. It uses Klipper’s reported values and cannot measure electrical current.
+
 The test requires enough acceleration and travel to reach 200 mm/s. Otherwise it stops before motion and reports the limiting setting. It finds the skip threshold by bisection and recommends `threshold × MARGIN` (default `2.0`). Use `MARGIN` of at least 1, `RESOLUTION` of at least 0.001 A and a positive `MIN_CURRENT` no higher than the lowest selected motor's configured current. A rounded recommendation below the measured threshold blocks saving.
 
 To save the proposed currents without repeating the test, use the [CHOPPER_SAVE](#chopper_save) command with `REVIEW` from the result. Even `CHOPPER_CURRENT SAVE=1` now stops for review. Update any macros that expect an automatic write and restart. After changing the current, repeat `CHOPPER_TUNE` and review the result. Skip that step for motors managed by klipper_tmc_autotune, which writes its own registers on startup.
@@ -347,7 +349,9 @@ If sensor updates stop, Klipper can still show the last temperature. The tool al
 
 These checks cannot interrupt moves already sent. The tool asks Klipper to turn the heater off on exit, even if it was on at the start. After a failure, verify that the heater target is zero. Check the sensor and temperature settings before retrying.
 
-The tool checks the extruder’s live chopper registers before heating and again after enabling the motor. If they differ from the loaded settings, check `DUMP_TMC STEPPER=extruder` before retrying. For an extruder managed by `klipper_tmc_autotune`, the tool reads the registers after enabling the motor and restores those values at the end.
+Before heating and again after enabling the motor, the tool checks `run_current` and the chopper registers. If you changed the current temporarily, restore the configured value before retrying. For `klipper_tmc_autotune`, the tool still checks the current but takes the register values from the enabled motor.
+
+Before disabling the motor, the tool checks the restored registers, driver mode and current. If it cannot confirm them, the run stops without saving. Check `DUMP_TMC STEPPER=extruder` and the heater target before retrying.
 
 Tuning scans filament speeds on Klipper defaults unless you set `SPEED`. It searches at that speed or the strongest peak. The search uses the same register ranges as `CHOPPER_TUNE` and keeps `TPFD` unchanged. In four final rounds the tool alternates up to three finalists with your settings and, when allowed, Klipper defaults. It reverses the order each round. The log shows vibration, clicks and the search penalty for edge settings separately.
 

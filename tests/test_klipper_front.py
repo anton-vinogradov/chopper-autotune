@@ -206,6 +206,122 @@ def test_current_bisects_on_the_real_current_helper_and_puts_the_exact_current_b
 
 
 @pytest.mark.parametrize('source', SOURCES)
+@pytest.mark.parametrize('driver', sorted(tmc.DRIVERS))
+@pytest.mark.parametrize('amps', [0.566, 0.8, 1.2])
+def test_the_current_check_accepts_each_drivers_own_rounding_and_detects_a_change(source, driver, amps):
+    require(source)
+    cfg = printer_cfg(driver=driver).replace('run_current: 0.8', 'run_current: %s' % amps)
+    front = klipper_front.Front(source, cfg)
+    kl = front.connect()
+    try:
+        expected = current.expected_currents(kl.settings(), 'x')
+        current.check_currents(kl, expected)
+        changed = 0.57 if driver == '2209' else 0.6
+        kl.gcode('SET_TMC_CURRENT STEPPER=stepper_x CURRENT=%s' % changed)
+        with pytest.raises(collect.GantryUnhomed, match='run_current'):
+            current.check_currents(kl, expected)
+    finally:
+        kl.close()
+
+
+@pytest.mark.parametrize('source', SOURCES)
+def test_current_uses_the_range_selected_at_startup_even_at_the_search_floor(source):
+    require(source)
+    front = klipper_front.Front(source, printer_cfg(driver='2240'))
+    assert run_tool(front, current.current_tune, ['current', '--motor', 'a', '--yes']) == 0
+    assert_clean(front)
+    if 'kalico' in str(source):
+        before = len(front.homings)
+        with pytest.raises(SystemExit, match='Raise MIN_CURRENT'):
+            run_tool(front, current.current_tune, ['current', '--motor', 'a', '--yes',
+                                                   '--min-current', '0.1'])
+        assert len(front.homings) == before
+
+
+@pytest.mark.parametrize('source', SOURCES)
+@pytest.mark.parametrize('tool', ['current', 'envelope'])
+@pytest.mark.parametrize('axis', 'xy')
+def test_a_temporary_current_stops_the_stress_test_before_homing(source, tool, axis):
+    from chopper_autotune.envelope import envelope
+    require(source)
+    front = klipper_front.Front(source, printer_cfg())
+    front.run('SET_TMC_CURRENT STEPPER=stepper_%s CURRENT=0.55' % axis)
+    before = len(front.scripts)
+    handler = current.current_tune if tool == 'current' else envelope
+    with pytest.raises(SystemExit, match='run_current.*stepper_' + axis):
+        run_tool(front, handler, [tool, '--motor', 'a', '--yes'])
+    assert not front.homings and not front.head_moves
+    assert not any('SET_TMC_CURRENT' in script for script in front.scripts[before:])
+    assert front.chips['tmc2209 stepper_' + axis].field('irun') == 17
+
+
+@pytest.mark.parametrize('source', SOURCES)
+@pytest.mark.parametrize('tool', ['current', 'envelope'])
+@pytest.mark.parametrize('change_at', ['initial home', 'probe', 'repeat home'])
+def test_a_changed_current_on_the_other_motor_stops_before_the_next_home(source, tool, change_at):
+    from chopper_autotune.envelope import envelope
+    require(source)
+    front = klipper_front.Front(source, printer_cfg())
+    run = front.run
+    changed = []
+
+    def change_during_calibration(script):
+        out = run(script)
+        if ((change_at == 'initial home' and 'G28 X Y' in script and len(front.homings) == 1)
+                or (change_at == 'probe' and 'G1 X6.000 Y3.000 F600' in script)
+                or (change_at == 'repeat home' and 'G28 X Y' in script and len(front.homings) == 2)):
+            changed.append((len(front.homings), len(front.head_moves)))
+            run('SET_TMC_CURRENT STEPPER=stepper_y CURRENT=0.55')
+        return out
+    front.run = change_during_calibration
+    handler = current.current_tune if tool == 'current' else envelope
+    with pytest.raises(collect.GantryUnhomed, match='run_current.*stepper_y'):
+        run_tool(front, handler, [tool, '--motor', 'a', '--yes'])
+    assert changed == [(len(front.homings), len(front.head_moves))]
+    assert front.chips['tmc2209 stepper_y'].field('irun') == 17
+    assert front.status({'toolhead': ['homed_axes']})['toolhead']['homed_axes'] == ''
+
+
+@pytest.mark.parametrize('source', SOURCES)
+def test_a_current_rung_never_runs_at_the_previous_current(source):
+    require(source)
+    front = klipper_front.Front(source, printer_cfg())
+    run = front.run
+    moves = []
+
+    def stuck(script):
+        if 'SET_TMC_CURRENT STEPPER=stepper_x CURRENT=0.3' in script:
+            moves.append(len(front.head_moves))
+            script = script.replace('CURRENT=0.3', 'CURRENT=0.8')
+        return run(script)
+    front.run = stuck
+    with pytest.raises(collect.GantryUnhomed, match='run_current'):
+        run_tool(front, current.current_tune, ['current', '--motor', 'a', '--yes'])
+    assert moves == [len(front.head_moves)]
+    assert front.status({'toolhead': ['homed_axes']})['toolhead']['homed_axes'] == ''
+
+
+@pytest.mark.parametrize('source', SOURCES)
+def test_a_silent_failure_to_restore_current_stops_before_the_next_homing(source):
+    require(source)
+    front = klipper_front.Front(source, printer_cfg())
+    run = front.run
+    homings = []
+
+    def stuck(script):
+        if 'SET_TMC_CURRENT STEPPER=stepper_x CURRENT=0.3' in script:
+            homings.append(len(front.homings))
+        if homings:
+            script = script.replace('CURRENT=0.8', 'CURRENT=0.3')
+        return run(script)
+    front.run = stuck
+    with pytest.raises(collect.GantryUnhomed, match='run_current'):
+        run_tool(front, current.current_tune, ['current', '--motor', 'a', '--yes'])
+    assert homings == [len(front.homings)]
+    assert front.status({'toolhead': ['homed_axes']})['toolhead']['homed_axes'] == ''
+
+
+@pytest.mark.parametrize('source', SOURCES)
 @pytest.mark.parametrize('kinematics', ['corexy', 'cartesian'])
 def test_the_envelope_runs_its_ladders_and_puts_the_printer_back(source, kinematics):
     import chopper_autotune.envelope as env
@@ -395,6 +511,89 @@ def test_the_extruder_tune_heats_its_own_hotend_and_leaves_it_off(source):
     assert (210., 210.) in temperatures and {move['stepper'] for move in front.moves} == {'extruder'}
     assert heater.target_temp == 0 and chip.chopper() == stock
     assert front.status({'stepper_enable': None})['stepper_enable']['steppers']['extruder'] is False
+
+
+@pytest.mark.parametrize('source', SOURCES)
+@pytest.mark.parametrize('mode', [[], ['--demo']], ids=['tune', 'demo'])
+@pytest.mark.parametrize('managed', [False, True])
+@pytest.mark.parametrize('enabled', [False, True], ids=['before heat', 'on enable'])
+def test_temporary_extruder_current_stops_before_filament_moves(source, mode, managed, enabled):
+    from chopper_autotune import extruder
+    require(source)
+    extra = TUNED_HOTEND
+    if managed:
+        extra += '[autotune_tmc extruder]\nmotor: ldo-42sth48-2004ac\n'
+    front = klipper_front.Front(source, printer_cfg(extra=extra))
+    change = 'SET_TMC_CURRENT STEPPER=extruder CURRENT=0.25'
+    run = front.run
+
+    def change_on_enable(script):
+        out = run(script)
+        if 'SET_STEPPER_ENABLE STEPPER=extruder ENABLE=1' in script:
+            run(change)
+        return out
+    if enabled:
+        front.run = change_on_enable
+    else:
+        front.run(change)
+    with pytest.raises(collect.RunStopped, match='run_current.*extruder'):
+        run_tool(front, extruder.extruder_tune, ['extruder', '--speed', '5', '--yes'] + mode)
+    assert not front.moves and not front.printer.objects['extruder'].target_temp
+    assert not any('SET_TMC_FIELD' in script for script in front.scripts)
+    assert any('SET_HEATER_TEMPERATURE' in s for s in front.scripts) == enabled
+    assert front.chips['tmc2209 extruder'].field('irun') == 7
+    assert extruder.load_winner_state() is None
+
+
+@pytest.mark.parametrize('source', SOURCES)
+def test_a_managed_extruder_checks_its_live_baseline_after_the_show(source):
+    from chopper_autotune import extruder
+    require(source)
+    extra = HOTEND + '[autotune_tmc extruder]\nmotor: ldo-42sth48-2004ac\n'
+    front = klipper_front.Front(source, printer_cfg(extra=extra))
+    front.run('SET_TMC_FIELD STEPPER=extruder FIELD=toff VALUE=4')
+    chip = front.chips['tmc2209 extruder']
+    baseline = chip.chopper()
+    assert run_tool(front, extruder.extruder_tune, ['extruder', '--demo', '--speed', '5', '--yes']) == 0
+    assert_clean(front)
+    assert front.moves and chip.chopper() == baseline
+    assert not front.printer.objects['extruder'].target_temp
+
+
+@pytest.mark.parametrize('source', SOURCES)
+@pytest.mark.parametrize('mode', [['--save'], ['--demo']], ids=['tune', 'demo'])
+@pytest.mark.parametrize('fault, message', [('toff', 'registers'), ('en_spreadcycle', 'mode'),
+                                             ('current', 'run_current')])
+def test_extruder_checks_the_restore_before_disabling_or_saving(source, mode, fault, message, monkeypatch):
+    from chopper_autotune import extruder
+    require(source)
+    hotend = TUNED_HOTEND if '--demo' in mode else HOTEND
+    extra = hotend.replace('uart_pin: P65', 'uart_pin: P65\nstealthchop_threshold: 999999')
+    printer = klipper_front.FrontMoonraker(source, printer_cfg(extra=extra))
+    monkeypatch.setattr('chopper_autotune.moonraker.Moonraker', lambda url: printer)
+    front = printer.front
+    run = front.run
+    changed = []
+
+    def alter_restore(script):
+        if script == extruder.heat_script(0) and fault == 'current':
+            changed.append(script)
+            run('SET_TMC_CURRENT STEPPER=extruder CURRENT=0.25')
+        if extruder.heat_script(0) in front.scripts and 'FIELD=%s ' % fault in script:
+            changed.append(script)
+            script = script.replace('FIELD=toff VALUE=4', 'FIELD=toff VALUE=6')
+            script = script.replace('FIELD=toff VALUE=3', 'FIELD=toff VALUE=6')
+            script = script.replace('FIELD=en_spreadcycle VALUE=0', 'FIELD=en_spreadcycle VALUE=1')
+        return run(script)
+    front.run = alter_restore
+    with pytest.raises(collect.RunStopped, match=message):
+        run_tool(front, extruder.extruder_tune, ['extruder', '--speed', '5', '--yes',
+                                                  '--tbl', '2', '--toff', '4', '--hstrt', '5',
+                                                  '--hend', '0'] + mode)
+    assert changed and front.moves
+    assert not front.printer.objects['extruder'].target_temp
+    assert not front.status({'stepper_enable': None})['stepper_enable']['steppers']['extruder']
+    assert not printer.uploads and not printer.restarts and extruder.load_winner_state() is None
 
 
 @pytest.mark.parametrize('source', SOURCES)

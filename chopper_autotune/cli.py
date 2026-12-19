@@ -56,7 +56,7 @@ def _save_motors(text: str) -> str:
 
 
 def _speed(text: str) -> int:
-    """SPEED of TUNE and DEMO: one motor's resonance speed, whole mm/s as a scan finds it."""
+    """One speed or speed increment in whole mm/s."""
     try:
         value = int(text)
     except ValueError:
@@ -586,10 +586,10 @@ def build_parser() -> argparse.ArgumentParser:
     env = sub.add_parser('envelope', help='motor torque ceiling: top speed and acceleration '
                                           'before skipped steps, at the configured run current')
     add_motor(env, True, 'motor a/b/ab (a=stepper_x, b=stepper_y); default ab')
-    env.add_argument('--min-speed', type=int, default=150, help='speed ladder start in mm/s, default 150')
-    env.add_argument('--max-speed', type=int, default=350, help='speed ladder end in mm/s, default 350')
-    env.add_argument('--step', type=int, default=50, help='speed ladder increment in mm/s, default 50')
-    env.add_argument('--accel-probe-speed', type=int, default=150,
+    env.add_argument('--min-speed', type=_speed, default=150, help='speed ladder start in mm/s, default 150')
+    env.add_argument('--max-speed', type=_speed, default=350, help='speed ladder end in mm/s, default 350')
+    env.add_argument('--step', type=_speed, default=50, help='speed ladder increment in mm/s, default 50')
+    env.add_argument('--accel-probe-speed', type=_speed, default=150,
                      help='fixed speed for the acceleration sweep in mm/s, default 150')
     env.add_argument('--accel', type=_positive, default=None,
                      help='speed-sweep acceleration and accel-ladder base, default the printer\'s '

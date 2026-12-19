@@ -7,10 +7,10 @@ import re
 import sys
 
 from . import review
-from .collect import (GantryUnhomed, LCD_WIDTH, Screen, ThermalGuard, confirmed, coupled_xy,
-                      detect_hardware, full_steps_per_mm,
+from .collect import (GantryUnhomed, LCD_WIDTH, RunStopped, Screen, ThermalGuard, confirmed,
+                      coupled_xy, detect_hardware, full_steps_per_mm,
                       home_xy, motor_label, refuse_blind_z_hop, refuse_if_printing,
-                      refuse_multi_motor, run_restore)
+                      refuse_multi_motor, run_restore, xy_driver_sections)
 from .dataset import save_json
 from .klippy import Klippy, KlippyError, find_socket
 
@@ -52,8 +52,9 @@ class Referee:
     Skips that cancel within the pattern remain invisible.
     """
 
-    def __init__(self, kl: Klippy, settings: dict, limits: dict):
+    def __init__(self, kl: Klippy, settings: dict, limits: dict, currents: 'dict | None' = None):
         self.kl = kl
+        self.currents = currents
         self.accel = limits['max_accel']
         for name in ('homing_override', 'gcode_macro g28', 'ratos_homing', 'dual_carriage'):
             if name in settings:
@@ -111,6 +112,8 @@ class Referee:
         return ((x + y) / 2, (x - y) / 2) if self.coupled else (x, y)
 
     def calibrate(self):
+        if self.currents:
+            check_currents(self.kl, self.currents)
         self.start = self._read(self.home)
         self.kl.gcode('G90\nG1 X%.3f Y%.3f F600\nM400' % tuple(self.probe))
         dx, dy = self._delta(self._read(self.probe))
@@ -122,10 +125,14 @@ class Referee:
 
     def slipped(self) -> float:
         """Re-home both axes directly. Do not approach the switches with a G1 after a slip."""
+        if self.currents:
+            check_currents(self.kl, self.currents)
         try:
             home_xy(self.kl, 'M204 S%s\nG28 X Y' % self.accel)
         except (KlippyError, TimeoutError, OSError) as failure:
             raise GantryUnhomed('X/Y homing failed (%s). Check both axes before retrying.' % failure)
+        if self.currents:
+            check_currents(self.kl, self.currents)
         end = self._read(self.home)
         delta = self._delta(end)
         self.start = end
@@ -281,6 +288,86 @@ def motion_restores(kl: Klippy, limits: dict) -> list:
     return steps
 
 
+def expected_current(driver: str, section: dict, amps: 'float | None' = None) -> float:
+    """Klipper reports the quantized current, except on the TMC2660. Rounding
+    run_current to two decimals can accept the adjacent IRUN setting instead."""
+    configured = float(section['run_current'])
+    if amps is None:
+        amps = configured
+    if driver == '2660':
+        return amps
+
+    def quantized(full_scale):
+        levels = min(32, max(1, int(amps * 32 / full_scale + .5)))
+        return full_scale * levels / 32
+
+    if driver in ('2130', '2208', '2209'):
+        # Klipper's TMC2130CurrentHelper uses the lower VREF while it fits.
+        resistance = (float(section.get('sense_resistor', .110)) + .020) * math.sqrt(2)
+        low = .18 / resistance
+        if amps <= low:
+            return quantized(low)
+        return min(low, quantized(.32 / resistance), key=lambda value: abs(amps - value))
+
+    if driver == '5160':
+        full_scale = .325 / (float(section.get('sense_resistor', .075)) * math.sqrt(2))
+    elif driver == '2240':
+        rref = float(section.get('rref', 12000))
+        ranges = [k / rref / math.sqrt(2) for k in (11750, 24000, 36000, 36000)]
+        # The range stays fixed when SET_TMC_CURRENT lowers the current.
+        full_scale = (ranges[int(section['current_range'])] if 'current_range' in section
+                      else next(value for value in ranges if value >= configured))
+    else:
+        raise SystemExit('Cannot verify run_current for TMC%s.' % driver)
+
+    # Kalico exposes home_current, rounds GLOBALSCALER down and supports a fixed CS.
+    cs = section.get('driver_cs')
+    levels = int(cs) + 1 if cs is not None else 32
+    scaler = amps * 256 * 32 / (full_scale * levels)
+    kalico = 'home_current' in section
+    rounded = int(scaler) if kalico else int(scaler + .5)
+    if kalico and rounded < 32 and (driver == '2240' or cs is not None):
+        raise SystemExit('TMC%s cannot set %.6g A in this range. Raise MIN_CURRENT and retry.'
+                         % (driver, amps))
+    scaled = full_scale * min(256, max(32, rounded)) / 256
+    return quantized(scaled) if cs is None else scaled * levels / 32
+
+
+def expected_currents(settings: dict, motors: str = 'xy', amps: 'float | None' = None) -> dict:
+    steppers = tuple('stepper_' + axis for axis in motors)
+    expected = {}
+    for name in xy_driver_sections(settings):
+        driver, stepper = name.split()
+        if stepper.startswith(steppers):
+            expected[name] = expected_current(driver[3:], settings[name], amps)
+    return expected
+
+
+def check_reported_currents(kl: Klippy, expected: dict):
+    objects = {name: ['run_current'] for name in expected}
+    try:
+        status = kl.request('objects/query', {'objects': objects})['status']
+    except (KlippyError, OSError, TimeoutError, KeyError, TypeError) as failure:
+        raise RunStopped('Cannot read run_current (%s). Check Klipper before retrying.'
+                         % failure) from failure
+    for name, value in expected.items():
+        data = status.get(name) if isinstance(status, dict) else None
+        live = data.get('run_current') if isinstance(data, dict) else None
+        if type(live) not in (int, float) or not math.isclose(value, live):
+            reported = '%s A' % live if live is not None else 'unavailable'
+            raise RunStopped('Cannot confirm run_current on %s. Klipper reports %s, expected '
+                             '%.6g A. Check temporary overrides and restore the configured '
+                             'current before retrying.' % (name, reported, value))
+
+
+def check_currents(kl: Klippy, expected: dict):
+    # A failed check also rules out the final G28, even if a later query works.
+    try:
+        check_reported_currents(kl, expected)
+    except RunStopped as failure:
+        raise GantryUnhomed(str(failure)) from failure
+
+
 def check_xy_path(kl: Klippy, settings: dict, limits: dict):
     """These strokes use absolute head coordinates. Leave offsets and meshes untouched."""
     if any(limits['xy_offset']):
@@ -322,7 +409,8 @@ def free_strokes(kl: Klippy, settings: dict, limits: dict, restores: list):
 
 
 def run_rung(kl: Klippy, board, motor: str, current: float, configured: float,
-             vec: 'tuple[float, float]', span: float, accel: float, check=lambda: None):
+             vec: 'tuple[float, float]', span: float, accel: float, check=lambda: None,
+             expected: 'dict | None' = None):
     """One rung at `current`. check() runs before every stroke pair (about a second each,
     Klipper's own polling cadence): a whole rung is 15-30 s of load, a driver that
     warns of over-temperature may shut down within seconds (#133)."""
@@ -333,6 +421,8 @@ def run_rung(kl: Klippy, board, motor: str, current: float, configured: float,
              % (accel, cx - span * vec[0], cy - span * vec[1]))
     # %r: the exact current (the bisection's 3 decimals, the config's 0.566), not 0.57
     kl.gcode('SET_TMC_CURRENT STEPPER=stepper_%s CURRENT=%r' % (motor, current))
+    if expected is not None:
+        check_currents(kl, expected)
     factor = math.hypot(*vec)                   # belt speed per unit of head feed
     for belt in BELT_SPEEDS:
         feed = belt / factor * 60
@@ -435,12 +525,15 @@ def current_tune(kl: Klippy, args) -> int:
 
     refuse_if_printing(kl)
     check_xy_path(kl, settings, limits)
-    ref = Referee(kl, settings, limits)
+    expected = expected_currents(settings)  # G28 X Y uses both axes even for MOTOR=A
+    ref = Referee(kl, settings, limits, expected)
+    expected_currents(settings, args.axis, args.min_current)  # check the floor before homing
     screen = Screen(kl, board.display)
     guard = ThermalGuard(kl, settings)
     recommended, thresholds = {}, {}
     refuse_blind_z_hop(kl, settings)
     guard.preflight()
+    check_currents(kl, expected)
     restores = motion_restores(kl, limits)
     try:
         home_xy(kl, 'G28 X Y\nG90')
@@ -457,7 +550,8 @@ def current_tune(kl: Klippy, args) -> int:
             def holds(current, m=m, vec=vec, ref=ref, label=label):
                 screen.update('Chopper current %s @ %.2fA' % (label, current), force=True,
                               short='%s test %.2fA' % (label, current))
-                run_rung(kl, board, m, current, configured[m], vec, span, accels[m], guard.check)
+                run_rung(kl, board, m, current, configured[m], vec, span, accels[m], guard.check,
+                         expected | expected_currents(settings, m, current))
                 guard.check()
                 slip = ref.slipped()
                 held = slip is not None and abs(slip) < SLIP_HEAD_MM
@@ -487,7 +581,7 @@ def current_tune(kl: Klippy, args) -> int:
         run_restore(
             *[lambda m=m: kl.gcode('SET_TMC_CURRENT STEPPER=stepper_%s CURRENT=%r'
                                    % (m, configured[m])) for m in motors],
-            *restores, home=kl)
+            lambda: check_currents(kl, expected), *restores, home=kl)
 
     unified = unify_recommendation(recommended, configured, coupled_xy(board.kinematics),
                                    args.per_motor)

@@ -424,6 +424,8 @@ def run_current(monkeypatch, argv, kinematics='corexy', configured=(1.2, 1.2), a
               'gcode_move': {'speed_factor': 1.0},
               'gcode': {'commands': {'M117': {}, 'M118': {}, 'RESPOND': {}}}}
     settings = {'tmc2209 stepper_%s' % m: {'run_current': amps} for m, amps in zip('xy', configured)}
+    status.update({name: {'run_current': current.expected_current('2209', section)}
+                   for name, section in settings.items()})
     settings.update({'autotune_tmc stepper_' + m: {} for m in autotune})
     kl = SimpleNamespace(gcode=scripts.append, request=lambda method, params=None: {'status': status},
                          settings=lambda: settings)
