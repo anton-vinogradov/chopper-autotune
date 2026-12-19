@@ -62,25 +62,40 @@ def load_json(path) -> dict:
     """Best-effort read of a small instrument-state JSON; {} when absent or unreadable."""
     try:
         with open(path) as handle:
-            return json.load(handle)
-    except (OSError, ValueError):
+            data = json.load(handle)
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError, RecursionError):
         return {}
 
 
+def write_json(path: Path, data: dict):
+    """Readers see either complete version. Keep the previous file if writing fails."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name('.%s.%s.tmp' % (path.name, uuid4().hex))
+    handle = tmp.open('x')
+    try:
+        with handle as out:
+            json.dump(data, out, indent=2)
+            out.write('\n')
+            out.flush()
+            os.fsync(out.fileno())
+        os.replace(tmp, path)
+        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def save_json(path, data: dict, merge: bool = False):
-    """Best-effort atomic write of an instrument-state JSON. The KlipperScreen panel may
-    read these files at any moment, so write tmp + os.replace — a torn write must never
-    leave broken JSON. merge=True folds the new keys over the file's current content
-    (per-motor instruments must not erase each other's entries). Failures are swallowed:
-    remembering a result is not allowed to kill the run that produced it."""
+    """Best-effort state for the panel. Callers authorizing a write check the stored result."""
     path = Path(path)
     try:
         if merge:
             data = {**load_json(path), **data}
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name('.%s.tmp' % path.name)
-        tmp.write_text(json.dumps(data))
-        os.replace(tmp, path)
+        write_json(path, data)
     except OSError:
         pass
 
@@ -140,7 +155,7 @@ class Dataset:
             if ds.records_path.exists():
                 raise SystemExit('measurements.jsonl has no manifest.json. Start a new dataset '
                                  'without DATASET= to avoid mixing runs')
-            ds.manifest_path.write_text(json.dumps(manifest, indent=2) + '\n')
+            write_json(ds.manifest_path, manifest)
         return ds
 
     @classmethod
@@ -151,12 +166,22 @@ class Dataset:
         return ds
 
     def manifest(self) -> dict:
-        return json.loads(self.manifest_path.read_text())
+        # A newer unreadable run may be for this motor. Never fall back to a
+        # previous winner just because we cannot tell which motor was measured.
+        try:
+            manifest = json.loads(self.manifest_path.read_text())
+            if isinstance(manifest, dict):
+                return manifest
+        except (OSError, ValueError, RecursionError):
+            pass
+        raise SystemExit('Cannot read %s. Check the dataset or repeat the run. '
+                         'To inspect a different run, use CHOPPER_ANALYZE DATASET=…'
+                         % self.manifest_path)
 
     def update_manifest(self, **fields):
         manifest = self.manifest()
         manifest.update(fields)
-        self.manifest_path.write_text(json.dumps(manifest, indent=2) + '\n')
+        write_json(self.manifest_path, manifest)
 
     def append(self, record: dict):
         with self.records_path.open('ab+') as f:

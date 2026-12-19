@@ -229,6 +229,8 @@ The hearing options `AUDIBLE_KHZ`, `AUDIBLE_WEIGHT` and `SKIP_AUDIBLE` default t
 
 A run of an older version of the tool, or one with `TBL=0:3` or `MAX_HYSTERESIS=16`, can record a winner with `TBL` 0 or effective hysteresis 16. By default the search leaves out these edges ([why](METHOD.md#datasheet-driven-scoring-not-just-measurement)). When `CHOPPER_SAVE` saves such registers, the motor's line in the console warns about it. The line also names the command that searches again without these edges, for example `CHOPPER_TUNE MOTOR=A`, or `CHOPPER_EXTRUDER` for the extruder. The save still goes ahead. `CHOPPER_TUNE SAVE=1` and `CHOPPER_ANALYZE SAVE=1` warn the same way.
 
+If Save cannot identify a run because its `manifest.json` is missing or damaged, it stops before selecting an older result. Check the folder named in the error. To inspect a different run, use `CHOPPER_ANALYZE DATASET=folder` with its folder name.
+
 ## CHOPPER_RESTORE
 
 **`DEFAULTS=1`** resets chopper registers in tuned TMC sections and keeps `run_current`. Use `MOTOR=A`, `B`, `E` or a combination such as `AB`. Without `MOTOR` the command covers all three. On an axis with multiple motors it resets all drivers on that axis. Defaults are `2/3/5/0` for TMC2208/2209, `2/3/5/2` with TPFD 4 for TMC2240/5160, `1/4/0/7` for TMC2130 and `2/4/3/3` for TMC2660.

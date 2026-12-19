@@ -21,7 +21,8 @@ from pathlib import Path
 
 from . import review, tmc, verify_save
 from .dataset import (NON_TUNING_MODES, Dataset, RESULTS_HOME, load_json, measured_steppers,
-                      move_combo, save_json, valid_magnitude, valid_move, validation_incomplete, written)
+                      move_combo, save_json, valid_magnitude, valid_move, validation_incomplete,
+                      write_json, written)
 from .moonraker import Moonraker, MoonrakerError
 
 DEMO_ADVICE = ('DEMO measurements are for inspection only. Use CHOPPER_TUNE '
@@ -38,7 +39,8 @@ def dataset_dirs(bases=None) -> 'list[Path]':
     """Oldest to newest by actual data write time, not by name: a custom-named dataset
     would otherwise lexicographically shadow newer timestamped ones forever."""
     return sorted((path for base in bases or dataset_bases() if base.is_dir()
-                   for path in base.iterdir() if (path / 'manifest.json').is_file()), key=written)
+                   for path in base.iterdir() if (path / 'manifest.json').is_file()
+                   or (path / 'measurements.jsonl').is_file()), key=written)
 
 
 def validation_advice(path: Path, manifest: dict) -> str:
@@ -84,6 +86,9 @@ def motor_runs(axis: str, runs: 'list[Path] | None' = None):
     from .collect import motor_label
     for path in reversed(dataset_dirs() if runs is None else runs):
         manifest = Dataset(path).manifest()
+        if manifest.get('mode') not in NON_TUNING_MODES and manifest.get('axis') not in ('x', 'y'):
+            raise SystemExit('Cannot identify the motor in %s. Check the dataset before saving.'
+                             % (path / 'manifest.json'))
         if (manifest.get('axis') != axis or 'search' not in manifest
                 or manifest.get('mode') in NON_TUNING_MODES):
             continue
@@ -975,7 +980,7 @@ def tuned_tmc_sections(files: 'dict[str, str]') -> 'list[str]':
 # rolled away (the skip threshold, the envelope ceilings and the map are chopper
 # properties). The runs stay: the datasets and the extruder winner (extruder.json); a save
 # skips them by RESTORED.
-STALE_ON_RESTORE = ('belts.json', 'current.json', 'envelope.json', 'map.json', 'state.json')
+STALE_ON_RESTORE = ('belts.json', 'current.json', 'envelope.json', 'map.json')
 RESTORED = 'restored.json'
 
 
@@ -989,17 +994,39 @@ def _record_restore(sections: 'list[str]'):
                 os.remove(RESULTS_HOME / name)
             except OSError:
                 pass
-    now = time.time()
-    save_json(RESULTS_HOME / RESTORED, {motor: now if motor in motors else last_restore(motor)
-                                        for motor in 'ABE'})
+    times = restore_times()
+    times.update(dict.fromkeys(motors, time.time()))
+    write_json(RESULTS_HOME / RESTORED, times)
+    # Gantry tests can depend on both X and Y. Extruder results are independent.
+    path = RESULTS_HOME / 'state.json'
+    state = load_json(path)
+    if motors & set('AB'):
+        state.pop('x', None)
+        state.pop('y', None)
+    if 'E' in motors:
+        state.pop('extruder', None)
+    if state:
+        save_json(path, state)
+    else:
+        path.unlink(missing_ok=True)
+
+
+def restore_times() -> dict:
+    """Older versions kept a single time for all motors. An unreadable record
+    must never re-enable a winner that the owner rolled back."""
+    path = RESULTS_HOME / RESTORED
+    if not path.exists():
+        return dict.fromkeys('ABE', 0.0)
+    restored = load_json(path)
+    times = {key: restored.get(key, restored.get('time', 0.0)) for key in 'ABE'}
+    if (not restored.keys() & {'A', 'B', 'E', 'time'}
+            or any(type(t) not in (int, float) or not 0 <= t < float('inf') for t in times.values())):
+        raise SystemExit('Cannot verify the last rollback. Check %s before saving.' % path)
+    return times
 
 
 def last_restore(motor: str) -> float:
-    """When CHOPPER_RESTORE last rolled back this motor (A, B or E), 0 if never; an older
-    version kept one time for all motors. A run of the motor measured before it is not
-    saved: the next CHOPPER_SAVE would write the rolled-back registers again."""
-    restored = load_json(RESULTS_HOME / RESTORED)
-    return restored.get(motor, restored.get('time', 0.0))
+    return restore_times()[motor]
 
 
 def rollback_text(name: str, section: str, back: 'dict[str, list[str]]') -> str:
@@ -1185,6 +1212,7 @@ def run_restore_config(args) -> int:
                          'DEFAULTS=1 MOTOR=%s' % (motors_text(args.motor), args.motor))
     from .collect import refuse_if_printing
     refuse_if_printing(mk, 'not touching the config')
+    restore_times()  # Check the previous record before changing any config file.
     if args.backup:
         return restore_backup(mk, args.whole_files)
     if args.whole_files is not None:

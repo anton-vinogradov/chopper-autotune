@@ -2565,3 +2565,45 @@ def test_a_restore_recorded_by_an_older_version_holds_for_every_motor():
     analyze._record_restore(['tmc2209 stepper_y'])
     assert analyze.last_restore('A') == analyze.last_restore('E') == 100.0
     assert analyze.last_restore('B') > 100.0
+
+
+@pytest.mark.parametrize('bad', ['', '[]', '{}', None])
+def test_unreadable_newest_run_never_selects_an_older_winner(runs, save, bad):
+    runs('previous', 'x', A, age=60)
+    manifest = runs('latest', 'x', B) / 'manifest.json'
+    if bad is None:
+        manifest.unlink()
+    else:
+        manifest.write_text(bad)
+    mk = FakeMoonraker({'printer.cfg': CFG_ABE})
+    with pytest.raises(SystemExit, match='latest/manifest.json'):
+        save('MOTOR=A', mk=mk)
+    assert not mk.uploads and not mk.scripts
+
+
+def test_a_new_run_remains_usable_after_an_older_manifest_was_damaged(runs, save):
+    from chopper_autotune.demo import known_speed
+    (runs('previous', 'x', A, age=60) / 'manifest.json').write_text('')
+    runs('latest', 'x', B, speeds=[60])
+    assert known_speed('x') == 60
+    assert changed(save('MOTOR=A')) == {'stepper_x'}
+
+
+@pytest.mark.parametrize('motor,remaining', [('A', {'extruder'}), ('E', {'x', 'y'}), ('ABE', set())])
+def test_restore_keeps_demo_results_on_unaffected_equipment(motor, remaining, monkeypatch):
+    from chopper_autotune import analyze
+    from chopper_autotune.dataset import load_json, save_json
+    path = analyze.RESULTS_HOME / 'state.json'
+    entries = {name: {'regs': '2/4/5/0', 'quieter': 1.2} for name in ('x', 'y', 'extruder')}
+    save_json(path, entries)
+    restore(FakeMoonraker({'printer.cfg': CFG_ABE}), monkeypatch, 'DEFAULTS', 'MOTOR=' + motor)
+    assert load_json(path) == {name: entries[name] for name in remaining}
+
+
+def test_a_damaged_rollback_time_cannot_reapply_a_rolled_back_result(runs, save):
+    from chopper_autotune import analyze
+    runs('previous', 'x', A)
+    analyze.RESULTS_HOME.mkdir(exist_ok=True)
+    (analyze.RESULTS_HOME / analyze.RESTORED).write_text('{')
+    with pytest.raises(SystemExit, match='restored.json'):
+        save('MOTOR=A')
