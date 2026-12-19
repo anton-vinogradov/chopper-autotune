@@ -162,7 +162,11 @@ def publish(lines: list, runs: list, unchanged: dict | None = None) -> str:
     token = review_id(lines, runs)
     record = {'id': token, 'motors': run_motors(runs), 'lines': lines, 'verify_warnings': {}}
     counts = {}
+    record['tune_settings'] = {}
     for motor, run in zip(record['motors'], runs):
+        record['tune_settings'][motor] = dict(driver=run['driver'],
+                                               settings=dataset.recorded_motor_settings(run),
+                                               registers=run['tune_comparison']['current'])
         source = run.get('verification')
         if source and not source.get('incomplete') and len(run['speeds']) == 1:
             counts[motor] = len(add_speeds(source['checkpoints'], run['speeds'][0]))

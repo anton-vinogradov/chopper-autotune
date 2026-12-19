@@ -56,14 +56,22 @@ class Panel(ScreenPanel):
         KlipperScreen itself was restarted)."""
         return getattr(self._screen, "printer", None) or self._printer
 
-    def sensorless(self):
-        """virtual_endstop = StallGuard homing: the endstop referee (Current/Envelope)
-        physically cannot work — better to say so BEFORE the button is pressed."""
+    def homing_refusal(self):
+        """Current and Envelope compare step counts at both physical switches."""
+        section = self.printer.get_config_section
+        for name in ("homing_override", "gcode_macro G28", "gcode_macro g28", "ratos_homing", "dual_carriage"):
+            if isinstance(section(name), dict):  # An empty section can also override homing.
+                return _("Cannot verify repeatable X/Y homing with [%s].") % name
+        if (section("beacon") or {}).get("home_xy_position") is not None:
+            return _("Cannot verify repeatable X/Y homing with [beacon] home_xy_position.")
+        kinematics = (section("printer") or {}).get("kinematics")
+        if kinematics and kinematics not in ("corexy", "hbot", "limited_corexy", "cartesian", "limited_cartesian"):
+            return _("Cannot verify X/Y position on %s.") % kinematics
         for stepper in ("stepper_x", "stepper_y"):
-            section = self.printer.get_config_section(stepper) or {}
-            if "virtual_endstop" in str(section.get("endstop_pin", "")):
-                return True
-        return False
+            pin = (section(stepper) or {}).get("endstop_pin", "")
+            if "virtual_endstop" in str(pin).lower():
+                return _("This printer uses sensorless homing (StallGuard).")
+        return None
 
     def two_motors(self, *steppers):
         """A second motor on the axis of any of these (stepper_x1 next to stepper_x):
@@ -74,20 +82,17 @@ class Panel(ScreenPanel):
     def unavailable(self):
         """The buttons whose command would refuse to run here before anything moves, each
         with what a tap says instead."""
-        reasons = {}
-        if self.sensorless():
-            for label in (_("Current"), _("Envelope")):
-                reasons[label] = _(
-                    "%s needs a physical endstop — this machine homes sensorless (StallGuard), "
-                    "and the skip referee cannot creep into a virtual switch. Skip Current. "
-                    "One Tune is enough."
-                ) % label
-        rail = _("%s does not work yet on an axis with two motors (chopper-autotune issue #129 "
-                 "on GitHub).")
+        reason = self.homing_refusal()
+        if reason:
+            need = _("%s needs physical X and Y endstops for repeatable homing.")
+            advice = " " + reason + " " + _("Skip Current. One Tune is enough.")
+            return {"CHOPPER_CURRENT": need % _("Current") + advice,
+                    "CHOPPER_ENVELOPE": need % _("Envelope") + advice}
         if self.two_motors("stepper_x", "stepper_y"):
-            reasons.setdefault(_("Current"), rail % _("Current") + " " + _(
-                "Skip Current. One Tune is enough."))
-        return reasons
+            return {"CHOPPER_CURRENT": _("Current does not work yet on an axis with two motors "
+                                         "(chopper-autotune issue #129 on GitHub). "
+                                         "Skip Current. One Tune is enough.")}
+        return {}
 
     def explain_unavailable(self, widget, reason):
         self.status.set_markup("<span size='large'>" + GLib.markup_escape_text(reason) + "</span>")
@@ -166,12 +171,9 @@ class Panel(ScreenPanel):
         # the extruder's TMC section is "tmcXXXX extruder", so the same lookup works
         self.motors = (("stepper_x", "A"), ("stepper_y", "B"), ("extruder", "E"))
 
-        unavailable = self.unavailable()
         tune_prompt = _("Tune A and B without saving? Clear the bed and stay with the printer. "
                         "The printer will home and move. When Tune finishes, open Results "
                         "to verify, save or keep your settings.")
-        if _("Current") not in unavailable:
-            tune_prompt += " " + _("Repeat Tune if you save a change in Advanced → Current.")
         actions = [
             ("fine-tune", _("Tune"), "color2", "CHOPPER_TUNE MOTOR=AB", tune_prompt),
             ("resume", _("Show"), "color3", "CHOPPER_DEMO MOTOR=AB ROUNDS=2 REPEATS=2",
@@ -206,17 +208,13 @@ class Panel(ScreenPanel):
         self.commands = {}
         for grid, entries in ((self.grid, actions), (self.advanced_menu, advanced)):
             for index, (icon, label, style, command, confirm) in enumerate(entries):
-                if label in unavailable:
-                    button = self._gtk.Button(icon, label + " \u2717", style)
-                    button.connect("clicked", self.explain_unavailable, unavailable[label])
+                button = self._gtk.Button(icon, label, style)
+                if command == "CHOPPER_MAP":
+                    button.connect("clicked", self.show_maps)
                 else:
-                    button = self._gtk.Button(icon, label, style)
-                    if command == "CHOPPER_MAP":
-                        button.connect("clicked", self.show_maps)
-                    else:
-                        button.connect("clicked", self.run, command, confirm)
-                    self.buttons[label] = button
-                    self.commands[label] = command
+                    button.connect("clicked", self.run, command, confirm)
+                self.buttons[label] = button
+                self.commands[label] = command
                 grid.attach(button, index % 4, index // 4, 1, 1)
         self.map_menu = Gtk.Grid(column_homogeneous=True, vexpand=False, no_show_all=True)
         self.map_buttons = {}
@@ -426,10 +424,16 @@ class Panel(ScreenPanel):
     def run(self, widget, command, confirm):
         self.undo_request = None
         self.verify_request = None
-        if self.advanced_menu.get_visible():
-            self.toggle_advanced(self.advanced_button)
         if self.refuse_replaced(command) or self.refuse_busy():
             return
+        unavailable = self.unavailable()
+        if command in unavailable:
+            self.explain_unavailable(widget, unavailable[command])
+            return
+        if command == "CHOPPER_TUNE MOTOR=AB" and "CHOPPER_CURRENT" not in unavailable:
+            confirm += " " + _("Repeat Tune if you save a change in Advanced → Current.")
+        if self.advanced_menu.get_visible():
+            self.toggle_advanced(self.advanced_button)
         self._screen._confirm_send_action(widget, confirm, "printer.gcode.script",
                                           {"script": command})
 
@@ -613,6 +617,10 @@ class Panel(ScreenPanel):
     def completed_tune(self, axis, state):
         row = state.get(axis)
         tune = row.get("tune") if isinstance(row, dict) else None
+        return self.tune_matches(axis, tune)
+
+    def tune_matches(self, axis, tune, pending=False):
+        """A completed Tune stays marked after saving. A pending Tune still needs the old registers."""
         settings = tune.get("settings") if isinstance(tune, dict) else None
         if not isinstance(settings, dict) or not settings:
             return False
@@ -621,8 +629,12 @@ class Panel(ScreenPanel):
         for index in range(len(settings)):
             name = stepper + (str(index) if index else "")
             values = settings.get(name)
-            if not isinstance(values, dict) or not self.measurement_matches(
-                    name, dict(values, driver=tune.get("driver"))):
+            if not isinstance(values, dict):
+                return False
+            before = dict(values, driver=tune.get("driver"))
+            if pending:
+                before["registers"] = tune.get("registers")
+            if not self.measurement_matches(name, before):
                 return False
         return not self.printer.get_config_section(stepper + str(len(settings)))
 
@@ -647,9 +659,23 @@ class Panel(ScreenPanel):
         registers = {**before["registers"], **fields}
         return self.measurement_matches("extruder", dict(before, registers=registers))
 
+    def changed_tune_motors(self, review):
+        if "tune_settings" not in review:
+            return ""  # Earlier Tune reviews lack a snapshot.
+        snapshots = review["tune_settings"]
+        axes = {"A": "x", "B": "y"}
+        changed = ""
+        for motor in review["motors"]:
+            snapshot = snapshots.get(motor) if isinstance(snapshots, dict) else None
+            if motor not in axes or not self.tune_matches(axes[motor], snapshot, pending=True):
+                changed += motor
+        return changed
+
     def pending_matches(self, review):
+        if "kind" not in review:
+            return not self.changed_tune_motors(review)
         settings = review.get("settings")
-        if "kind" not in review or settings is None:
+        if settings is None:
             return True  # Earlier results lack a settings snapshot.
         motors = {"A": "stepper_x", "B": "stepper_y", "E": "extruder"}
         return (isinstance(settings, dict) and set(review["motors"]) <= settings.keys()
@@ -669,10 +695,12 @@ class Panel(ScreenPanel):
 
     def mark_done_steps(self):
         done = self.step_states()
+        unavailable = self.unavailable()
         for label, button in self.buttons.items():
-            if self.replaced(self.commands[label]):
+            command = self.commands[label]
+            if self.replaced(command):
                 self.relabel(button, "\u26a0 " + label)
-            elif self.commands[label] == "CHOPPER_MAP" and self.map_refusal():
+            elif command in unavailable or (command == "CHOPPER_MAP" and self.map_refusal()):
                 self.relabel(button, label + " \u2717")
             else:
                 self.relabel(button, ("\u2713 " + label) if done.get(label) else label)
@@ -743,6 +771,7 @@ class Panel(ScreenPanel):
         preview = self.load_review(RESTORE_PREVIEW)
         if not preview:
             self.grid.show()
+            self.advanced_button.show()
             self.show_status(_("Cannot read the preview. Open Restore and try Undo all again."))
         else:
             text = _("Undo all preview") + "\n" + "\n".join(preview["lines"])
@@ -757,6 +786,7 @@ class Panel(ScreenPanel):
         self.verify_request = None
         review = self.load_review(REVIEW)
         text = self.results_text()
+        changed = ""
         if review:
             titles = {None: _("Last Tune"), "current": _("Last Current"), "extruder": _("Last Extruder")}
             text = (titles[review.get("kind")] + "\n" + "\n".join(review["lines"])
@@ -766,7 +796,7 @@ class Panel(ScreenPanel):
                     motor, ", ".join(map(str, speeds))) + "\n\n" + text
             if review.get("verify_warnings"):
                 text = self.verify_warnings(review) + "\n\n" + text
-            if review["motors"] and not self.pending_matches(review):
+            if "kind" in review and review["motors"] and not self.pending_matches(review):
                 text = _("Settings changed since the measurement. Measure again before saving.") + "\n\n" + text
                 review = None
             elif review.get("verify_unfinished"):
@@ -775,12 +805,17 @@ class Panel(ScreenPanel):
                 text = advice + "\n\n" + text
                 review = None
             else:
+                changed = self.changed_tune_motors(review)
+                if changed:
+                    advice = _("Settings changed for %s since Tune. Repeat Tune before saving.") % changed
+                    text = advice + "\n\n" + text
                 verified = review.get("verify_lower", {}).keys() | review.get("verify_warnings", {}).keys()
                 for motor, count in review.get("verify_speed_counts", {}).items():
-                    if count == 1 and motor not in verified and self.verify_supported(motor):
+                    if (count == 1 and motor not in verified and motor not in changed
+                            and self.verify_supported(motor)):
                         text += "\n\n" + _("Only one speed for %s. Add another motor speed in the "
                                            "console with CHOPPER_VERIFY MOTOR=%s SPEEDS=…") % (motor, motor)
-        self.show_summary(text, review if review and review["motors"] else None)
+        self.show_summary(text, review if review and review["motors"] else None, changed=changed)
 
     def can_verify(self, motor):
         return (self.review and not self.undo and "kind" not in self.review
@@ -798,7 +833,7 @@ class Panel(ScreenPanel):
             return
         review = self.review
         self.close_results()
-        if self.load_review(REVIEW) != review:
+        if self.load_review(REVIEW) != review or motor in self.changed_tune_motors(review):
             self.show_status(_("Result changed. Reopen Results to review it."))
             return
         command = "CHOPPER_VERIFY MOTOR=" + motor
@@ -829,7 +864,7 @@ class Panel(ScreenPanel):
                 or not all(type(speed) is int and speed > 0 for speed in speeds)
                 or type(plan.get("moves")) is not int or plan["moves"] <= 0
                 or plan.get("motor") != motor or plan.get("tune") != review["id"]
-                or self.load_review(REVIEW) != review
+                or self.load_review(REVIEW) != review or motor in self.changed_tune_motors(review)
                 or preview.get("id") != self.code([[preview.get("created")], [plan]])):
             self.show_status(_("Cannot confirm this Verify plan. Reopen Results and try again."))
             return True
@@ -863,7 +898,7 @@ class Panel(ScreenPanel):
         warnings = review["verify_warnings"]
         return "\n".join(warnings[m] for m in review["motors"] if m in warnings)
 
-    def show_summary(self, text, review, undo=False):
+    def show_summary(self, text, review, undo=False, changed=""):
         self.grid.hide()
         self.advanced_button.hide()
         self.results_open = True
@@ -880,8 +915,10 @@ class Panel(ScreenPanel):
             self.review_menu.show()
             for child in self.review_menu.get_children():
                 child.show_all()
+            if changed:
+                self.save_button.hide()
             for motor, button in self.verify_buttons.items():
-                if self.can_verify(motor):
+                if motor not in changed and self.can_verify(motor):
                     warning = "\u26a0 " if self.replaced("CHOPPER_VERIFY") else ""
                     self.relabel(button, warning + _("Verify %s") % motor)
                     button.show()
@@ -954,7 +991,7 @@ class Panel(ScreenPanel):
         if not review:
             return
         path = RESTORE_PREVIEW if self.undo else REVIEW
-        if self.load_json(path) != review or not self.pending_matches(review):
+        if self.load_json(path) != review or (not self.undo and not self.pending_matches(review)):
             self.show_status(_("Preview changed. Open Restore and request Undo all again.") if self.undo
                              else _("Result changed. Reopen Results to review it."))
             return

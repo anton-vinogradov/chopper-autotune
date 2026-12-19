@@ -635,10 +635,10 @@ def test_declining_verify_sends_only_the_preview(verify_panel, capsys):
     assert len(panel.sent) == 1 and not printer.front.moves
 
 
-@pytest.mark.parametrize('event', ['Stop', 'activate', 'new result', 'new plan', 'tamper', 'replaced',
+@pytest.mark.parametrize('event', ['Stop', 'activate', 'new result', 'new plan', 'tamper', 'replaced', 'settings',
                                    'timeout'])
 def test_a_late_or_changed_verify_plan_cannot_offer_motion(
-        verify_panel, event, capsys, panel_module, tmp_path):
+        verify_panel, event, capsys, panel_module, tmp_path, built_panel):
     panel, printer = verify_panel
     response = request_verify(panel, 'B', capsys)
     if event == 'Stop':
@@ -652,6 +652,9 @@ def test_a_late_or_changed_verify_plan_cannot_offer_motion(
         dataset.save_json(tune_review.path(), REVIEW)
     elif event == 'new plan':
         assert main(['verify', 'MOTOR=A']) == 0
+    elif event == 'settings':
+        cfg = printer.files['printer.cfg'].replace('microsteps: 16', 'microsteps: 32')
+        panel._screen.printer = built_panel(cfg).printer
     elif event == 'replaced':
         replaced = panel_on(panel_module, CFG, another_tool(tmp_path, 'CHOPPER_VERIFY'))
         panel.printer.get_config_section = replaced.printer.get_config_section
@@ -830,6 +833,14 @@ def tune_panel(built_panel, verify_printer, panel_module, monkeypatch):
     monkeypatch.setattr(panel_module, 'REVIEW', tune_review.path())
     monkeypatch.setattr(panel_module, 'VERIFY_PLAN', dataset.RESULTS_HOME / 'verify-plan.json')
     return built_panel(verify_printer.files['printer.cfg'])
+
+
+def test_one_speed_hint_skips_the_motor_with_changed_settings(tune_panel, verify_printer, built_panel):
+    cfg = verify_printer.files['printer.cfg'].replace('run_current: 0.8', 'run_current: 0.6', 1)
+    panel = built_panel(cfg)
+    buttons_of(panel)['Results'].tap()
+    assert 'CHOPPER_VERIFY MOTOR=A' not in panel.status.markup
+    assert 'CHOPPER_VERIFY MOTOR=B' in panel.status.markup
 
 
 def test_results_show_only_the_motors_and_speeds_that_passed_verify(
@@ -1146,13 +1157,62 @@ def test_undo_all_refuses_a_replaced_macro_even_for_the_preview(built_panel, tmp
 
 
 PLAN = 'Skip Current. One Tune is enough.'
-ENDSTOP = ('%s needs a physical endstop — this machine homes sensorless (StallGuard), and the '
-           'skip referee cannot creep into a virtual switch. ' + PLAN)
+ENDSTOP = ('%s needs physical X and Y endstops for repeatable homing. '
+           'This printer uses sensorless homing (StallGuard). ' + PLAN)
 RAIL = '%s does not work yet on an axis with two motors (chopper-autotune issue #129 on GitHub). '
 CURRENT_ON_A_RAIL = RAIL % 'Current' + PLAN
 MAP_ON_A_RAIL = 'Both axes have multiple motors. Map needs a single motor on the selected axis.'
 COMMANDS = {'Tune': 'CHOPPER_TUNE MOTOR=AB', 'Current': 'CHOPPER_CURRENT',
             'Envelope': 'CHOPPER_ENVELOPE', 'Map': 'CHOPPER_MAP MOTOR=A'}
+
+
+@pytest.mark.parametrize('section', [
+    '[homing_override]\ngcode: G28',
+    '[gcode_macro G28]\nrename_existing: G28.1\ngcode: G28.1',
+    '[gcode_macro g28]\nrename_existing: G28.1\ngcode: G28.1',
+    '[ratos_homing]',
+    '[dual_carriage]\naxis: x',
+    '[beacon]\nhome_xy_position: 20,20',
+])
+def test_custom_homing_blocks_current_and_envelope_before_confirmation(built_panel, section):
+    panel = built_panel(awd_cfg('voron-2209', twins=False) + '\n' + section)
+    buttons_of(panel)['Advanced'].tap()
+    for tool in ('Current', 'Envelope'):
+        buttons_of(panel)[tool + ' ✗'].tap()
+        assert section.splitlines()[0] in panel.status.markup
+    assert not panel.sent
+
+
+@pytest.mark.parametrize('cfg', [
+    awd_cfg('voron-2209', twins=False).replace('corexy', 'corexz'),
+    awd_cfg('meijjaa', twins=False).replace('virtual_endstop', 'VIRTUAL_ENDSTOP'),
+])
+def test_unsupported_xy_homing_marks_both_tools(built_panel, cfg):
+    panel = built_panel(cfg)
+    buttons_of(panel)['Advanced'].tap()
+    assert {'Current ✗', 'Envelope ✗'} <= buttons_of(panel).keys()
+
+
+def test_beacon_without_homing_leaves_current_and_envelope_available(built_panel):
+    panel = built_panel(awd_cfg('voron-2209', twins=False) + '\n[beacon]\n')
+    buttons_of(panel)['Advanced'].tap()
+    assert {'Current', 'Envelope'} <= buttons_of(panel).keys()
+
+
+def test_reconnected_panel_rechecks_homing_at_tap_and_refreshes_tools(built_panel):
+    cfg = awd_cfg('voron-2209', twins=False)
+    panel = built_panel(cfg)
+    buttons_of(panel)['Advanced'].tap()
+    original = panel.printer
+    panel._screen.printer = built_panel(cfg + '\n[homing_override]\ngcode: G28').printer
+    buttons_of(panel)['Current'].tap()
+    assert not panel.sent and 'homing_override' in panel.status.markup
+    panel.activate()
+    assert {'Current ✗', 'Envelope ✗'} <= buttons_of(panel).keys()
+    panel._screen.printer = original
+    panel.activate()
+    buttons_of(panel)['Current'].tap()
+    assert panel.sent[0][0] == 'CHOPPER_CURRENT'
 
 
 @pytest.mark.parametrize('cfg, refused', [
