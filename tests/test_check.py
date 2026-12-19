@@ -243,6 +243,8 @@ def test_read_only_check_recalculates_verification_from_moves(check, tmp_path, c
     report, = data['runs']
     assert report['outcome'] == 'lower' and report['motor'] == 'B'
     assert len(report['comparisons']) == 4 and 'records' not in report
+    assert 'Range vs original 0.00% vs 0.00%' in output
+    assert report['comparisons'][0]['repeatability']['selected']['count'] == 4
 
 
 @pytest.mark.parametrize('resonance, ambiguous', [

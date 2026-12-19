@@ -85,6 +85,18 @@ In [#180](https://github.com/anton-vinogradov/chopper-autotune/issues/180#issuec
 
 On the panel, tap **Keep settings** to exit without saving. The [Verify](COMMANDS.md#chopper_verify) comparison leaves the configuration unchanged.
 
+## Repeatability
+
+A range describes repeated readings with the same registers, speed and direction. In the final rounds of Tune, `forward 1.73% vs 3.91%` means the selected settings varied less on the forward stroke than the reference. Check the reference label. Verify compares the candidate with your original settings.
+
+Subtract the lowest reading from the highest and divide by the median of those readings. Each reading is the vibration magnitude for one move. The reported gain uses means. A range of 3% does not imply a sensor accuracy of ±3%.
+
+- `mean change within range` means the difference between the two means fits inside the larger observed range, in the original units. Inspect the individual rounds before trusting a small improvement.
+- `near noise floor` means at least one reading in either set was at or below the 95th percentile at rest. Treat the percentages with caution. `noise floor unknown` means the rest reading was missing or unreliable.
+- A single pair cannot establish a range. Without complete final rounds, the check skips the comparison. Earlier search moves cannot fill the gaps.
+
+The JSON field `repeatability` is part of each Tune `final_comparisons` entry and each Verify `comparisons` entry. It gives the count, median, minimum, maximum, `range_pct` and `near_floor` for `selected` and `reference`. The two sets share one `within_range` flag. These observations do not change the winner, the Verify verdict or the Save checks.
+
 ## Share a report
 
 1. Run the command below on printer 1. On the second host replace `1` with `2`. This labels the file and never switches hosts. You can omit `--printer 1` for a single printer.

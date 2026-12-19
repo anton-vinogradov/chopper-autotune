@@ -5,7 +5,7 @@ import json
 from itertools import product
 from pathlib import Path
 
-from . import check_host, check_results, tmc
+from . import check_host, check_results, repeats, tmc
 from .dataset import measurement_id, valid_magnitude
 
 CANDIDATE_FIRST = (False, True, True, False)
@@ -98,7 +98,13 @@ def _line(point):
     clicks = point['clicks']
     if clicks['selected'] or clicks['reference']:
         line += '. Clicks %d vs %d' % (clicks['selected'], clicks['reference'])
-    return line
+    return line + '. Range vs original ' + repeats.describe(point['repeatability'])
+
+
+def panel_lines(result):
+    return ['%(speed)d mm/s %(direction)s %(change_pct)+.1f%%. Range vs original ' % point
+            + repeats.describe(point['repeatability'])
+            for point in result.get('comparisons', []) if 'repeatability' in point]
 
 
 def summarize(records: list, speeds: list[int], original: tmc.Chopper, candidate: tmc.Chopper) -> dict:
@@ -106,7 +112,7 @@ def summarize(records: list, speeds: list[int], original: tmc.Chopper, candidate
     try:
         floor, groups = _measurements(records, speeds, original, candidate)
         points = check_results.comparisons(
-            groups, 'candidate', ['original'], speeds, range(ROUNDS), 1)
+            groups, 'candidate', ['original'], speeds, range(ROUNDS), 1, floor)
     except ValueError as error:
         return dict(outcome='inconclusive', verdict='Insufficient data. Check the log before retrying.',
                     issues=['incomplete'], lines=[str(error) or 'Invalid vibration ratio'],

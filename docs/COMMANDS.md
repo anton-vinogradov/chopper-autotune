@@ -29,6 +29,8 @@ Read `vs yours` for the change from your settings and `vs Klipper` for the chang
 
 The four wins refer to the mean of both directions in each round. With different registers, `Mean vs yours by direction` compares each direction to the same direction on your original settings. For example, `forward -40.0%, reverse +100.0%` means vibration doubled on the return stroke. This candidate can still win on average.
 
+**How much did the readings vary?** `Range vs yours: forward 1.73% vs 3.91%` gives the range across the four final rounds for the selected settings, then for yours. The return stroke has its own range. See [how to read the ranges](CHECK.md#repeatability). Tune adds no moves and uses the same Save checks.
+
 **Automatic saving (`SAVE=1`).** Tune checks every motor whose registers would change. It holds the entire batch for review if any of these checks fails.
 
 - `vs yours` must show a clear vibration gain. A winner marked `no clear change` needs your decision.
@@ -182,6 +184,8 @@ At each speed Verify compares your registers with the Tune result in spreadCycle
 - `Lower vibration` means vibration fell in every round in both directions at every tested speed. Compare prints or sound separately. Other speeds remain untested.
 
 Verify flags a direction if any reading with your registers is at or below the 95th percentile of vibration at rest. This is a conservative check for a weak signal. Four rounds describe this run and cannot establish how often it will repeat.
+
+Each line also gives the range for the candidate and the original settings. See [repeatability](CHECK.md#repeatability). In **Results**, the ranges refer to the latest Verify for that motor. A warning can still cover an earlier speed omitted from this check.
 
 **Stopping and recovery.** Use [`CHOPPER_STOP`](#chopper_stop). Verify tries to restore your original registers and driver mode even on a stop. If it cannot confirm the restore, check the driver with `DUMP_TMC` and [recover axis positions](SETUP.md#homing-and-driver-temperature) before continuing. A mismatch with the loaded settings blocks motion before the test. Verify requires one motor on the selected axis, free of klipper_tmc_autotune control. It checks both axes before homing, so a TMC2660 on either X or Y rules out Verify.
 

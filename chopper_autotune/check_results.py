@@ -11,7 +11,7 @@ from collections import defaultdict
 from contextlib import contextmanager
 from pathlib import Path
 
-from . import tmc
+from . import repeats, tmc
 from .check_host import UNKNOWN, motor_values
 from .dataset import (measurement_id, recorded_motor_settings, scan_id, valid_magnitude,
                       validation_incomplete)
@@ -75,7 +75,8 @@ def _speed(value) -> bool:
     return type(value) is int and 0 < value <= 10_000
 
 
-def _moves(root, driver, scan, quality):
+def _moves(root, driver, scan, report):
+    quality = report['quality']
     seen = set()
     ids = set()
     failed_ids = set()
@@ -89,6 +90,9 @@ def _moves(root, driver, scan, quality):
                 if not isinstance(row, dict):
                     raise ValueError
                 if row.get('kind') == 'baseline':
+                    if report['mode'] == 'tuning':
+                        report['noise_floor_p95'] = (repeats.noise_floor(row)
+                                                     if 'noise_floor_p95' not in report else None)
                     continue
                 if row.get('kind') != ('speed' if scan else 'move'):
                     raise ValueError
@@ -229,12 +233,12 @@ def final_plan(manifest, driver, winner):
     return sets, range(first, first + count)
 
 
-def comparisons(groups, selected, references, speeds, rounds, repeats):
+def comparisons(groups, selected, references, speeds, rounds, per_round, floor=None):
     def samples(name, speed, direction):
         values, clicks = [], []
         for index in rounds:
             rows = groups.get((name, speed, direction, index), ())
-            if len(rows) != repeats:
+            if len(rows) != per_round:
                 raise ValueError
             values.append(statistics.mean(m for m, _ in rows))
             clicks.extend(c for _, c in rows)
@@ -250,10 +254,12 @@ def comparisons(groups, selected, references, speeds, rounds, repeats):
                 change = change_percent(statistics.mean(measured), statistics.mean(baseline))
                 if not all(map(math.isfinite, [change, *changes])):
                     raise ValueError
-                comparisons.append(dict(speed=speed, direction=side, reference=name,
-                                        pairs=len(rounds) * repeats, change_pct=change,
-                                        round_pct=changes,
-                                        clicks=dict(selected=clicks, reference=other_clicks)))
+                point = dict(speed=speed, direction=side, reference=name,
+                             pairs=len(rounds) * per_round, change_pct=change, round_pct=changes,
+                             clicks=dict(selected=clicks, reference=other_clicks))
+                if selected in ('winner', 'candidate'):
+                    point['repeatability'] = repeats.compare(measured, baseline, floor)
+                comparisons.append(point)
     return comparisons
 
 
@@ -344,7 +350,7 @@ def _register_moves(report, manifest, moves, driver):
                 raise ValueError
             report['final_comparisons'] = comparisons(
                 final, 'winner', [s for s in sets.values() if s != 'winner'],
-                report['speeds'], rounds, 1)
+                report['speeds'], rounds, 1, report.get('noise_floor_p95'))
     except ValueError:
         report['issues'].append('incomplete_final_rounds')
         return
@@ -407,7 +413,7 @@ def summarize(root: Path) -> dict:
     report = dict(mode=mode, motor='A' if axis == 'x' else 'B', driver=driver,
                   recorded=_recorded(manifest, tmc.DRIVERS[driver]), quality=quality, issues=[])
     scan = mode in ('find-speed', 'resonance-map')
-    moves = _moves(root, tmc.DRIVERS[driver], scan, quality)
+    moves = _moves(root, tmc.DRIVERS[driver], scan, report)
     if scan:
         _scan(report, manifest, moves)
     else:
