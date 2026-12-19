@@ -3,6 +3,7 @@ import os
 import shutil
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -187,3 +188,25 @@ def test_unknown_main_config_keeps_both_includes_on_install_and_removal(home):
         output = run(home, action)
         assert legacy.is_file() and (cfg / setup.MACROS).is_file()
         assert 'No printer.cfg' in output
+
+
+@pytest.mark.parametrize('linked', [False, True])
+def test_upgrade_only_replaces_an_unmodified_copy_of_the_previous_module(home, monkeypatch, linked):
+    directory = home / 'kalico/klippy'
+    module = directory / 'extras/gcode_shell_command.py'
+    old = home / 'previous.py'
+    old.write_bytes(b'previous release')
+    if linked:
+        module.symlink_to(old)
+    else:
+        shutil.copyfile(old, module)
+    previous = 'd65456ab4743b5d155f62b41a8d14bc5fa9288db20b5ec4ac0a9d061ce7456c9'
+
+    def sha256(data):
+        assert data == old.read_bytes()
+        return SimpleNamespace(hexdigest=lambda: previous)
+
+    monkeypatch.setattr(setup, 'hashlib', SimpleNamespace(sha256=sha256))
+    setup.install_module(directory)
+    assert module.is_symlink() == linked
+    assert module.read_bytes() == (old if linked else setup.REPO / module.name).read_bytes()

@@ -15,7 +15,10 @@ LEGACY = 'chopper_force_move.cfg'
 MENU = '[menu __main more chopper]'
 UPDATE = '[update_manager chopper-autotune]'
 # Only the unmodified copy shipped by earlier versions can be updated in place.
-OLD_SHELL = '895ce1567cf7c04db923faeb85796648f2b547ba164dc4ae9dc838504ea4c779'
+OLD_SHELLS = {
+    '895ce1567cf7c04db923faeb85796648f2b547ba164dc4ae9dc838504ea4c779',
+    'd65456ab4743b5d155f62b41a8d14bc5fa9288db20b5ec4ac0a9d061ce7456c9',
+}
 
 
 def firmware():
@@ -124,7 +127,7 @@ def install_module(directory):
     before = read(module)
     if before == source.read_bytes():
         return
-    if module.is_symlink() or (before is not None and hashlib.sha256(before).hexdigest() != OLD_SHELL):
+    if module.is_symlink() or (before is not None and hashlib.sha256(before).hexdigest() not in OLD_SHELLS):
         print('Kept your shell module. Compare the files before updating it:')
         print('diff -u "%s" "%s"' % (module, source))
         return
