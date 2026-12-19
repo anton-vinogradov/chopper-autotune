@@ -128,6 +128,34 @@ def test_recompute_reads_old_and_new_captures_in_one_run(tmp_path):
     assert result['magnitude'] == 2
 
 
+def test_recompute_retrims_the_cruise_only_and_counts_clicks_on_the_whole_move(tmp_path):
+    ds = Dataset.create(tmp_path, {'trim': 0.1, 'capture': 'stream', 'measure_time': 1.0})
+    # 0.5 to 1.5 s is the cruise. The click at 0.01 s is outside every steady window.
+    samples = [[i / 1000, (-1) ** i * (100 if 800 <= i < 1200 else 300), 0, 0]
+               for i in range(2000)]
+    samples[10][1] = 30000
+    raw = ds.store_raw_samples('m1', samples)
+    ds.flush_raw()
+    ds.append(dict(kind='move', status='ok', id='m1', raw=raw, tbl=1, toff=2, hstrt=2, hend=3,
+                   steady=[0.6, 1.4], score={'median_magnitude': 42, 'clicks': 0}))
+    original, = aggregate(ds, True, None)
+    narrower, = aggregate(ds, True, 0.35)
+    assert original['magnitude'] == pytest.approx(300., abs=1.)
+    assert narrower['magnitude'] == pytest.approx(100., abs=1.)
+    assert original['clicks'] == narrower['clicks'] == 1
+    with pytest.raises(SystemExit, match='samples in the steady window'):
+        aggregate(ds, True, 0.495)
+    ds.manifest_path.write_text('{}')
+    assert aggregate(ds, True, None) == [original]
+    with pytest.raises(SystemExit, match='original cruise'):
+        aggregate(ds, True, 0.35)
+
+
+def test_analyze_leaves_trim_unspecified_by_default():
+    from chopper_autotune.cli import build_parser
+    assert build_parser().parse_args(['analyze', '--recompute']).trim is None
+
+
 @pytest.mark.parametrize('recompute', [False, True])
 @pytest.mark.parametrize('bad_return', [
     None,
@@ -155,7 +183,7 @@ def test_only_the_complete_repeat_contributes_to_the_mean_and_clicks(tmp_path, r
         ds.append(row)
     ds.flush_raw()
     result, = aggregate(Dataset.open(tmp_path), recompute=recompute, trim_fraction=0)
-    assert (result['n'], result['magnitude'], result['clicks']) == (2, 5 if recompute else 7, 2)
+    assert (result['n'], result['magnitude'], result['clicks']) == (2, 5 if recompute else 7, 0 if recompute else 2)
 
 
 @pytest.mark.parametrize('remaining', [{}, {'speed': 60, 'iteration': 0}])
@@ -216,7 +244,7 @@ def test_recompute_explains_which_capture_is_unusable(tmp_path, samples, extra, 
     ds.append(dict(kind='move', status='ok', id='m1', raw=raw, tbl=1, toff=2, hstrt=2, hend=3,
                    score={'median_magnitude': 42}, **extra))
     with pytest.raises(SystemExit, match='Cannot recompute m1.*' + reason):
-        aggregate(ds, recompute=True, trim_fraction=0)
+        aggregate(ds, recompute=True, trim_fraction=None)
 
 
 @pytest.mark.parametrize('raw', ['raw/old.csv.gz', 'raw.sqlite3'])

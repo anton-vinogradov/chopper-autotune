@@ -361,3 +361,15 @@ def test_demo_pairs_by_round_even_when_the_tuned_motor_goes_first(tmp_path, repo
     forward, reverse = summarize(tmp_path)['final_comparisons']
     assert forward['round_pct'] == [-10, 30] and reverse['round_pct'] == [-30, 10]
     assert forward['pairs'] == 2 * repeats and forward['clicks']['selected'] is None
+
+
+def test_retried_scan_recovers_a_peak_only_after_the_failed_stroke_is_measured(tmp_path):
+    manifest, rows = scan()
+    rows[0]['id'] = 'v048_i0_fwd'
+    failed = dict(rows[0], status='failed')
+    write_run(tmp_path, manifest, [failed, *rows[1:]])
+    assert summarize(tmp_path)['recommended_speed'] is None
+    write_run(tmp_path, manifest, [failed, *rows])
+    report = summarize(tmp_path)
+    assert report['quality']['failed'] == 1
+    assert report['issues'] == [] and report['recommended_speed'] == 52

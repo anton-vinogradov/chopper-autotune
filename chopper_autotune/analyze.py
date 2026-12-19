@@ -118,36 +118,68 @@ def latest_dataset(bases=None, axis: 'str | None' = None) -> str:
     raise SystemExit('no chopper datasets found, pass the dataset directory explicitly')
 
 
-def _recomputed_magnitude(ds: Dataset, record: dict, trim_fraction: float) -> float:
-    from .metrics import parse_accel_csv, trim, vibration_score, window
+def _recomputed_score(ds: Dataset, record: dict, manifest: dict, trim_fraction: float | None) -> dict:
+    import numpy as np
+
+    from .collect import MIN_STEADY_SAMPLES
+    from .metrics import parse_accel_csv, transients, trim, vibration_score, window
     if 'raw' not in record:
         raise SystemExit('--recompute needs raw csv, dataset was collected with --no-raw')
     try:
         with ds.open_raw(record) as f:
             data = parse_accel_csv(f)
-        steady = window(data, *record['steady']) if 'steady' in record else trim(data, trim_fraction)
+        if not np.isfinite(data).all():
+            raise ValueError('invalid accelerometer reading')
+        fraction = manifest.get('trim', 0.25) if trim_fraction is None else trim_fraction
+        if not 0 <= fraction < 0.5:
+            raise ValueError('TRIM must be at least 0 and below 0.5')
+        if 'steady' in record:
+            low, high = record['steady']
+            if trim_fraction is not None and trim_fraction != manifest.get('trim'):
+                # The recorded bounds are symmetric around the middle of the cruise.
+                # Ramps in the raw capture must never enter a new steady window.
+                duration = manifest.get('measure_time')
+                original = manifest.get('trim')
+                if original is not None and 0 <= original < 0.5:
+                    if duration is None:
+                        duration = (high - low) / (1 - 2 * original)
+                    elif abs(duration * (1 - 2 * original) - (high - low)) > 0.000002:
+                        raise ValueError('inconsistent original cruise. Omit TRIM')
+                if (not duration or not np.isfinite(duration) or duration <= 0 or low >= high
+                        or high - low > duration + 0.000002):
+                    raise ValueError('cannot recover the original cruise. Omit TRIM')
+                middle = (low + high) / 2
+                half = duration * (0.5 - fraction)
+                low, high = round(middle - half, 6), round(middle + half, 6)
+            steady = window(data, low, high)
+            if 0 < len(steady) < MIN_STEADY_SAMPLES:
+                raise ValueError('only %d samples in the steady window. Reduce TRIM' % len(steady))
+        elif record.get('source', manifest.get('capture')) == 'stream':
+            raise ValueError('missing steady window for a streamed move')
+        else:
+            steady = trim(data, fraction)
         if not len(steady):
             raise ValueError('empty steady window')
-        magnitude = vibration_score(steady, 0.0)['median_magnitude']
-        if not valid_magnitude(magnitude):
+        score = vibration_score(steady, 0.0)
+        if not valid_magnitude(score['median_magnitude']):
             raise ValueError('invalid magnitude')
-        return magnitude
-    except (ValueError, EOFError, OSError) as error:
+        score.update(transients(data))
+        return score
+    except (TypeError, ValueError, EOFError, OSError) as error:
         raise SystemExit('Cannot recompute %s (%s). Check the raw capture and trim setting.'
                          % (record.get('id', record['raw']), error)) from None
 
 
-def aggregate(ds: Dataset, recompute: bool, trim_fraction: float) -> 'list[dict]':
+def aggregate(ds: Dataset, recompute: bool, trim_fraction: float | None) -> 'list[dict]':
     groups = defaultdict(list)
     clicks = defaultdict(int)
+    manifest = ds.manifest() if recompute else {}
     for record in ds.ranking_moves(recompute=recompute):
-        if recompute:
-            magnitude = _recomputed_magnitude(ds, record, trim_fraction)
-        else:
-            magnitude = record['score']['median_magnitude']
+        score = (_recomputed_score(ds, record, manifest, trim_fraction) if recompute
+                 else record['score'])
         key = (record['tbl'], record['toff'], record['hstrt'], record['hend'], record.get('tpfd'))
-        groups[key].append(magnitude)
-        clicks[key] += record['score'].get('clicks', 0)
+        groups[key].append(score['median_magnitude'])
+        clicks[key] += score.get('clicks', 0)
     # mean across moves, not median: the fwd/rev (and iteration) difference is real
     # signal — a config that is quiet one way and loud the other should not win on
     # its lucky direction. Per-move sample noise is already tamed by the inner median.

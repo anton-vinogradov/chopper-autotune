@@ -1,6 +1,7 @@
 Driver tmc2209 on stepper_x (motor A), accelerometer adxl345, kinematics corexy, registers {'tbl': 1, 'toff': 4, 'hstrt': 2, 'hend': 3}
 Klipper settings for stepper_x: run_current=0.8, microsteps=16, interpolate=True
 Plan: 7 speeds (30..90 step 10) -> 14 moves, capture stream, ETA 0m 23s
+A rising curve without a peak may add up to 16 additional moves through 170 mm/s.
 Preparing: home XY, park at center, switch the gantry and head motors off
 Baseline noise: median magnitude 5.0
 Scanning with Klipper default registers tbl2_toff3_hstrt5_hend0 — the current tuning would mask the peaks
@@ -19,7 +20,6 @@ Resonance peaks: 60 mm/s (magnitude 799)
   "version": "0.3.0",
   "created": "<time>",
   "mode": "find-speed",
-  "klippy_socket": "<front>",
   "capture": "stream",
   "axis": "x",
   "stepper": "stepper_x",
@@ -49,6 +49,17 @@ Resonance peaks: 60 mm/s (magnitude 799)
   "measure_time": 1.0,
   "trim": 0.1,
   "iterations": 1,
+  "initial_speeds": [
+    30,
+    40,
+    50,
+    60,
+    70,
+    80,
+    90
+  ],
+  "scan_step": 10,
+  "travel_limit": 140.0,
   "speeds": [
     30,
     40,
@@ -57,7 +68,8 @@ Resonance peaks: 60 mm/s (magnitude 799)
     70,
     80,
     90
-  ]
+  ],
+  "klippy_socket": "<front>"
 }
 === measurements.jsonl ===
 {"id": "baseline", "kind": "baseline", "source": "stream", "ts": "<time>", "score": {"samples": 400, "sample_rate_hz": 401.0, "median_magnitude": 4.991195819850376, "p95_magnitude": 6.828355099043587, "rms": 4.994920101670219}, "status": "ok"}

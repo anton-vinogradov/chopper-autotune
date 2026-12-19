@@ -472,7 +472,7 @@ def build_parser() -> argparse.ArgumentParser:
                         'any motor; x/y also accepted', optional=True)
     a.add_argument('--top', type=int, default=15, help='rows in the console table')
     add_hearing(a, recorded=True)
-    a.add_argument('--trim', type=float, default=0.25)
+    a.add_argument('--trim', type=float, help='recompute with a new trim fraction on each side')
     a.add_argument('--recompute', action='store_true', help='recompute metrics from raw csv')
     a.add_argument('--html', default=None, help='report path, default <dataset>/report.html')
     a.add_argument('--no-html', action='store_true')

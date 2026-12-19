@@ -17,7 +17,8 @@ def _peak_bases(magnitudes, *, edges=False):
             continue
         if i and magnitudes[i - 1] > height:
             continue
-        if i + 1 < n and magnitudes[i + 1] >= height:
+        # On a plateau touching either edge, keep the boundary as a check.
+        if i + 1 < n and (magnitudes[i + 1] > height or (i and magnitudes[i + 1] == height)):
             continue
         valleys = []
         for side in (range(i - 1, -1, -1), range(i + 1, n)):
@@ -50,14 +51,14 @@ def find_valleys(magnitudes: 'list[float]', prominence_ratio: float = 0.15) -> '
 
 
 def recommend(curve: 'list[tuple[int, float]]', peaks: 'list[int]') -> 'int | None':
-    """Lowest peak speed that is at least half as strong as the strongest peak.
+    """Lowest peak at least half as strong as every peak and both ends of the scan.
 
     A weak low-speed hump is a worse tuning point than the dominant resonance:
     register differences drown in noise there.
     """
     if not peaks:
         return None
-    strongest = max(curve[i][1] for i in peaks)
+    strongest = max(curve[0][1], curve[-1][1], max(curve[i][1] for i in peaks))
     for i in peaks:
         if curve[i][1] >= 0.5 * strongest:
             return curve[i][0]

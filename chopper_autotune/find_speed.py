@@ -7,7 +7,7 @@ from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
 
-from . import __version__
+from . import __version__, check_results
 from .collect import (OVERHEAD_CSV_SEC, OVERHEAD_STREAM_SEC, ForceMove, RunStopped, Screen,
                       check_motor_settings, confirmed, default_dataset_root, detect_hardware,
                       enter_spreadcycle, measure_baseline, measure_move, motor_label, now,
@@ -31,11 +31,10 @@ def cruise_for(speed: float, accel: float, travel_limit: float, requested: float
 
 
 def rising_at_edge(curve: 'list[tuple[int, float]]', max_speed: int, step: int) -> bool:
-    """True when the strongest point sits at the top of the scanned range — the peak is
-    (or may be) clipped by the range edge, the same lie the narrow belt sweep told us."""
-    if len(curve) < 3:
-        return False
-    return max(curve, key=lambda point: point[1])[0] >= max_speed - step
+    """Only two consecutive rises into a new maximum justify extra moves."""
+    return (len(curve) >= 3 and curve[-1][0] > max_speed - step
+            and curve[-3][1] < curve[-2][1] < curve[-1][1]
+            and curve[-1][1] > max(magnitude for _, magnitude in curve[:-1]))
 
 
 def fit_max_speed(accel: float, limit: float, measure_time: float, step: int) -> int:
@@ -208,9 +207,62 @@ def no_peak(motor: str, tune: str, first: str = '') -> str:
         motor, first and first + ' ', motor, tune)
 
 
+def _scan_issues(ds: Dataset):
+    try:
+        return check_results.summarize(ds.root)['issues']
+    except ValueError as error:
+        raise SystemExit('Cannot check the scan (%s). Start a new dataset without DATASET=.' % error)
+
+
+def _resume_plan(ds: Dataset, manifest: dict, plan: list, ceiling: int):
+    """Complete every speed already committed to the manifest before another extension."""
+    try:
+        saved = check_results.read_manifest(ds.root)
+    except ValueError as error:
+        raise SystemExit('Cannot resume the scan (%s). Start a new dataset without DATASET=.' % error)
+    if saved.get('mode') == 'resonance-map':
+        raise SystemExit('start a new dataset without DATASET=: CHOPPER_FIND_SPEED uses stock '
+                         'registers. Only CHOPPER_MAP can resume this map')
+    refuse_other_motion(saved, manifest)
+    check_motor_settings(saved, manifest['motor_settings'])
+    for key in ('mode', 'axis', 'driver', 'iterations', 'autotune_goals', 'stepper', 'scan_registers',
+                'accel_chip', 'kinematics', 'accel', 'measure_time', 'trim', 'capture',
+                'initial_speeds', 'scan_step', 'travel_limit', 'head_accel', 'vector'):
+        if key not in saved and key not in ('mode', 'axis', 'driver', 'iterations', 'autotune_goals'):
+            continue  # Older scans did not record every setting.
+        if saved.get(key) != manifest.get(key):
+            raise SystemExit('start a new dataset without DATASET=: different %s for this scan' % key)
+    speeds = saved.get('speeds')
+    initial = manifest['initial_speeds']
+    step = manifest['scan_step']
+    if (not isinstance(speeds, list) or speeds[:len(initial)] != initial
+            or any(type(v) is not int or v != initial[0] + i * step
+                   for i, v in enumerate(speeds))
+            or (len(speeds) > len(initial)
+                and ('initial_speeds' not in saved or speeds[-1] > ceiling))):
+        raise SystemExit('start a new dataset without DATASET=: the saved speeds do not fit '
+                         'this scan or its motion limits')
+    if ds.records_path.exists():
+        problems = set(_scan_issues(ds)) - {'missing', 'failed', 'overflow_flags'}
+        if problems:
+            raise SystemExit('start a new dataset without DATASET=: invalid scan (%s)'
+                             % ', '.join(sorted(problems)))
+    plan.extend((v, cruise_for(v, manifest['accel'], manifest['travel_limit'], manifest['measure_time']))
+                for v in speeds[len(initial):])
+
+
+def _scan_complete(ds: Dataset) -> bool:
+    issues = _scan_issues(ds)
+    if issues:
+        print('Incomplete scan (%s). No speed recommended.' % ', '.join(issues))
+    return not issues
+
+
 def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | None]':
     """(exit code, the resonance speed to tune at, the speed that vibrates most): None
     for a speed not found, both None for a dry run, an abort or an incomplete scan."""
+    if min(args.min_speed, args.step, args.iterations) < 1:
+        raise SystemExit('MIN_SPEED, STEP and ITERATIONS must be positive. Nothing moved.')
     args.source = 'csv' if args.csv else 'stream'
     if args.trim is None:
         args.trim = 0.25 if args.csv else 0.1
@@ -228,32 +280,11 @@ def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | 
     # how far a curve still rising at the top may extend the scan: as far as the travel
     # allows, and on a rail no faster than G1 runs (max_velocity cuts a move silently)
     ceiling = min(fit_max_speed(accel, limit, args.measure_time, args.step), motion.speed_cap)
-    motion.plan([(speed, travel_for(speed, accel, cruise)) for speed, cruise in plan],
-                ceiling if ceiling >= args.max_speed + args.step else None)
-
-    n_moves = len(plan) * args.iterations * 2
-    overhead = OVERHEAD_CSV_SEC if args.csv else OVERHEAD_STREAM_SEC
-    eta = sum(2 * (cruise + 2 * speed / accel + overhead) * args.iterations for speed, cruise in plan)
-    print('Plan: %d speeds (%d..%d step %d) -> %d moves, capture %s, ETA %dm %02ds'
-          % (len(plan), plan[0][0], plan[-1][0], args.step, n_moves, args.source,
-             eta // 60, eta % 60))
-    if args.dry_run:
-        return 0, None, None
-    if not confirmed(args):
-        return 1, None, None
-
-    refuse_if_printing(kl)
-    refuse_live_changes(kl, hw)
-    if not args.csv:
-        kl.subscribe_accel(hw.accel_chip)
-
-    root = Path(args.dataset) if args.dataset else default_dataset_root(
-        '%s_speed_%s' % (datetime.now().strftime('%Y%m%d_%H%M%S'), args.axis))
+    initial_speeds = [speed for speed, _ in plan]
     manifest = {
         'version': __version__,
         'created': now(),
         'mode': 'find-speed',
-        'klippy_socket': kl.path,
         'capture': args.source,
         'axis': args.axis,
         'stepper': hw.stepper,
@@ -267,16 +298,48 @@ def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | 
         'measure_time': args.measure_time,
         'trim': args.trim,
         'iterations': args.iterations,
-        'speeds': [speed for speed, _ in plan],
+        'initial_speeds': initial_speeds,
+        'scan_step': args.step,
+        'travel_limit': limit,
+        'speeds': initial_speeds,
         **motion.manifest_fields(),
     }
-    ds = Dataset.create(root, manifest)
-    stored = ds.manifest()
-    if stored.get('mode') == 'resonance-map':
-        raise SystemExit('start a new dataset without DATASET=: CHOPPER_FIND_SPEED uses stock '
-                         'registers. Only CHOPPER_MAP can resume this map')
-    refuse_other_motion(stored, manifest)
-    check_motor_settings(stored, settings)
+    if any(drive.autotune is not None for drive in hw.rail):
+        manifest['autotune_goals'] = {drive.stepper: drive.autotune for drive in hw.rail}
+    if args.dataset and (Path(args.dataset) / 'manifest.json').exists():
+        _resume_plan(Dataset.open(args.dataset), manifest, plan, ceiling)
+    last = plan[-1][0]
+    extra = 0
+    if len(plan) >= 3 and last >= args.max_speed:
+        extra = max(0, (ceiling - last) // args.step)
+    ceiling = last + extra * args.step
+    motion.plan([(speed, travel_for(speed, accel, cruise)) for speed, cruise in plan],
+                ceiling if extra else None)
+
+    n_moves = len(plan) * args.iterations * 2
+    overhead = OVERHEAD_CSV_SEC if args.csv else OVERHEAD_STREAM_SEC
+    eta = sum(2 * (cruise + 2 * speed / accel + overhead) * args.iterations for speed, cruise in plan)
+    print('Plan: %d speeds (%d..%d step %d) -> %d moves, capture %s, ETA %dm %02ds'
+          % (len(plan), plan[0][0], plan[-1][0], args.step, n_moves, args.source,
+             eta // 60, eta % 60))
+    if extra:
+        print('A rising curve without a peak may add up to %d additional moves through %d mm/s.'
+              % (extra * args.iterations * 2, ceiling))
+    if args.dry_run:
+        return 0, None, None
+    if not confirmed(args):
+        return 1, None, None
+
+    refuse_if_printing(kl)
+    refuse_live_changes(kl, hw)
+    if not args.csv:
+        kl.subscribe_accel(hw.accel_chip)
+
+    root = Path(args.dataset) if args.dataset else default_dataset_root(
+        '%s_speed_%s' % (datetime.now().strftime('%Y%m%d_%H%M%S'), args.axis))
+    if not args.dataset and (root / 'manifest.json').exists():
+        raise SystemExit('a scan already exists here. Retry in a new dataset')
+    ds = Dataset.create(root, dict(manifest, klippy_socket=kl.path))
     done = ds.done_ids()
     if done:
         print('Resuming %s: %d measurements already present' % (root, len(done)))
@@ -303,20 +366,22 @@ def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | 
         # a curve still rising at the range edge means the peak is clipped, not absent
         # (measured: after a belt re-tension the resonance moved past the default 120) —
         # extend the scan upward as far as the axis allows instead of aborting the tune
-        while not failed and curve and not peaks and rising_at_edge(curve, args.max_speed, args.step) \
-                and args.max_speed + args.step <= ceiling:
-            refuse_a_failed_scan(ds, hw.motor, planned)      # no faster moves on a failing setup
-            new_max = min(ceiling, args.max_speed + max(4 * args.step, 40))
+        while not failed:
+            if not _scan_complete(ds):
+                failed = 1
+                break
+            if peaks or last >= ceiling or not rising_at_edge(curve, last, args.step):
+                break
+            new_max = min(ceiling, last + args.step * max(4, 40 // args.step))
             print('The curve is still rising at %d mm/s — extending the scan to %d'
-                  % (args.max_speed, new_max))
-            args.min_speed, args.max_speed = args.max_speed + args.step, new_max
-            extension = build_speed_plan(args, accel, limit)
+                  % (last, new_max))
+            extension = [(v, cruise_for(v, accel, limit, args.measure_time))
+                         for v in range(last + args.step, new_max + 1, args.step)]
             planned |= planned_ids(extension, args.iterations)
-            # Keep the extra speeds in a fresh scan's plan so an offline replay
-            # can distinguish them from unexpected moves in a resumed dataset.
-            if not done:
-                manifest['speeds'].extend(speed for speed, _ in extension)
-                ds.update_manifest(speeds=manifest['speeds'])
+            plan.extend(extension)
+            ds.update_manifest(initial_speeds=initial_speeds, scan_step=args.step, travel_limit=limit,
+                               speeds=[v for v, _ in plan])
+            last = new_max
             failed += run_sweep(hw, ds, args, extension, accel, screen, motion, done)
             curve = build_curve(ds)
             peaks = find_peaks(smooth([magnitude for _, magnitude in curve]))
@@ -348,11 +413,13 @@ def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | 
         return 2, None, None
 
     top = max(curve, key=lambda point: point[1])
-    if peaks:
+    if recommended is not None:
         print('Resonance peaks: %s'
               % ', '.join('%d mm/s (magnitude %.0f)' % curve[i] for i in peaks))
         screen.final('Chopper: resonance %d mm/s' % recommended,
                      '%s peak %d mm/s' % (hw.motor, recommended))
     else:
+        if peaks:
+            print('The peaks inside the scan are too weak compared with the edge. No speed recommended.')
         print('Highest magnitude %.0f at %d mm/s' % (top[1], top[0]))
     return 0, recommended, top[0]

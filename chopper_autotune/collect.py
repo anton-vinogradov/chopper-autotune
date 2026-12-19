@@ -1916,9 +1916,40 @@ def show_candidate(screen: Screen, motor: str, count: int, score: float, estimat
     screen.update('Chopper %s cand %d%s: %.0f' % (motor, count, detail, score), short=short)
 
 
+def resume_descent(ds: Dataset, previous: dict, run: dict, driver: tmc.Driver):
+    """Reuse the first candidate of an interrupted search, even if its seed dataset moved.
+    A completed search can still supply measurements for a new search in other ranges."""
+    if previous.get('search') != 'descent':
+        return None
+    if previous.get('cleanup_complete') is not False and (
+            previous.get('winner') or not previous.get('descent_start')):
+        return None
+    for key in ('search', 'ranges', 'max_hysteresis', 'audible_khz', 'audible_weight',
+                'skip_audible', 'capture', 'trim', 'iterations', 'baseline_registers',
+                'axis', 'driver', 'kinematics', 'accel_chip'):
+        if previous.get(key) != run.get(key):
+            raise SystemExit('Cannot resume an interrupted descent with different %s. '
+                             'Start a new dataset without DATASET=.' % key)
+    saved = previous.get('descent_start')
+    if saved is None and not ds.moves():
+        return None
+    try:
+        start = tmc.Chopper(**saved)
+        space = tmc.Space.recorded(run)
+        if (all(type(v) is int for v in start.fields().values())
+                and (space.tpfd is None) == (start.tpfd is None)
+                and space.nearest(start, driver) == start):
+            return start
+    except (TypeError, ValueError):
+        pass
+    raise SystemExit('No valid starting registers for the interrupted descent. '
+                     'Start a new dataset without DATASET=.')
+
+
 def run_descent(hw: Hardware, ds: Dataset, args, space: tmc.Space,
                 speeds: 'list[int]', travel: float, accel: float, done: set,
-                motion: ForceMove, screen: Screen, estimate: 'int | None' = None) -> 'tuple[int, int]':
+                motion: ForceMove, screen: Screen, estimate: 'int | None' = None,
+                saved_start: 'tmc.Chopper | None' = None) -> 'tuple[int, int]':
     from .search import dataset_history, multi_start_descent, seed_start
 
     stats = {'ok': 0, 'failed': 0, 'candidates': 0}
@@ -1957,13 +1988,23 @@ def run_descent(hw: Hardware, ds: Dataset, args, space: tmc.Space,
             show_candidate(screen, hw.motor, stats['candidates'], score, estimate)
         return score
 
-    start = seed_start(Dataset.open(args.seed_from), hw.driver, hearing) if args.seed_from \
-        else tmc.baseline_chopper(hw.baseline, default=stock)
-    # one tpfd spelling per run: None when the register is not swept, explicit otherwise
-    start = space.nearest(replace(start, tpfd=None if stock.tpfd is None else (
-        start.tpfd if start.tpfd is not None else stock.tpfd)), hw.driver)
-    if args.seed_from:
-        print('Seeded from %s: starting at %s' % (args.seed_from, start.label()))
+    # A managed driver exposes its real registers only after it has been enabled.
+    managed = {drive.stepper: drive.baseline for drive in hw.rail if drive.autotune is not None}
+    if saved_start is not None:
+        if managed != ds.manifest().get('descent_managed', {}):
+            raise SystemExit('Cannot resume with different managed registers. '
+                             'Start a new dataset without DATASET=.')
+        start = saved_start
+        print('Resuming from the recorded start %s' % start.label())
+    else:
+        start = (seed_start(Dataset.open(args.seed_from), hw.driver, hearing) if args.seed_from
+                 else tmc.baseline_chopper(hw.baseline, default=stock))
+        # One TPFD spelling per run, after clamping the seed to the search ranges.
+        start = space.nearest(replace(start, tpfd=None if stock.tpfd is None else (
+            start.tpfd if start.tpfd is not None else stock.tpfd)), hw.driver)
+        ds.update_manifest(descent_start=start.fields(), descent_managed=managed)
+        if args.seed_from:
+            print('Seeded from %s: starting at %s' % (args.seed_from, start.label()))
 
     best = multi_start_descent(hw.driver, space, start, evaluate)
     if cache[best] != float('inf'):
@@ -2230,11 +2271,13 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
         manifest['verification'] = tune_context(kl, kl.settings(), args.axis, args.tune_scan)
     ds = Dataset.create(root, manifest)
     done = set()
+    saved_start = None
     if resuming:
         previous = ds.manifest()
         check_resume(previous, speeds, accel, args.measure_time,
                      autotune_tag(hw.driver.name, hw.autotune), manifest)
         check_motor_settings(previous, settings)
+        saved_start = resume_descent(ds, previous, manifest, hw.driver)
         if 'autotune' not in previous:
             # a dataset from before the tool recorded it: the rest is measured now
             ds.update_manifest(autotune=autotune_tag(hw.driver.name, hw.autotune))
@@ -2245,7 +2288,7 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
         n_moves += extra_moves_on_resume(ds, args, plan, done, space)
         # A stopped resume must not leave the previous winner available for saving.
         ds.update_manifest(total_moves=n_moves, winner=None, kept=False, tune_comparison=None,
-                           final_rounds=None,
+                           final_rounds=None, descent_start=saved_start.fields() if saved_start else None,
                            improvement=None, validate=args.validate,
                            iterations=args.iterations, search=args.search,
                            **hearing.manifest_fields(), **space.manifest_fields())
@@ -2269,7 +2312,8 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
         ds.update_manifest(forced_spreadcycle=any(drive.stealth for drive in hw.rail))
         if args.search == 'descent':
             ok, failed = run_descent(hw, ds, args, space, speeds, travel, accel, done,
-                                     motion, screen, estimate=None if resuming else candidates)
+                                     motion, screen, estimate=None if resuming else candidates,
+                                     saved_start=saved_start)
         else:
             ok, failed = run_grid(kl, hw, ds, args, plan, travel, accel, done, motion, screen)
         winner, rounds = None, {}

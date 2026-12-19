@@ -96,14 +96,17 @@ def test_find_speed_captures_the_noise_floor_once_with_the_motors_off(tmp_path, 
     kl, captures, moves = printer
     root = tmp_path / 'ds'
     if resume:
-        Dataset.create(root, {}).append({'id': 'baseline', 'kind': 'baseline', 'status': 'ok',
-                                         'score': {'median_magnitude': 300.0}})
+        ds = Dataset.create(root, dict(mode='find-speed', axis='x', driver='2209',
+                                       iterations=1, speeds=[20, 22, 24]))
+        ds.append({'id': 'baseline', 'kind': 'baseline', 'status': 'ok',
+                   'score': {'median_magnitude': 300.0}})
     args = build_parser().parse_args(
         ['find-speed', '--axis', 'x', '--yes', '--min-speed', '20', '--max-speed', '24',
          '--dataset', str(root), '--no-raw'])
     fs.scan(kl, args)
 
-    assert args.max_speed > 24                  # the rising curve ran the extension rounds too
+    speeds = Dataset.open(root).manifest()['speeds']
+    assert speeds[-1] > 24 and len(moves) == 2 * len(speeds)
     assert captures == ([] if resume else [False])
     assert moves and all(moves)                 # the model saw the sweep enable the motor
     assert noise_floors(root) == [300.0]

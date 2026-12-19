@@ -176,8 +176,8 @@ def _scan(report, manifest, moves):
             # An extension or resume may have added speeds absent from the original plan.
             issues.append('outside_plan')
     _quality_issues(report)
-    if report['mode'] == 'resonance-map' and quality.get('all_failures_retried'):
-        # A resumed map filled every planned move exactly once. Keep the failed
+    if quality.get('all_failures_retried'):
+        # A resumed scan filled every failed move exactly once. Keep the failed
         # attempts in the counts so the owner can still see the earlier problem.
         issues.remove('failed')
     curve = [[s, statistics.median(values[s])] for s in sorted(values)]
