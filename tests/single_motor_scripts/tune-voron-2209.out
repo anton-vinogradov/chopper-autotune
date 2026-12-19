@@ -361,7 +361,7 @@ driver_HEND: 3
 Done in 7m: 290 ok, 0 failed -> <tmp>/chopper-autotune/datasets/<stamp>_y
 
 === Summary ===
-A 1/4/2/3 at 60 mm/s only, 0.8 A. Vibration vs yours unchanged, vs Klipper -20.0% (4/4)
+A 1/4/2/3 at 60 mm/s only, 0.8 A. Vibration vs yours unchanged, vs Klipper -20.0% (4/4). Range vs defaults: forward 0.00% vs 0.00%, reverse 0.00% vs 0.00%
 [tmc2209 stepper_x]
 driver_TBL: 1
 driver_TOFF: 4
@@ -371,7 +371,7 @@ driver_HEND: 3
 # 1.25x less vibration than Klipper defaults
 
 
-B 1/4/2/3 at 60 mm/s only, 0.8 A. Vibration vs yours unchanged, vs Klipper -20.0% (4/4)
+B 1/4/2/3 at 60 mm/s only, 0.8 A. Vibration vs yours unchanged, vs Klipper -20.0% (4/4). Range vs defaults: forward 0.00% vs 0.00%, reverse 0.00% vs 0.00%
 [tmc2209 stepper_y]
 driver_TBL: 1
 driver_TOFF: 4
