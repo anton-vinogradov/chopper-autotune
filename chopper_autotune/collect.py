@@ -23,7 +23,7 @@ import numpy as np
 from . import __version__, tmc
 from .dataset import (NON_TUNING_MODES, Dataset, RESULTS_HOME, measured_steppers, measurement_id,
                       recorded_motor_settings, save_json, valid_move, valid_score, validation_incomplete)
-from .klippy import ACCEL_SECTIONS, ConsoleFenceLost, Klippy, KlippyError, find_socket
+from .klippy import ACCEL_SECTIONS, ConsoleFenceLost, Klippy, KlippyDisconnected, KlippyError, find_socket
 from .metrics import parse_accel_csv, transients, vibration_score, window
 
 CSV_WAIT_SEC = 30.0
@@ -1407,6 +1407,9 @@ def refuse_after_shutdown(error: Exception):
     """Klipper in shutdown answers every command with the same error: a run that went on
     retried 95 moves after a driver shut down (#133). Stop at the first, with its cause."""
     text = str(error)
+    if isinstance(error, KlippyDisconnected):
+        raise RunStopped('%s. The last command may have run. Check the printer before retrying.'
+                         % text) from error
     if 'Printer is shutdown' in text or 'FIRMWARE_RESTART' in text:
         cause = ' '.join(text.split('\n', 1)[0].replace('gcode/script failed: ', '').split())
         raise KlipperShutdown('Klipper shut down (%s): the run stops here; fix the cause, then '

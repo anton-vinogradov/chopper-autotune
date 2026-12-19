@@ -352,6 +352,32 @@ def test_framing_split_across_chunks():
     kl.close()
 
 
+def test_failed_send_closes_the_connection_without_resending_the_script(monkeypatch):
+    client, server = socket.socketpair()
+    kl = Klippy('<test>')
+    kl.sock = client
+    sent = []
+    sendall = socket.socket.sendall
+
+    def lose_reply(sock, payload):
+        sent.append(payload)
+        sendall(sock, payload)
+        raise BrokenPipeError('lost connection')
+
+    monkeypatch.setattr(socket.socket, 'sendall', lose_reply)
+    try:
+        with pytest.raises(KlippyError, match='gcode/script') as error:
+            kl.gcode('G28 X Y')
+        assert isinstance(error.value.__cause__, BrokenPipeError)
+        assert server.recv(4096) == sent[0]
+        with pytest.raises(KlippyError, match='closed'):
+            kl.gcode('G28 X Y')
+        assert len(sent) == 1
+    finally:
+        kl.close()
+        server.close()
+
+
 def test_closed_connection_raises():
     kl, server_sock = make_pair()
     threading.Thread(target=lambda: (server_sock.recv(4096), server_sock.close()), daemon=True).start()
