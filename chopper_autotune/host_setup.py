@@ -85,12 +85,18 @@ def section(text, header, body, install, newline):
     return ''.join(lines[:start] + [comment(lines[start])] + notes + lines[end:])
 
 
+def is_config_backup(name):
+    return (name.endswith('.chopper-backup.cfg')
+            or re.fullmatch(r'printer-[0-9]{8}_[0-9]{6}\.cfg', name) is not None)
+
+
 def referenced(config, name):
     # Klipper resolves includes relative to the including file, even through
     # symlinks. An included file can have any extension.
     if not (config / 'printer.cfg').is_file():
         return True  # A custom main file may lie outside the tree we can inspect.
-    todo = list(config.rglob('*.cfg'))
+    # A backup matters only when another config includes it.
+    todo = [path for path in config.rglob('*.cfg') if not is_config_backup(path.name)]
     target = config / name
     seen = set()
     while todo:
@@ -110,7 +116,8 @@ def referenced(config, name):
             # ends a header at the first ], newer versions at the last one.
             for end in {header.index(']'), header.rindex(']')}:
                 spec = header[9:end].strip()
-                for found in glob.iglob(str(path.parent / spec)):
+                # Kalico lets ** match zero or more directories.
+                for found in glob.iglob(str(path.parent / spec), recursive=True):
                     included = Path(found)
                     if included == target:
                         return True

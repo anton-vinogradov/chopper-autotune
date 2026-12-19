@@ -146,6 +146,35 @@ def test_keep_macro_and_force_move_files_included_through_other_extensions(home,
     assert legacy.exists() and (cfg / setup.MACROS).is_file()
 
 
+@pytest.mark.parametrize('name', ['printer-20261219_120000.cfg', 'printer.chopper-backup.cfg'])
+def test_uninstall_ignores_unused_backups_and_keeps_their_contents(home, name):
+    cfg = home / 'printer_data/config'
+    run(home, 'install')
+    saved = (cfg / 'printer.cfg').read_bytes()
+    (cfg / name).write_bytes(saved)
+    run(home, 'uninstall')
+    assert not (cfg / setup.MACROS).is_symlink()
+    assert (cfg / name).read_bytes() == saved
+
+
+@pytest.mark.parametrize('name, include', [
+    ('printer-2.cfg', ''),
+    ('printer-20261219_120000.cfg', 'printer-20261219_120000.cfg'),
+    ('printer-20261219_120000.cfg', 'printer-*.cfg'),
+    ('printer.chopper-backup.cfg', '**/*.chopper-backup.cfg'),
+])
+def test_protect_files_used_by_other_configs_or_included_backups(home, name, include):
+    cfg = home / 'printer_data/config'
+    if include:
+        (cfg / 'printer.cfg').write_text('[include %s]\n' % include)
+    (cfg / name).write_text('[include chopper_autotune.cfg]\n[include chopper_force_move.cfg]\n')
+    (cfg / setup.LEGACY).write_text('[force_move]\nenable_force_move: True\n')
+    run(home, 'install')
+    run(home, 'uninstall')
+    assert (cfg / setup.LEGACY).is_file()
+    assert (cfg / setup.MACROS).is_file()
+
+
 def test_preserve_annotated_headers_without_registering_them_twice(home):
     cfg = home / 'printer_data/config'
     run(home, 'install')
