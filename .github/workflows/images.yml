@@ -1,0 +1,48 @@
+name: Documentation images
+
+on:
+  push:
+    branches: [codex/landing-images]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  render:
+    runs-on: ubuntu-latest
+    container: debian:trixie
+    steps:
+      - run: |
+          apt-get update
+          apt-get install -y --no-install-recommends git ca-certificates curl xvfb xauth optipng \
+            python3-gi gir1.2-gtk-3.0 librsvg2-common fonts-dejavu-core fonts-liberation \
+            chromium chromium-driver python3-selenium python3-numpy python3-jinja2 python3-pytest python3-venv
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: |
+          git init /tmp/KlipperScreen
+          git -C /tmp/KlipperScreen fetch --depth=1 https://github.com/KlipperScreen/KlipperScreen.git c198419fc4ee55380e9a2c1c6b5011d83feed531
+          git -C /tmp/KlipperScreen checkout FETCH_HEAD
+          bash tests/fetch_klipper_sources.sh /tmp/sources
+          python3 -m venv --system-site-packages /tmp/render
+          /tmp/render/bin/pip install plotly==6.5.0
+      - shell: bash
+        env:
+          KLIPPER_SRC_DIR: /tmp/sources
+        run: |
+          git config --global --add safe.directory "$PWD"
+          for run in first second; do
+            xvfb-run -a /tmp/render/bin/python scripts/render_docs_images.py /tmp/KlipperScreen "/tmp/$run"
+            git status --porcelain --untracked-files=all
+            test -z "$(git status --porcelain --untracked-files=all)"
+            (cd "/tmp/$run" && sha256sum *.png) > "/tmp/$run.txt"
+          done
+          diff -u /tmp/first.txt /tmp/second.txt
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: docs-images
+          path: /tmp/first/*.png
+          retention-days: 1
