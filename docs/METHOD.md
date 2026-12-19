@@ -33,6 +33,8 @@ Close the loop on real hardware: *apply registers → move the motor → measure
 
 By default `CHOPPER_COLLECT` measures a full grid. `CHOPPER_TUNE` uses multi-start coordinate descent. Set `SEARCH=descent` to use it with `CHOPPER_COLLECT`. The search tries `TBL` and `TOFF` together, then `HSTRT`, `HEND` and, where available, `TPFD` in turn. Starting at several `HEND` values helps find combinations with low `TOFF` that a single pass can miss. `SEED_FROM=<dataset>` sets a starting point for the second motor. The search measures every candidate again on that motor.
 
+[Trinamic AN-001](https://www.analog.com/en/resources/app-notes/AN-001.html) describes how to adjust spreadCycle by observing the motor or measuring current. In the behavioral procedure you increase `HEND` first and only raise `HSTRT` if you reach the `HEND` limit. Chopper Autotune tests `HSTRT` first. The search order, starting points and click penalty are project choices.
+
 ### What simulation checks
 
 Run `chopper-autotune simulate <dataset>` offline. `Grid coverage` counts the combinations with complete measurements in the allowed grid. `Descent evaluated` counts the ones the search visited. With a recorded plan, each combination needs both directions at every planned speed and iteration. Rechecks and final rounds cannot fill gaps. Clicks count per move. An old score without `clicks` counts as zero clicks.
@@ -49,16 +51,16 @@ The frequency is an upper bound. A spreadCycle cycle has two slow decays, an on 
 
 **It optimises vibration, not perceived loudness.** Sampling at 3.2 kHz, the accelerometer only sees vibration up to ~1.6 kHz — the low-frequency growl/resonance that causes ringing in prints, shakes the frame and tracks motor efficiency and heat. Your ear hears much higher (peak sensitivity ~2–5 kHz), a band the sensor is blind to. So "−N% vibration" means less *measured* low-frequency vibration; it usually but not always sounds quieter — a config can shake the toolhead less yet emit a higher-pitched hiss the ear reads as louder (not the chopper's whine: the chopper frequency above covers that). Optimising true acoustic loudness would need a microphone.
 
-**Click penalty.** The per-move median is blind to rare transients: a config can win the median while audibly clicking (measured — the datasheet-edge winner clicked ~2× per one-second move at ~65× the median). Every capture therefore also counts clicks over the whole move, with a hardware-calibrated threshold (15× the move median: real clicks measure 22–69×, threshold noise stays under ~13×), and one click per move costs as much as doubling the vibration.
+**Click penalty.** A low median can hide short spikes. The tool checks the full capture for spikes over 15× the move median. One click per move costs as much as doubling vibration. On the [Ender-6 CoreXY test printer](SCIENCE.md) with a TMC2209, clicks reached 22–69× the median and background spikes stayed below about 13×. The threshold may behave differently on another printer.
 
-**It leaves out the edges unless you ask.** By default a register search does not try or recommend `TBL` 0 or effective hysteresis 16, the datasheet maximum. The effective hysteresis is (`HSTRT`+1)+(`HEND`−3). In the runs of two testers, the winner had both `TBL` 0 and hysteresis 16. At the resonance those winners vibrated least. But they were noisy at 5 and 10 mm/s. One tester prints overhangs at these speeds. The tool does not measure such low speeds. We do not know which of the two edges makes the noise, so the defaults leave out both. To let a run try an edge, widen the `TBL` range or raise `MAX_HYSTERESIS` (see the [command reference](COMMANDS.md#command-reference)).
+**It leaves out the edges unless you ask.** By default a register search does not try or recommend `TBL` 0 or effective hysteresis 16, the datasheet maximum. The effective hysteresis is (`HSTRT`+1)+(`HEND`−3). In the runs of two testers, the winner had both `TBL` 0 and hysteresis 16. At the resonance those winners vibrated least. But they were noisy at 5 and 10 mm/s. One tester prints overhangs at these speeds. The tool does not measure such low speeds. We do not know which of the two edges makes the noise, so the defaults leave out both. To let a run try an edge, widen the `TBL` range or raise `MAX_HYSTERESIS` (see the [command reference](COMMANDS.md#chopper_tune)).
 
 Also datasheet-driven:
 
 - search space constraints (effective `HSTRT`+`HEND` ≤ 16 per datasheet, raw sum ≤ 15 on TMC2660 where Klipper refuses a larger one at config load, `TOFF` = 0 forbidden, `TOFF` = 1 blank-time restrictions) — pruned before any motion;
 - per-driver capability matrix: `TPFD` enters the grid only on TMC2240/5160, clock frequencies and blank-time tables match the driver datasheets;
 - when the driver runs stealthChop, spreadCycle is forced for the duration of the test and restored afterwards — chopper registers only act in spreadCycle, stealthChop would measure noise. The mode is read from the live driver (`DUMP_TMC`), not only from the config: `klipper_tmc_autotune` with a `silent` or `autoswitch` goal turns stealthChop on at runtime without `stealthchop_threshold` (its default `auto` goal keeps X/Y in spreadCycle and picks stealthChop for Z and the extruder when the motor holds more than 0.3 Nm). Enabling a stepper re-sends its driver registers, and on a stepper without a dedicated enable pin it also resets `toff`, so the tool enables the stepper before writing any register;
-- run current is measured too: `CHOPPER_CURRENT` stresses one motor at a time and bisects to the skip threshold with an endstop referee — see the [command reference](COMMANDS.md#command-reference);
+- run current is measured too: `CHOPPER_CURRENT` stresses one motor at a time and bisects to the skip threshold with an endstop referee — see the [command reference](COMMANDS.md#chopper_current);
 
 ## The science
 
@@ -73,7 +75,7 @@ The two commands share a dataset on disk. Each run stores its settings in `manif
 
 ## Stack
 
-Python 3.9+ on the printer host. The klippy API socket for orchestration and sample streaming (no Jinja macro loops; Moonraker HTTP for config access), `numpy` for metrics, plotly for reports; peak picking and the search are self-contained — no scipy.
+Python 3.9+ runs on the printer host. The tool uses the klippy API socket for commands and sample streaming, Moonraker HTTP for reading and writing configuration, NumPy for metrics and Plotly for reports. Peak detection and search run without SciPy.
 
 ## Roadmap
 
@@ -87,7 +89,7 @@ Python 3.9+ on the printer host. The klippy API socket for orchestration and sam
 - [x] Automatic resonance speed detection (`find-speed`, prominence-based peak picking)
 - [x] Forcing spreadCycle during the test when `stealthchop_threshold` is configured; `CHOPPER_STATUS` progress/ETA
 - [x] One-command `CHOPPER_TUNE` pipeline (speed scan → descent per motor → batched `SAVE=1`)
-- [x] Multi-start coordinate-descent search (`--search descent`: AN-001 order, TOFF×HEND-spread seeds to escape the non-separable blind spot, audible-penalty objective, offline `simulate` replay; measured within ~1% of the full-grid optimum, which retired the Optuna idea)
+- [x] Multi-start coordinate descent (`--search descent`). In [one offline replay](https://github.com/anton-vinogradov/chopper-autotune/pull/22), the mean vibration score was 1191.9 against 1179.6 for the full grid, about 1% higher. Single and multiple starts tied on that grid. The gap can change with the printer, speed and scoring rules.
 - [x] Validation phase: top candidates re-measured with extra runs before recommending (grid and descent)
 - [x] Click-aware scoring: transient clicks counted per move and penalized — the median alone is blind to them (measured)
 - [x] Resonance scan on stock registers — a well-tuned chopper masks the very peak the scan needs
@@ -95,7 +97,7 @@ Python 3.9+ on the printer host. The klippy API socket for orchestration and sam
 - [x] Motor torque envelope (`CHOPPER_ENVELOPE`): speed and acceleration ceilings before skipped steps, same endstop referee — caps the top of the resonance map and separates the motor limit from the (usually binding) hotend-flow limit
 - [x] Resonance map (`CHOPPER_MAP`): wide vibration-vs-speed sweep on the current registers — which speeds ring vs stay quiet, framed honestly as the motor's vibration signature rather than a print-speed limit (flow and the shaper set that)
 - [x] Belt-diagonal response comparison (`CHOPPER_BELTS SWEEP=1`): swept-sine per diagonal, PSD in the tool's own venv, per-belt deltas between runs — reframed after a measured falsification: on the reference rig the response does not track tension (a heavy overtension moved it 0 Hz), so it diagnoses response asymmetry and never orders a tighten (see SCIENCE.md)
-- [x] Belt tension proper (`CHOPPER_BELTS`): display-cued finger plucks heard by the toolhead accelerometer — the transverse string mode that *is* tension, its 2f line told apart by the direction it shakes the head; tension ratio from f², absolute newtons with a span length
+- [x] Guided belt plucks (`CHOPPER_BELTS`) compare repeatable frequency peaks. Tension estimates depend on span length, belt density and harmonic order.
 - [ ] Ringing-vs-acceleration ceiling: the surface-quality accel limit the envelope defers to the shaper, measured as residual vibration vs acceleration — pairs with the torque ceiling
 - [x] Extruder chopper tuning (`CHOPPER_EXTRUDER`): heated, filament-in, net-zero oscillation — the E motor resonates in the same mid-band as A/B (measured at 5 mm/s filament) and its registers separate there
 - [ ] The split question: why hend-heavy hysteresis splits stay click-free where hstrt-first splits click (open science, see SCIENCE.md)
@@ -106,7 +108,7 @@ Python 3.9+ on the printer host. The klippy API socket for orchestration and sam
 - [MRX8024/chopper-resonance-tuner](https://github.com/MRX8024/chopper-resonance-tuner) — the original measurement methodology
 - [anton-vinogradov/tmc-chopper-tune](https://github.com/anton-vinogradov/tmc-chopper-tune) — simplified fork, direct predecessor
 - [andrewmcgr/klipper_tmc_autotune](https://github.com/andrewmcgr/klipper_tmc_autotune) — the analytic (no-measurement) approach; our measured cross-check of its model (and the resulting exchange of bug reports and data) lives in [their issue #339](https://github.com/andrewmcgr/klipper_tmc_autotune/issues/339) and [SCIENCE.md](SCIENCE.md)
-- Trinamic [AN-001: Parameterization of spreadCycle](https://www.analog.com/en/app-notes/AN-001.html)
+- Trinamic [AN-001: Parameterization of spreadCycle](https://www.analog.com/en/resources/app-notes/AN-001.html)
 
 ## Datasheets
 

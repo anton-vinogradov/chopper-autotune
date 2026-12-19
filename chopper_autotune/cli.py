@@ -324,7 +324,7 @@ def build_parser() -> argparse.ArgumentParser:
     u.add_argument('--accel', type=_positive, default=None,
                    help='acceleration of the speed scan and the register search, '
                         'default printer max_accel / 10 (can be higher on a two-motor axis, '
-                        'see README)')
+                        'see docs/AWD.md)')
     add_raw(u, default=None)
     u.add_argument('--csv', action='store_true')
     u.add_argument('--socket', default=None)
@@ -344,7 +344,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument('--tpfd', type=_tpfd, default=None,
                    help='TPFD range (TMC2240/5160 only), default: TPFD stays as it is')
     c.add_argument('--search', choices=('grid', 'descent'), default='grid',
-                   help='grid = full sweep; descent = coordinate descent per AN-001, minutes instead of hours')
+                   help='grid tests every eligible combination, descent searches from several starting points')
     add_hearing(c)
     c.add_argument('--seed-from', default=None,
                    help='start the descent from the best config of a previous dataset '
@@ -353,7 +353,7 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument('--validate', type=int, default=3,
                    help='re-measure top N candidates with extra runs before recommending (0 = off)')
     c.add_argument('--measure-time', type=_positive, default=1.25, help='cruise time per move in seconds')
-    c.add_argument('--accel', type=_positive, default=None, help='acceleration, default printer max_accel / 10 (can be higher on a two-motor axis, see README)')
+    c.add_argument('--accel', type=_positive, default=None, help='acceleration, default printer max_accel / 10 (can be higher on a two-motor axis, see docs/AWD.md)')
     c.add_argument('--trim', type=_trim, default=None,
                    help='guard fraction of the cruise window (stream, default 0.1); '
                         'with --csv: fraction of the whole capture (default 0.25)')
@@ -375,7 +375,7 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument('--iterations', type=int, default=1)
     f.add_argument('--measure-time', type=_positive, default=1.0,
                    help='target cruise time per move; shrinks at high speeds to fit the axis')
-    f.add_argument('--accel', type=_positive, default=None, help='acceleration, default printer max_accel / 10 (can be higher on a two-motor axis, see README)')
+    f.add_argument('--accel', type=_positive, default=None, help='acceleration, default printer max_accel / 10 (can be higher on a two-motor axis, see docs/AWD.md)')
     f.add_argument('--trim', type=_trim, default=None)
     f.add_argument('--dataset', default=None, help='dataset directory; pass an existing one to resume')
     add_raw(f, default=False)
@@ -391,9 +391,8 @@ def build_parser() -> argparse.ArgumentParser:
     mp.add_argument('--min-speed', type=int, default=20)
     mp.add_argument('--max-speed', type=int, default=250)
     mp.add_argument('--step', type=int, default=10, help='speed increment in mm/s, default 10')
-    mp.add_argument('--print-speed', type=int, default=None,
-                    help='your usual print speed (mm/s): flags whether it sits on a resonance '
-                         'and names the quieter speeds nearby')
+    mp.add_argument('--print-speed', type=_speed, default=None,
+                    help='straight X or Y move in mm/s. Compare the nearest sampled speed on this motor')
     mp.add_argument('--iterations', type=int, default=1)
     mp.add_argument('--measure-time', type=_positive, default=1.0,
                     help='target cruise time per move; shrinks at high speeds to fit the axis')
@@ -405,14 +404,13 @@ def build_parser() -> argparse.ArgumentParser:
     mp.add_argument('--dry-run', action='store_true')
     mp.add_argument('-y', '--yes', action='store_true')
 
-    b = sub.add_parser('belts', help='CoreXY belt-tension match: resonance-compare the two belts, '
-                                     'say which to tighten')
+    b = sub.add_parser('belts', help='compare repeatable belt pluck frequencies on CoreXY/H-bot')
     b.add_argument('--min-freq', type=float, default=30.0, help='sweep start in Hz, default 30')
     b.add_argument('--max-freq', type=float, default=200.0, help='sweep end in Hz, default 200')
     b.add_argument('--hz-per-sec', type=float, default=2.0,
                    help='sweep rate in Hz/s, default 2 (Klipper maximum)')
     b.add_argument('--tolerance', type=float, default=5.0,
-                   help='percent apart below which the belts count as matched, default 5')
+                   help='frequency gap as a percentage of the mean, default 5')
     b.add_argument('--show', type=str.lower, choices=('a', 'b'), default=None,
                    help='skip the measurement and just jog belt A or B so you can see it '
                         '(for re-checking which belt while you tighten)')
@@ -420,7 +418,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help='the diagonal swept-sine response comparison instead of the pluck '
                         'test — a structural-change diagnostic, NOT a tension gauge')
     b.add_argument('--span', type=float, default=None,
-                   help='pluck: plucked span length in cm -> report absolute newtons')
+                   help='pluck: span length in cm for conditional tension estimates')
     b.add_argument('--mu', type=float, default=7.7,
                    help='pluck: belt linear density in g/m, default 7.7 (GT2 6 mm)')
     b.add_argument('--plucks', type=int, default=6,
@@ -442,21 +440,21 @@ def build_parser() -> argparse.ArgumentParser:
                    help='--report: rounds, default 4. Each round measures the defaults and the '
                         'tuned registers. Use an even count. If the vibration rises during the '
                         'run, an odd count makes the tuned registers look worse than they are '
-                        '(see README)')
+                        '(see docs/COMMANDS.md, CHOPPER_DEMO)')
     d.add_argument('--rounds', type=_count, default=4,
                    help='showcase: rounds, default 4; each round plays the defaults and the '
                         'tuned registers. Use an even count. With an odd count, vibration that '
                         'rises during the run makes the tuned registers look worse than they '
-                        'are (see README)')
+                        'are (see docs/COMMANDS.md, CHOPPER_DEMO)')
     d.add_argument('--repeats', type=_count, default=4, help='showcase: moves per config per round, default 4')
     d.add_argument('--measure-time', type=_positive, default=1.0,
                    help='target cruise time per move in seconds, default 1.0; shrinks at high '
                         'speeds to fit the axis. Used with --motor a or b, or with --report. In the '
                         'show of both motors on a two-motor axis, a longer --measure-time can also '
-                        'raise the default acceleration (see README)')
+                        'raise the default acceleration (see docs/AWD.md)')
     d.add_argument('--accel', type=_positive, default=None,
                    help='acceleration, default printer max_accel / 10 (can be higher on a '
-                        'two-motor axis, see README)')
+                        'two-motor axis, see docs/AWD.md)')
     d.add_argument('--trim', type=_trim, default=None)
     d.add_argument('--socket', default=None)
     d.add_argument('--dry-run', action='store_true')

@@ -15,7 +15,7 @@ DESCENT_ROUNDS = 2
 
 def coordinate_descent(driver: tmc.Driver, space: tmc.Space, start: tmc.Chopper, evaluate,
                        rounds: int = DESCENT_ROUNDS) -> tmc.Chopper:
-    """Greedy descent in the AN-001 tuning order: TBL+TOFF jointly, then HSTRT, HEND, then TPFD.
+    """Sweep TBL and TOFF together, then HSTRT and HEND separately. Try TPFD last.
 
     evaluate(combo) -> penalized score, lower is better; expected to cache, so
     re-visiting a combo is free. TBL and TOFF interact strongly (both set the

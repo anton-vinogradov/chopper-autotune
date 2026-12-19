@@ -2,7 +2,7 @@
 
 [Quick start](../README.md) · [Check](CHECK.md) · [Command reference](COMMANDS.md) · [Русский](SETUP_RU.md)
 
-[Prerequisites](#prerequisites) · [Usage](#usage) · [Macro name conflicts](#macro-name-conflicts) · [With klipper_tmc_autotune](#with-klipper_tmc_autotune)
+[Prerequisites](#prerequisites) · [Usage](#usage) · [Macro name conflicts](#macro-name-conflicts) · [With klipper_tmc_autotune](#with-klipper_tmc_autotune) · [Homing and driver temperature](#homing-and-driver-temperature)
 
 ## Prerequisites
 

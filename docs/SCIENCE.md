@@ -1,5 +1,7 @@
 # The science
 
+[Quick start](../README.md) · [Method](METHOD.md) · [Command reference](COMMANDS.md) · [Русский](SCIENCE_RU.md)
+
 The physics behind chopper tuning and the conclusions we've measured — the
 topical reference. For *how and when* each result was found (the models tried,
 the dead ends, the dates, the upstream exchange), see the companion dated
@@ -294,36 +296,24 @@ between runs while you did change a tension, it says so: the response does not
 track tension on your machine. After any mechanical change, re-run the tune: the
 chopper optimum is measured against the mechanics you leave in place.
 
-**The pluck lands the original idea [measured].** The transverse mode *can* be
-measured with the toolhead accelerometer — you just have to excite it with a
-finger instead of the motor. A jerk-burst attempt (hard reversals, hoping the
-tension step converts to transverse ring) found only structural lines; but a
-plain finger pluck of the span rings loud and clear at the head — SNR up to
-×1000 over the window median. The key to reading it honestly is the **(f, 2f)
-pair**: the ringing span shakes its anchor laterally at f and axially at **2f**,
-because the string's tension pulses twice per cycle — and the axial path often
-dominates. A weak pluck can show *only* a harmonic (measured: a lone "400 Hz"
-line that was 4×101.6 — read at face value it claimed a 15× tension difference);
-a hard pluck shows the pair and settles it. On the reference rig the verdict
-inverted the axial-sweep scare: **A = 101.6 Hz, B = 105.0 Hz — tensions matched
-within ~7 %** (T ∝ f²), confirming that the 15 % diagonal gap was structural.
-`CHOPPER_BELTS` productizes this: display-cued plucks, two short jogs that
-show the tool the machine axes, a line along X or Y read as 2f and halved, tension
-ratio from f², and absolute newtons from T = μ·(2·L·f)² when the span length is
-given. The protocol settled on the **longest free span** of each belt, with
-**repeatability as the control** (two plucks must show the same line within 3 %
-before a belt is accepted). A
-left/right-of-head variant — one loop, equal spans, a built-in cross-check —
-looked more elegant but failed in the field: near-head spans are too short and
-stiff to pluck usefully, ringing weakly and briefly (measured: one faint
-~246 Hz line, then nothing) [measured].
+**Pluck measurements on the reference printer.** The accelerometer picked up
+a plucked belt with a peak up to 1000 times the median spectral power. Short
+motor reversals mainly excited the frame. Plucking spans near the head gave
+a faint peak around 246 Hz on one try and nothing on the next. The longest
+free spans worked better.
 
-**Cross-validated by an independent instrument [measured].** The owner re-measured
-the same spans with a phone spectrograph — the classic acoustic method: a
-microphone through the air, a wholly disjoint sensing path from the accelerometer
-listening through the carriage anchor — and read **102 / 105 Hz: the same numbers
-to the hertz**. Two independent instruments agreeing on the fundamentals closes
-the loop on the method.
+The span can excite a transverse response at its fundamental frequency f and
+an axial response at 2f. A weak pluck even produced a line around 400 Hz,
+consistent with a fourth harmonic of 101.6 Hz. On these spans the owner’s
+phone measured 102 and 105 Hz, close to the estimated 101.6 and 105.0 Hz.
+That agreement applies to this setup.
+
+A change in amplitude can make a different harmonic the loudest. Direction
+helps pair peaks between belts but cannot establish harmonic order.
+`CHOPPER_BELTS` reports measured frequencies. If the spans and belts match
+and both lines have the same order, the tension ratio is (fA/fB)². For
+T = μ·(2·L·f)² in newtons, μ is in kg/m, L in metres and f must be the
+fundamental in Hz. Mistaking the second harmonic for f quadruples the estimate.
 
 ## The third motor: the extruder rings in the same band
 

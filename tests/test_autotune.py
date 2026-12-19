@@ -169,4 +169,4 @@ def test_the_recommendation_header_follows_autotune(tmp_path, monkeypatch, capsy
     args.trim = 0.1
     report_winner(hw, ds, args, SimpleNamespace(final=lambda text, short=None: None), top=5)
     out = capsys.readouterr().out
-    assert header in out and 'README: With klipper_tmc_autotune' not in out
+    assert header in out and 'docs/SETUP.md: With klipper_tmc_autotune' not in out
