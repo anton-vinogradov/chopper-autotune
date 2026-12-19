@@ -16,7 +16,7 @@ from .collect import (KLIPPY_DIR, Screen, ThermalGuard, confirmed, coupled_xy, d
                       run_restore)
 from .current import (SLIP_HEAD_MM, Referee, accel_along, planned_limits, belt_cap, belt_top,
                       check_currents, check_xy_path, expected_currents, free_strokes,
-                      keep_axis_limits, lift_axis_limits, live_limits, motion_restores, stress_vector,
+                      live_limits, motion_restores, restore_axis_limits, start_strokes, stress_vector,
                       stroke_accel, stroke_peak, velocity_caps, velocity_needs)
 from .dataset import save_json
 from .klippy import Klippy, find_socket
@@ -137,21 +137,21 @@ STRESS_REPS = 3
 
 
 def stress_burst(kl: Klippy, board, motor: str, vec: 'tuple[float, float]',
-                 speed: float, accel: float, span: float, check=lambda: None):
+                 speed: float, accel: float, span: float, check=lambda: None, per_axis=None):
     """One single-motor stress burst at (speed, accel): a diagonal that loads only this
     motor on coupled-XY, a few back-and-forth passes, net-zero. check() runs before
     every pass (see current.run_rung)."""
     cx, cy = board.center
     feed = speed / math.hypot(*vec) * 60.0
     check()
-    # from one end: the first stroke runs the full 2*span too
-    kl.gcode('G90\nM204 S%.0f\nG1 X%.1f Y%.1f F6000\nM400'
-             % (accel, cx - span * vec[0], cy - span * vec[1]))
+    start_strokes(kl, board, motor, vec, span, accel, per_axis)
     for _ in range(STRESS_REPS):
         check()
         kl.gcode('G1 X%.1f Y%.1f F%.0f\nG1 X%.1f Y%.1f F%.0f\nM400'
                  % (cx + span * vec[0], cy + span * vec[1], feed,
                     cx - span * vec[0], cy - span * vec[1], feed))
+    if per_axis:
+        restore_axis_limits(kl, board.kinematics, per_axis)
 
 
 def stroke_ladders(kinematics: str, motor: str, axis_span: float, speeds, accel: float, accels,
@@ -268,6 +268,8 @@ def envelope(kl: Klippy, args) -> int:
                                  per_axis)
                for m in motors}
 
+    expected = expected_currents(settings)
+    ref = Referee(kl, settings, limits, expected)
     print('Motion envelope on motor(s) %s at the configured run current: worst-case '
           'single-motor stress, endstop referee.' % '+'.join(motor_label(m) for m in motors))
     for m in motors:
@@ -286,15 +288,13 @@ def envelope(kl: Klippy, args) -> int:
         print('  ladder top %d mm/s = %.0fk steps/s at %sx microstepping — if Klipper '
               'shuts down on step rate, lower MAX_SPEED'
               % (top_speed, top_speed * steps_per_mm / 1000, rail['microsteps']))
+    if not args.dry_run and not confirmed(args):
+        return 1
+    check_xy_path(kl, settings, limits)
     if args.dry_run:
         return 0
-    if not confirmed(args):
-        return 1
 
     refuse_if_printing(kl)
-    check_xy_path(kl, settings, limits)
-    expected = expected_currents(settings)
-    ref = Referee(kl, settings, limits, expected)
     print('Experimental XY homing check. Skips can cancel within a set of strokes.')
     screen = Screen(kl, board.display)
     guard = ThermalGuard(kl, settings)
@@ -309,10 +309,10 @@ def envelope(kl: Klippy, args) -> int:
     try:
         home_xy(kl, 'G28 X Y\nG90')
         free_strokes(kl, settings, limits, restores)
-        keep_axis_limits(kl, per_axis, restores)
+        if per_axis:
+            restores.append(lambda: restore_axis_limits(kl, board.kinematics, per_axis))
         for m in motors:
             label = motor_label(m)
-            lift_axis_limits(kl, board.kinematics, per_axis, m)
             span, vec, motor_speeds, motor_accels, short = ladders[m]
             current = float(settings['tmc%s stepper_%s' % (hw[m].driver.name, m)]['run_current'])
             print('\n=== Motor %s @ %.2f A ===' % (label, current))
@@ -334,13 +334,13 @@ def envelope(kl: Klippy, args) -> int:
             print(' speed ceiling (accel %.0f):' % bases[m])
             s_hold, s_skip = ceiling(
                 motor_speeds,
-                lambda v: stress_burst(kl, board, m, vec, v, bases[m], span, guard.check)
+                lambda v: stress_burst(kl, board, m, vec, v, bases[m], span, guard.check, per_axis)
                 or guard.check() or skips(ref.slipped()),
                 lambda v, sk: report(v, sk, 'mm/s'))
             print(' accel ceiling (speed %d mm/s):' % args.accel_probe_speed)
             a_hold, a_skip = ceiling(
                 motor_accels,
-                lambda a: stress_burst(kl, board, m, vec, args.accel_probe_speed, a, span, guard.check)
+                lambda a: stress_burst(kl, board, m, vec, args.accel_probe_speed, a, span, guard.check, per_axis)
                 or guard.check() or skips(ref.slipped()),
                 lambda a, sk: report(a, sk, 'mm/s2'))
             kl.gcode('M204 S%s' % limits['max_accel'])
@@ -454,6 +454,9 @@ def envelope(kl: Klippy, args) -> int:
         finale += ' · %s max vel %d acc %dk print %.1fk' % (
             'tested' if untested else 'set', rec['max_velocity'], rec['max_accel'] / 1000,
             (rec['print_accel'] or 0) / 1000)
+    if any(hw[m].stealth for m in motors):
+        print('Tested in spreadCycle. These limits may be too high in stealthChop. '
+              'Check the driver mode before changing your settings.')
     if finale and note:
         finale += ' · AWD: approximate (#129)'
     if finale:

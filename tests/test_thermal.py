@@ -287,7 +287,7 @@ def test_the_envelope_calls_a_short_ladder_untested_only_without_a_skip(tmp_path
     monkeypatch.setattr(env, 'detect_hardware', lambda kl_, axis, accel=False: hardware(kl_))
     burst = {}
 
-    def stress_burst(kl_, board, motor, vec, speed, accel, span, check=lambda: None):
+    def stress_burst(kl_, board, motor, vec, speed, accel, span, check, per_axis):
         burst.update(motor=motor, speed=speed, accel=accel)
     monkeypatch.setattr(env, 'stress_burst', stress_burst)
     monkeypatch.setattr(env, 'Referee', lambda *a: SimpleNamespace(
@@ -547,7 +547,7 @@ class LimitedKl(StatusKl):
 
 def assert_axis_limits_lifted_and_put_back(scripts):
     lifted = scripts.index('SET_KINEMATICS_LIMIT SCALE=0 X_ACCEL=1000000 Y_ACCEL=1000000')
-    first_stroke = next(i for i, script in enumerate(scripts) if script.count('\nG1 ') == 1)
+    first_stroke = next(i for i, script in enumerate(scripts) if script.startswith('G1 '))
     assert lifted < first_stroke < scripts.index(
         'SET_KINEMATICS_LIMIT SCALE=0 X_ACCEL=3000.0 Y_ACCEL=2000.0')
 
@@ -611,8 +611,12 @@ def test_on_limited_cartesian_the_envelope_lifts_the_tested_axis_only_and_advise
         hardware(kl_), kinematics='limited_cartesian', max_accel=8000))
     bursts = []
 
-    def stress_burst(kl_, board, motor, vec, speed, accel, span, check=lambda: None):
-        limit = [script for script in kl.scripts if script.startswith('SET_KINEMATICS_LIMIT')][-1]
+    run_burst = env.stress_burst
+
+    def stress_burst(kl_, board, motor, vec, speed, accel, span, check, per_axis):
+        start = len(kl.scripts)
+        run_burst(kl_, board, motor, vec, speed, accel, span, check, per_axis)
+        limit = next(s for s in kl.scripts[start:] if s.startswith('SET_KINEMATICS_LIMIT'))
         bursts.append((motor, speed, accel, limit))
     monkeypatch.setattr(env, 'stress_burst', stress_burst)
     monkeypatch.setattr(env, 'Referee', lambda *a: SimpleNamespace(
@@ -672,7 +676,6 @@ def test_the_velocity_advice_explains_itself_per_kinematics(tmp_path, monkeypatc
 def test_current_strokes_load_a_heavy_bed_as_the_printer_does(monkeypatch):
     # M204 at max_accel loaded Y 4x past its max_y_accel: a healthy motor 'skipped'
     import dataclasses
-    import re
 
     import chopper_autotune.current as cur
     kl = HeavyBedKl()
@@ -683,7 +686,7 @@ def test_current_strokes_load_a_heavy_bed_as_the_printer_does(monkeypatch):
     monkeypatch.setattr(cur, 'Referee', lambda *a: SimpleNamespace(calibrate=lambda: None,
                                                                      slipped=lambda: 0.0))
     cur.current_tune(kl, build_parser().parse_args(['current', '--motor', 'b', '--yes']))
-    rungs = {float(accel) for script in kl.scripts if script.startswith('G90\nM204')
-             for accel in re.findall(r'M204 S(\d+)', script)}
-    assert rungs == {2000.0}
+    accels = [script for script in kl.scripts if script.startswith('M204 S')]
+    assert set(accels[:-1]) == {'M204 S2000'}
+    assert accels[-1] == 'M204 S3000.0'
     assert 'SET_KINEMATICS_LIMIT SCALE=0 X_ACCEL=8000.0 Y_ACCEL=1000000' in kl.scripts

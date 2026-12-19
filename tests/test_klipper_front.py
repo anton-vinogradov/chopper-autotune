@@ -323,7 +323,7 @@ def test_a_silent_failure_to_restore_current_stops_before_the_next_homing(source
 
 @pytest.mark.parametrize('source', SOURCES)
 @pytest.mark.parametrize('kinematics', ['corexy', 'cartesian'])
-def test_the_envelope_runs_its_ladders_and_puts_the_printer_back(source, kinematics):
+def test_the_envelope_runs_its_ladders_and_puts_the_printer_back(source, kinematics, capsys):
     import chopper_autotune.envelope as env
     require(source)
     front = klipper_front.Front(source, printer_cfg(kinematics).replace(
@@ -333,6 +333,8 @@ def test_the_envelope_runs_its_ladders_and_puts_the_printer_back(source, kinemat
     limits = limits_in_force(front)
     assert run_tool(front, env.envelope, ['envelope', '--yes']) == 0
     assert_clean(front)
+    advice = capsys.readouterr().out.split('=== What to set ===')[1]
+    assert 'spreadCycle' in advice and 'stealthChop' in advice
     chip = front.chips['tmc2209 stepper_x']             # stealthChop off for the strokes only
     assert [chip.fields.get_field('en_spreadcycle', value, register)
             for register, value in chip.writes if register == 'GCONF'][-2:] == [1, 0]
@@ -1202,14 +1204,92 @@ def test_homing_only_x_does_not_hide_a_slip_on_y(source):
     ('[bed_mesh]\n[bed_mesh saved]\n', 'BED_MESH_PROFILE LOAD=saved', 'mesh'),
     ('[homing_override]\naxes: xy\ngcode: G28 X Y\n', '', 'homing_override'),
 ])
-def test_stress_refuses_ambiguous_homing_before_any_motion(source, tool, change, command, error):
+@pytest.mark.parametrize('mode', ['--dry-run', '--yes'])
+def test_stress_refuses_ambiguous_homing_before_any_motion(source, tool, change, command, error, mode):
     from chopper_autotune.envelope import envelope
     require(source)
     front = klipper_front.Front(source, printer_cfg(extra=change))
     if command:
         front.run(command)
     with pytest.raises(SystemExit, match=error):
-        run_tool(front, current.current_tune if tool == 'current' else envelope, [tool, '--yes'])
+        run_tool(front, current.current_tune if tool == 'current' else envelope, [tool, mode])
     assert not front.head_moves and not front.homings
     if 'bed_mesh' in change:
         assert front.printer.objects['bed_mesh'].loaded == 'saved'
+
+
+@pytest.mark.parametrize('tool', ['current', 'envelope'])
+@pytest.mark.parametrize('name', ['limited_cartesian', 'limited_corexy'])
+@pytest.mark.parametrize('scale', [False, True])
+def test_kalico_keeps_the_live_limits_for_every_home_and_approach(tool, name, scale):
+    from test_klipper_contract import LIMITED, limited_kinematics
+    from chopper_autotune.envelope import envelope
+
+    source = next((s for s in SOURCES if s and s.startswith('kalico')), None)
+    require(source)
+    front = klipper_front.Front(source, printer_cfg(name))
+    from copy import deepcopy
+    state = deepcopy(dict(LIMITED)[name])
+    state['scale_per_axis'] = scale
+    model = limited_kinematics(source, name, **state)
+    front.gcode.register_command('SET_KINEMATICS_LIMIT', model.cmd_SET_KINEMATICS_LIMIT)
+    home = front.gcode.register_command('G28', None)
+    homes, approaches, strokes = [], [], []
+
+    def limits():
+        xy = (model.max_accels[:2] if name == 'limited_cartesian'
+              else [model.max_x_accel, model.max_y_accel])
+        return (*xy, model.scale_per_axis)
+
+    def check_home(gcmd):
+        homes.append(limits())
+        home(gcmd)
+
+    front.gcode.register_command('G28', check_home)
+    kin = front.toolhead.get_kinematics()
+    check = kin.check_move
+
+    def track(move):
+        check(move)
+        model.check_move(move)
+        # Both the calibration move and each approach start at the XY endstops.
+        if move.start_pos[:2] == (0., 0.):
+            approaches.append(limits())
+        else:
+            strokes.append(move.accel)
+
+    kin.check_move = track
+    initial = limits()
+    assert run_tool(front, current.current_tune if tool == 'current' else envelope,
+                    [tool, '--motor', 'b', '--accel', '8000', '--yes']) == 0
+    assert len(homes) >= 4 and set(homes) == {initial}
+    assert len(approaches) >= 3 and set(approaches) == {initial}
+    assert max(strokes) >= 8000
+    assert limits() == initial
+
+
+@pytest.mark.parametrize('tool', ['current', 'envelope'])
+def test_kalico_skips_homing_if_the_first_restore_did_not_take_effect(tool):
+    from test_klipper_contract import LIMITED, limited_kinematics
+    from chopper_autotune.envelope import envelope
+
+    source = next((s for s in SOURCES if s and s.startswith('kalico')), None)
+    require(source)
+    name = 'limited_corexy'
+    front = klipper_front.Front(source, printer_cfg(name))
+    model = limited_kinematics(source, name, **dict(LIMITED)[name])
+    dropped = []
+
+    def ignore_first_restore(gcmd):
+        if not dropped and gcmd.get_float('X_ACCEL', None) == 3000:
+            dropped.append(len(front.homings))
+            return
+        model.cmd_SET_KINEMATICS_LIMIT(gcmd)
+
+    front.gcode.register_command('SET_KINEMATICS_LIMIT', ignore_first_restore)
+    with pytest.raises(collect.GantryUnhomed, match='did not restore'):
+        run_tool(front, current.current_tune if tool == 'current' else envelope,
+                 [tool, '--motor', 'b', '--accel', '8000', '--yes'])
+    assert dropped == [len(front.homings)]
+    assert front.status({'toolhead': ['homed_axes']})['toolhead']['homed_axes'] == ''
+    assert (model.max_x_accel, model.max_y_accel, model.scale_per_axis) == (3000, 2000, True)
