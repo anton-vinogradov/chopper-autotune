@@ -126,3 +126,39 @@ def test_linked_config_directory_resolves_the_macro_and_keeps_custom_force_move(
     assert (cfg / 'chopper_autotune.cfg').is_file()
     run(home, 'uninstall')
     assert custom.read_text() == '[force_move]\nenable_force_move: False\n'
+
+
+@pytest.mark.parametrize('outer', ['[include extras.conf] ; more', '[include [em]*.conf]'])
+def test_keep_macro_and_force_move_files_included_through_other_extensions(home, outer):
+    cfg = home / 'printer_data/config'
+    sub = cfg / 'more'
+    sub.mkdir()
+    (cfg / 'macros').symlink_to(sub)
+    (cfg / 'printer.cfg').write_text(outer + '\n')
+    (cfg / 'extras.conf').write_text('[include macros/*.inc]\n')
+    (sub / 'motion.inc').write_text('[include ../chopper_autotune.cfg]\n[include ../chopper_force_move.cfg]\n')
+    legacy = cfg / 'chopper_force_move.cfg'
+    legacy.write_text('[force_move]\nenable_force_move: True\n')
+    run(home, 'install')
+    assert legacy.exists()
+    run(home, 'uninstall')
+    assert legacy.exists() and (cfg / setup.MACROS).is_file()
+
+
+def test_preserve_annotated_headers_without_registering_them_twice(home):
+    cfg = home / 'printer_data/config'
+    run(home, 'install')
+    for name, header in [('printer.cfg', '[include chopper_autotune.cfg]'),
+                         ('moonraker.conf', setup.UPDATE), ('KlipperScreen.conf', setup.MENU)]:
+        path = cfg / name
+        path.write_text(path.read_text().replace(header, header + ' # user note'))
+    run(home, 'install')
+    for name in ('printer.cfg', 'moonraker.conf', 'KlipperScreen.conf'):
+        assert (cfg / name).read_text().count('] # user note') == 1
+        assert (cfg / name).read_text().count('chopper]') <= 1
+    assert (cfg / 'printer.cfg').read_text().count('[include chopper_autotune.cfg]') == 1
+    assert (cfg / 'moonraker.conf').read_text().count(setup.UPDATE) == 1
+    run(home, 'uninstall')
+    for name in ('printer.cfg', 'moonraker.conf', 'KlipperScreen.conf'):
+        assert '# user note' in (cfg / name).read_text()
+        assert 'chopper' not in (cfg / name).read_text()

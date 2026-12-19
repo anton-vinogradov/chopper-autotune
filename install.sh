@@ -57,10 +57,8 @@ if [ -n "$conflicts" ]; then
     echo "WARNING: other config files define chopper-autotune macro or shell command names:"
     echo "$conflicts"
     echo "If Klipper reads both, it keeps one definition per name, and one of the two tools will not run."
-    echo "Keep one tool: see 'Macro name conflicts' in the README."
-fi
-
-if [ -f "$printer_cfg" ]; then
+    echo "Resolve conflicts before using any macro, even a dry run. See docs/SETUP.md#macro-name-conflicts."
+elif [ -f "$printer_cfg" ]; then
     echo "After restarting, try CHOPPER_TUNE DRY_RUN=1 in the console to preview the plan without moving."
 else
     echo "No printer.cfg. Add [include $cfg_name] to the first line of your main config before restarting."

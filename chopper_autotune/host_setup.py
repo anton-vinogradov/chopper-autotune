@@ -1,7 +1,8 @@
 """Install or remove the single-printer integration without restarting services."""
 from __future__ import annotations
 
-import fnmatch
+import configparser
+import glob
 import hashlib
 import os
 from pathlib import Path
@@ -52,9 +53,18 @@ def replace(path, before, after):
     print('Updated', path)
 
 
+def heading(line):
+    return re.split(r'[#;]', line, maxsplit=1)[0].strip()
+
+
+def comment(line):
+    note = re.search(r'[#;]', line)
+    return line[note.start():] if note else ''
+
+
 def section(text, header, body, install, newline):
     lines = text.splitlines(keepends=True)
-    start = next((i for i, line in enumerate(lines) if line.strip() == header), None)
+    start = next((i for i, line in enumerate(lines) if heading(line) == header), None)
     if start is None:
         if not install:
             return text
@@ -72,18 +82,35 @@ def section(text, header, body, install, newline):
                 if line.strip() and not line.lstrip().startswith(('#', ';'))]
     if settings != body:
         raise SystemExit('Custom %s section. Review and remove it manually before uninstalling.' % header)
-    return ''.join(lines[:start] + [line for line in lines[start + 1:end] if not line.strip()
-                                   or line.lstrip().startswith(('#', ';'))] + lines[end:])
+    notes = [line for line in lines[start + 1:end] if not heading(line)]
+    return ''.join(lines[:start] + [comment(lines[start])] + notes + lines[end:])
 
 
 def referenced(config, name):
-    for path in config.rglob('*.cfg'):
-        if path.name == name or not path.is_file():
+    # Klipper resolves includes relative to the including file, even through
+    # symlinks. An included file can have any extension.
+    todo = list(config.rglob('*.cfg'))
+    target = config / name
+    seen = set()
+    while todo:
+        path = todo.pop()
+        if path in seen or path == target or not path.is_file():
             continue
+        if target.is_file() and path.samefile(target):
+            return True
+        if len(seen) >= 4096:
+            return True  # Cyclic directory links or an unexpectedly large config.
+        seen.add(path)
         for line in path.read_bytes().decode('utf-8', 'replace').splitlines():
-            match = re.match(r'^\s*\[include\s+(.+?)\s*\]', line, re.I)
-            if match and fnmatch.fnmatchcase(name, Path(match[1]).name):
-                return True
+            match = configparser.RawConfigParser.SECTCRE.match(line.partition('#')[0].strip())
+            if not match or not match['header'].lower().startswith('include '):
+                continue
+            spec = match['header'][8:].strip()
+            for found in glob.iglob(str(path.parent / spec)):
+                included = Path(found)
+                if included == target:
+                    return True
+                todo.append(included)
     return False
 
 
@@ -139,8 +166,9 @@ def setup(action):
             remove = set() if install else {include}
             if generated:
                 remove.add('[include %s]' % LEGACY)
-            lines = [line for line in text.splitlines(keepends=True) if line.strip() not in remove]
-            if install and not any(line.strip() == include for line in lines):
+            lines = [comment(line) if heading(line) in remove else line
+                     for line in text.splitlines(keepends=True)]
+            if install and not any(heading(line) == include for line in lines):
                 lines.insert(0, include + nl)
             text = ''.join(lines)
         elif name == 'moonraker.conf':

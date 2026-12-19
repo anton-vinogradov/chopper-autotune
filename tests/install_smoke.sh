@@ -61,6 +61,10 @@ grep -q "^WARNING: other config files define chopper-autotune macro or shell com
     || { echo "FAIL: no warning about the other tuner's CHOPPER_TUNE"; exit 1; }
 grep -q "chopper_tune.cfg:1:\[gcode_macro CHOPPER_TUNE\]" <<< "$install_out" \
     || { echo "FAIL: the warning does not name the other tuner's file"; exit 1; }
+if grep -q 'try CHOPPER_TUNE' <<< "$install_out"; then
+    echo "FAIL: suggested a macro that another tuner may replace"
+    exit 1
+fi
 as_pi "$repo/.venv/bin/python" -c 'import numpy, plotly, chopper_autotune.cli'
 grep -qx '\[include chopper_autotune.cfg\]' "$config/printer.cfg"
 ! grep -q 'chopper_force_move' "$config/printer.cfg" || { echo "FAIL: old [force_move] include left"; exit 1; }
