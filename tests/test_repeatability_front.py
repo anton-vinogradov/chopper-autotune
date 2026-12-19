@@ -350,14 +350,14 @@ def test_a_cartesian_offset_can_put_the_stroke_beyond_the_rail(monkeypatch):
     assert mk.front.status({'gcode_move': None})['gcode_move']['homing_origin'][1] == 50
 
 
-def test_a_homing_override_cannot_start_the_series_away_from_center(monkeypatch):
+def test_a_parking_override_cannot_start_the_series_away_from_center(monkeypatch):
     mk = machine(monkeypatch, printer_cfg('cartesian'))
     send = Klippy.gcode
 
-    def offset_after_homing(client, script):
-        send(client, script.replace('G28 X Y\nG90', 'G28 X Y\nSET_GCODE_OFFSET Y=50\nG90'))
+    def move_after_parking(client, script):
+        send(client, script.replace('G0 X125.0 Y125.0 F6000', 'G0 X125.0 Y175.0 F6000'))
 
-    monkeypatch.setattr(Klippy, 'gcode', offset_after_homing)
+    monkeypatch.setattr(Klippy, 'gcode', move_after_parking)
     with pytest.raises(collect.GantryUnhomed, match='center'):
         main(preview())
     assert len(mk.front.homings) == 1 and not mk.front.moves

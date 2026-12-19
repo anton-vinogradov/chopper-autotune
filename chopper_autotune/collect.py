@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import glob
 import itertools
+import math
 import os
 import re
 import statistics
@@ -1046,15 +1047,57 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec='seconds')
 
 
+def check_force_move_xy(kl: Klippy, center: tuple[float, float] | None = None):
+    """G92 can shift the next G0 even when SET_GCODE_OFFSET reports zero.
+    FORCE_MOVE counts travel from the planned center without checking the rails."""
+    objects = {'gcode_move': ['homing_origin', 'position', 'gcode_position']}
+    if center is not None:
+        objects['toolhead'] = ['position']
+
+    def xy(position) -> tuple[float, float]:
+        if (not isinstance(position, (list, tuple)) or len(position) < 2
+                or not all(type(v) in (float, int) and math.isfinite(v) for v in position[:2])):
+            raise ValueError('invalid X/Y coordinates')
+        return tuple(position[:2])
+
+    try:
+        status = kl.request('objects/query', {'objects': objects})['status']
+        move = status['gcode_move']
+        if any(xy(move['homing_origin'])) or xy(move['position']) != xy(move['gcode_position']):
+            raise GantryUnhomed('X/Y G-code offset detected. Check SET_GCODE_OFFSET and G92 '
+                                'before retrying with unshifted X/Y coordinates.')
+        if center is not None and xy(status['toolhead']['position']) != center:
+            raise GantryUnhomed('Head away from center. Check the homing and parking macros '
+                                'before moving again.')
+    except (KlippyError, OSError, KeyError, TypeError, ValueError, OverflowError) as error:
+        raise GantryUnhomed('Cannot confirm X/Y coordinates (%s). Check Klipper and offsets '
+                            'before moving again.' % error) from error
+
+
 def park(kl: Klippy, hw: Hardware, release: bool = True):
+    busy = 'parking interrupted. Check the job and home X/Y when idle before moving again'
+    refuse_if_printing(kl, busy)
+    check_force_move_xy(kl)
     # G90: a macro may have left relative moves on, and G0 would then move by the center
     absolute = kl.absolute_coordinates()
+    restore_mode = 'G90' if absolute else 'G91'
+    center = tuple(round(value, 1) for value in hw.center)
     try:
-        home_xy(kl, 'G28 X Y\nG90\nG0 X%.1f Y%.1f F6000\nM400' % hw.center
-                + ('\n' + motors_off_but_z(kl) if release else ''))
-    finally:
-        if not absolute:
-            kl.gcode('G91')
+        home_xy(kl, 'G28 X Y')
+        # A print can take over the queue between the two scripts.
+        refuse_if_printing(kl, busy)
+        check_force_move_xy(kl)
+        kl.gcode('G90\nG0 X%.1f Y%.1f F6000\nM400' % center
+                 + ('\n' + motors_off_but_z(kl) if release else ''))
+        refuse_if_printing(kl, busy)
+        if kl.absolute_coordinates() != absolute:
+            kl.gcode(restore_mode)
+    except (PrinterBusy, ZNotHomed):
+        raise
+    except BaseException:
+        run_restore(lambda: kl.gcode(restore_mode))
+        raise
+    check_force_move_xy(kl, center)
 
 
 def refuse_if_printing(printer, action: str = 'not moving anything'):
@@ -1092,6 +1135,12 @@ def run_restore(*steps, home: 'Klippy | None' = None, after=(), resync: str = ''
         except BaseException as failure:
             failures.append(failure)
             print('restore step failed: %s' % failure)
+
+    if home is not None and isinstance(flying, PrinterBusy):
+        # A periodic re-home already put the original registers back. Only finish file writes.
+        for step in after:
+            attempt(step)
+        return False
 
     for step in steps:
         attempt(step)
@@ -1552,6 +1601,7 @@ class ForceMove:
     speed_cap = float('inf')            # FORCE_MOVE knows no max_velocity
 
     def __init__(self, kl: Klippy, hw: Hardware):
+        check_force_move_xy(kl)
         self.kl = kl
         self.hw = hw
         self.limit = hw.axis_span * MOVE_MARGIN
@@ -1574,10 +1624,17 @@ class ForceMove:
 
     def prepare(self):
         self.preflight()
-        self.park()
+        try:
+            self.park()
+        except PrinterBusy:
+            raise
+        except BaseException:
+            run_restore(lambda: release_gantry(self.kl))
+            raise
 
     def preflight(self):
-        """Check Z and temporary TOFF before the driver temperature poll enables X/Y."""
+        """Check X/Y, Z and temporary TOFF before the driver temperature poll enables X/Y."""
+        check_force_move_xy(self.kl)
         settings = self.kl.settings()
         self.guard = ThermalGuard(self.kl, settings)
         refuse_blind_z_hop(self.kl, settings)

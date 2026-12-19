@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from chopper_autotune import analyze, cli, collect, dataset, review, tmc, verify, verify_save
+from conftest import motion_status
 
 
 @pytest.fixture
@@ -18,7 +19,9 @@ def pending(monkeypatch):
                          is_printing=lambda: False)
     kl.connect = lambda: kl
     kl.gcode_output = lambda script: ['CHOPCONF: 00000000']
-    kl.request = lambda *a: {'status': {'tmc2240 stepper_x': {'run_current': 1.49}}}
+    status = motion_status(125, 125)
+    status['tmc2240 stepper_x'] = {'run_current': 1.49}
+    kl.request = lambda *a: {'status': status}
     monkeypatch.setattr(verify, 'Klippy', lambda socket: kl)
     monkeypatch.setattr(verify, 'find_socket', lambda explicit: 'test')
     monkeypatch.setattr(cli, 'announce_failure', lambda *args: None)

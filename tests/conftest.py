@@ -54,6 +54,19 @@ def pytest_configure(config):
     config.addinivalue_line('markers', 'version_gate: runs the real Klipper version check')
 
 
+def motion_status(x=130.0, y=130.0, z=10.0, origin=(0.0, 0.0)):
+    """Klipper's coordinates after homing and parking, with no G92 shift."""
+    position = (x, y, z, 0.0)
+    return {'toolhead': {'position': position},
+            'gcode_move': {'homing_origin': (*origin, 0.0, 0.0), 'position': position,
+                           'gcode_position': (x - origin[0], y - origin[1], z, 0.0)}}
+
+
+def parked_query(method, params=None):
+    assert method == 'objects/query'
+    return {'status': motion_status()}
+
+
 class StubKl:
     path = '<sock>'
 
@@ -86,7 +99,9 @@ class StubKl:
         return {'software_version': 'v0.13.0'}
 
     def request(self, method, params=None):
-        return {'status': {'gcode': {'commands': {'M117': {}, 'M118': {}, 'RESPOND': {}}}}}
+        status = motion_status()
+        status['gcode'] = {'commands': {'M117': {}, 'M118': {}, 'RESPOND': {}}}
+        return {'status': status}
 
 
 class StubGuard:

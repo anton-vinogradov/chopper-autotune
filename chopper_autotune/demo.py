@@ -112,7 +112,7 @@ def run_demo(args) -> int:
             refuse_one_speed(kl, args)
         if args.axis == 'xy' and not args.report:
             return showcase_together(kl, args)          # both motors together, like printing
-        axes = rails_first(settings, axes, 'demo')
+        axes = rails_first(kl, settings, axes, 'demo')
         worst = 0
         for axis in axes:
             per_motor = Namespace(**vars(args))

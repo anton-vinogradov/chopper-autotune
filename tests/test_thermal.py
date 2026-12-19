@@ -9,6 +9,7 @@ from chopper_autotune import tmc
 from chopper_autotune.cli import build_parser
 from chopper_autotune.collect import (DriverTooHot, Hardware, ThermalGuard, make_parker,
                                       rehome_unless_hot, run_restore)
+from conftest import motion_status
 
 SETTINGS = {'stepper_x': {}, 'stepper_y': {},
             'tmc2240 stepper_x': {'driver_slope_control': 3, 'run_current': 1.2},
@@ -67,8 +68,10 @@ class StatusKl:
                 value = expected_current('2240', self._settings[name], self.amps.get(name[-1]))
                 status[name] = {'run_current': value}
             return {'status': status}
-        return {'status': {'toolhead': {'max_velocity': 500.0, 'max_accel': 3000.0, 'minimum_cruise_ratio': 0.5},
-                           'gcode_move': {'speed_factor': 1.0}}}
+        status = motion_status()
+        status['toolhead'].update(max_velocity=500.0, max_accel=3000.0, minimum_cruise_ratio=0.5)
+        status['gcode_move']['speed_factor'] = 1.0
+        return {'status': status}
 
     def gcode_output(self, script):
         if 'REGISTER=GCONF' in script:
@@ -99,7 +102,8 @@ def gantry_released(script: str, cycle: bool = False) -> bool:
 
 
 def moved(kl):
-    return [s for s in kl.scripts if s.lstrip().startswith(('G28', 'G1', 'G0', 'FORCE_MOVE'))]
+    return [line for script in kl.scripts for line in script.splitlines()
+            if line.lstrip().startswith(('G28', 'G1', 'G0', 'FORCE_MOVE'))]
 
 
 def test_quiet_drivers_pass_and_only_xy_drivers_are_asked():

@@ -9,12 +9,14 @@ import pytest
 from chopper_autotune import rail, tmc
 from chopper_autotune.cli import build_parser
 from chopper_autotune.collect import rail_twins, refuse_multi_motor, release_gantry
+from conftest import motion_status, parked_query
 
 AWD = {'stepper_x': {}, 'stepper_x1': {}, 'stepper_y': {}, 'stepper_y1': {}, 'stepper_z': {}}
 
 
 class RecordingKl:
     path = '<sock>'
+    request = staticmethod(parked_query)
 
     def __init__(self, settings):
         self._settings = settings
@@ -201,12 +203,11 @@ class PlanKl(RecordingKl):
     def request(self, method, params=None):
         assert method == 'objects/query'
         printer = self._settings['printer']
-        status = {'toolhead': {'homed_axes': 'xyz' if self.z is not None else 'xy',
-                               'position': [0, 0, self.z or 0, 0],
-                               'max_velocity': printer['max_velocity'],
-                               'max_accel': printer['max_accel'],
-                               'minimum_cruise_ratio': 0.5},
-                  'gcode_move': {'homing_origin': list(self.origin) + [0, 0], 'speed_factor': 1.0}}
+        status = motion_status(0, 0, self.z or 0, self.origin)
+        status['toolhead'].update(homed_axes='xyz' if self.z is not None else 'xy',
+                                  max_velocity=printer['max_velocity'],
+                                  max_accel=printer['max_accel'], minimum_cruise_ratio=0.5)
+        status['gcode_move']['speed_factor'] = 1.0
         return {'status': {name: status[name] for name in params['objects'] if name in status}}
 
 

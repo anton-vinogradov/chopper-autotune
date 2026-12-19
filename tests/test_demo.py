@@ -10,6 +10,7 @@ from chopper_autotune import collect, extruder, tmc
 from chopper_autotune.cli import _chopper, build_parser
 from chopper_autotune.collect import Hardware
 from chopper_autotune.demo import bar, demo
+from conftest import parked_query
 from test_apply_demo import run_demo, tuned
 from test_klipper_front import HOTEND, SOURCES, assert_clean, printer_cfg, require
 
@@ -56,13 +57,13 @@ def test_demo_rejects_when_not_yet_tuned(monkeypatch):
                         lambda kl, axis: make_hw({'tbl': 2, 'toff': 3, 'hstrt': 5, 'hend': 0}))
     with pytest.raises(SystemExit, match='^tune and save motor A first: the config that Klipper '
                                          'loaded gives the Klipper defaults '):
-        demo(None, demo_args())
+        demo(fake_klippy(), demo_args())
 
 
 def test_demo_dry_run_reports_plan(monkeypatch, capsys):
     monkeypatch.setattr(demo_module, 'detect_hardware',
                         lambda kl, axis: make_hw({'tbl': 2, 'toff': 1, 'hstrt': 4, 'hend': 14}))
-    assert demo(None, demo_args(speed=58)) == 0
+    assert demo(fake_klippy(), demo_args(speed=58)) == 0
     out = capsys.readouterr().out
     assert 'Demo on motor A' in out
     assert 'defaults tbl2_toff3_hstrt5_hend0 vs tuned tbl2_toff1_hstrt4_hend14' in out
@@ -71,15 +72,15 @@ def test_demo_dry_run_reports_plan(monkeypatch, capsys):
 def test_demo_defaults_to_showcase_report_switches_to_numbers(monkeypatch, capsys):
     monkeypatch.setattr(demo_module, 'detect_hardware',
                         lambda kl, axis: make_hw({'tbl': 2, 'toff': 1, 'hstrt': 4, 'hend': 14}))
-    demo(None, demo_args(speed=58))                     # report=False → audible show
+    demo(fake_klippy(), demo_args(speed=58))               # report=False → audible show
     assert 'live showcase' in capsys.readouterr().out
-    demo(None, demo_args(speed=58, report=True))        # REPORT=1 → measured numbers
+    demo(fake_klippy(), demo_args(speed=58, report=True))  # REPORT=1 → measured numbers
     assert 'measure' in capsys.readouterr().out
 
 
 def fake_klippy(*_):
     return type('K', (), {'connect': lambda self: self, 'close': lambda self: None,
-                          'settings': lambda self: {}})()
+                          'settings': lambda self: {}, 'request': staticmethod(parked_query)})()
 
 
 def test_run_demo_report_measures_both_motors(monkeypatch):
@@ -183,11 +184,11 @@ def test_show_requires_a_recorded_speed(monkeypatch, argv, b, advice):
                                            boolean_flags(parser)))
     if pasted.command == 'demo':
         assert vars(pasted) == dict(vars(parser.parse_args(argv)), axis='y')
-        assert demo(None, pasted) == 0
+        assert demo(fake_klippy(), pasted) == 0
     else:
         assert pasted.command == 'tune' and pasted.axis == 'y'
         with pytest.raises(SystemExit, match='^tune and save motor B first'):
-            demo(None, parser.parse_args(['demo', '--motor', 'b', '--dry-run']))
+            demo(fake_klippy(), parser.parse_args(['demo', '--motor', 'b', '--dry-run']))
 
 
 def tuned_motors(monkeypatch):
