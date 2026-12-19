@@ -1557,13 +1557,23 @@ class ForceMove:
                 % (self.hw.stepper, distance, speed, accel))
 
     def prepare(self):
-        """Home XY, park at the center and switch the gantry and head motors off, for the
-        noise floor and the first move; a driver still hot from an earlier stop ends the
-        run first."""
-        print('Preparing: home XY, park at center, switch the gantry and head motors off')
+        self.preflight()
+        self.park()
+
+    def preflight(self):
+        """Check Z and driver temperature before homing. The poll enables X/Y."""
         self.guard = ThermalGuard(self.kl, self.kl.settings())
-        refuse_blind_z_hop(self.kl, self.kl.settings())     # before any motion or motor enable
-        self.guard.preflight()
+        refuse_blind_z_hop(self.kl, self.kl.settings())
+        try:
+            self.guard.preflight()
+        except DriverTooHot:
+            raise  # ThermalGuard already released the gantry.
+        except BaseException:
+            run_restore(lambda: release_gantry(self.kl))
+            raise
+
+    def park(self):
+        print('Preparing: home XY, park at center, switch the gantry and head motors off')
         park(self.kl, self.hw)
         self.parker = make_parker(self.kl, self.hw, self.guard)
 

@@ -145,16 +145,16 @@ def test_confirmation_rechecks_the_plan_and_printer_before_any_gcode(pending, ch
 @pytest.fixture
 def ready(pending, monkeypatch):
     monkeypatch.setattr(verify, '_preflight', lambda *args: None)
+    monkeypatch.setattr(collect, 'release_gantry', lambda kl: None)
 
 
 def test_one_confirmation_cannot_start_two_comparisons(ready, monkeypatch):
     argv = command(preview('SPEEDS=25,50'))
-    monkeypatch.setattr(collect, 'Screen', lambda *args: None)
 
     def interrupted(*args):
         raise SystemExit(143)
 
-    monkeypatch.setattr(verify, '_measure', interrupted)
+    monkeypatch.setattr(collect.ForceMove, 'park', interrupted)
     with pytest.raises(SystemExit) as stopped:
         cli.main(argv)
     assert stopped.value.code == 143
@@ -204,7 +204,7 @@ def test_a_successful_repeat_only_clears_the_speeds_it_actually_tested(pending):
 def test_verify_requires_writable_warning_storage_before_motion(ready, monkeypatch):
     argv = command(preview('SPEEDS=25,50'))
     monkeypatch.setattr(dataset, 'save_json', lambda *args: None)
-    monkeypatch.setattr(verify, '_measure', lambda *args: pytest.fail('verification started'))
+    monkeypatch.setattr(collect.ForceMove, 'park', lambda self: pytest.fail('homing started'))
     with pytest.raises(SystemExit, match='store the Verify warning'):
         cli.main(argv)
 
