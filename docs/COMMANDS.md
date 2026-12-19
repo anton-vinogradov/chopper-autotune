@@ -3,19 +3,19 @@
 [Quick start](../README.md) · [Check](CHECK.md) · [Русский](COMMANDS_RU.md)
 
 - [`CHOPPER_TUNE`](#chopper_tune) · [`CHOPPER_FIND_SPEED`](#chopper_find_speed) · [`CHOPPER_COLLECT`](#chopper_collect) · [`CHOPPER_ANALYZE`](#chopper_analyze)
-- [`CHOPPER_VERIFY`](#chopper_verify) · [`CHOPPER_DEMO`](#chopper_demo) · [`CHOPPER_SAVE`](#chopper_save) · [`CHOPPER_RESTORE`](#chopper_restore) · [`CHOPPER_CURRENT`](#chopper_current)
-- [`CHOPPER_ENVELOPE`](#chopper_envelope) · [`CHOPPER_MAP`](#chopper_map) · [`CHOPPER_BELTS`](#chopper_belts) · [`CHOPPER_EXTRUDER`](#chopper_extruder)
-- [`CHOPPER_STOP`](#chopper_stop) · [`CHOPPER_STATUS`](#chopper_status)
+- [`CHOPPER_VERIFY`](#chopper_verify) · [`CHOPPER_REPEATABILITY`](#chopper_repeatability) · [`CHOPPER_DEMO`](#chopper_demo) · [`CHOPPER_SAVE`](#chopper_save)
+- [`CHOPPER_RESTORE`](#chopper_restore) · [`CHOPPER_CURRENT`](#chopper_current) · [`CHOPPER_ENVELOPE`](#chopper_envelope) · [`CHOPPER_MAP`](#chopper_map)
+- [`CHOPPER_BELTS`](#chopper_belts) · [`CHOPPER_EXTRUDER`](#chopper_extruder) · [`CHOPPER_STOP`](#chopper_stop) · [`CHOPPER_STATUS`](#chopper_status)
 
 At the start of a speed scan, register search, map or demo, the log shows the `run_current`, `microsteps` and `interpolate` settings Klipper loaded for each motor involved. For TMC2240 drivers it also shows the configured `slope_control` (SC). If a recorded value has changed since a run you want to resume, start a new run without `DATASET=`. For older runs without these fields, check the conditions yourself. [Check the settings in a report](CHECK.md).
 
-**Speeds in mm/s.** For A and B the scan, Tune, Collect, Verify, Current and Envelope use belt speed. Map uses the same scale for measurements. Its `PRINT_SPEED` is toolhead speed. For E, `SPEED` is filament feed speed.
+**Speeds in mm/s.** For A and B the scan, Tune, Collect, Verify, Repeatability, Current and Envelope use belt speed. Map uses the same scale for measurements. Its `PRINT_SPEED` is toolhead speed. For E, `SPEED` is filament feed speed.
 
 For commands that move the printer, use positive, finite values for `ACCEL` and `MEASURE_TIME`. If you set `TRIM`, use a fraction from 0 up to but excluding 0.5. The tool trims this fraction from each end of the measurement window.
 
 **Registers.** Klipper defaults depend on the driver model. The loaded configuration includes your overrides. The live registers are what the chip uses now and can differ after `APPLY=1` or another tool’s changes. A candidate is a set under test. Selecting it in a report leaves the loaded configuration unchanged.
 
-**Temporary TOFF.** A single-motor test with `FORCE_MOVE` can switch both X and Y off. Without a dedicated `enable_pin`, Klipper restores the configured `TOFF` the next time it enables the motor. Verify, Tune, Collect, Find Speed, Demo and Map check both axes before enabling the motors for these tests. If the run stops because a temporary `TOFF` would be lost, check the named stepper. To keep the value, update the config before restarting Klipper. To discard it, restart without saving. Leave the registers unchanged throughout the test.
+**Temporary TOFF.** A single-motor test with `FORCE_MOVE` can switch both X and Y off. Without a dedicated `enable_pin`, Klipper restores the configured `TOFF` the next time it enables the motor. Verify, Repeatability, Tune, Collect, Find Speed, Demo and Map check both axes before enabling the motors for these tests. If the run stops because a temporary `TOFF` would be lost, check the named stepper. To keep the value, update the config before restarting Klipper. To discard it, restart without saving. Leave the registers unchanged throughout the test.
 
 ## CHOPPER_TUNE
 
@@ -192,6 +192,24 @@ Each line also gives the range for the candidate and the original settings. See 
 Verify checks for an unhomed Z with Z hop enabled and for hot drivers. If either check fails, the previous report and Save warnings stay in place. Follow the [recovery steps](SETUP.md#homing-and-driver-temperature), then preview a new plan. An interruption during XY homing already blocks Save.
 
 Verify leaves the config untouched and Klipper running. The read-only check can replay the latest `verification.json`. See the [example in the console, Results and JSON](CHECK.md#verify-example). [Save](#chopper_save) tracks warnings for each motor and Tune result separately. Checking B or previewing a plan leaves A’s warning in place. A repeat with `Lower vibration` clears warnings only at the speeds it tested. A new Tune starts without the old warnings. Keep the `verify/` folder beside `review.json`. It holds the warnings for each run. For checks made before this update, read the original Verify result before saving.
+
+## CHOPPER_REPEATABILITY
+
+Check how much vibration readings vary at one speed with the same motor settings. You can run this check without Tune. It leaves the config, Tune results, Verify warnings and Save decisions unchanged.
+
+Use a Cartesian, CoreXY or H-Bot printer with one carriage, one motor per X/Y axis, an accelerometer and `FORCE_MOVE`. The selected motor must already use spreadCycle. The test also checks the active motion limits and how each controller counts steps. If it cannot read the controller settings or the driver disagrees, it stops before homing. Both drivers must support register readback. A TMC2660 or klipper_tmc_autotune on either axis rules out this check.
+
+1. **Preview without motion.** Wait for the printer to finish other jobs. Enter `CHOPPER_REPEATABILITY MOTOR=B SPEED=98`. Choose `MOTOR=A` or `MOTOR=B`. Set `SPEED` to the belt speed in whole mm/s, above zero and within the printer limits. Lower it if the stroke won't fit. Use `SOCKET` only to specify a custom Klipper socket path.
+2. Check the motor, current, speed, travel and acceleration. Secure the sensor, clear the bed and check nozzle clearance. If you added `DRY_RUN=1` to preview without a code, repeat the command without that option to get one.
+3. **Copy the entire command with `REVIEW` to start.** Each new code replaces the previous one and works once for the exact plan. If the code is rejected, preview again without `REVIEW`.
+
+The tool checks both drivers, homes X/Y, parks at the center and measures vibration at rest. It makes 16 measurement moves in eight forward and return pairs, then homes X/Y again.
+
+**Stopping and recovery.** Use [`CHOPPER_STOP`](#chopper_stop) and wait. X/Y may still move to home. If a print starts during the check, stop the print and rehome X/Y before moving. A driver warning or failed readback can also leave X/Y unhomed. Check the drivers with `DUMP_TMC` and check cooling after a thermal stop. Then [recover axis positions](SETUP.md#homing-and-driver-temperature) before continuing.
+
+**Read the result** in the console or `~/printer_data/config/chopper-autotune/repeatability.log`. Read `forward` and `reverse` separately. Each line shows the median, minimum, maximum, [range](CHECK.md#repeatability) and click count for eight moves. A range of 5% means the highest and lowest readings differ by 5% of the median. With `Near noise floor`, percentages may be misleading.
+
+The same folder holds one `repeatability.json`. A failed run can leave the previous report or an incomplete series. Use the result only if `id` matches your `REVIEW` code and `complete` is `true`. A lost reading ends the series. Check the sensor and log before requesting a fresh plan.
 
 ## CHOPPER_DEMO
 

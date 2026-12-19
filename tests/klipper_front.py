@@ -205,6 +205,10 @@ class Mcu:
     def estimated_print_time(self, eventtime):
         return 0.
 
+    def get_status(self, eventtime):
+        # Stepper.get_pulse_duration() reports single-edge steps on this MCU.
+        return {'mcu_constants': {'STEPPER_OPTIMIZED_UNSTEP': '1'}}
+
     def __getattr__(self, name):
         return mock.MagicMock(name='mcu.' + name)
 

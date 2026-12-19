@@ -17,7 +17,7 @@ def install(tmp_path, body=None):
     """A copy of the launchers with an optional fake .venv/bin/chopper-autotune."""
     root = tmp_path / 'chopper-autotune'
     root.mkdir()
-    for name in ('run.sh', 'status.sh', 'tune.sh', 'analyze.sh'):
+    for name in ('run.sh', 'status.sh', 'tune.sh', 'analyze.sh', 'verify.sh', 'repeatability.sh'):
         shutil.copy(os.path.join(REPO, name), root / name)
     if body is not None:
         binary = root / '.venv' / 'bin' / 'chopper-autotune'
@@ -110,6 +110,19 @@ def test_no_failure_report_through_klipper_in_a_foreground_run(monkeypatch):
     assert calls == [(None,)]
 
 
+@pytest.mark.parametrize('args', [
+    ['SPEED=98'], ['MOTOR=AB', 'SPEED=98'], ['MOTOR=B', 'SPEED=98'],
+    ['MOTOR=B', 'SPEED=98', 'DRY_RUN=1', 'REVIEW=0123456789abcdef'],
+])
+def test_repeatability_preview_errors_stay_in_the_terminal(monkeypatch, args):
+    from chopper_autotune import cli, klippy
+    monkeypatch.delenv('CHOPPER_SYNC', raising=False)
+    monkeypatch.setattr(klippy, 'find_socket', lambda *args: pytest.fail('tried to send G-code'))
+    monkeypatch.setattr(cli, 'dispatch', lambda args: sys.exit('plan failed'))
+    with pytest.raises(SystemExit):
+        cli.main(['repeatability', *args])
+
+
 def launched(tmp_path, script: str, args: 'list[str]') -> 'list[str]':
     """What `script` hands run.sh for the macro's `args`."""
     shutil.copy(os.path.join(REPO, script), str(tmp_path))
@@ -149,13 +162,12 @@ LAUNCHERS = sorted(name for name in os.listdir(REPO) if name.endswith('.sh')
 
 @pytest.mark.parametrize('script', LAUNCHERS)
 def test_a_launcher_hands_the_tool_the_macro_parameters_as_they_are(tmp_path, script):
-    # a detached run has no terminal and never asks to proceed: it needs no --yes. Only
-    # status, a preview, plain analyze and a dry-run save run in the foreground: a run that moves
-    # the printer or restarts Klipper hangs there: RUN_SHELL_COMMAND holds Klipper's queue
+    # A detached run has no terminal and never asks to proceed. It needs no --yes.
+    # Some wrappers request --sync themselves. Others leave the decision to run.sh.
     command = script[:-len('.sh')].replace('_', '-')
     called = launched(tmp_path, script, ['MOTOR=A', 'DRY_RUN=1'])
     assert called[:called.index(command)] == (
-        ['--sync'] if script in ('status.sh', 'analyze.sh', 'save.sh', 'verify.sh') else [])
+        ['--sync'] if script in ('status.sh', 'analyze.sh', 'save.sh') else [])
     assert called[called.index(command):] == [command, 'MOTOR=A', 'DRY_RUN=1']
 
 
@@ -225,9 +237,29 @@ def test_a_bad_parameter_reaches_the_console_and_the_display_however_slow_the_st
         assert not [line for line in front.console if line.startswith('!!')]
 
 
-@pytest.mark.parametrize('param', ['REVIEW=abc', 'review=abc', '--review=abc', '--review'])
-def test_verify_releases_the_gcode_queue_before_motion(tmp_path, param):
-    assert launched(tmp_path, 'verify.sh', [param]) == ['verify', param]
+@pytest.fixture
+def detached_launch(tmp_path, monkeypatch):
+    if not shutil.which('setsid'):
+        shim = tmp_path / 'setsid'
+        shim.write_text('#!/bin/bash\nshift\nexec "$@"\n')
+        shim.chmod(0o755)
+        monkeypatch.setenv('PATH', str(tmp_path) + os.pathsep + os.environ['PATH'])
+
+
+@pytest.mark.parametrize('command', ['verify', 'repeatability'])
+@pytest.mark.parametrize('params, foreground', [
+    ([], True), (['REVIEW=abc', 'DRY_RUN=1'], True),
+    (['REVIEW=abc'], False), (['review=abc'], False),
+    (['--review=abc'], False), (['--review', 'abc'], False),
+])
+def test_preview_keeps_the_console_but_motion_releases_the_gcode_queue(
+        tmp_path, detached_launch, command, params, foreground):
+    root = install(tmp_path, 'echo "sync=$CHOPPER_SYNC"\n')
+    if command == 'repeatability':
+        params = ['SPEED=98', *params]
+    done, _ = launch(root, tmp_path, command + '.sh', 'MOTOR=B', *params)
+    assert done.returncode == 0
+    assert ('sync=1' if foreground else 'sync=') in done.stdout.splitlines()
 
 
 def test_dry_runs_print_the_entire_plan_without_replacing_the_last_log(tmp_path):
@@ -241,14 +273,9 @@ def test_dry_runs_print_the_entire_plan_without_replacing_the_last_log(tmp_path)
 
 
 @pytest.fixture
-def macro(tmp_path, monkeypatch):
+def macro(tmp_path, monkeypatch, detached_launch):
     # Exercise run.sh and the installed entry point without contacting a printer.
     monkeypatch.setenv('PYTHONPATH', REPO)
-    if not shutil.which('setsid'):
-        shim = tmp_path / 'setsid'
-        shim.write_text('#!/bin/bash\nshift\nexec "$@"\n')
-        shim.chmod(0o755)
-        monkeypatch.setenv('PATH', str(tmp_path) + os.pathsep + os.environ['PATH'])
     root = install(tmp_path, 'exec "%s" -m chopper_autotune "$@"\n' % sys.executable)
 
     def invoke(*args, script='tune.sh'):
@@ -302,6 +329,10 @@ cli.dispatch = command
     (['extruder', 'SPEED=0'], 'SPEED must be positive'),
     (['current', 'MARGIN=0'], 'Use MARGIN=1'),
     (['restore'], 'pick one'),
+    (['repeatability', 'MOTOR=B', 'REVIEW=abc'], 'set SPEED='),
+    (['repeatability', 'MOTOR=AB', 'SPEED=98', 'REVIEW=abc'], 'fix MOTOR='),
+    (['repeatability', 'MOTOR=A', 'SPEED=1.5', 'REVIEW=abc'], 'fix SPEED='),
+    (['repeatability', 'MOTOR=A', 'SPEED=98', 'SAVE=1', 'REVIEW=abc'], 'drop SAVE='),
 ])
 def test_bad_request_keeps_previous_log_and_returns_reason_to_macro(
         macro, tmp_path, monkeypatch, command, reason):
@@ -350,6 +381,8 @@ cli.announce_failure = cli.dispatch = no_printer
     (['belts', 'PLUCKS=1'], 'PLUCKS'),
     (['verify'], 'MOTOR'),
     (['verify', 'MOTOR=A', 'SPEEDS=1.5'], 'SPEEDS'),
+    (['repeatability', 'SPEED=98'], 'MOTOR'),
+    (['repeatability', 'MOTOR=B', 'SPEED=10000'], 'SPEED'),
 ])
 def test_bad_parameters_are_rejected_before_taking_the_printer(monkeypatch, argv, reason):
     from chopper_autotune import cli

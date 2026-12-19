@@ -63,7 +63,8 @@ def test_a_macro_replaced_by_a_file_read_later_is_named(tmp_path, name):
     assert "Keep one of the two tools: see 'Macro name conflicts'" in error
     # the display keeps it when a frontend still starting up misses the console line, in
     # what a 16-character LCD row shows
-    assert display == 'Clash %s' % name[len('CHOPPER_'):] and len(display) <= 16
+    label = 'REPEAT' if name == 'CHOPPER_REPEATABILITY' else name[len('CHOPPER_'):]
+    assert display == 'Clash %s' % label and len(display) <= 16
 
 
 def test_every_replaced_macro_is_named_in_one_error(tmp_path):
@@ -98,10 +99,13 @@ def test_a_tool_read_before_ours_loses_quietly(tmp_path):
 def test_every_macro_calls_the_shell_command_of_its_own_name():
     # the rule the self-check and the panel recognise our macros by
     fileconfig = read_like_klipper(CFG)
-    assert len(our_macros()) == 15
+    assert len(our_macros()) == 16
     for name in our_macros():
         assert 'RUN_SHELL_COMMAND CMD=%s' % name.lower() in fileconfig.get('gcode_macro ' + name, 'gcode')
-        assert 'chopper-autotune/' in fileconfig.get('gcode_shell_command ' + name.lower(), 'command')
+        script = name[len('CHOPPER_'):].lower() + '.sh'
+        command = fileconfig.get('gcode_shell_command ' + name.lower(), 'command')
+        assert command == '~/chopper-autotune/' + script
+        assert os.access(os.path.join(os.path.dirname(CFG), script), os.X_OK)
 
 
 def test_the_self_check_runs_at_every_start():

@@ -11,8 +11,8 @@ import stat
 from contextlib import contextmanager
 from threading import Thread
 
-MOTION = ('tune', 'collect', 'find-speed', 'map', 'belts', 'demo', 'verify', 'current',
-          'envelope', 'extruder')
+MOTION = ('tune', 'collect', 'find-speed', 'map', 'belts', 'demo', 'verify', 'repeatability',
+          'current', 'envelope', 'extruder')
 _listener = None
 
 
@@ -104,7 +104,7 @@ def printer_lock(args):
             with active.open('x') as out:
                 out.write(args.command)
             if (args.command in MOTION and not getattr(args, 'save_last', False)
-                    and (args.command != 'verify' or args.review is not None)):
+                    and (args.command not in ('verify', 'repeatability') or args.review is not None)):
                 _accept_stop(stop)
             yield
         finally:

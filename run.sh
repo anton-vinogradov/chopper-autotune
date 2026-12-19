@@ -23,11 +23,17 @@ fi
 # A plan can print more than the tail of a log. The foreground must never send
 # G-code, since RUN_SHELL_COMMAND holds the queue until the tool exits.
 shopt -s nocasematch
+review=
 for arg in "$@"; do
     case $arg in
         --dry-run|DRY_RUN=1|DRY_RUN=true|DRY_RUN=yes|DRY_RUN=on|DRY_RUN=y) sync=1 ;;
+        REVIEW=*|--review|--review=*) review=1 ;;
     esac
 done
+# Keep the preview in the console. Only a confirmed run needs Klipper's G-code queue.
+if [[ ( $cmd == verify || $cmd == repeatability ) && -z $review ]]; then
+    sync=1
+fi
 if [ -n "$sync" ]; then
     CHOPPER_SYNC=1 exec "$bin" "$cmd" "$@"
 fi

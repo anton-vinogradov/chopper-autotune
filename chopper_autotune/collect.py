@@ -1085,7 +1085,7 @@ def confirmed(args) -> bool:
     return False
 
 
-def run_restore(*steps, home: 'Klippy | None' = None, after=(), resync: str = ''):
+def run_restore(*steps, home: 'Klippy | None' = None, after=(), resync: str = '', before_home=None):
     """Finish independent cleanup even on a second Stop. A failed driver or motion
     restore rules out homing on the test settings. Only a successful cleanup may
     lead to another motor, a result or a save."""
@@ -1104,6 +1104,9 @@ def run_restore(*steps, home: 'Klippy | None' = None, after=(), resync: str = ''
 
     error = None
     if home is not None:
+        # A concurrent print rules out both homing and disabling its motors.
+        if before_home is not None:
+            before_home(home)
         if failures:
             error = RegistersStuck('check the X/Y drivers (DUMP_TMC) and motion limits before '
                                    'you home by hand: restore failed (%s)%s' % (failures[0], resync))
