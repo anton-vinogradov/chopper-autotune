@@ -1135,8 +1135,8 @@ def run_restore(*steps, home: 'Klippy | None' = None, after=(), resync: str = ''
                      % failures[0])
 
 
-def confirm_home_registers(kl: Klippy, hw: Hardware, observed: 'dict | None' = None):
-    original = observed or tmc.baseline_chopper(hw.baseline, default=hw.driver.default).fields()
+def confirm_home_registers(kl: Klippy, hw: Hardware):
+    original = tmc.baseline_chopper(hw.baseline, default=hw.driver.default).fields()
     if live_chopper(kl, hw.stepper, hw.driver) != original:
         raise GantryUnhomed('Cannot confirm the original registers on %s. Check DUMP_TMC before homing.'
                             % hw.stepper)
@@ -1487,34 +1487,35 @@ def run_measurement(hw: Hardware, ds: Dataset, args, combo: tmc.Chopper, speed: 
                         motion, attempts)
 
 
+def resume_after_park(kl: Klippy, hw: Hardware):
+    """Check the registers after a fresh enable. Only a run that set a candidate
+    may write its chopper back. Map must preserve the owner's live settings."""
+    wake_stepper(kl, hw.stepper)
+    if hw.driver.spreadcycle_switch and (hw.candidate or hw.stealth):
+        field, force, _ = hw.driver.spreadcycle_switch
+        kl.gcode(tmc.set_fields_script(hw.stepper, {field: force}))
+    expected = tmc.baseline_chopper(hw.baseline, default=hw.driver.default).fields()
+    if hw.candidate:
+        expected.update(hw.candidate)
+        kl.gcode(tmc.set_fields_script(hw.stepper, expected))
+    if live_chopper(kl, hw.stepper, hw.driver) != expected or (
+            hw.driver.spreadcycle_switch and live_stealth(kl, hw.stepper, hw.driver) is not False):
+        raise RegistersStuck('Cannot confirm the test registers after homing. Check DUMP_TMC.')
+
+
 def repark(kl: Klippy, hw: Hardware):
-    """Home on the original chopper. A G28 macro or a fresh enable may reset TOFF.
-    MAP only observes the live chopper, so never overwrite it with config values."""
+    """Home on the same baseline each time. A G28 macro or a fresh enable may reset TOFF."""
     try:
         if hw.candidate:
-            original = tmc.baseline_chopper(hw.baseline, default=hw.driver.default).fields()
             restore_chopper(kl, hw)
-        else:
-            original = live_chopper(kl, hw.stepper, hw.driver)
         exit_spreadcycle(kl, hw)
-        if not original:
-            raise GantryUnhomed('Cannot confirm the original registers. Check DUMP_TMC before homing.')
-        confirm_home_registers(kl, hw, original)
+        confirm_home_registers(kl, hw)
         try:
             park(kl, hw)
         except (KlippyError, ValueError, TimeoutError, OSError) as failure:
             refuse_after_shutdown(failure)
             raise GantryUnhomed('Mid-run homing failed (%s). Home X and Y again.' % failure)
-        wake_stepper(kl, hw.stepper)
-        if hw.driver.spreadcycle_switch:
-            field, force, _ = hw.driver.spreadcycle_switch
-            kl.gcode(tmc.set_fields_script(hw.stepper, {field: force}))
-        expected = dict(original, **(hw.candidate or {}))
-        if hw.candidate:
-            kl.gcode(tmc.set_fields_script(hw.stepper, expected))
-        if live_chopper(kl, hw.stepper, hw.driver) != expected or (
-                hw.driver.spreadcycle_switch and live_stealth(kl, hw.stepper, hw.driver) is not False):
-            raise RegistersStuck('Cannot confirm the test registers after homing. Check DUMP_TMC.')
+        resume_after_park(kl, hw)
     except (KlippyError, ValueError, TimeoutError, OSError) as failure:
         refuse_after_shutdown(failure)
         raise RegistersStuck('Check the drivers before continuing. Re-home failed (%s).' % failure)

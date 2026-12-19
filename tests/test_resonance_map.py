@@ -194,6 +194,180 @@ def test_a_scan_cannot_adopt_measurements_with_no_manifest(command, stub_printer
     assert not stub_printer.log and not ds.manifest_path.exists()
 
 
+def small_map(front, root):
+    return run_tool(front, map_mod.resonance_map, [
+        'map', '--yes', '--dataset', str(root), '--min-speed', '50', '--max-speed', '70'])
+
+
+@pytest.mark.parametrize('source', SOURCES)
+@pytest.mark.parametrize('stepper', ['stepper_x', 'stepper_y'])
+def test_map_preserves_temporary_toff_before_parking_disables_both_motors(
+        source, stepper, tmp_path, monkeypatch):
+    from chopper_autotune import analyze, tmc
+
+    require(source)
+    monkeypatch.setattr(collect, 'time', klipper_front.Clock())
+    pin = 'P20' if stepper == 'stepper_x' else 'P21'
+    printer = klipper_front.FrontMoonraker(source, printer_cfg().replace('enable_pin: !%s\n' % pin, ''))
+    analyze.run_apply(printer, '2209', [stepper], tmc.Chopper(2, 5, 4, 3))
+    front = printer.front
+    with pytest.raises(collect.RunStopped, match=stepper + '.*TOFF=5'):
+        small_map(front, tmp_path)
+    assert not front.homings and not front.moves
+    assert front.chips['tmc2209 ' + stepper].field('toff') == 5
+
+
+@pytest.mark.parametrize('source', SOURCES)
+def test_map_reads_toff_after_klipper_enables_a_disabled_motor(source, tmp_path, monkeypatch):
+    require(source)
+    monkeypatch.setattr(collect, 'time', klipper_front.Clock())
+    front = klipper_front.Front(source, printer_cfg().replace('enable_pin: !P20\n', ''))
+    assert front.chips['tmc2209 stepper_x'].field('toff') == 0
+    assert small_map(front, tmp_path) == 0
+    assert Dataset.open(tmp_path).manifest()['scan_registers']['toff'] == 3
+    assert {move['chips']['tmc2209 stepper_x']['toff'] for move in front.moves} == {3}
+    assert_clean(front)
+
+
+@pytest.mark.parametrize('managed', [False, True])
+def test_map_keeps_the_live_chopper_through_every_home(monkeypatch, tmp_path, managed):
+    require(SOURCES[-1])
+    monkeypatch.setattr(collect, 'time', klipper_front.Clock())
+    monkeypatch.setattr(collect, 'PARK_INTERVAL_MOVES', 2)
+    extra = '[autotune_tmc stepper_x]\nmotor: ldo-42sth48-2004ac\n' if managed else ''
+    front = klipper_front.Front(SOURCES[-1], printer_cfg(extra=extra))
+    front.run('SET_TMC_FIELD STEPPER=stepper_x FIELD=toff VALUE=5')
+    assert small_map(front, tmp_path) == 0
+    assert Dataset.open(tmp_path).manifest()['scan_registers']['toff'] == 5
+    assert len(front.homings) == 4 and len(front.moves) == 6
+    assert {move['chips']['tmc2209 stepper_x']['toff'] for move in front.moves + front.homings} == {5}
+    assert not any('FIELD=toff' in script for script in front.scripts[1:])
+    assert_clean(front)
+
+
+@pytest.mark.parametrize('homes, moves', [(0, 0), (1, 0), (1, 2), (2, 2), (3, 6)])
+@pytest.mark.parametrize('managed', [False, True])
+@pytest.mark.parametrize('register', ['CHOPCONF', 'GCONF'])
+def test_a_single_failed_register_read_blocks_the_next_map_home(
+        tmp_path, monkeypatch, homes, moves, managed, register):
+    require(SOURCES[-1])
+    monkeypatch.setattr(collect, 'time', klipper_front.Clock())
+    monkeypatch.setattr(collect, 'PARK_INTERVAL_MOVES', 2)
+    extra = '[autotune_tmc stepper_x]\nmotor: ldo-42sth48-2004ac\n' if managed else ''
+    front = klipper_front.Front(SOURCES[-1], printer_cfg(extra=extra))
+    run = front.run
+    dropped = []
+
+    def lose_read(script):
+        if (not dropped and 'REGISTER=' + register in script and len(front.homings) == homes
+                and len(front.moves) == moves):
+            dropped.append(script)
+            return register + ' unavailable'
+        return run(script)
+
+    front.run = lose_read
+    with pytest.raises(collect.RunStopped, match='DUMP_TMC'):
+        small_map(front, tmp_path)
+    assert dropped and len(front.homings) == homes and len(front.moves) == moves
+    assert not front.status({'toolhead': ['homed_axes']})['toolhead']['homed_axes']
+    assert not front.status({'stepper_enable': None})['stepper_enable']['steppers']['stepper_x']
+    assert not load_json(map_mod.STATE)
+
+
+def test_a_managed_map_restores_the_original_mode_on_stop_and_can_resume(monkeypatch, tmp_path):
+    require(SOURCES[-1])
+    monkeypatch.setattr(collect, 'time', klipper_front.Clock())
+    front = klipper_front.Front(SOURCES[-1], printer_cfg(
+        extra='[autotune_tmc stepper_x]\nmotor: ldo-42sth48-2004ac\n'))
+    front.run('SET_TMC_FIELD STEPPER=stepper_x FIELD=en_spreadcycle VALUE=0')
+    append = Dataset.append
+
+    def stop_after_first(ds, row):
+        append(ds, row)
+        if row['kind'] == 'speed':
+            raise KeyboardInterrupt
+
+    with monkeypatch.context() as first:
+        first.setattr(Dataset, 'append', stop_after_first)
+        with pytest.raises(KeyboardInterrupt):
+            small_map(front, tmp_path)
+    assert len(front.moves) == 1 and len(front.homings) == 2
+    assert front.chips['tmc2209 stepper_x'].field('en_spreadcycle') == 0
+    assert small_map(front, tmp_path) == 0
+    assert len(front.moves) == 6 and all(
+        move['chips']['tmc2209 stepper_x']['en_spreadcycle'] == 1 for move in front.moves)
+    assert_clean(front)
+
+
+@pytest.mark.parametrize('point', ['before enable', 'before first home', 'after first home'])
+def test_map_does_not_home_after_a_register_read_times_out(tmp_path, monkeypatch, point):
+    require(SOURCES[-1])
+    monkeypatch.setattr(collect, 'time', klipper_front.Clock())
+    front = klipper_front.Front(SOURCES[-1], printer_cfg().replace('enable_pin: !P20\n', ''))
+    kl = front.connect()
+    read = kl.gcode_output
+    homes = 1 if point == 'after first home' else 0
+    lost = []
+
+    def lose_read(script):
+        if (not lost and 'REGISTER=CHOPCONF' in script and len(front.homings) == homes
+                and (point != 'before first home' or kl.stepper_states()['stepper_x'])):
+            lost.append(script)
+            raise TimeoutError('driver did not answer')
+        return read(script)
+
+    kl.gcode_output = lose_read
+    monkeypatch.setattr(front, 'connect', lambda: kl)
+    with pytest.raises(collect.RunStopped, match='DUMP_TMC'):
+        small_map(front, tmp_path)
+    assert lost and len(front.homings) == homes and not front.moves
+
+
+def test_a_print_starting_during_map_preflight_keeps_the_motors(tmp_path, monkeypatch):
+    require(SOURCES[-1])
+    monkeypatch.setattr(collect, 'time', klipper_front.Clock())
+    front = klipper_front.Front(SOURCES[-1], printer_cfg())
+    kl = front.connect()
+    kl.is_printing = lambda: kl.stepper_states()['stepper_x']
+    monkeypatch.setattr(front, 'connect', lambda: kl)
+    with pytest.raises(collect.PrinterBusy):
+        small_map(front, tmp_path)
+    assert not front.homings and not front.moves
+    assert front.status({'stepper_enable': None})['stepper_enable']['steppers']['stepper_x']
+
+
+@pytest.mark.parametrize('homes, moves', [(1, 2), (2, 2), (3, 6)])
+def test_map_rejects_a_new_chopper_even_when_the_change_precedes_the_next_read(
+        tmp_path, monkeypatch, homes, moves):
+    require(SOURCES[-1])
+    monkeypatch.setattr(collect, 'time', klipper_front.Clock())
+    monkeypatch.setattr(collect, 'PARK_INTERVAL_MOVES', 2)
+    cfg = printer_cfg(extra='[autotune_tmc stepper_x]\nmotor: ldo-42sth48-2004ac\n')
+    front = klipper_front.Front(SOURCES[-1], cfg)
+    run = front.run
+    changed = []
+
+    def change_toff(script):
+        if (not changed and 'REGISTER=CHOPCONF' in script and len(front.homings) == homes
+                and len(front.moves) == moves):
+            changed.append(script)
+            run('SET_TMC_FIELD STEPPER=stepper_x FIELD=toff VALUE=4')
+        return run(script)
+
+    front.run = change_toff
+    with pytest.raises(collect.RunStopped, match='DUMP_TMC'):
+        small_map(front, tmp_path)
+    assert changed and len(front.homings) == homes and len(front.moves) == moves
+    assert front.chips['tmc2209 stepper_x'].field('toff') == 4
+    assert not load_json(map_mod.STATE)
+    assert check_results.summarize(tmp_path)['replay'] == 'incomplete'
+    # Even if the user puts the original value back, the previous strokes are suspect.
+    retry = klipper_front.Front(SOURCES[-1], cfg)
+    with pytest.raises(SystemExit, match='new dataset'):
+        small_map(retry, tmp_path)
+    assert not retry.homings
+
+
 @pytest.mark.parametrize('source', SOURCES)
 def test_a_map_cannot_resume_after_registers_changed_live(source, tmp_path, monkeypatch):
     require(source)
@@ -215,7 +389,7 @@ def test_a_map_cannot_resume_after_registers_changed_live(source, tmp_path, monk
     second.run('SET_TMC_FIELD STEPPER=stepper_x FIELD=toff VALUE=8')
     with pytest.raises(SystemExit, match='live registers'):
         run_tool(second, map_mod.resonance_map, args)
-    assert not second.moves and 'v060_i0_rev' not in ds.done_ids()
+    assert not second.homings and not second.moves and 'v060_i0_rev' not in ds.done_ids()
     assert ds.manifest()['scan_registers']['toff'] == 4 and not load_json(map_mod.STATE)
 
 
@@ -229,10 +403,11 @@ def test_a_map_with_lost_samples_refuses_resume_before_motion(stub_printer, tmp_
     assert not stub_printer.log
 
 
-def test_a_map_without_a_live_reading_cannot_mix_in_new_moves(stub_printer):
+def test_an_older_map_without_a_live_reading_cannot_mix_in_new_moves(stub_printer):
     args = build_parser().parse_args(['map', '--yes', '--min-speed', '50', '--max-speed', '70'])
     assert map_mod.resonance_map(stub_printer.kl(), args) == 0
     args.dataset = stub_printer.roots[0]
+    Dataset.open(args.dataset).update_manifest(scan_registers=None)
     stub_printer.log.clear()
     with pytest.raises(SystemExit, match='did not record the live registers'):
         map_mod.resonance_map(stub_printer.kl(), args)
