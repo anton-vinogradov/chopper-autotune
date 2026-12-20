@@ -1,72 +1,145 @@
 # chopper-autotune
 
-[Русский](README_RU.md) · [Check your printer or a saved run](docs/CHECK.md) · [Command reference](docs/COMMANDS.md)
+[Русский](README_RU.md) · [Install](#install) · [Tune and verify](#usage) · [Check a printer or run](docs/CHECK.md) · [Commands](docs/COMMANDS.md) · [![tests](https://github.com/anton-vinogradov/chopper-autotune/actions/workflows/ci.yml/badge.svg)](https://github.com/anton-vinogradov/chopper-autotune/actions/workflows/ci.yml)
 
-chopper-autotune helps reduce motor vibration on a Klipper printer. It tries different TMC spreadCycle settings and measures the vibration at the toolhead. The reference printer uses CoreXY, TMC2209 drivers and an ADXL345. A motor can sound louder even when vibration drops.
+Chopper Autotune measures toolhead vibration to tune TMC spreadCycle settings on your Klipper printer. Compare them with yours at the speeds you use before deciding what to save. **Less vibration doesn't guarantee quieter motors or a better print.**
 
-[![tests](https://github.com/anton-vinogradov/chopper-autotune/actions/workflows/ci.yml/badge.svg)](https://github.com/anton-vinogradov/chopper-autotune/actions/workflows/ci.yml)
+| KlipperScreen → More → Chopper | Speed scan and selected peak |
+| --- | --- |
+| [![Chopper controls for tuning and reviewing results](docs/images/panel-main.png)](docs/images/panel-main.png) | [![Vibration by belt speed, with the tuning speed marked](docs/images/report-speed.png)](docs/images/report-speed.png) |
+
+*The screenshots use [simulated measurements](docs/IMAGES.md). Select an image to enlarge it.*
+
+| Method | How you choose |
+| --- | --- |
+| [Klipper TMC Autotune](docs/SETUP.md#with-klipper_tmc_autotune) | The module calculates settings from the motor specifications. |
+| Manual tuning | You compare plots of your measurements and pick settings. |
+| Chopper Autotune | Tune uses vibration at one speed. Verify compares the result with your settings at several speeds. |
 
 ## Prerequisites
 
-- One Klipper instance (v0.13+ or Kalico v2026.08.00+), Moonraker, Python 3.9+ and config files in `~/printer_data/config`.
-- TMC2130, 2208, 2209, 2240, 2660 or 5160 and a firmly mounted toolhead accelerometer. Check that `ACCELEROMETER_QUERY` returns readings and `MEASURE_AXES_NOISE` is around 100 or lower. See [supported setups](docs/SETUP.md#prerequisites). CoreXZ is unsupported.
-- For [two motors on one axis](docs/AWD.md), [klipper_tmc_autotune](docs/SETUP.md#with-klipper_tmc_autotune) or [custom homing](docs/SETUP.md#homing-and-driver-temperature), read the linked notes before moving the printer.
+- One instance of Klipper v0.13+ or Kalico v2026.08.00+, Moonraker, Python 3.9+ and config files in `~/printer_data/config`. CoreXZ is unsupported.
+- TMC2130, 2208, 2209, 2240, 2660 or 5160 drivers. Verify and Repeatability can't run with a TMC2660 on X or Y.
+- A [rigidly mounted toolhead accelerometer](docs/SETUP.md#prerequisites). In the Klipper console, check that `ACCELEROMETER_QUERY` returns readings. Aim for around 100 or less with `MEASURE_AXES_NOISE`.
 
-## Check before installing
+Before moving the printer, check the notes for [custom `G28`](docs/SETUP.md#homing-and-driver-temperature) and [X/Y offsets](docs/COMMANDS.md). Verify needs one motor on the selected axis. See [AWD](docs/AWD.md) for paired motors. [klipper_tmc_autotune](docs/SETUP.md#with-klipper_tmc_autotune) prevents Verify and Save on motors it controls.
 
-Connect to the printer host over SSH as your regular user. If the tool is installed, skip the clone. If `check.py` is missing, update through Moonraker while the printer is idle.
+## Install
+
+Already running this version? [Check the macros](#usage). Otherwise, review the [prerequisites](#prerequisites) and wait for prints and measurements to finish. A paused print still counts as busy. Connect to the printer host over SSH as your regular user.
+
+<a name="check-before-installing"></a>
+
+<details>
+<summary>Optional check before installation</summary>
+
+Clone once if `~/chopper-autotune` doesn't exist.
 
 ```sh
-git clone https://github.com/anton-vinogradov/chopper-autotune ~/chopper-autotune
+git clone https://github.com/anton-vinogradov/chopper-autotune.git ~/chopper-autotune
 ```
 
-Run the check over SSH. It needs no package installation, reads saved runs and queries Moonraker at `127.0.0.1:7125`. It sends no printer commands.
+If an older installation lacks `check.py`, update through Moonraker while idle. Run the read-only check over SSH. It queries Moonraker at `127.0.0.1:7125` and reads saved runs without sending printer commands.
 
 ```sh
 python3 ~/chopper-autotune/check.py
 ```
 
-[Read the results or check a saved run offline](docs/CHECK.md). Before the first run, `No saved runs found` is normal. If X/Y settings are missing, check Klipper and Moonraker before continuing. To share a report, add `--report` and inspect the new file in your home directory before attaching it.
+[Read the report](docs/CHECK.md). Before your first run, `No saved runs found` is normal. If X/Y settings are missing, check Klipper and Moonraker. Continue with **Existing clone** below.
 
-After an update, [run the installer again](#install) to refresh the copy of `gcode_shell_command.py`. If you already installed this version and restarted the services, [check the macros](#usage).
+</details>
 
-## Install
+**Choose one command.** The installer adds the macros to `printer.cfg` and enables `FORCE_MOVE` unless you've overridden it. You'll restart services manually.
 
-Wait until the printer is idle. The installer adds an include to `printer.cfg`, enables `FORCE_MOVE` unless overridden and leaves services running. Run over SSH.
+**First install** if you don't have `~/chopper-autotune` yet
+
+```sh
+git clone https://github.com/anton-vinogradov/chopper-autotune.git ~/chopper-autotune && bash ~/chopper-autotune/install.sh
+```
+
+**Existing clone** after the optional check or a [Moonraker update](docs/SETUP.md#installation-and-removal)
 
 ```sh
 bash ~/chopper-autotune/install.sh
 ```
 
-Read the installer output. When the printer is idle, restart Klipper, Moonraker and KlipperScreen if installed. [Installation paths, updates and removal](docs/SETUP.md#installation-and-removal)
+Read the installer output. On a custom setup, [check the service names](docs/SETUP.md#installation-and-removal) first. While idle, restart the running services with `sudo systemctl restart klipper moonraker`. If KlipperScreen is running, also run `sudo systemctl restart KlipperScreen`.
 
 ## Usage
 
-After Klipper starts, wait ten seconds and check for [Macro name conflicts](docs/SETUP.md#macro-name-conflicts). A conflicting macro can launch another tool even if you pass `DRY_RUN=1`.
+After Klipper starts, wait ten seconds **before any Chopper command**. Check the console and display for name conflicts or `Clash`. [Fix conflicting macro includes](docs/SETUP.md#macro-name-conflicts) first. Another tool can move the printer even with `DRY_RUN=1`.
 
-Use the **Klipper console** in Mainsail or Fluidd. Start with A (`stepper_x`). B is `stepper_y`. Run one command at a time. A `started` message means the job is still running.
+### 1. Preview the plan
 
-1. Preview the plan with `CHOPPER_TUNE MOTOR=A DRY_RUN=1`. This does not move the printer. Check the planned travel and warnings in the console before continuing. The plan assumes 60 mm/s until the scan finds a peak.
-2. Clear the bed, home all axes with `G28` and check nozzle clearance across the whole path. Stay with the printer. Use `CHOPPER_STOP` for a normal stop. The printer can still move to home X/Y. For immediate danger use your printer’s emergency stop.
-3. Run `CHOPPER_TUNE MOTOR=A`. **Motion starts without confirmation.** This measures vibration and leaves the config unchanged. Use `CHOPPER_STATUS` for progress and wait for the final message.
+Open the Klipper console in Mainsail or Fluidd. This preview covers both motors without moving the printer.
 
-If a run fails, check the log and driver state (`DUMP_TMC STEPPER=stepper_x` for A) before homing. After a thermal stop, let the drivers cool and check cooling first. [Stop and recovery](docs/SETUP.md#homing-and-driver-temperature)
+```gcode
+CHOPPER_TUNE DRY_RUN=1
+```
+
+Check travel and warnings. Read both `Plan` lines per motor. The first `ETA` covers the speed scan, the second the register search. The search estimate assumes 60 mm/s until the scan finds a peak. To test just one motor, add `MOTOR=A` (`stepper_x`) or `MOTOR=B` (`stepper_y`) to both the preview and the console command in step 2.
+
+### 2. Tune without saving
+
+Tune without saving and Verify change registers temporarily. They leave the config untouched and Klipper running. Keep a sample print and its G-code for comparison. Clear the bed. Check that X/Y offsets are zero for single-motor moves. Home all axes with `G28` and check nozzle clearance along the entire path. Stay with the printer.
+
+- **KlipperScreen** — **More → Chopper → Tune** asks you to confirm both motors.
+- **Console** — `CHOPPER_TUNE` **starts motion immediately** for both motors.
+
+Check progress with `CHOPPER_STATUS`. After `started`, the tool still needs to check the printer and drivers. Wait for the final result.
+
+After **Stop** or `CHOPPER_STOP`, the printer can still move to park. **Use the printer’s emergency stop if there’s immediate danger.** After a failure, [check the log, drivers with `DUMP_TMC`, cooling and axis positions](docs/SETUP.md#homing-and-driver-temperature). After a thermal stop, let the drivers cool. Confirm the original registers are back before homing or testing again.
 
 <a name="review"></a>
+<a name="check-the-result-before-saving"></a>
 
-## Check the result before saving
+### 3. Compare at several speeds
 
-Check the motor and speed in the final message. Start with **`vs yours`**. A minus sign means less vibration than with your settings. A plus sign means more. Check `forward` and `reverse` before saving. Even four wins on average can hide a worse return stroke. If one direction got worse, keep your settings while you [check the individual rounds](docs/CHECK.md). Other speeds remain untested. [How the four rounds work](docs/COMMANDS.md#chopper_tune)
+Open **Results** or read `vs yours` in the console. Minus means less vibration, plus means more. Under `Mean vs yours by direction`, compare `forward` and `reverse` separately. [A good average](docs/COMMANDS.md#chopper_tune) can hide a worse return stroke.
 
-Before saving, preview [a check at several speeds](docs/COMMANDS.md#chopper_verify) with `CHOPPER_VERIFY MOTOR=A`. Add `SPEEDS=25,50` if those motor speeds matter to you. Only the confirmation command starts motion. **If Verify reports higher vibration or an unclear result, keep your settings.**
+If Tune says `unchanged`, skip Verify for that motor. You don't need to repeat Tune. Keep your settings if there was no clear peak or no comparison with yours.
 
-- **Keep your settings** if the scan found no clear peak, a move failed or the tuner skipped the comparison with your settings. For details, read `tune.log` or [check the saved run](docs/CHECK.md) over SSH with `python3 ~/chopper-autotune/check.py --offline`. Match the run directory to the log.
-- **If readings vary**, [check the ranges](docs/CHECK.md#repeatability) already shown by Tune and Verify. An optional [fixed-settings test](docs/COMMANDS.md#chopper_repeatability) measures one motor at one speed after you confirm the plan.
-- **To check print quality**, first print a familiar model that shows the defect. Record the original settings. Change the registers of one motor at a time and keep the current unchanged.
-- **To save**, copy the complete `CHOPPER_SAVE` command from the result, including `MOTOR` and `REVIEW`. Add `DRY_RUN=1` to preview the run and registers. If they match and you see no [Verify warnings](docs/COMMANDS.md#chopper_save), send the original command. If the review has expired, check the latest result or repeat the tune. Removing `REVIEW` could save a different run.
-- **On [KlipperScreen](docs/WORKFLOW.md#from-the-touchscreen--klipperscreen)**, open **Results** after **Tune**. Tap **Verify A** or **Verify B** to check the speeds and move count before confirming motion. Reopen **Results** to check the outcome. Saving takes a separate confirmation. Look under **Advanced** for **Current** and **Extruder**.
-- A save backs up the config and restarts Klipper. Home all axes with `G28`. Print the same G-code and compare the parts under the same light with their labels hidden. If the result is worse, undo the change before saving anything else. Decide whether to save A before tuning B with `MOTOR=B`. Starting a new Tune replaces the previous confirmation. To review both motors together, run one Tune with `MOTOR=AB`.
-- To undo the **last save** use `CHOPPER_RESTORE BACKUP=1`. It covers every motor in that save. To undo several saves together, preview `CHOPPER_RESTORE ALL=1` or tap **Restore → Undo all**. Check the date and values before confirming. If the save record is missing or disagrees with the copies, the config stays unchanged. See [recovery steps](docs/COMMANDS.md#chopper_restore).
+1. For each proposed change, tap **Verify A** or **Verify B**, or preview with [`CHOPPER_VERIFY MOTOR=A`](docs/COMMANDS.md#chopper_verify) in the console. Use `MOTOR=B` for B.
+2. Check the speeds and move count. With just one speed the panel hides Verify. To add speeds, use the console, for example `CHOPPER_VERIFY MOTOR=A SPEEDS=25,50`. Enter your belt speeds in whole mm/s within the scan range.
+3. Check the sensor mount and clearance. **Confirming starts motion.** Accept the plan on screen or send the entire Verify command with its `REVIEW` code. Reopen **Results** or read the console after each check.
+
+**Keep your settings** if either direction gets worse at a speed you use. Do the same for unclear or missing results. **Keep settings** closes Results without saving or invalidating the confirmation code.
+
+If [readings vary](docs/CHECK.md#repeatability), [`CHOPPER_REPEATABILITY`](docs/COMMANDS.md#chopper_repeatability) tests one speed with fixed settings. Motion starts only after you confirm the plan.
+
+| Results after Tune and Verify | Register map for a saved run |
+| --- | --- |
+| [![Results with the verdict and available actions](docs/images/panel-results.png)](docs/images/panel-results.png) | [![Vibration by TBL and TOFF for motor A](docs/images/report-registers.png)](docs/images/report-registers.png) |
+
+[`CHOPPER_ANALYZE MOTOR=A`](docs/COMMANDS.md#chopper_analyze) builds the map from a saved set of measurements for A. In Mainsail or Fluidd, download `report.html` from that run’s folder under `config/chopper-autotune/datasets/`. The speed scan has its own [report](docs/COMMANDS.md#chopper_find_speed).
+
+### 4. Save only the result you checked
+
+To keep your settings, stop here. **Save backs up the config, writes the changes and restarts Klipper.** Use the motors exactly as offered. A new Tune changes the confirmation code.
+
+- **Results** — check the motors on **Save A**, **Save B** or **Save AB**. Confirm only if there are no warnings.
+- **Console** — copy the full [`CHOPPER_SAVE`](docs/COMMANDS.md#chopper_save) command from Tune with its `MOTOR` and `REVIEW`. Add `DRY_RUN=1` to preview. If the run and registers match and there are no warnings, send the original command. Never substitute `AB` or drop `REVIEW`. You could save another result.
+
+After the restart, home again with `G28`. Print the same G-code at the same motor current and compare the parts. If the print gets worse, undo the change before saving anything else.
+
+**To compare sound**, clear the bed and check [Show requirements for X/Y offsets and bed mesh](docs/COMMANDS.md#chopper_demo). **Show** (`CHOPPER_DEMO MOTOR=AB ROUNDS=2 REPEATS=2`) moves both motors and compares loaded registers with Klipper defaults.
+
+Restore restarts Klipper if it changes the config. To undo the **last save** for every motor it changed, use **Restore → Backup** or [`CHOPPER_RESTORE BACKUP=1`](docs/COMMANDS.md#chopper_restore). For several saves, **Restore → Undo all** or [`CHOPPER_RESTORE ALL=1`](docs/COMMANDS.md#chopper_restore) shows a preview. Check the date, files and values before confirming. If recovery fails, stop and compare the save journal with the backups.
+
+### Advanced
+
+[![Advanced tools on KlipperScreen](docs/images/panel-advanced.png)](docs/images/panel-advanced.png)
+
+[Advanced](docs/WORKFLOW.md#advanced) includes **Belts**, **Current**, **Envelope**, **Motor A**, **Motor B** and **Map**. **Extruder heats the hotend to 200 °C and feeds filament.** Stay with the printer and check that the heater turns off.
+
+<details>
+<summary>Sensor limits, motor whine and diagnostics</summary>
+
+The [reference printer](docs/SCIENCE.md) uses CoreXY, TMC2209 drivers and an ADXL345. The accelerometer can't tell how loud the motor sounds. [`AUDIBLE_KHZ` and `SKIP_AUDIBLE=1`](docs/COMMANDS.md#chopper_tune) use an estimated switching frequency. Listen to the result yourself.
+
+For diagnostics over SSH, run [`python3 ~/chopper-autotune/check.py --offline`](docs/CHECK.md). Match the run directory to `tune.log`. To share a report, add `--report` and inspect the file before sending it.
+
+</details>
 
 ## Contents
 

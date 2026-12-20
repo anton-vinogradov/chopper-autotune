@@ -116,6 +116,7 @@ def test_command_defaults_match_in_both_languages_and_macro_help(command, names)
 def test_short_show_button_documents_its_own_repeat_count(suffix):
     show = re.search(r'CHOPPER_DEMO MOTOR=AB (ROUNDS=\d+ REPEATS=\d+)', read('klipperscreen/chopper.py'))
     assert show.group(1) in read('docs/WORKFLOW%s.md' % suffix)
+    assert show.group(0) in read('README%s.md' % suffix)
 
 
 def test_extruder_fixed_speed_is_only_the_demo_default():
