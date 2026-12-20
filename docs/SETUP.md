@@ -24,6 +24,8 @@ Connect over SSH as the printer user. Run the scripts without `sudo`. They need 
 
 The macros use `~/chopper-autotune`. If the project lives elsewhere, make that path a symlink to its root. If both `~/klipper/klippy` and `~/kalico/klippy` exist, specify the active one for each command. For Kalico, prefix the command with `KLIPPY_DIR="$HOME/kalico/klippy"`.
 
+To try the Chopper extension in a **separate KIAUH v6 checkout**, follow the [extension guide](../contrib/kiauh/README.md). The stock menu entry for Klipper TMC Autotune installs a different tool.
+
 ### Choose a command
 
 **Check an existing clone first.** If `scripts/get.sh` is missing, [update through Moonraker](#updates) while idle. Old install and removal scripts may restart services even with `--no-restart`.
