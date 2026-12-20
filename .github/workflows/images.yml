@@ -1,8 +1,6 @@
 name: Documentation images
 
 on:
-  push:
-    branches: [codex/landing-images]
   workflow_dispatch:
 
 permissions:
@@ -41,10 +39,7 @@ jobs:
           done
           diff -u /tmp/first.txt /tmp/second.txt
       - uses: actions/upload-artifact@v7
-        if: always()
         with:
           name: docs-images
-          path: |
-            /tmp/first/*.png
-            /tmp/second/*.png
+          path: /tmp/first/*.png
           retention-days: 1
