@@ -21,6 +21,8 @@ def prepare(home):
     sys.path[:0] = [str(ROOT), str(ROOT / 'tests')]
     os.environ.update(HOME=str(home), LC_ALL='C.UTF-8', LANGUAGE='en', GDK_SCALE='1',
                       GDK_DPI_SCALE='1')
+    for key in ('CHOPPER_STAGE', 'CHOPPER_SYNC', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME'):
+        os.environ.pop(key, None)
     os.chdir(home)
 
 
@@ -61,10 +63,10 @@ def render_panel(home, output):
     from ks_includes.theme_manager import ThemeManager
     from klipperscreen.chopper import Panel
     from klipper_config import CFG, read_like_klipper
-    from test_klipper_front import awd_cfg
+    from test_klipper_front import HOTEND, awd_cfg
 
     gettext.install('KlipperScreen')
-    cfg = awd_cfg('voron-2209', twins=False)
+    cfg = awd_cfg('voron-2209', twins=False) + '\n' + HOTEND
     printer = home / 'printer.cfg'
     printer.write_text(cfg)
     config = dict(read_like_klipper(printer, CFG))
@@ -114,13 +116,16 @@ def render_reports(home, output):
     from selenium.webdriver.support.ui import WebDriverWait
 
     options = webdriver.ChromeOptions()
+    if os.getuid() == 0:
+        # Only the disposable container runs as root. There is no user namespace sandbox there.
+        options.add_argument('--no-sandbox')
     for flag in ('--headless', '--disable-dev-shm-usage', '--disable-background-networking',
-                 '--hide-scrollbars', '--no-sandbox'):
+                 '--hide-scrollbars'):
         options.add_argument(flag)
     with webdriver.Chrome(service=Service('/usr/bin/chromedriver'), options=options) as browser:
         browser.execute_cdp_cmd('Network.enable', {})
         browser.execute_cdp_cmd('Network.setBlockedURLs', {'urls': ['http://*', 'https://*']})
-        for name, run, scale in [('speed', '*_speed_x', 0.8), ('registers', '*[0-9]_x', 0.875)]:
+        for name, run, scale in [('speed', '*_speed_x', 0.8), ('registers', '*[0-9]_x', 0.925)]:
             report, = home.rglob(run + '/report.html')
             width, height = REPORT_SIZE
             browser.execute_cdp_cmd('Emulation.setDeviceMetricsOverride', {
@@ -128,8 +133,11 @@ def render_reports(home, output):
                 'deviceScaleFactor': scale, 'mobile': False})
             browser.get(report.as_uri())
             WebDriverWait(browser, 15).until(lambda b: b.execute_script("""
-                return document.fonts.status === 'loaded' &&
-                       document.querySelector('section .plotly .trace, section .plotly .heatmaplayer image')
+                const chart = document.querySelector('section .plotly');
+                const toolbar = chart?.querySelector('.modebar');
+                return chart && document.fonts.status === 'loaded' &&
+                       chart.querySelector('.trace, .heatmaplayer image') &&
+                       (!toolbar || getComputedStyle(toolbar).opacity === '0')
             """))
             if not browser.save_screenshot(str(output / f'report-{name}.png')):
                 raise RuntimeError('Could not capture ' + name)
