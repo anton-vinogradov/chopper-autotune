@@ -44,5 +44,7 @@ jobs:
         if: always()
         with:
           name: docs-images
-          path: /tmp/first/*.png
+          path: |
+            /tmp/first/*.png
+            /tmp/second/*.png
           retention-days: 1

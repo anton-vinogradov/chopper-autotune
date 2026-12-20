@@ -132,12 +132,11 @@ def render_reports(home, output):
                 'width': round(width / scale), 'height': round(height / scale),
                 'deviceScaleFactor': scale, 'mobile': False})
             browser.get(report.as_uri())
+            browser.execute_cdp_cmd('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': 5, 'y': 5})
             WebDriverWait(browser, 15).until(lambda b: b.execute_script("""
-                const chart = document.querySelector('section .plotly');
-                const toolbar = chart?.querySelector('.modebar-group');
-                return chart && document.fonts.status === 'loaded' &&
-                       chart.querySelector('.trace, .heatmaplayer image') &&
-                       toolbar && getComputedStyle(toolbar).opacity === '0'
+                return document.fonts.status === 'loaded' &&
+                       document.querySelector('section .plotly .trace, section .plotly .heatmaplayer image') &&
+                       document.getAnimations().length === 0
             """))
             if not browser.save_screenshot(str(output / f'report-{name}.png')):
                 raise RuntimeError('Could not capture ' + name)
