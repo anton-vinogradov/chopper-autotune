@@ -95,8 +95,9 @@ def section(path, text, header, body, install, newline, additions=()):
             if line not in settings:
                 print('Expected:', line)
         for line in settings:
-            if line not in expected:
-                print('Check option:', line.partition(':')[0])
+            key = re.match(r'^([\w.-]+)\s*[:=]', line)
+            if line not in expected and key:
+                print('Check option:', key[1])
         return text, False
     if install:
         if additions and settings == body:

@@ -547,3 +547,15 @@ def test_successful_merge_exit_without_expected_head_cannot_launch_installer(hos
     monkeypatch.setattr(installer.update, 'git', skip_merge)
     run('update', '--no-restart', error=1)
     assert not (host.home / 'ran').exists()
+
+
+def test_authentication_error_is_not_an_offline_printer(local, monkeypatch):
+    def denied(request, timeout):
+        raise urllib.error.HTTPError(request.full_url, 401, 'Unauthorized', {}, io.BytesIO())
+
+    monkeypatch.setattr(urllib.request, 'urlopen', denied)
+    monkeypatch.setenv('CHOPPER_CONFIRM_STOPPED', '1')
+    local.units['klipper'] = 0
+    before = files(local.home)
+    run('install', '--no-restart', error=1)
+    assert files(local.home) == before and not local.calls

@@ -148,7 +148,10 @@ def require_idle():
     try:
         info = moonraker._request('GET', '/printer/info')
     except MoonrakerError as error:
-        if isinstance(error.__cause__, urllib.error.URLError):
+        cause = error.__cause__
+        if isinstance(cause, urllib.error.HTTPError) and cause.code != 503:
+            raise
+        if isinstance(cause, urllib.error.URLError):
             raise PrinterUnavailable(str(error)) from error
         raise
     try:

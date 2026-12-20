@@ -347,3 +347,11 @@ def test_setup_allows_restart_only_after_checking_the_configuration(home, monkey
     assert setup.setup('install') is True
     (cfg / 'duplicate.cfg').write_text('[gcode_macro CHOPPER_TUNE]\n')
     assert setup.setup('install') is False
+
+
+def test_custom_moonraker_warning_does_not_echo_user_values(home):
+    moon = home / 'printer_data/config/moonraker.conf'
+    moon.write_text(old_update_config(home) + 'private_option = secret_value\n  continuation_value\n')
+    notice = run(home, 'install')
+    assert 'Check option: private_option' in notice
+    assert 'secret_value' not in notice and 'continuation_value' not in notice
