@@ -559,3 +559,33 @@ def test_authentication_error_is_not_an_offline_printer(local, monkeypatch):
     before = files(local.home)
     run('install', '--no-restart', error=1)
     assert files(local.home) == before and not local.calls
+
+
+def test_installed_macros_pass_startup_check_and_expose_status(local):
+    from klipper_config import read_like_klipper, selfcheck, settings_of
+
+    run('install', '--no-restart')
+    printer = local.config / 'printer.cfg'
+    assert printer.read_text().startswith('[include chopper_autotune.cfg]\n')
+    loaded = settings_of(read_like_klipper(printer, local.config / 'chopper_autotune.cfg'))
+    assert selfcheck(loaded) is None
+    assert 'CMD=chopper_status' in loaded['gcode_macro chopper_status']['gcode']
+    assert loaded['gcode_shell_command chopper_status']['command'] == '~/chopper-autotune/status.sh'
+
+
+def test_existing_scan_can_be_reopened_after_reinstall_and_removal(local, capsys):
+    import runpy
+    from test_check import save_speed_scan
+
+    run('install', '--no-restart')
+    scan = local.results / 'datasets/first'
+    values = [100, 200, 300, 200, 100]
+    save_speed_scan(scan, values, values)
+    original = files(scan)
+    check = runpy.run_path(str(ROOT / 'check.py'))['main']
+    for action in ('install', 'uninstall'):
+        run(action, '--no-restart')
+        capsys.readouterr()
+        assert files(scan) == original
+        assert check(['--dataset', str(scan)]) == 0
+        assert 'One speed cannot show' in capsys.readouterr().out
