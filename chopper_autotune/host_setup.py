@@ -64,28 +64,52 @@ def comment(line):
     return line[note.start():] if note else ''
 
 
-def section(text, header, body, install, newline):
+def section(path, text, header, body, install, newline, additions=()):
     lines = text.splitlines(keepends=True)
-    start = next((i for i, line in enumerate(lines) if heading(line) == header), None)
-    if start is None:
+    starts = [i for i, line in enumerate(lines) if heading(line) == header]
+    expected = [*body, *additions]
+    if not starts:
         if not install:
-            return text
+            return text, True
         at = next((i for i, line in enumerate(lines) if line.startswith('#~#')), len(lines))
         prefix = ''.join(lines[:at])
         if prefix and not prefix.endswith('\n'):
             prefix += newline
-        return prefix + newline.join([header, *body, '']) + ''.join(lines[at:])
-    if install:
-        return text
+        return prefix + newline.join([header, *expected, '']) + ''.join(lines[at:]), True
+    start = starts[0]
     end = start + 1
     while end < len(lines) and not lines[end].lstrip().startswith(('[', '#~#')):
         end += 1
-    settings = [line.strip() for line in lines[start + 1:end]
-                if line.strip() and not line.lstrip().startswith(('#', ';'))]
-    if settings != body:
-        raise SystemExit('Custom %s section. Review and remove it manually before uninstalling.' % header)
-    notes = [line for line in lines[start + 1:end] if not heading(line)]
-    return ''.join(lines[:start] + [comment(lines[start])] + notes + lines[end:])
+    options = [i for i in range(start + 1, end) if heading(lines[i])]
+    # Moonraker only starts an inline comment after whitespace. Keep literal
+    # '#' and ';' in a custom path or option when comparing against our defaults.
+    settings = [re.split(r'\s+[#;]', lines[i], maxsplit=1)[0].strip() for i in options]
+    if len(starts) != 1 or settings not in (body, expected):
+        conflict = 'Custom %s section in %s.' % (header, path)
+        if not install:
+            raise SystemExit(conflict + ' Review and remove it manually before uninstalling.')
+        print('WARNING:', conflict, 'Kept your settings. Compare them before restarting.')
+        if len(starts) != 1:
+            print('Found %d sections with this name.' % len(starts))
+        for line in expected:
+            if line not in settings:
+                print('Expected:', line)
+        for line in settings:
+            key = re.match(r'^([\w.-]+)\s*[:=]', line)
+            if line not in expected and key:
+                print('Check option:', key[1])
+        return text, False
+    if install:
+        if additions and settings == body:
+            last = options[-1]
+            if not lines[last].endswith('\n'):
+                lines[last] += newline
+            lines.insert(last + 1, newline.join([*additions, '']))
+    else:
+        for index in [start, *options]:
+            note = re.search(r'(?<!\S)[#;]', lines[index])
+            lines[index] = lines[index][note.start():] if note else ''
+    return ''.join(lines), True
 
 
 def is_config_backup(name):
@@ -159,6 +183,7 @@ def warn_conflicts(config):
     text = target.read_text(encoding='utf-8')
     names = set(re.findall(r'^\[gcode_macro (CHOPPER_[A-Z_]+)\]$', text, re.M))
     header = re.compile(r'^\s*\[gcode_(?:macro|shell_command)\s+(\w+)\s*\]', re.I)
+    complete = True
     conflicts = []
     try:
         for path, lines in config_files(config, target):
@@ -169,12 +194,14 @@ def warn_conflicts(config):
                 if match and match[1].upper() in names:
                     conflicts.append('%s:%d:%s' % (path, number, line))
     except OSError as error:
+        complete = False
         print('WARNING: Could not check all macro names. Check your includes before using Chopper.', error)
     if conflicts:
         print('WARNING: other config files define chopper-autotune macro or shell command names:')
         print('\n'.join(conflicts))
         print('If Klipper reads both, it keeps one definition per name, and one of the two tools will not run.')
         print('Resolve conflicts before using any macro, even a dry run. See docs/SETUP.md#macro-name-conflicts.')
+    return complete and not conflicts
 
 
 def install_module(directory):
@@ -182,26 +209,30 @@ def install_module(directory):
     module = directory / 'extras' / source.name
     before = read(module)
     if before == source.read_bytes():
-        return
+        return True
     if module.is_symlink() or (before is not None and hashlib.sha256(before).hexdigest() not in OLD_SHELLS):
         print('Kept your shell module. Compare the files before updating it:')
         print('diff -u "%s" "%s"' % (module, source))
-        return
+        return False
     replace(module, before, source.read_bytes())
+    return True
 
 
-def setup(action):
+def setup(action, repo=None):
+    """Return whether the installed configuration passed the checks needed for a restart."""
+    repo = REPO if repo is None else repo
+    safe = True
     home = Path.home()
     config = home / 'printer_data/config'
     install = action != 'uninstall'
-    if (home / 'chopper-autotune').resolve() != REPO:
-        raise SystemExit('The macros require ~/chopper-autotune. Link it to %s first.' % REPO)
+    if (home / 'chopper-autotune').resolve() != repo:
+        raise SystemExit('The macros require ~/chopper-autotune. Link it to %s first.' % repo)
     if not config.is_dir():
         raise SystemExit('Expected the printer config in %s' % config)
-    links = {config / MACROS: REPO / MACROS}
+    links = {config / MACROS: repo / MACROS}
     panels = home / 'KlipperScreen/panels'
     if panels.is_dir():
-        links[panels / 'chopper.py'] = REPO / 'klipperscreen/chopper.py'
+        links[panels / 'chopper.py'] = repo / 'klipperscreen/chopper.py'
     for link, source in links.items():
         if (link.exists() or link.is_symlink()) and not (link.is_symlink() and link.resolve() == source):
             raise SystemExit('Keep a copy of %s and resolve this name conflict first.' % link)
@@ -212,7 +243,7 @@ def setup(action):
             raise SystemExit('Cannot select Klipper or Kalico. Set KLIPPY_DIR to the active klippy '
                              'directory containing extras and run install.sh again.')
     if action == 'check':
-        return
+        return True
     legacy = config / LEGACY
     old = read(legacy) if legacy.is_file() and not legacy.is_symlink() else None
     generated = old and old.replace(b'\r\n', b'\n').strip() == b'[force_move]\nenable_force_move: True'
@@ -221,6 +252,10 @@ def setup(action):
         path = config / name
         before = read(path)
         if before is None and not (install and name == 'KlipperScreen.conf' and panels.is_dir()):
+            if name in ('printer.cfg', 'moonraker.conf'):
+                safe = False
+                if name == 'moonraker.conf':
+                    print('No moonraker.conf. Check your Moonraker config before restarting.')
             continue
         text = (before or b'').decode('utf-8')
         nl = '\r\n' if '\r\n' in text else '\n'
@@ -235,26 +270,34 @@ def setup(action):
                 lines.insert(0, include + nl)
             text = ''.join(lines)
         elif name == 'moonraker.conf':
-            text = section(text, UPDATE, ['type: git_repo', 'path: ' + str(REPO),
-                           'origin: https://github.com/anton-vinogradov/chopper-autotune.git',
-                           'primary_branch: main', 'managed_services: klipper'], install, nl)
+            body = ['type: git_repo', 'path: ' + str(repo),
+                    'origin: https://github.com/anton-vinogradov/chopper-autotune.git',
+                    'primary_branch: main', 'managed_services: klipper']
+            deps = ['virtualenv: ' + str(repo / '.venv'), 'requirements: requirements.txt',
+                    'system_dependencies: scripts/system-dependencies.json']
+            text, known = section(path, text, UPDATE, body, install, nl, deps)
+            safe = safe and known
         elif not install or panels.is_dir():
-            text = section(text, MENU, ['name: Chopper', 'icon: fine-tune', 'panel: chopper'], install, nl)
+            menu = ['name: Chopper', 'icon: fine-tune', 'panel: chopper']
+            text, known = section(path, text, MENU, menu, install, nl)
+            safe = safe and known
         changes.append((path, before, text.encode('utf-8')))
 
     if install:
         (config / 'chopper-autotune/datasets').mkdir(parents=True, exist_ok=True)
-        install_module(directory)
+        safe = install_module(directory) and safe
         # Envelope must load the same firmware's input shaper, including when
         # both Klipper and Kalico are installed.
-        shaper = REPO / '.venv/chopper-klippy'
+        shaper = repo / '.venv/chopper-klippy'
         if shaper.parent.is_dir() and shaper.resolve() != directory:
             if shaper.is_symlink():
                 shaper.unlink()
             shaper.symlink_to(directory)
+            print('Linked', shaper, 'to', directory)
         for link, source in links.items():
             if not link.is_symlink():
                 link.symlink_to(os.path.relpath(source, link.parent.resolve()))
+                print('Linked', link, 'to', source)
     for change in changes:
         replace(*change)
     if not (config / 'printer.cfg').is_file():
@@ -264,16 +307,19 @@ def setup(action):
             print('If your main config does not already load %s, add [include %s] at the top.' % (MACROS, MACROS))
     if generated and not referenced(config, LEGACY) and not legacy.is_symlink() and read(legacy) == old:
         legacy.unlink()
+        print('Removed', legacy)
     if install:
-        warn_conflicts(config)
+        safe = warn_conflicts(config) and safe
     else:
         for link in links:
             if link.name == MACROS and link.is_symlink() and referenced(config, MACROS):
+                safe = False
                 print('Kept %s because another config can include it. Check includes before removing the repo.' % link)
             elif link.is_symlink() and link.resolve() == links[link]:
                 link.unlink()
+                print('Removed', link)
         print('Kept datasets and the shared shell module.')
-    print('No services restarted. When idle, restart Klipper, Moonraker and KlipperScreen if installed.')
+    return safe
 
 
 if __name__ == '__main__':
@@ -281,5 +327,7 @@ if __name__ == '__main__':
         raise SystemExit('Expected check, install or uninstall.')
     try:
         setup(sys.argv[1])
+        if sys.argv[1] != 'check':
+            print('No services restarted. Check the configuration before restarting manually.')
     except (OSError, UnicodeError) as error:
         raise SystemExit('Setup stopped. Check the files listed above before restarting. %s' % error)

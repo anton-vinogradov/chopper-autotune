@@ -282,3 +282,24 @@ def test_check_distinguishes_custom_demo_baselines(check, tmp_path, capsys, toff
                              speed=60, rounds=1, repeats=1, report=True), rows)
     assert check(['--dataset', str(tmp_path)]) == 0
     assert '60 mm/s forward vs ' + label in capsys.readouterr().out
+
+
+def test_host_only_stops_before_reading_any_runs(check, tmp_path, monkeypatch, capsys):
+    def no_runs(*args):
+        pytest.fail('installer tried to read saved runs')
+
+    monkeypatch.setitem(check.__globals__, 'latest_runs', no_runs)
+    monkeypatch.setattr(check_host, 'snapshot', lambda warn: {
+        'os': dict(id='debian', version='13', arch='aarch64'), 'moonraker': 'test',
+        'firmware': 'Klipper', 'mcu_versions': [], 'motors': check_host.UNKNOWN})
+    assert check(['--host-only']) == 0
+    assert 'Host: debian 13 (aarch64)' in capsys.readouterr().out
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize('other', [['--report'], ['--offline'], ['--dataset', 'x'],
+                                   ['--printer', '2'], ['--repeatability-history']])
+def test_host_only_cannot_be_combined_with_report_options(check, other):
+    with pytest.raises(SystemExit) as error:
+        check(['--host-only', *other])
+    assert error.value.code == 2

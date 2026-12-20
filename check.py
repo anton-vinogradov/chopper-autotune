@@ -168,12 +168,15 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--offline', action='store_true', help='skip the local Moonraker query')
     choice = parser.add_mutually_exclusive_group()
+    choice.add_argument('--host-only', action='store_true', help='show the current host without reading saved runs')
     choice.add_argument('--dataset', type=Path, help='inspect one run directory or one saved JSON run offline')
     choice.add_argument('--repeatability-history', action='store_true',
                         help='inspect only the last %d repeatability runs offline' % repeatability_report.HISTORY_LIMIT)
     parser.add_argument('--printer', type=int, help='optional numeric label, e.g. 1 or 2')
     parser.add_argument('--report', action='store_true', help='write a new private JSON file in ~')
     args = parser.parse_args(argv)
+    if args.host_only and (args.offline or args.report or args.printer is not None):
+        parser.error('--host-only cannot be combined with --offline, --printer or --report')
     if args.printer is not None and not 1 <= args.printer <= 99:
         parser.error('--printer takes a number from 1 to 99')
     report = dict(schema=1, check_version=__version__, runs=[])
@@ -184,6 +187,8 @@ def main(argv=None):
     if not (args.offline or args.dataset or args.repeatability_history):
         report['host'] = check_host.snapshot(warn=print)
         show_host(report['host'])
+        if args.host_only:
+            return 0
     print('Saved runs have their own settings. These results cannot verify print quality.')
     try:
         if args.dataset:
