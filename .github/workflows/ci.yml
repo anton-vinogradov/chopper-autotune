@@ -19,6 +19,13 @@ jobs:
       - run: shellcheck *.sh scripts/*.sh tests/*.sh
       - run: pip install -e . pytest jinja2
       - run: bash tests/fetch_klipper_sources.sh
+      - name: Fetch the KIAUH v6 menu for the extension test
+        if: matrix.python == '3.13'
+        run: |
+          git init "$RUNNER_TEMP/kiauh"
+          git -C "$RUNNER_TEMP/kiauh" fetch --depth=1 https://github.com/dw-0/kiauh.git 8f5b21280c1e6be6963a7add63484a35c49d8d94
+          git -C "$RUNNER_TEMP/kiauh" checkout FETCH_HEAD
+          echo "KIAUH_SRC_DIR=$RUNNER_TEMP/kiauh" >> "$GITHUB_ENV"
       - run: pytest -q tests
         env:
           CHOPPER_CONTRACT: '1'
