@@ -28,7 +28,7 @@ Before moving the printer, check the notes for [custom `G28`](docs/SETUP.md#homi
 
 Already running this version? [Check the macros](#usage). Otherwise, review the [prerequisites](#prerequisites) and wait for prints and measurements to finish. A paused print still counts as busy. Keep the print queue empty until setup finishes. Connect over SSH as the printer user. You need Git and a working local Moonraker.
 
-**Older installation?** Update through Moonraker while idle before running the commands below. Earlier installers may restart Klipper without asking. Moonraker can also restart services during updates.
+**Already have a clone without `scripts/get.sh`?** [Update through Moonraker](docs/SETUP.md#updates) while idle before running the installer. Older scripts can restart Klipper without asking. Moonraker may restart services during updates.
 
 <a name="check-before-installing"></a>
 
@@ -70,8 +70,6 @@ bash ~/chopper-autotune/install.sh
 ```sh
 bash ~/chopper-autotune/scripts/get.sh
 ```
-
-On older versions, update through Moonraker while idle, then run `install.sh`. Moonraker may restart services independently.
 
 Read the messages before agreeing to a restart. Press Enter to decline. To skip the question and leave services running, add `--no-restart`. [Resolve warnings](docs/SETUP.md#repair-an-interrupted-setup) first. If you postponed the restart, [restart only the active services](docs/SETUP.md#restart-services) when idle.
 
