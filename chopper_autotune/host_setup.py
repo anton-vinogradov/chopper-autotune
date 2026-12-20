@@ -220,8 +220,6 @@ def install_module(directory):
 
 def setup(action, repo=None):
     """Return whether the installed configuration passed the checks needed for a restart."""
-    if repo is not None and action != 'check':
-        raise ValueError('Only a preflight check can use a separate checkout.')
     repo = REPO if repo is None else repo
     safe = True
     home = Path.home()

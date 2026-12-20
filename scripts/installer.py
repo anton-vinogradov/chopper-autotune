@@ -243,7 +243,7 @@ def environment(check_idle):
     print('Python environment ready in', venv)
 
 
-def configure(args, check_idle, locks):
+def configure(args, repo, check_idle, locks):
     if args.action == 'install':
         try:
             environment(check_idle)
@@ -256,7 +256,7 @@ def configure(args, check_idle, locks):
         lock_results(locks)
     else:
         check_idle()
-    ready = host_setup.setup(args.action)
+    ready = host_setup.setup(args.action, repo=repo)
     print('Chopper integration %s.' % ('installed' if args.action == 'install' else 'removed'))
     if args.action == 'install':
         print('The running firmware may still report its previous settings.', flush=True)
@@ -295,7 +295,10 @@ def run(args):
     if target.is_symlink() and not target.exists():
         raise RuntimeError('Broken link at %s. Restore its target first.' % target)
     repo = target.resolve()
-    download = args.action in ('update', 'remove')
+    # KIAUH calls the freshly downloaded uninstall.sh. A previous release
+    # could restart Klipper without asking, even with --no-restart.
+    remove = args.action == 'uninstall' and bool(os.environ.get('CHOPPER_RESTART_FILE'))
+    download = args.action == 'update' or remove
     if not download and repo != ROOT:
         raise RuntimeError('The macros require ~/chopper-autotune. Link it to %s first.' % ROOT)
     print('Do not start a print or queue jobs during setup.', flush=True)
@@ -321,27 +324,29 @@ def run(args):
             return now
 
         if download:
-            remove = args.action == 'remove'
+            if not initial:
+                raise RuntimeError('Cannot confirm one active firmware and Moonraker instance. '
+                                   'Check the service names and paths in docs/SETUP.md.')
             update.prepare(repo, remove, check_idle)
             if target.resolve() != repo:
                 raise RuntimeError('The link at %s changed. Check its target.' % target)
-            script = 'uninstall.sh' if remove else 'install.sh'
+        if args.action == 'update':
             env = dict(os.environ, CHOPPER_LOCK_FDS=' '.join(map(str, locks.values())))
             flags = ['--no-restart'] if args.no_restart else ['--restart'] if args.restart else []
-            subprocess.run(['bash', repo / script, *flags], pass_fds=tuple(locks.values()),
+            subprocess.run(['bash', repo / 'install.sh', *flags], pass_fds=tuple(locks.values()),
                            env=env, check=True)
         else:
-            configure(args, check_idle, locks)
+            configure(args, repo, check_idle, locks)
 
 
 def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument('action', choices=('install', 'uninstall', 'update', 'remove'))
+    parser.add_argument('action', choices=('install', 'uninstall', 'update'))
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--no-restart', action='store_true')
     mode.add_argument('--restart', action='store_true')
     args = parser.parse_args()
-    script = 'uninstall.sh' if args.action in ('uninstall', 'remove') else 'install.sh'
+    script = {'install': 'install.sh', 'uninstall': 'uninstall.sh', 'update': 'get.sh'}[args.action]
     try:
         run(args)
     except (OSError, RuntimeError, subprocess.SubprocessError, ValueError, SystemExit) as error:

@@ -141,7 +141,7 @@ def test_local_checks_precede_sudo(local, monkeypatch, problem):
     assert files(local.home) == before and not local.calls
 
 
-@pytest.mark.parametrize('action', ['install', 'uninstall', 'update', 'remove'])
+@pytest.mark.parametrize('action', ['install', 'uninstall', 'update'])
 @pytest.mark.parametrize('state,paused', [('printing', False), ('paused', False), ('standby', True)])
 def test_no_restart_flag_cannot_bypass_a_job(local, action, state, paused, capsys):
     local.status['print_stats']['state'] = state
@@ -443,13 +443,12 @@ with installer.install_lock() as locks:
     return source
 
 
-def test_new_clone_repeat_and_removal_hold_the_same_locks(host, origin):
+def test_new_clone_and_repeat_hold_the_same_locks(host, origin):
     run('update', '--no-restart')
     host.results.mkdir()
     run('update', '--no-restart')
-    run('remove', '--no-restart')
     assert (host.home / 'ran').read_text().splitlines() == [
-        'install.sh --no-restart 1', 'install.sh --no-restart 2', 'uninstall.sh --no-restart 2']
+        'install.sh --no-restart 1', 'install.sh --no-restart 2']
     assert git(host.repo, 'status', '--porcelain') == ''
 
 
@@ -479,7 +478,8 @@ def test_update_preserves_symlink_and_fetches_main_regardless_of_upstream(host, 
 
 
 @pytest.mark.parametrize('problem', ['origin', 'branch', 'detached', 'ahead', 'modified', 'staged',
-                                     'untracked', 'merge', 'rebase', 'broken-link', 'root'])
+                                     'untracked', 'merge', 'rebase', 'broken-link', 'root',
+                                     'assume-unchanged', 'skip-worktree'])
 def test_unexpected_checkout_preserves_branch_and_all_user_files(host, origin, problem):
     repo = host.repo
     git(host.home, 'clone', str(origin), str(repo))
@@ -491,6 +491,10 @@ def test_unexpected_checkout_preserves_branch_and_all_user_files(host, origin, p
         git(repo, 'switch', '--detach')
     elif problem == 'ahead':
         git(repo, 'commit', '--allow-empty', '-m', 'local')
+    elif problem in ('skip-worktree', 'assume-unchanged'):
+        git(repo, 'update-index', '--' + problem, 'install.sh')
+        (repo / 'install.sh').write_text('echo local > "$HOME/ran"')
+        assert not git(repo, 'status', '--porcelain')
     elif problem == 'modified':
         (repo / 'child.py').write_text('edits')
     elif problem == 'staged':
@@ -602,3 +606,31 @@ def test_installer_loads_its_own_scripts_package(tmp_path):
                'runpy.run_path(sys.argv.pop(1), run_name="__main__")')
     subprocess.run([sys.executable, '-IB', '-c', command, tmp_path, entry, '--help'],
                    cwd=tmp_path, check=True)
+
+
+def test_kiauh_removes_an_older_release_without_running_its_uninstaller(host, origin, monkeypatch):
+    git(host.home, 'clone', str(origin), str(host.repo))
+    next_release(origin)
+    monkeypatch.setenv('CHOPPER_RESTART_FILE', str(host.home / 'services'))
+    monkeypatch.setattr(installer, 'ROOT', origin)
+    monkeypatch.setattr(installer.host_setup, 'REPO', origin)
+    moon = host.config / 'moonraker.conf'
+    moon.write_text('[update_manager chopper-autotune]\ntype: git_repo\n'
+                    f'path: {host.repo}\norigin: https://github.com/anton-vinogradov/chopper-autotune.git\n'
+                    'primary_branch: main\nmanaged_services: klipper\n[authorization]\ntrusted_clients: localhost\n')
+    previous = git(host.repo, 'rev-parse', 'HEAD')
+    run('uninstall', '--no-restart')
+    assert moon.read_text() == '[authorization]\ntrusted_clients: localhost\n'
+    assert not (host.home / 'ran').exists()
+    assert git(host.repo, 'rev-parse', 'HEAD') == previous
+    assert not host.calls
+
+
+def test_update_cannot_advance_without_confirming_the_active_instance(host, origin):
+    git(host.home, 'clone', str(origin), str(host.repo))
+    before = git(host.repo, 'rev-parse', 'HEAD')
+    next_release(origin)
+    host.ids.clear()
+    run('update', '--no-restart', error=1)
+    assert git(host.repo, 'rev-parse', 'HEAD') == before
+    assert not (host.home / 'ran').exists()

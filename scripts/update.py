@@ -25,6 +25,11 @@ def checkout(repo):
                       'rebase-apply', 'rebase-merge', 'BISECT_LOG', 'sequencer', 'index.lock'):
         if (git_dir / operation).exists():
             raise RuntimeError('Finish the Git operation in %s first (%s).' % (repo, operation))
+    # Git omits edits to these paths from status, even on a clean-looking branch.
+    entries = git(repo, 'ls-files', '-v', '-z').split('\0')
+    if any(entry and (entry[0] == 'S' or entry[0].islower()) for entry in entries):
+        raise RuntimeError('Git hides changes with skip-worktree or assume-unchanged. '
+                           'Check git ls-files -v in %s.' % repo)
     if git(repo, 'status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none'):
         raise RuntimeError('Local changes in %s. Review git status before updating.' % repo)
     return git(repo, 'rev-parse', '--verify', 'HEAD')
