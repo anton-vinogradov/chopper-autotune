@@ -279,3 +279,71 @@ def test_upgrade_only_replaces_an_unmodified_copy_of_the_previous_module(home, m
     setup.install_module(directory)
     assert module.is_symlink() == linked
     assert module.read_bytes() == (old if linked else setup.REPO / module.name).read_bytes()
+
+
+def old_update_config(home):
+    return ('[update_manager chopper-autotune]\r\ntype: git_repo\r\n'
+            f'path: {home / "source"}\r\n'
+            'origin: https://github.com/anton-vinogradov/chopper-autotune.git\r\n'
+            '# Leave this comment\r\nprimary_branch: main\r\nmanaged_services: klipper # kept\r\n')
+
+
+def test_moonraker_upgrades_only_the_original_section_once_through_a_link(home):
+    moon = home / 'printer_data/config/moonraker.conf'
+    target = home / 'moon.conf'
+    moon.rename(target)
+    moon.symlink_to(target)
+    original = old_update_config(home)
+    other = '[other]\r\nkey: value\r\n'
+    target.write_bytes((original + other).encode())
+    run(home, 'install')
+    expected = (original + f'virtualenv: {home / "source" / ".venv"}\r\n'
+                'requirements: requirements.txt\r\n'
+                'system_dependencies: scripts/system-dependencies.json\r\n' + other)
+    assert moon.is_symlink() and target.read_bytes() == expected.encode()
+    run(home, 'install')
+    assert target.read_bytes() == expected.encode()
+
+
+@pytest.mark.parametrize('upgraded', [False, True])
+def test_uninstall_accepts_both_stock_versions_and_keeps_moonraker_comments(home, upgraded):
+    moon = home / 'printer_data/config/moonraker.conf'
+    moon.write_bytes(old_update_config(home).encode())
+    if upgraded:
+        run(home, 'install')
+    run(home, 'uninstall')
+    assert moon.read_bytes() == b'# Leave this comment\r\n# kept\r\n'
+
+
+@pytest.mark.parametrize('change', ['managed_services: kalico', 'managed_services: klipper#2',
+                                    'managed_services: klipper\r\nchannel: dev',
+                                    'managed_services: klipper\r\n[update_manager chopper-autotune]'])
+def test_preserve_custom_update_settings_and_identify_conflict_before_uninstall(home, change):
+    cfg = home / 'printer_data/config'
+    moon = cfg / 'moonraker.conf'
+    custom = old_update_config(home).replace('managed_services: klipper', change).encode()
+    moon.write_bytes(custom)
+    notice = run(home, 'install')
+    assert str(moon) in notice and 'requirements: requirements.txt' in notice
+    assert moon.read_bytes() == custom
+    printer = (cfg / 'printer.cfg').read_bytes()
+    error = run(home, 'uninstall', success=False)
+    assert str(moon) in error and setup.UPDATE in error
+    assert moon.read_bytes() == custom and (cfg / 'printer.cfg').read_bytes() == printer
+
+
+def test_setup_marks_foreign_shell_as_unsafe_to_restart_and_keeps_it(home, monkeypatch):
+    monkeypatch.setattr(setup, 'REPO', home / 'source')
+    module = home / 'kalico/klippy/extras/gcode_shell_command.py'
+    module.write_text('import os\ncmd = os.path.expandvars("$HOME/bin/x")\n')
+    before = module.read_bytes()
+    assert setup.setup('install') is False
+    assert module.read_bytes() == before
+
+
+def test_setup_allows_restart_only_after_checking_the_configuration(home, monkeypatch):
+    monkeypatch.setattr(setup, 'REPO', home / 'source')
+    cfg = home / 'printer_data/config'
+    assert setup.setup('install') is True
+    (cfg / 'duplicate.cfg').write_text('[gcode_macro CHOPPER_TUNE]\n')
+    assert setup.setup('install') is False
