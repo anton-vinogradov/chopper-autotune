@@ -18,15 +18,63 @@
 
 ## Installation and removal
 
-Install and update only while idle. The macros use `~/chopper-autotune`. If you cloned elsewhere, make that path a symlink to your checkout. The installer looks for `~/klipper/klippy` or `~/kalico/klippy`. If both exist, select the active one. For example, for Kalico run `KLIPPY_DIR="$HOME/kalico/klippy" bash ~/chopper-autotune/install.sh`.
+Wait for prints and measurements to finish. A paused print still counts as busy. Don't queue jobs or start prints during setup. The scripts check again before changing files or restarting services, but they can't block a print from another program.
 
-After updating, run the installer again to refresh the bundled `gcode_shell_command.py`. It updates the original unmodified copy. If it prints a `diff -u` command, your version stays in place. Compare it before making any manual changes. Other macros may depend on it. Keeping an older module may cut off long plans in the console.
+Connect over SSH as the printer user. Run the scripts without `sudo`. They need Git, Python 3.9+, one printer in `~/printer_data/config` and a working local Moonraker. On Debian, the installer may request `sudo` to install `python3-venv` and `libopenblas-dev`. Restarting services also needs `sudo`.
 
-To uninstall, run `bash ~/chopper-autotune/uninstall.sh`. Keep the repo until you have checked all remaining includes. Datasets and the shared shell module stay in place. If you customized the Chopper menu or update section, save a copy and remove that section yourself before retrying.
+The macros use `~/chopper-autotune`. If the project lives elsewhere, make that path a symlink to its root. If both `~/klipper/klippy` and `~/kalico/klippy` exist, specify the active one for each command. For Kalico, prefix the command with `KLIPPY_DIR="$HOME/kalico/klippy"`.
 
-If there is no `printer.cfg`, the scripts keep both `chopper_autotune.cfg` and any old `chopper_force_move.cfg`. Check the includes in your main config and any files it loads. For installation, include `chopper_autotune.cfg` once. For removal, remove both includes before deleting the files or the checkout. Check your own `[force_move]` settings before restarting.
+### Choose a command
 
-Read the messages before restarting. Neither script restarts services. When idle, restart Klipper, Moonraker and KlipperScreen if installed. On a standard systemd host run `sudo systemctl restart klipper moonraker` and, if applicable, `sudo systemctl restart KlipperScreen`. After Klipper starts, wait ten seconds. Check for [macro name conflicts](#macro-name-conflicts) before using any Chopper command. Then check `CHOPPER_STATUS` and the More menu on the screen.
+The installer builds `.venv` and checks the imports and command line before editing the config. It adds `[include chopper_autotune.cfg]` at the top of `printer.cfg`. This enables `FORCE_MOVE` unless you override it in your own `[force_move]` section. The script needs your consent to [restart services](#restart-services). If KlipperScreen is installed, look for **More → Chopper** after restarting.
+
+- **First install** — follow the [quick start](../README.md#install).
+- **Local install or repair** — `bash ~/chopper-autotune/install.sh`.
+- **[Update](#updates) and install** — `bash ~/chopper-autotune/scripts/get.sh`.
+- **[Remove Chopper](#remove-chopper)** — `bash ~/chopper-autotune/uninstall.sh`.
+
+If Klipper loads a different main file and `printer.cfg` exists alongside it, setup stops. Check which file belongs to this printer. With no `printer.cfg`, review your main file and every file it loads. Include `chopper_autotune.cfg` exactly once. Check any old `chopper_force_move.cfg` and your own `[force_move]` before restarting.
+
+After installation the script runs `check.py --host-only`. It skips saved measurements, creates no report file and uploads nothing. A diagnostic warning doesn't undo the installation. Klipper may still report its previous settings until you restart it.
+
+### Updates
+
+- **From SSH**, `scripts/get.sh` checks the printer and your checkout before updating. It needs a clean `main` branch with `https://github.com/anton-vinogradov/chopper-autotune.git` as `origin`. It only updates by fast-forward, then runs `install.sh`. Local commits, untracked files or unfinished Git operations stop the update.
+- **From Moonraker**, update only while idle. Use this route if your copy has no `scripts/get.sh`. Updates in Mainsail or Fluidd follow Moonraker's own rules and may restart services. The command-line flags here don't apply. **Run `install.sh` afterwards** to refresh the CLI, `.venv/chopper-klippy` and the shared `gcode_shell_command.py`.
+
+The installer adds or updates the standard `[update_manager chopper-autotune]` section in `moonraker.conf`. Moonraker can then use `.venv`, `requirements.txt` and `scripts/system-dependencies.json` for dependencies. The standard section lists `managed_services: klipper`. Check the service name before updating Kalico through Moonraker.
+
+If you customized the section, the installer keeps it. Check the `Expected` and `Check option` messages. To manage dependencies through Moonraker, add any missing dependency options by hand, using the paths shown.
+
+If you see `diff -u`, the installer kept your shell module. Run that comparison first. The installer only replaces known, unchanged copies from earlier Chopper releases. Other macros may depend on how your module expands `$HOME`. Older modules may truncate long plans.
+
+### Restart services
+
+Read the output and resolve warnings first. A restart interrupts Klipper. Choose at most one flag.
+
+- With no flag, the script can ask for confirmation in the terminal. Type `y` to agree. Press Enter or wait 30 seconds to leave services running.
+- `--no-restart` skips the prompt and the restart. It still checks that the printer is idle.
+- `--restart` gives consent in advance. It skips only the question.
+
+Before restarting, the script rechecks printer state and service names. It uses `systemctl try-restart` on active services only. CI runs skip restarts.
+
+If you see `No services restarted`, check the updated files and wait for an idle printer. Use the printed command if the active services still match. Otherwise, check the service names and restart only the active firmware, Moonraker and any running KlipperScreen. If a restart failed, run the suggested `systemctl status` command and check each service before retrying.
+
+After installing or updating, let Klipper start and wait ten seconds. Check the console and display for `Clash` or other [macro name conflicts](#macro-name-conflicts) before any Chopper command, even a dry run. Then check `CHOPPER_STATUS` and the **More** menu.
+
+### Repair an interrupted setup
+
+If setup stopped, read the first error and check which files changed. The update may have changed the Git revision, packages or individual config files. Don't restart until you know which steps finished.
+
+- **Local changes or commits** — review `git -C ~/chopper-autotune status`, `git -C ~/chopper-autotune diff HEAD` and `git -C ~/chopper-autotune log -5 --oneline`. Keep a copy of your edits outside the project, including untracked files. Finish any Git operation and resolve the differences before updating.
+- **Failed Python setup**, `ModuleNotFoundError` or `ERROR: chopper-autotune is not installed` — fix the reported error. When idle, run `bash ~/chopper-autotune/install.sh --no-restart` from the copy you intend to use. Check the final output before restarting.
+- **Printer status unavailable** — check Moonraker, the active firmware and config paths.
+
+If Moonraker is unreachable and the firmware is already stopped, you can repair a local installation. Confirm the printer is idle and the paths are correct. Use `systemctl status klipper kalico` to verify that just one firmware service exists and it is `inactive`. Only then run `CHOPPER_CONFIRM_STOPPED=1 bash ~/chopper-autotune/install.sh --no-restart`. This leaves the project revision and services as they are. Check the config before starting the firmware yourself.
+
+### Remove Chopper
+
+Run `bash ~/chopper-autotune/uninstall.sh` while idle. If you customized the menu or update section, save a copy and remove only the Chopper section it names before retrying. Find and remove any remaining includes of `chopper_autotune.cfg` and `chopper_force_move.cfg` before deleting files or the checkout. Check your `[force_move]` settings before [restarting](#restart-services). The script leaves the shared shell module in place. Your measurements, save journal and backups remain in `~/printer_data/config/chopper-autotune/`.
 
 ## Usage
 
@@ -34,17 +82,13 @@ Wait for the print to finish. A paused print still counts as busy. Before moving
 
 Without `[virtual_sdcard]`, the tools check for a pause and wait for `idle_timeout` to report `Ready` or `Idle`. Gaps in an external stream of commands can look idle. Stop the sender first. Keep other jobs off the printer until the run ends.
 
-Follow the [quick start](../README.md) to check the printer and install the macros.
-
-The installer builds the Python environment first and changes the Klipper config only after that works. It expects one Klipper instance with its config in `~/printer_data/config`. It includes `chopper_autotune.cfg` on the first line of `printer.cfg`. That file also enables `FORCE_MOVE` (`[force_move]`): Klipper reads a `[force_move]` section of your own later, so yours still decides. CI runs it on clean Debian bookworm and trixie (amd64, and trixie on arm64).
-
 Only one Chopper command can control the printer or change the config at a time. If you see `Another chopper command is running`, wait for it to finish, including recovery. You can still check `CHOPPER_STATUS` or preview a plan with `DRY_RUN=1`. A preview prints in the console and leaves the previous log intact. On Kalico the plan uses the configured per-axis limits. The run checks the live limits.
 
 The launcher checks parameters before it opens a new log. For example, `CHOPPER_TUNE SPEED=60` needs `MOTOR=A` or `MOTOR=B`. The console explains the error. The previous log and `REVIEW` code stay available. After `started`, the tool still needs to check the printer and its drivers. A new measurement attempt in Tune, Collect, Current or Extruder cancels the previous code even if the run fails.
 
 `CHOPPER_STOP` requests a stop of the active measurement, including one started over SSH by the same user. It cannot interrupt a config upload or restart. Wait for recovery and check the log before moving. This guard does not block a print or commands from other software.
 
-Long commands run in the background and write their full output to `~/printer_data/config/chopper-autotune/<command>.log` (for example `tune.log`, `find-speed.log`). `CHOPPER_STATUS`, `CHOPPER_SAVE DRY_RUN=1` and `CHOPPER_ANALYZE` without `APPLY`/`SAVE` print straight to the console. If a macro prints `ERROR: chopper-autotune is not installed`, or a run fails with `ModuleNotFoundError` after an OS upgrade, run `bash ~/chopper-autotune/install.sh` again and read its last lines. Do not edit `install.sh` itself: Moonraker refuses to update a modified repo. If you already did, restore it with `git -C ~/chopper-autotune checkout -- install.sh`, then update and run `install.sh` again.
+Long commands run in the background and write their full output to `~/printer_data/config/chopper-autotune/<command>.log` (for example `tune.log`, `find-speed.log`). `CHOPPER_STATUS`, `CHOPPER_SAVE DRY_RUN=1` and `CHOPPER_ANALYZE` without `APPLY`/`SAVE` print straight to the console.
 
 ## Macro name conflicts
 
