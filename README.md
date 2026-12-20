@@ -28,6 +28,8 @@ Before moving the printer, check the notes for [custom `G28`](docs/SETUP.md#homi
 
 Already running this version? [Check the macros](#usage). Otherwise, review the [prerequisites](#prerequisites) and wait for prints and measurements to finish. A paused print still counts as busy. Connect to the printer host over SSH as your regular user.
 
+**Older installation?** Update through Moonraker while idle before running the commands below. Earlier installers may restart Klipper without asking. Moonraker can also restart services during updates.
+
 <a name="check-before-installing"></a>
 
 <details>
@@ -39,7 +41,7 @@ Clone once if `~/chopper-autotune` doesn't exist.
 git clone https://github.com/anton-vinogradov/chopper-autotune.git ~/chopper-autotune
 ```
 
-If an older installation lacks `check.py`, update through Moonraker while idle. Run the read-only check over SSH. It queries Moonraker at `127.0.0.1:7125` and reads saved runs without sending printer commands.
+Run the read-only check over SSH. It queries Moonraker at `127.0.0.1:7125` and reads saved runs without sending printer commands.
 
 ```sh
 python3 ~/chopper-autotune/check.py
