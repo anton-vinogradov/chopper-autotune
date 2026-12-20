@@ -589,3 +589,16 @@ def test_existing_scan_can_be_reopened_after_reinstall_and_removal(local, capsys
         assert files(scan) == original
         assert check(['--dataset', str(scan)]) == 0
         assert 'One speed cannot show' in capsys.readouterr().out
+
+
+def test_installer_loads_its_own_scripts_package(tmp_path):
+    # A regular package on the system path wins over a namespace package,
+    # even with the project root first and Python's isolated mode enabled.
+    package = tmp_path / 'scripts'
+    package.mkdir()
+    (package / '__init__.py').write_text('raise RuntimeError("foreign scripts package")')
+    entry = ROOT / 'scripts/installer.py'
+    command = ('import runpy, sys; sys.path.insert(0, sys.argv.pop(1)); '
+               'runpy.run_path(sys.argv.pop(1), run_name="__main__")')
+    subprocess.run([sys.executable, '-IB', '-c', command, tmp_path, entry, '--help'],
+                   cwd=tmp_path, check=True)
