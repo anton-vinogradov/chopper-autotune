@@ -1,0 +1,13 @@
+{
+  "metadata": {
+    "index": 17,
+    "module": "chopper_autotune_extension",
+    "display_name": "Chopper Autotune",
+    "description": [
+      "Use accelerometer readings to tune TMC chopper registers.",
+      "Requires one idle printer with Klipper and Moonraker. Keep the print queue empty during setup."
+    ],
+    "repo": "https://github.com/anton-vinogradov/chopper-autotune",
+    "updates": true
+  }
+}
