@@ -112,12 +112,12 @@ def menu(host, monkeypatch):
             return subprocess.CompletedProcess(cmd, 0, stdout=result)
         assert env['KLIPPY_DIR'] == str(klippy.resolve())
         if cmd[0] == 'bash':
-            assert cmd[1:] == [str(state.source / 'scripts/get.sh'), '--no-restart']
+            assert cmd[2:] == ['--no-restart']
+            if cmd[1] == str(state.source / 'uninstall.sh'):
+                return invoke(['installer.py', 'uninstall', cmd[-1]], env)
+            assert cmd[1] == str(state.source / 'scripts/get.sh')
             return invoke(['installer.py', 'update', cmd[-1]], env)
         assert cmd[:2] == [sys.executable, '-IB']
-        if cmd[2] == str(state.source / 'scripts/installer.py'):
-            assert cmd[3:] == ['remove', '--no-restart']
-            return invoke(cmd[2:], env)
         assert Path(cmd[2]).name == 'restart.py' and cmd[3] == str(state.source)
         with patch.dict(os.environ, env), patch.object(sys, 'argv', cmd[2:]), patch.object(sys, 'path', sys.path.copy()):
             try:

@@ -30,7 +30,7 @@ Git, Python 3.9 or newer and one active pair of `klipper.service` and
 `moonraker.service`. KIAUH must find `~/klipper/klippy/extras`.
 Both `printer.cfg` and `moonraker.conf` must be in `~/printer_data/config`.
 Moonraker must answer on `127.0.0.1:7125`. For a separate Kalico tree, see
-[manual setup with KLIPPY_DIR](../../docs/SETUP.md#choose-a-command).
+[manual setup with KLIPPY_DIR](../../docs/SETUP.md#installation-and-removal).
 Chopper supports one printer per host.
 
 Wait for the print and any measurements to finish. Keep the queue empty until
@@ -54,8 +54,8 @@ temporary copy of Chopper's `main` branch from GitHub, including removal.
 - **Install** creates or refreshes `~/chopper-autotune` and the printer integration.
 - **Update** needs an existing checkout. Both actions use `scripts/get.sh --no-restart`.
   An existing checkout must be clean and allow a fast-forward to `main`.
-- **Remove** asks for confirmation before running the checked installation's
-  `uninstall.sh`. It keeps the checkout, shared shell module, backups and
+- **Remove** asks for confirmation before running `uninstall.sh` from the temporary
+  copy. Older uninstallers can restart Klipper without asking. Removal keeps the checkout, shared shell module, backups and
   `~/printer_data/config/chopper-autotune/`, including `last-save.json` and all measurements.
   Removing the test copy of KIAUH leaves the printer integration in place.
 

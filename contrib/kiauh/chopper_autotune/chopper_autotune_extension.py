@@ -17,7 +17,7 @@ from utils.instance_utils import get_instances
 from utils.sys_utils import run
 
 PROJECT = 'https://github.com/anton-vinogradov/chopper-autotune'
-SETUP = PROJECT + '/blob/main/docs/SETUP.md#choose-a-command'
+SETUP = PROJECT + '/blob/main/docs/SETUP.md#installation-and-removal'
 
 
 def _target() -> Path:
@@ -111,11 +111,8 @@ class ChopperAutotuneExtension(BaseExtension):
                     raise RuntimeError('The firmware changed during download. Check the active instance.')
                 ready = Path(temp) / 'services'
                 env = dict(os.environ, KLIPPY_DIR=str(klippy), CHOPPER_RESTART_FILE=str(ready))
-                if action == 'Remove':
-                    command = [sys.executable, '-IB', str(source / 'scripts/installer.py'), 'remove']
-                else:
-                    command = ['bash', str(source / 'scripts/get.sh')]
-                run([*command, '--no-restart'], env=env, check=True)
+                script = 'uninstall.sh' if action == 'Remove' else 'scripts/get.sh'
+                run(['bash', str(source / script), '--no-restart'], env=env, check=True)
                 if action == 'Remove':
                     Logger.print_info('Kept ~/chopper-autotune, the shared shell module, backups '
                                       'and ~/printer_data/config/chopper-autotune/ with all measurements.')
