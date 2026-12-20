@@ -26,7 +26,7 @@ Before moving the printer, check the notes for [custom `G28`](docs/SETUP.md#homi
 
 ## Install
 
-Already running this version? [Check the macros](#usage). Otherwise, review the [prerequisites](#prerequisites) and wait for prints and measurements to finish. A paused print still counts as busy. Connect to the printer host over SSH as your regular user.
+Already running this version? [Check the macros](#usage). Otherwise, review the [prerequisites](#prerequisites) and wait for prints and measurements to finish. A paused print still counts as busy. Keep the print queue empty until setup finishes. Connect over SSH as the printer user. You need Git and a working local Moonraker.
 
 **Older installation?** Update through Moonraker while idle before running the commands below. Earlier installers may restart Klipper without asking. Moonraker can also restart services during updates.
 
@@ -51,7 +51,7 @@ python3 ~/chopper-autotune/check.py
 
 </details>
 
-**Choose one command.** The installer adds the macros to `printer.cfg` and enables `FORCE_MOVE` unless you've overridden it. You'll restart services manually.
+**Choose one command.** The installer adds the macros to `printer.cfg` and enables `FORCE_MOVE` unless you've overridden it. It may ask for `sudo` to install packages. Restarting services requires separate consent.
 
 **First install** if you don't have `~/chopper-autotune` yet
 
@@ -59,13 +59,21 @@ python3 ~/chopper-autotune/check.py
 git clone https://github.com/anton-vinogradov/chopper-autotune.git ~/chopper-autotune && bash ~/chopper-autotune/install.sh
 ```
 
-**Existing clone** after the optional check or a [Moonraker update](docs/SETUP.md#installation-and-removal)
+**Existing clone** after the optional check, for repair or after a [Moonraker update](docs/SETUP.md#updates)
 
 ```sh
 bash ~/chopper-autotune/install.sh
 ```
 
-Read the installer output. On a custom setup, [check the service names](docs/SETUP.md#installation-and-removal) first. While idle, restart the running services with `sudo systemctl restart klipper moonraker`. If KlipperScreen is running, also run `sudo systemctl restart KlipperScreen`.
+**Update a clean main branch and reinstall** if you already have this script
+
+```sh
+bash ~/chopper-autotune/scripts/get.sh
+```
+
+On older versions, update through Moonraker while idle, then run `install.sh`. Moonraker may restart services independently.
+
+Read the messages before agreeing to a restart. Press Enter to decline. To skip the question and leave services running, add `--no-restart`. [Resolve warnings](docs/SETUP.md#repair-an-interrupted-setup) first. If you postponed the restart, [restart only the active services](docs/SETUP.md#restart-services) when idle.
 
 ## Usage
 
