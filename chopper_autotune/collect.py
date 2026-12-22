@@ -1523,6 +1523,9 @@ def refuse_after_shutdown(error: Exception):
                               'FIRMWARE_RESTART' % cause)
 
 
+MAX_CONSECUTIVE_OVERFLOWS = 4
+
+
 def measure_move(hw: Hardware, ds: Dataset, args, record: dict, speed: float, cruise: float,
                  travel: float, direction: int, accel: float, motion: 'ForceMove',
                  attempts: int = 2) -> dict:
@@ -1530,9 +1533,10 @@ def measure_move(hw: Hardware, ds: Dataset, args, record: dict, speed: float, cr
     duration.
 
     motion is called before each attempt: a retry re-runs the physical move, so drift
-    accounting must see it too; it hears of each failed attempt (motion.failed).
+    accounting must see it too; it hears of each failed motion attempt (motion.failed).
     """
     duration = travel / speed + speed / accel
+    retried_overflows = 0
     for attempt in range(1, attempts + 1):
         try:
             motion(direction, travel)
@@ -1548,8 +1552,15 @@ def measure_move(hw: Hardware, ds: Dataset, args, record: dict, speed: float, cr
                 sliced = window(data, *steady)
                 if len(sliced) < MIN_STEADY_SAMPLES:
                     raise ValueError('only %d samples in the steady window' % len(sliced))
+                if (lost and hw is not None and getattr(hw, 'kl', None) is not None
+                        and hasattr(hw.kl, 'homed_axes') and hasattr(motion, 'drives')
+                        and not set('xy') <= set(hw.kl.homed_axes())):
+                    motion.failed(ValueError('%d accelerometer overflow(s)' % lost))
                 if lost and attempt < attempts:
-                    raise ValueError('%d accelerometer overflow(s)' % lost)
+                    retried_overflows += lost
+                    print('  %s: %d accelerometer overflow(s) on attempt %d/%d, retrying'
+                          % (record.get('id', 'move'), lost, attempt, attempts))
+                    continue
                 record['steady'] = [round(steady[0], 6), round(steady[1], 6)]
                 record['score'] = vibration_score(sliced, 0.0)
                 if lost:
@@ -1558,16 +1569,33 @@ def measure_move(hw: Hardware, ds: Dataset, args, record: dict, speed: float, cr
             record['score'].update(transients(data))
             if args.raw:
                 record['raw'] = ds.store_raw_samples(record['id'], data)
+            if attempt > 1:
+                record['attempts'] = attempt
+            if retried_overflows:
+                record['retried_overflows'] = retried_overflows
             record['status'] = 'ok'
             break
         except (KlippyError, TimeoutError, ValueError, OSError) as e:
             refuse_after_shutdown(e)
             motion.failed(e)
             if attempt == attempts:
+                if attempt > 1:
+                    record['attempts'] = attempt
+                if retried_overflows:
+                    record['retried_overflows'] = retried_overflows
                 record['status'] = 'failed'
                 record['error'] = str(e)
                 print('  %s failed: %s' % (record['id'], e))
     ds.append(record)
+    if attempts > 1 and hasattr(ds, '_consecutive_overflows'):
+        if record.get('status') == 'ok' and record.get('score', {}).get('overflows'):
+            ds._consecutive_overflows += 1
+            if ds._consecutive_overflows >= MAX_CONSECUTIVE_OVERFLOWS:
+                raise RunStopped('Accelerometer overflowed on %d consecutive moves (last %s). '
+                                 'Check the sensor connection and bus load before retrying.'
+                                 % (ds._consecutive_overflows, record.get('id', 'move')))
+        elif record.get('status') == 'ok':
+            ds._consecutive_overflows = 0
     return record
 
 
@@ -2050,32 +2078,84 @@ def validate_top(hw: Hardware, ds: Dataset, args, speeds: 'list[int]', travel: f
     max_validated = MAX_VALIDATE_ROUNDS * max(args.validate, 0)
     ok = failed = 0
     # Include the search moves just taken, so only missing moves are repeated.
-    done = done | ds.done_ids()
+    done = set(done) | ds.done_ids()
+    pending_moves = ds.pending_moves() if hasattr(ds, 'pending_moves') and done else {}
+
+    def combo_complete(combo: tmc.Chopper) -> bool:
+        return all(measurement_id(combo, speed, i, d) in done
+                   for speed in speeds for i in range(args.iterations, val_limit) for d in (1, -1))
+
+    raw_rounds = ds.manifest().get('validation_rounds') if hasattr(ds, 'manifest') else None
+    stored_rounds = []
+    if isinstance(raw_rounds, list):
+        for entry in raw_rounds:
+            if isinstance(entry, list):
+                parsed = []
+                for fields in entry:
+                    if isinstance(fields, dict):
+                        try:
+                            combo = tmc.Chopper(**fields)
+                        except TypeError:
+                            continue
+                        if not space.outside(combo) and not hearing.skips(combo, hw.driver):
+                            parsed.append(combo)
+                if parsed:
+                    stored_rounds.append(parsed)
+
     ranked = rank(aggregate(ds, False, args.trim), hw.driver, hearing, space)
-    validated = {
-        entry['chopper'] for entry in ranked
-        if all(measurement_id(entry['chopper'], speed, i, d) in done
-               for speed in speeds for i in range(args.iterations, val_limit) for d in (1, -1))
-    }
-    for _ in range(MAX_VALIDATE_ROUNDS):
+    validated = {entry['chopper'] for entry in ranked if combo_complete(entry['chopper'])}
+
+    def measure_round(round_combos: 'list[tmc.Chopper]') -> bool:
+        nonlocal ok, failed
+        remaining = [combo for combo in round_combos if not combo_complete(combo)]
+        if remaining:
+            print('Validating %d candidate(s) with %d extra iterations each'
+                  % (len(remaining), VALIDATE_EXTRA_ITERATIONS))
+        for combo in round_combos:
+            if combo_complete(combo):
+                validated.add(combo)
+                continue
+            if len(validated) >= max_validated:
+                break
+            combo_ok, combo_failed, _, _ = measure_combo(
+                hw, ds, args, combo, speeds, val_limit, 0,
+                travel, accel, done, motion, pending_moves)
+            ok += combo_ok
+            failed += combo_failed
+            if combo_failed:
+                print('Could not finish the repeat measurements for %s' % combo.label())
+                return False
+            for speed in speeds:
+                for i in range(args.iterations, val_limit):
+                    for d in (1, -1):
+                        done.add(measurement_id(combo, speed, i, d))
+            validated.add(combo)
+        return True
+
+    for round_combos in stored_rounds[:MAX_VALIDATE_ROUNDS]:
+        if not measure_round(round_combos):
+            return ok, failed, None, {}
+
+    if stored_rounds:
+        rounds_used = min(len(stored_rounds), MAX_VALIDATE_ROUNDS)
+    elif validated and args.validate > 0:
+        rounds_used = min(MAX_VALIDATE_ROUNDS, math.ceil(len(validated) / args.validate))
+    else:
+        rounds_used = 0
+
+    while rounds_used < MAX_VALIDATE_ROUNDS:
         ranked = rank(aggregate(ds, False, args.trim), hw.driver, hearing, space)
         budget = max(0, max_validated - len(validated))
         pending = [entry['chopper'] for entry in ranked[:args.validate]
                    if entry['chopper'] not in validated][:budget]
         if not pending:
             break
-        print('Validating %d candidate(s) with %d extra iterations each'
-              % (len(pending), VALIDATE_EXTRA_ITERATIONS))
-        for combo in pending:
-            combo_ok, combo_failed, _, _ = measure_combo(
-                hw, ds, args, combo, speeds, val_limit, 0,
-                travel, accel, done, motion)
-            ok += combo_ok
-            failed += combo_failed
-            if combo_failed:
-                print('Could not finish the repeat measurements for %s' % combo.label())
-                return ok, failed, None, {}
-            validated.add(combo)
+        stored_rounds.append(pending)
+        if hasattr(ds, 'update_manifest'):
+            ds.update_manifest(validation_rounds=[[c.fields() for c in r] for r in stored_rounds])
+        rounds_used += 1
+        if not measure_round(pending):
+            return ok, failed, None, {}
     ranked = rank(aggregate(ds, False, args.trim), hw.driver, hearing, space)
     winner = next((entry['chopper'] for entry in ranked if entry['chopper'] in validated), None)
     rounds = {}
@@ -2214,18 +2294,23 @@ def motion_text(manifest: dict) -> str:
 
 
 def refuse_other_motion(stored: dict, run: dict):
-    """A rail's dataset resumes on the drivers it measured, moved the way it moved them: a
-    rail's G1 runs every motor of it, one motor's FORCE_MOVE that one. A dataset that
-    records no motion is one motor's, as every dataset from before rails (run: the manifest
-    this run records). One motor's dataset resumed by one motor's run is not compared, as
-    before rails (decision 19)."""
-    if 'stepper' not in stored or 'rail' not in (stored.get('motion'), run.get('motion')):
-        return
-    if (stored.get('motion'), measured_steppers(stored)) != (run.get('motion'), measured_steppers(run)):
-        # the action first: the display shows its first characters (failure_display)
-        raise SystemExit('start a new dataset (no DATASET=): this one moved %s, this run moves %s, '
-                         'and the two would mix under one combination'
-                         % (motion_text(stored), motion_text(run)))
+    """A dataset resumes only on the exact motor or rail it measured, moved the way it moved
+    them: mixing two motors into one dataset could save untested registers onto the first."""
+    if 'stepper' in stored and 'stepper' in run:
+        if (stored.get('motion'), measured_steppers(stored)) != (run.get('motion'), measured_steppers(run)):
+            hint = ('; use SEED_FROM= to start another motor from that dataset'
+                    if stored.get('stepper') != run.get('stepper') else '')
+            # the action first: the display shows its first characters (failure_display)
+            raise SystemExit('start a new dataset (no DATASET=): this one moved %s, this run moves %s, '
+                             'and the two would mix under one combination%s'
+                             % (motion_text(stored), motion_text(run), hint))
+    if stored.get('axis') is not None and run.get('axis') is not None and stored['axis'] != run['axis']:
+        raise SystemExit('start a new dataset (no DATASET=): dataset is for motor %s, this run is for '
+                         'motor %s; use SEED_FROM= to start another motor from that dataset'
+                         % (motor_label(stored['axis']), motor_label(run['axis'])))
+    if stored.get('driver') is not None and run.get('driver') is not None and stored['driver'] != run['driver']:
+        raise SystemExit('start a new dataset (no DATASET=): dataset measured TMC%s, this run has TMC%s'
+                         % (stored['driver'], run['driver']))
 
 
 def check_resume(manifest: dict, speeds: 'list[int]', accel: float, measure_time: float,
@@ -2479,6 +2564,13 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
                              'or start a new dataset')
         done = ds.done_ids()
         n_moves += extra_moves_on_resume(ds, args, plan, done, space)
+        same_validation_basis = (
+            validation_incomplete(previous)
+            and all(previous.get(k) == manifest.get(k)
+                    for k in ('ranges', 'max_hysteresis', 'audible_khz', 'audible_weight',
+                              'skip_audible', 'trim', 'iterations')))
+        if not same_validation_basis:
+            ds.drop_manifest('validation_rounds')
         # A stopped resume must not leave the previous winner available for saving.
         ds.update_manifest(total_moves=n_moves, winner=None, kept=False, tune_comparison=None,
                            final_rounds=None, descent_start=saved_start.fields() if saved_start else None,
@@ -2521,6 +2613,8 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
 
     if not failed and (winner is not None or (not args.validate and args.search == 'descent')):
         report_winner(hw, ds, args, screen, max(10, args.validate), winner, rounds)
+    if not failed and (not args.validate or winner is not None):
+        ds.drop_manifest('validation_rounds')
     ds.update_manifest(cleanup_complete=True)
     print('Done in %dm: %d ok, %d failed -> %s' % ((time.time() - started) // 60, ok, failed, root))
     if validation_incomplete(ds.manifest()):

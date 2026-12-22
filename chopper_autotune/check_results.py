@@ -128,6 +128,13 @@ def _moves(root, driver, scan, report):
                 overflow = score.get('overflows', 0)
                 if type(overflow) is not int or overflow < 0:
                     raise ValueError
+                retried = row.get('retried_overflows', 0)
+                attempts = row.get('attempts', 1)
+                if (type(retried) is not int or retried < 0
+                        or type(attempts) is not int or attempts < 1):
+                    raise ValueError
+                if retried:
+                    quality['overflow_flags'] += 1
                 clicks = score.get('clicks')
                 if clicks is not None and (type(clicks) is not int or not 0 <= clicks <= 1e9):
                     raise ValueError
