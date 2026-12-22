@@ -23,6 +23,8 @@ Guidelines for maintainers and coding agents working on `chopper-autotune`.
 
 ## Verification and landing changes
 
+- **Single-guarantee regression tests:** add a dedicated test for every bug fix or behavior change. Confirm the test fails before the fix and passes after it.
+- **Deterministic logic and tests:** sort tie-breakers, file walks, and set iterations explicitly. Verify order independence in [`tests/test_determinism.py`](tests/test_determinism.py) across CI `PYTHONHASHSEED` values.
 - **Shell scripts:** run `shellcheck *.sh scripts/*.sh tests/*.sh` after editing any `.sh` file.
 - **Contract test suite:** fetch pinned Klipper, Kalico, and Beacon modules once with `bash tests/fetch_klipper_sources.sh`. Run `CHOPPER_CONTRACT=1 pytest -q tests`, including [`tests/test_reference.py`](tests/test_reference.py), [`tests/test_docs_images.py`](tests/test_docs_images.py), and [`tests/test_release.py`](tests/test_release.py).
 - **Single-motor golden references:** [`tests/test_single_motor_scripts.py`](tests/test_single_motor_scripts.py) normalizes `__version__` as `<version>`, so version bumps do not need re-recording. When intentionally changing single-motor G-code or output, commit first, verify `python3 tests/record_single_motor_scripts.py --check $(git merge-base HEAD origin/main)`, then run `python3 tests/record_single_motor_scripts.py HEAD`.

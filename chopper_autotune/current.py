@@ -581,7 +581,7 @@ def current_tune(kl: Klippy, args) -> int:
                 threshold = bisect_threshold(holds, args.min_current, configured[m],
                                              args.resolution)
             thresholds[m] = threshold
-            recommended[m] = min(configured[m], round(threshold * args.margin, 2))
+            recommended[m] = min(configured[m], math.ceil(threshold * args.margin * 100 - 1e-9) / 100)
             print('  skip threshold ~%s A -> recommended run_current %s A (%.1fx margin)'
                   % (amps_text(threshold), amps_text(recommended[m]), args.margin))
             screen.update('Chopper: %s current %.2fA' % (label, recommended[m]), force=True,

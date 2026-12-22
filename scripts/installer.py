@@ -89,8 +89,10 @@ def services(include_stopped=False):
             continue
         # KIAUH allows named instances as well as numbers. Its reserved
         # suffixes belong to helpers such as klipper_mcu and moonraker-obico.
-        instance = re.fullmatch(r'(?:klipper|kalico|moonraker)(?:[_@-]([a-zA-Z0-9]+)|\d+)', name)
-        if instance and instance[1] not in ('mcu', 'obico', 'bambu', 'companion', 'hmi'):
+        instance = re.fullmatch(r'(?:klipper|kalico|moonraker)(?:[_@-]([a-zA-Z0-9_-]+)|\d+)', name)
+        helpers = ('mcu', 'obico', 'bambu', 'companion', 'hmi',
+                   'telegram', 'telegram-bot', 'screen', 'timelapse')
+        if instance and instance[1] not in helpers:
             raise RuntimeError('Found %s. Chopper supports one printer only.' % name)
         if name in ('klipper', 'kalico', 'moonraker', 'KlipperScreen'):
             units[name] = (fields.get('ActiveState'), int(fields.get('MainPID', -1)))

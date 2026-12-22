@@ -8,6 +8,7 @@ import posixpath
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 from . import tmc
 from .klippy import PRINT_FIELDS, print_job_active
@@ -100,8 +101,12 @@ class Moonraker:
     def upload_config(self, name: str, content: str):
         # the folder goes in its own field: Moonraker creates a folder it names there, while
         # a folder in the file name has to exist
+        if any(ch in name for ch in ('\r', '\n', '"', '\\')):
+            raise MoonrakerError('invalid config filename %r' % name)
         folder, filename = posixpath.split(name)
-        boundary = '----chopper-autotune-boundary'
+        boundary = '----chopper-autotune-' + uuid.uuid4().hex
+        while boundary in content or boundary in name:
+            boundary = '----chopper-autotune-' + uuid.uuid4().hex
         fields = [('root', 'config')] + ([('path', folder)] if folder else [])
         body = ''.join(['--%s\r\nContent-Disposition: form-data; name="%s"\r\n\r\n%s\r\n'
                         % (boundary, field, value) for field, value in fields] + [
@@ -132,5 +137,5 @@ class Moonraker:
         try:
             with urllib.request.urlopen(req, timeout=self.timeout) as resp:
                 resp.read()
-        except OSError as e:
+        except (http.client.HTTPException, OSError) as e:
             raise MoonrakerError('cannot delete %s: %s' % (name, e)) from e

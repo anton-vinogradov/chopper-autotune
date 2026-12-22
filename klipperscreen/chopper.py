@@ -97,12 +97,20 @@ class Panel(ScreenPanel):
     def explain_unavailable(self, widget, reason):
         self.status.set_markup("<span size='large'>" + GLib.markup_escape_text(reason) + "</span>")
 
+    def _close_restore_menu(self):
+        menu = getattr(self, "restore_menu", None)
+        if menu is not None and menu.get_visible():
+            menu.hide()
+            self.advanced_button.show()
+            self.grid.show()
+
     def activate(self):
         """Called whenever the panel is (re)shown — recompute the marks and the idle
         table from the live config, not from whatever was true when it was built."""
-        self.verify_request = None
+        self.verify_request = self.undo_request = None
         if self.results_open:
             self.hide_results()
+        self._close_restore_menu()
         self.refresh_operation(force=True)
         if self.refresh_timer is None:
             self.refresh_timer = GLib.timeout_add_seconds(1, self.refresh_operation)
@@ -442,6 +450,7 @@ class Panel(ScreenPanel):
         self.verify_request = None
         if self.refuse_replaced("CHOPPER_STOP"):
             return
+        self._close_restore_menu()
         # no widget: Stop never waits busy for the answer, a second tap still goes out
         self._screen._send_action(None, "printer.gcode.script", {"script": "CHOPPER_STOP"})
         # the job undoes its changes before exiting (~10 s), so give immediate feedback

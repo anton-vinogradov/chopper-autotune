@@ -145,7 +145,13 @@ def check_bounds(args):
 def check_belts(args):
     if not math.isfinite(args.tolerance) or args.tolerance <= 0:
         raise SystemExit('TOLERANCE must be a positive percentage.')
-    if not args.sweep:
+    if args.sweep:
+        if (not math.isfinite(args.min_freq) or not math.isfinite(args.max_freq)
+                or args.min_freq <= 0 or args.min_freq >= args.max_freq):
+            raise SystemExit('Use 0 < MIN_FREQ < MAX_FREQ in Hz for SWEEP=1.')
+        if not math.isfinite(args.hz_per_sec) or args.hz_per_sec <= 0:
+            raise SystemExit('HZ_PER_SEC must be positive for SWEEP=1.')
+    else:
         if args.plucks < 2:
             raise SystemExit('PLUCKS must allow at least two attempts per belt.')
         if args.span is not None and (not math.isfinite(args.span) or args.span <= 0

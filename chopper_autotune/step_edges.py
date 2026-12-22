@@ -6,11 +6,13 @@ from .klippy import KlippyError
 
 
 def _mcu(pin):
-    """The STEP pin can be inverted and can belong to a secondary MCU."""
-    match = re.fullmatch(r'\s*!?\s*(?:([^:\s!^~]+)\s*:\s*)?[^:\s!^~]+\s*', pin)
+    """The STEP pin can be inverted before the MCU or before the pin name."""
+    match = re.fullmatch(
+        r'\s*(?:!\s*(?:([^:\s!^~]+)\s*:\s*)?|([^:\s!^~]+)\s*:\s*!?\s*)?[^:\s!^~]+\s*',
+        pin)
     if not match:
         raise ValueError
-    name = match.group(1)
+    name = match.group(1) or match.group(2)
     return 'mcu ' + name if name and name != 'mcu' else 'mcu'
 
 
