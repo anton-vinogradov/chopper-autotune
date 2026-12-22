@@ -634,3 +634,116 @@ def test_update_cannot_advance_without_confirming_the_active_instance(host, orig
     run('update', '--no-restart', error=1)
     assert git(host.repo, 'rev-parse', 'HEAD') == before
     assert not (host.home / 'ran').exists()
+
+
+def bootstrap_tools(home: Path, origin: Path, *, fail_installer: bool = False,
+                    as_root: bool = False, dirty_clone: bool = False):
+    """Wrap git and python3 on PATH so piped scripts/get.sh runs offline against origin."""
+    bindir = home / 'test-bin'
+    bindir.mkdir(exist_ok=True)
+    real_git = shutil.which('git')
+    url = 'https://github.com/anton-vinogradov/chopper-autotune.git'
+    git_wrapper = bindir / 'git'
+    git_wrapper.write_text(f'''#!{sys.executable} -IB
+from pathlib import Path
+import subprocess
+import sys
+
+args = sys.argv[1:]
+with open({str(home / 'git-calls')!r}, 'a', encoding='utf-8') as log:
+    print(' '.join(args), file=log)
+if 'remote' in args and 'get-url' in args:
+    print({url!r})
+    raise SystemExit(0)
+mapped = [{str(origin)!r} if arg == {url!r} else arg for arg in args]
+code = subprocess.call([{real_git!r}, *mapped])
+if code == 0 and 'clone' in args and {dirty_clone!r}:
+    (Path(mapped[-1]) / 'untracked').write_text('tampered')
+raise SystemExit(code)
+''')
+    git_wrapper.chmod(0o755)
+
+    py_wrapper = bindir / 'python3'
+    py_wrapper.write_text(f'''#!{sys.executable} -IB
+from pathlib import Path
+import sys
+
+assert sys.argv[1] == '-IB'
+with open({str(home / 'installer-calls')!r}, 'a', encoding='utf-8') as log:
+    print(Path(sys.argv[2]).parent.parent.name, *sys.argv[3:], 'eof=' + str(sys.stdin.read() == ''), file=log)
+raise SystemExit(1 if {fail_installer!r} else 0)
+''')
+    py_wrapper.chmod(0o755)
+
+    if as_root:
+        id_wrapper = bindir / 'id'
+        id_wrapper.write_text('#!/bin/sh\necho 0\n')
+        id_wrapper.chmod(0o755)
+    return bindir
+
+
+def test_piped_get_script_bootstraps_and_cleans_temporary_clone(host, origin):
+    shutil.copytree(ROOT / 'scripts', origin / 'scripts')
+    git(origin, 'add', '.')
+    git(origin, 'commit', '-m', 'add installer scripts')
+    tmp_root = host.home / 'tmp'
+    tmp_root.mkdir()
+    bindir = bootstrap_tools(host.home, origin)
+    env = dict(os.environ, HOME=str(host.home), TMPDIR=str(tmp_root),
+               PATH=f"{bindir}:{os.environ['PATH']}")
+    script = (ROOT / 'scripts/get.sh').read_text(encoding='utf-8')
+
+    result = subprocess.run(['bash', '-s', '--', '--no-restart'], input=script,
+                            text=True, capture_output=True, env=env)
+    assert result.returncode == 0, result.stderr
+    assert (host.home / 'installer-calls').read_text().splitlines() == [
+        'source update --no-restart eof=True']
+    assert list(tmp_root.iterdir()) == []
+
+    bootstrap_tools(host.home, origin, fail_installer=True)
+    failed = subprocess.run(['bash'], input=script, text=True, capture_output=True, env=env)
+    assert failed.returncode == 1
+    assert list(tmp_root.iterdir()) == []
+
+
+def test_piped_get_script_rejects_unverified_clone_and_cleans_up(host, origin):
+    tmp_root = host.home / 'tmp'
+    tmp_root.mkdir()
+    bindir = bootstrap_tools(host.home, origin, dirty_clone=True)
+    env = dict(os.environ, HOME=str(host.home), TMPDIR=str(tmp_root),
+               PATH=f"{bindir}:{os.environ['PATH']}")
+    script = (ROOT / 'scripts/get.sh').read_text(encoding='utf-8')
+    result = subprocess.run(['bash', '-s', '--', '--no-restart'], input=script,
+                            text=True, capture_output=True, env=env)
+    assert result.returncode == 1
+    assert 'Could not verify the downloaded Chopper main branch.' in result.stderr
+    assert not (host.home / 'installer-calls').exists()
+    assert list(tmp_root.iterdir()) == []
+
+
+@pytest.mark.parametrize('problem,args,code', [
+    ('bad-flag', ['--rest'], 2),
+    ('conflicting-flags', ['--restart', '--no-restart'], 2),
+    ('root', ['--no-restart'], 1),
+    ('missing-config', ['--no-restart'], 1),
+])
+def test_piped_get_script_stops_before_clone_on_invalid_host_or_flags(host, origin, problem, args, code):
+    bindir = bootstrap_tools(host.home, origin, as_root=(problem == 'root'))
+    if problem == 'missing-config':
+        shutil.rmtree(host.config)
+    env = dict(os.environ, HOME=str(host.home), PATH=f"{bindir}:{os.environ['PATH']}")
+    script = (ROOT / 'scripts/get.sh').read_text(encoding='utf-8')
+    result = subprocess.run(['bash', '-s', '--', *args], input=script,
+                            text=True, capture_output=True, env=env)
+    assert result.returncode == code
+    assert 'get.sh stopped:' in result.stderr
+    assert not (host.home / 'git-calls').exists()
+
+
+def test_local_get_script_runs_adjacent_installer_without_cloning(host, origin):
+    bindir = bootstrap_tools(host.home, origin)
+    env = dict(os.environ, HOME=str(host.home), PATH=f"{bindir}:{os.environ['PATH']}")
+    result = subprocess.run(['bash', str(ROOT / 'scripts/get.sh'), '--help'],
+                            text=True, capture_output=True, env=env)
+    assert result.returncode == 0
+    assert not (host.home / 'git-calls').exists()
