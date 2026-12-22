@@ -38,6 +38,7 @@ import types
 import pytest
 
 import klipper_front
+import chopper_autotune
 from chopper_autotune import collect, demo, resonance_map, tune
 from chopper_autotune.cli import build_parser
 from chopper_autotune.find_speed import scan
@@ -116,7 +117,8 @@ def warn_hot_after(front, moves: int):
 def run(source: str, printer: str, case: str, tmp_path, monkeypatch, capsys) -> 'tuple[str, str]':
     """The scripts of a run, a blank line after each; and what it printed, then its
     dataset's files, each under a '=== name ===' line. The console fence's token (the
-    process id) as <token>; the run's paths and times as <tmp>, <time> and <stamp>."""
+    process id) as <token>; the run's paths, times and package version as <tmp>, <time>,
+    <stamp> and <version>."""
     monkeypatch.setattr(klipper_front, 'CLOCK', [0.])
     with open(os.path.join(REFERENCE, 'printer-%s.cfg' % printer)) as cfg:
         printer_cfg = cfg.read()
@@ -157,6 +159,8 @@ def run(source: str, printer: str, case: str, tmp_path, monkeypatch, capsys) -> 
         path = tmp_path / 'dataset' / name
         if path.exists():
             printed += '=== %s ===\n%s' % (name, path.read_text())
+    printed = printed.replace('  "version": "%s",\n' % chopper_autotune.__version__,
+                              '  "version": "<version>",\n')
     printed = re.sub(r'\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\+00:00', '<time>',
                      printed.replace(str(tmp_path), '<tmp>'))
     return scripts, re.sub(r'\d{8}_\d{6}', '<stamp>', re.sub(r'CHOPPER-\d+-\d+', 'CHOPPER-<token>',

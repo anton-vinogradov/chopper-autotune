@@ -50,6 +50,25 @@ def test_pyproject_declares_single_source_dynamic_version(tmp_path):
     assert f'Version: {chopper_autotune.__version__}' in meta_text
 
 
+def test_package_version_is_never_older_than_existing_release_tags():
+    if not (ROOT / '.git').exists():
+        return
+    tags = release.release_tags(ROOT)
+    if tags:
+        assert release.parse_version(chopper_autotune.__version__) >= release.parse_version(tags[-1][1:])
+
+
+def test_agents_rules_links_resolve():
+    agents = ROOT / 'AGENTS.md'
+    text = agents.read_text(encoding='utf-8')
+    links = [link for link in re.findall(r'\]\(([^ )]+)', text) if ':' not in link]
+    assert links
+    for link in links:
+        path, _, _ = link.partition('#')
+        if path:
+            assert (ROOT / path).is_file(), link
+
+
 def test_check_tag_extracts_title_and_markdown_headings_from_annotated_tag(release_repo, tmp_path):
     tag = 'v' + chopper_autotune.__version__
     notes_in = tmp_path / 'tag_message.md'
@@ -60,8 +79,10 @@ def test_check_tag_extracts_title_and_markdown_headings_from_annotated_tag(relea
     git(release_repo, 'tag', '-a', '--cleanup=verbatim', tag, '-F', str(notes_in))
     title_out = tmp_path / 'title.txt'
     notes_out = tmp_path / 'notes.md'
+    gh_out = tmp_path / 'github_output.txt'
     assert release.main([
         tag, '--repo', str(release_repo),
+        '--github-output', str(gh_out),
         '--title-out', str(title_out),
         '--notes-out', str(notes_out),
     ]) == 0
@@ -69,6 +90,7 @@ def test_check_tag_extracts_title_and_markdown_headings_from_annotated_tag(relea
     assert notes_out.read_text(encoding='utf-8').strip() == (
         '## New features\n\n- Verified multi-speed check'
     )
+    assert f'should_release=true\ntag={tag}\ntarget=\n' == gh_out.read_text(encoding='utf-8')
 
 
 def test_check_tag_leaves_notes_empty_for_lightweight_tag(release_repo):
@@ -86,7 +108,7 @@ def test_check_tag_rejects_tag_mismatching_package_version(release_repo):
 def test_check_tag_rejects_stale_installed_metadata_when_requested(release_repo):
     tag = 'v' + chopper_autotune.__version__
     git(release_repo, 'tag', tag)
-    with pytest.raises(ValueError, match='installed package metadata'):
+    with pytest.raises(ValueError, match='Package metadata'):
         release.check_tag(release_repo, tag, verify_installed=True, installed_version='0.0.1')
 
 
@@ -99,3 +121,41 @@ def test_check_tag_rejects_commit_outside_main_branch(release_repo):
     git(release_repo, 'tag', tag)
     with pytest.raises(ValueError, match='not on refs/remotes/origin/main'):
         release.check_tag(release_repo, tag)
+
+
+def test_from_main_skips_when_current_version_tag_already_exists(release_repo, tmp_path):
+    tag = 'v' + chopper_autotune.__version__
+    git(release_repo, 'tag', tag)
+    (release_repo / 'README.md').write_text('docs tweak\n', encoding='utf-8')
+    git(release_repo, 'commit', '-q', '-am', 'docs')
+    git(release_repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+    head = git(release_repo, 'rev-parse', 'HEAD')
+    gh_out = tmp_path / 'github_output.txt'
+    assert release.main([
+        '--from-main', head, '--repo', str(release_repo), '--github-output', str(gh_out),
+    ]) == 0
+    assert gh_out.read_text(encoding='utf-8') == 'should_release=false\ntag=\ntarget=\n'
+
+
+def test_from_main_plans_release_when_version_exceeds_existing_tags(release_repo, tmp_path, monkeypatch):
+    git(release_repo, 'tag', 'v1.0.0')
+    (release_repo / 'README.md').write_text('milestone\n', encoding='utf-8')
+    git(release_repo, 'commit', '-q', '-am', 'bump to 1.1.0')
+    git(release_repo, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+    head = git(release_repo, 'rev-parse', 'HEAD')
+    monkeypatch.setattr(chopper_autotune, '__version__', '1.1.0')
+    gh_out = tmp_path / 'github_output.txt'
+    title_out = tmp_path / 'title.txt'
+    assert release.main([
+        '--from-main', head, '--repo', str(release_repo),
+        '--github-output', str(gh_out), '--title-out', str(title_out),
+    ]) == 0
+    assert title_out.read_text(encoding='utf-8').strip() == 'v1.1.0'
+    assert gh_out.read_text(encoding='utf-8') == f'should_release=true\ntag=v1.1.0\ntarget={head}\n'
+
+
+def test_from_main_rejects_version_downgrade_below_latest_tag(release_repo):
+    git(release_repo, 'tag', 'v1.0.0')
+    head = git(release_repo, 'rev-parse', 'HEAD')
+    with pytest.raises(ValueError, match='older than latest release tag v1.0.0'):
+        release.plan_main_release(release_repo, head, source_version='0.9.9')
