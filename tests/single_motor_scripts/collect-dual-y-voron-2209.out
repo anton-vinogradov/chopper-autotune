@@ -24,7 +24,7 @@ driver_HEND: 3
 Done in 0m: 12 ok, 0 failed -> <tmp>/dataset
 === manifest.json ===
 {
-  "version": "0.3.0",
+  "version": "1.0.0",
   "created": "<time>",
   "klippy_socket": "<front>",
   "klipper_version": "klipper-v0.13.0",

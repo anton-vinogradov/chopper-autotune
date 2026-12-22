@@ -13,7 +13,7 @@ Done in 0m: report <tmp>/dataset/report.html
 Highest magnitude 299 at 50 mm/s
 === manifest.json ===
 {
-  "version": "0.3.0",
+  "version": "1.0.0",
   "created": "<time>",
   "mode": "find-speed",
   "capture": "stream",
