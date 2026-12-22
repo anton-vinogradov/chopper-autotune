@@ -113,8 +113,7 @@ def _moves(root, driver, scan, report):
                 identifier = row.get('id')
                 if row.get('status') == 'failed':
                     quality['failed'] += 1
-                    if scan:
-                        failed_ids.add(identifier if isinstance(identifier, str) else None)
+                    failed_ids.add(identifier if isinstance(identifier, str) else None)
                     continue
                 speed, iteration, direction = row['speed'], row['iteration'], row['direction']
                 if (row['status'] != 'ok' or not _speed(speed)
@@ -156,7 +155,7 @@ def _moves(root, driver, scan, report):
                 quality['invalid'] += 1
                 continue
             yield combo, speed, iteration, direction, magnitude, clicks
-    if scan and quality['failed'] and not failed_ids:
+    if quality['failed'] and not failed_ids:
         quality['all_failures_retried'] = True
     if quality['overflow_flags'] and not losses:
         quality['all_overflows_retried'] = True
@@ -164,7 +163,9 @@ def _moves(root, driver, scan, report):
 
 def _quality_issues(report):
     quality = report['quality']
-    report['issues'].extend(k for k in ('failed', 'duplicates', 'invalid', 'missing') if quality[k])
+    if quality['failed'] and not quality.get('all_failures_retried'):
+        report['issues'].append('failed')
+    report['issues'].extend(k for k in ('duplicates', 'invalid', 'missing') if quality[k])
     if quality['overflow_flags'] and not quality.get('all_overflows_retried'):
         report['issues'].append('overflow_flags')
 
@@ -194,10 +195,6 @@ def _scan(report, manifest, moves):
             # An extension or resume may have added speeds absent from the original plan.
             issues.append('outside_plan')
     _quality_issues(report)
-    if quality.get('all_failures_retried'):
-        # A resumed scan filled every failed move exactly once. Keep the failed
-        # attempts in the counts so the owner can still see the earlier problem.
-        issues.remove('failed')
     curve = [[s, statistics.median(values[s])] for s in sorted(values)]
     tuning = report['mode'] == 'find-speed'
     if not tuning and manifest.get('cleanup_complete') is False:

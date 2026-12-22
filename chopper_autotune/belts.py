@@ -150,7 +150,7 @@ def dominant(freqs: np.ndarray, psd: np.ndarray, band: 'tuple[float, float]') ->
     smooth = np.convolve(psd, np.ones(5) / 5, mode='same')
     mask = (freqs >= band[0]) & (freqs <= band[1])
     f, p = freqs[mask], smooth[mask]
-    if len(p) == 0 or not np.isfinite(p).any():
+    if len(p) == 0 or not np.isfinite(p).all() or float(np.max(p)) <= 0:
         raise SystemExit('no spectrum in %.0f-%.0f Hz — capture too short or sample rate too low'
                          % band)
     top = int(np.argmax(p))
@@ -352,7 +352,11 @@ def _window_tones(acc: np.ndarray, fs: float, band: 'tuple[float, float]',
     freqs = np.fft.rfftfreq(nfft, 1 / fs)
     mask = (freqs >= band[0]) & (freqs <= band[1])
     f, p = freqs[mask], spec[mask]
-    median = np.median(p)
+    if len(p) == 0 or not np.isfinite(p).all():
+        return []
+    median = float(np.median(p))
+    if median <= 0:
+        return []
     peaks = [(p[i], f[i], i) for i in range(2, len(p) - 2)
              if p[i - 1] < p[i] > p[i + 1] and p[i] > PLUCK_SNR * median]
     peaks.sort(reverse=True)
@@ -445,21 +449,25 @@ PAIR_RATIO = 1.35           # belts of one machine never differ 2x in tension: t
 def resolve_pair(fams_a: 'list[dict]', fams_b: 'list[dict]') -> 'tuple[dict, dict] | None':
     """Compare observed peaks. Prefer the lower pair when both spectra also
     contain its octave. A change in amplitude cannot establish harmonic order."""
-    def has_octave(family, families):
-        twice = 2 * family['freq']
-        return any(abs(f['freq'] - twice) <= FAMILY_TOLERANCE * twice for f in families)
+    def is_octave(lower, higher):
+        twice = 2 * lower['freq']
+        return abs(higher['freq'] - twice) <= FAMILY_TOLERANCE * twice
 
+    def has_octave(family, families):
+        return any(is_octave(family, f) for f in families)
+
+    pairs = [(fa, fb, max(fa['freq'], fb['freq']) / min(fa['freq'], fb['freq']))
+             for fa in fams_a for fb in fams_b
+             if max(fa['freq'], fb['freq']) / min(fa['freq'], fb['freq']) <= PAIR_RATIO]
     best = None
-    for fa in fams_a:
-        for fb in fams_b:
-            ratio = max(fa['freq'], fb['freq']) / min(fa['freq'], fb['freq'])
-            if ratio > PAIR_RATIO:
-                continue
-            same = fa['cls'] == fb['cls'] and fa['cls'] in ('X', 'Y')
-            octaves = has_octave(fa, fams_a) and has_octave(fb, fams_b)
-            score = (octaves, same, fa['tries'] + fb['tries'], -ratio, fa['snr'] + fb['snr'])
-            if best is None or score > best[0]:
-                best = (score, fa, fb)
+    for fa, fb, ratio in pairs:
+        same = fa['cls'] == fb['cls'] and fa['cls'] in ('X', 'Y')
+        octaves = has_octave(fa, fams_a) and has_octave(fb, fams_b)
+        is_harmonic = any(is_octave(sa, fa) and is_octave(sb, fb) for sa, sb, _ in pairs)
+        score = (octaves and not is_harmonic, octaves, same, fa['tries'] + fb['tries'],
+                 -ratio, fa['snr'] + fb['snr'])
+        if best is None or score > best[0]:
+            best = (score, fa, fb)
     if best is None:
         return None                                 # nothing comparable was heard
     return best[1], best[2]
@@ -471,9 +479,9 @@ def polar_class(tone: tuple) -> str:
     if len(tone) < 4:
         return '?'
     _, _, share_x, share_y = tone[:4]
-    if share_x >= 0.65:
+    if share_x >= 0.65 and share_x > share_y:
         return 'X'
-    if share_y >= 0.65:
+    if share_y >= 0.65 and share_y > share_x:
         return 'Y'
     return '?'
 

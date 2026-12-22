@@ -23,6 +23,8 @@ def window(data: np.ndarray, start: float, end: float) -> np.ndarray:
 
 
 def vibration_score(data: np.ndarray, trim_fraction: float = 0.25) -> dict:
+    if not np.isfinite(data).all():
+        raise ValueError('non-finite accelerometer samples')
     steady = trim(data, trim_fraction)
     if len(steady) < 2:
         raise ValueError('fewer than two samples remain after trimming')
@@ -47,6 +49,8 @@ CLICK_RATIO = 15.0
 def transients(data: np.ndarray) -> dict:
     """Click count over the WHOLE capture (ramps included): reversal clicks live outside
     the steady window that vibration_score deliberately slices to."""
+    if not np.isfinite(data).all():
+        raise ValueError('non-finite accelerometer samples')
     accel = data[:, 1:] - data[:, 1:].mean(axis=0)
     magnitude = np.linalg.norm(accel, axis=1)
     median = float(np.median(magnitude))

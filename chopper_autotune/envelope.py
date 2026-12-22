@@ -81,6 +81,16 @@ def shaper_accels(settings) -> 'dict[str, tuple[str, float, int, int]]':
         return {}                                  # the motor numbers still stand
 
 
+def _round_accel(raw: float) -> int:
+    return int(raw // 100 * 100) or max(1, int(raw))
+
+
+def accel_rungs(base: float) -> 'tuple[float, ...]':
+    return tuple(dict.fromkeys(
+        max(1.0, round(base * f, -2) or round(base * f, 1)) for f in (1.0, 1.5, 2.0, 3.0, 4.0)
+    ))
+
+
 def recommend_limits(speed_holds: 'dict[str, float]', accel_holds: 'dict[str, float]',
                      kinematics: str, shaper: 'dict[str, tuple[str, float, int]]',
                      printer_now: 'dict[str, float]', margin: float = MARGIN) -> 'dict | None':
@@ -102,15 +112,15 @@ def recommend_limits(speed_holds: 'dict[str, float]', accel_holds: 'dict[str, fl
         return None                                # skipped at the first rung: fix that first
     belt = min(speed_holds.values())
     vel = belt / math.sqrt(2) if coupled_xy(kinematics) and kinematics != 'limited_corexy' else belt
-    machine_accel = int(min(accel_holds.values()) / margin // 100 * 100)
+    machine_accel = _round_accel(min(accel_holds.values()) / margin)
     per_axis = None
     if kinematics == 'limited_cartesian':
         per_axis = {}
         for axis, label in (('x', 'A'), ('y', 'B')):
             per_axis['max_%s_velocity' % axis] = int(speed_holds[label])
-            per_axis['max_%s_accel' % axis] = int(accel_holds[label] / margin // 100 * 100)
+            per_axis['max_%s_accel' % axis] = _round_accel(accel_holds[label] / margin)
         vel = math.hypot(per_axis['max_x_velocity'], per_axis['max_y_velocity'])
-        machine_accel = int(math.hypot(per_axis['max_x_accel'], per_axis['max_y_accel']) // 100 * 100)
+        machine_accel = _round_accel(math.hypot(per_axis['max_x_accel'], per_axis['max_y_accel']))
     print_accel = min((good for _, _, good, _ in shaper.values()), default=None)
     crisp_accels = [crisp for _, _, _, crisp in shaper.values() if crisp]
     crisp_accel = min(crisp_accels) if crisp_accels else None
@@ -263,7 +273,7 @@ def envelope(kl: Klippy, args) -> int:
     bases = {m: args.accel or accel_along(board.kinematics, stress_vector(board.kinematics, m),
                                           board.max_accel, per_axis) for m in motors}
     ladders = {m: stroke_ladders(board.kinematics, m, hw[m].axis_span, speeds, bases[m],
-                                 tuple(round(bases[m] * f, -2) for f in (1.0, 1.5, 2.0, 3.0, 4.0)),
+                                 accel_rungs(bases[m]),
                                  args.accel_probe_speed, limits['max_velocity'], configured,
                                  per_axis)
                for m in motors}

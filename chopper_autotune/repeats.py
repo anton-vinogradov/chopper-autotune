@@ -20,7 +20,7 @@ def series(values, floor):
     """Report the observed range without assuming independent errors or a noise distribution."""
     low, high = min(values), max(values)
     middle = median(values)
-    width = 100 * (high - low) / middle
+    width = 100 * (high - low) / middle if middle > 0 else math.inf if high > low else 0.0
     return dict(count=len(values), median=middle, minimum=low, maximum=high,
                 range_pct=round(width, 2) if len(values) > 1 and math.isfinite(width) else None,
                 near_floor=None if floor is None else low <= floor)
@@ -31,7 +31,8 @@ def compare(selected, reference, floor):
     # Differences in raw units have a common scale. Each percentage has its own denominator.
     width = max(a['maximum'] - a['minimum'], b['maximum'] - b['minimum'])
     gap = abs(mean(selected) - mean(reference))
-    return dict(selected=a, reference=b, within_range=width > 0 and gap <= width)
+    has_repeats = len(selected) > 1 and len(reference) > 1
+    return dict(selected=a, reference=b, within_range=has_repeats and gap <= width)
 
 
 def describe(stats):
