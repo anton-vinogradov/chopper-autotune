@@ -19,7 +19,7 @@ This map shows motor vibration. Print quality also depends on the other motors, 
 Report: <tmp>/dataset/report.html (done in 0m)
 === manifest.json ===
 {
-  "version": "1.0.0",
+  "version": "<version>",
   "created": "<time>",
   "mode": "resonance-map",
   "klippy_socket": "<front>",

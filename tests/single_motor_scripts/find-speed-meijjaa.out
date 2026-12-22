@@ -15,7 +15,7 @@ Done in 0m: report <tmp>/dataset/report.html
 Resonance peaks: 60 mm/s (magnitude 733)
 === manifest.json ===
 {
-  "version": "1.0.0",
+  "version": "<version>",
   "created": "<time>",
   "mode": "find-speed",
   "capture": "stream",
