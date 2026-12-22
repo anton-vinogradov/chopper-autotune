@@ -34,5 +34,5 @@
   <rect x="776" y="158" width="157" height="22" rx="6" fill="#e6eff5"/>
   <text x="854.5" y="173" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700" fill="#183448">5. Shaper + Envelope</text>
   <text x="778" y="201" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="13.5" font-weight="700" fill="#183448">Скорость и стенки</text>
-  <text x="778" y="222" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="11.5" fill="#466276">Лимиты рывков и карта VFA</text>
+  <text x="778" y="222" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="11.5" fill="#466276">Потолок ускорений и VFA</text>
 </svg>
