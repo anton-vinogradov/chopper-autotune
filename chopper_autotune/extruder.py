@@ -269,12 +269,12 @@ def descent(hw, kl, driver, speed: float, min_temp: float, hearing: tmc.Hearing,
     return winner, cache
 
 
-def compare(hw, kl, driver, speed, min_temp, hearing, current, cache):
+def compare(hw, kl, driver, speed, min_temp, hearing, current, cache, extra=()):
     """Alternate the owner's registers, defaults and finalists at one filament speed."""
     stock = tmc.stock_chopper(driver, False)
     top = sorted((c for c in cache if math.isfinite(cache[c])), key=cache.get)[:VALIDATE_TOP]
     trials = {combo: dict(fields=combo.fields(), candidate=combo in top, magnitudes=[], clicks=[])
-              for combo in [current, stock, *top] if not hearing.skips(combo, driver)}
+              for combo in [current, *extra, stock, *top] if not hearing.skips(combo, driver)}
     for index in range(collect.BACK_TO_BACK_ROUNDS):
         for combo in round_order(list(trials), index):
             kl.gcode(tmc.set_fields_script('extruder', combo.fields()))
@@ -336,15 +336,28 @@ def comparison_refusal(state: dict, settings: dict) -> str:
         current = replace(tmc.Chopper(**compared), tpfd=None)
         if tmc.validate(current, driver) is not None:
             return invalid
-        winner = select_winner(state['comparison'], current, driver, tmc.Hearing.of(recorded=state))
+        hearing = tmc.Hearing.of(recorded=state)
+        winner = select_winner(state['comparison'], current, driver, hearing)
         if winner == current or winner.fields() != state['fields']:
             return invalid
-        for key, value in review.measurement_settings(settings, 'E').items():
+        now = review.measurement_settings(settings, 'E')
+        for key, value in now.items():
             if (key == 'autotune' and driver.name == '2208' and value is None
                     and isinstance(before.get(key), str)):
                 continue
             if before.get(key) != value:
                 return 'Extruder comparison expired. Check %s and repeat CHOPPER_EXTRUDER.' % key
+        loaded = replace(tmc.Chopper(**now['registers']), tpfd=None)
+        if loaded != current:
+            measured = {tmc.Chopper(**row['fields']) for row in state['comparison']
+                        if isinstance(row, dict) and isinstance(row.get('fields'), dict)}
+            if loaded not in measured:
+                return ('Loaded extruder registers %s were not compared. '
+                        'Run CHOPPER_EXTRUDER again before saving E.' % loaded.label())
+            if winner == loaded or select_winner(state['comparison'], loaded, driver, hearing) != winner:
+                return ('Extruder candidate %s is not quieter than loaded registers %s. '
+                        'Keep your settings or run CHOPPER_EXTRUDER again.'
+                        % (winner.label(), loaded.label()))
     except (KeyError, TypeError, ValueError, SystemExit, AttributeError):
         return invalid
     return ''
@@ -429,6 +442,9 @@ def extruder_show(kl: Klippy, speed: float, driver: tmc.Driver, baseline_regs: d
 
 
 def run_extruder(args) -> int:
+    if args.save_last:
+        from .analyze import run_save_latest
+        return run_save_latest(args, 'E')
     kl = Klippy(find_socket(args.socket)).connect()
     try:
         return extruder_tune(kl, args)
@@ -507,6 +523,7 @@ def extruder_tune(kl: Klippy, args) -> int:
         wake_stepper(kl, 'extruder')
         check_live(kl, driver, baseline_regs)
         stealth = resolve_extruder_stealth(kl, driver, stealth)
+        configured = replace(tmc.baseline_chopper(baseline_regs, default=driver.default), tpfd=None)
         baseline_regs = autotune_extruder_baseline(kl, driver, baseline_regs)
         untouched = False
         if stealth:
@@ -537,7 +554,8 @@ def extruder_tune(kl: Klippy, args) -> int:
         print('Register descent at %.1f mm/s...' % speed)
         _, cache = descent(hw, kl, driver, speed, min_temp, hearing, screen, space,
                            budget=budget, start=current)
-        comparison = compare(hw, kl, driver, speed, min_temp, hearing, current, cache)
+        extra = (configured,) if configured != current else ()
+        comparison = compare(hw, kl, driver, speed, min_temp, hearing, current, cache, extra=extra)
     finally:
         restore_extruder(kl, driver, baseline_regs, stealth, untouched)
 

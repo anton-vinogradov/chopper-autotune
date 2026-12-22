@@ -87,7 +87,7 @@ def _unresolved(previous: list, result: dict, speeds: list) -> list:
                 p['trend'] == 'lower' and not any(p.get('clicks', {}).values()) for p in points):
             by_speed.pop(speed, None)
         elif points:
-            by_speed[speed] = dict(speed=speed)
+            by_speed.setdefault(speed, dict(speed=speed))
     return list(by_speed.values())
 
 

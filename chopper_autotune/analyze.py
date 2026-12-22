@@ -507,13 +507,25 @@ def replaced_options(text: str, section: str, lines: 'dict[str, list[str]]') -> 
         not text_lines[start].endswith('\n') and '\r\n' in text) else '\n'
     if not text_lines[start].endswith('\n'):
         text_lines[start] += newline
-    body = [raw for name, blk in _section_entries(text_lines, start, end)
+    entries = list(_section_entries(text_lines, start, end))
+    indents = [_ANY_OPTION_RE.match(blk[0]).group(1)
+               for name, blk in entries if name and name.lower() not in drop]
+    if not indents:
+        indents = [_ANY_OPTION_RE.match(blk[0]).group(1)
+                   for name, blk in entries if name]
+    option_indent = indents[0] if indents else ''
+    body = [raw for name, blk in entries
             if not (name and name.lower() in drop) for raw in blk]
     old = option_lines(text, section, lines)
-    comment = re.compile(r'[ \t]*#.*|[ \t]+;.*')
+    comment = re.compile(r'^[ \t]*;.*|[ \t]*#.*|[ \t]+;.*')
     inserted = []
     for option, values in lines.items():
         pending = [line.rstrip('\r\n') for line in values]
+        if pending and option_indent:
+            lead = len(pending[0]) - len(pending[0].lstrip(' \t'))
+            if len(option_indent) > lead:
+                pad = option_indent[lead:]
+                pending = [pad + line for line in pending]
         # Keep a later annotation even if rollback removes the option or
         # reinstates a line that already had a different inline comment.
         for line in old[option]:
@@ -524,9 +536,15 @@ def replaced_options(text: str, section: str, lines: 'dict[str, list[str]]') -> 
             if any(note and note[0].strip() == match[0].strip() for note in existing):
                 continue
             if pending and not comment.search(pending[-1]):
-                pending[-1] += match[0]
+                note = match[0]
+                if not note[:1].isspace():
+                    note = '  ' + note
+                pending[-1] += note
             else:
-                inserted.append(match[0] + newline)
+                note = match[0]
+                if option_indent and not note[:1].isspace():
+                    note = option_indent + note
+                inserted.append(note + newline)
         inserted.extend(line + newline for line in pending)
     return ''.join(text_lines[:start + 1] + inserted + body + text_lines[end:])
 
@@ -594,8 +612,13 @@ def config_chunks(listing: 'list[str]', read, name: str = 'printer.cfg',
         if header and header.group('header').startswith('include '):
             chunks.append((name, '\n'.join(text)))
             text = []
-            pattern = posixpath.normpath(posixpath.join(posixpath.dirname(name),
-                                                        header.group('header')[8:].strip()))
+            spec = header.group('header')[8:].strip()
+            joined = posixpath.join(posixpath.dirname(name), spec.replace('\\', '/'))
+            if '..' in joined.split('/'):
+                raise SystemExit('Cannot resolve [include %s] in %s safely through Moonraker '
+                                 '(".." can cross a symlink). Use a direct include path before '
+                                 'saving or restoring.' % (spec, name))
+            pattern = posixpath.normpath(joined)
             for taken in sorted(path for path in listing if glob_takes(pattern, path)):
                 chunks += config_chunks(listing, read, taken, stack + (name,))
         else:
@@ -878,6 +901,38 @@ def save_backups_and_journal(mk, originals, backups, journal, copies, checked):
         raise MoonrakerError('%s. %s' % (error, advice)) from error
 
 
+def _norm_cfg_value(raw: str) -> str:
+    return '\n'.join(part.strip() for part in str(raw).splitlines() if part.strip())
+
+
+def verify_edited_settings(before_files: 'dict[str, str]', after_files: 'dict[str, str]',
+                           expected: 'dict[str, dict[str, str | None]]'):
+    """Re-parse the full edited config before any upload so no neighboring option is lost."""
+    before = file_settings(list(before_files), before_files.__getitem__)
+    after = file_settings(list(after_files), after_files.__getitem__)
+    if set(before) != set(after):
+        raise SystemExit('Refusing config edit: parsed section list changed unexpectedly.')
+    lowered = {sec.lower(): {opt.lower(): val for opt, val in opts.items()}
+               for sec, opts in expected.items()}
+    for sec, before_opts in before.items():
+        after_opts = after[sec]
+        changes = lowered.get(sec, {})
+        for opt, val in before_opts.items():
+            if opt not in changes and (opt not in after_opts
+                                       or _norm_cfg_value(after_opts[opt]) != _norm_cfg_value(val)):
+                raise SystemExit('Refusing config edit: [%s] %s would change unexpectedly.' % (sec, opt))
+        for opt in after_opts:
+            if opt not in changes and opt not in before_opts:
+                raise SystemExit('Refusing config edit: [%s] %s appeared unexpectedly.' % (sec, opt))
+        for opt, target in changes.items():
+            if target is None:
+                if opt in after_opts:
+                    raise SystemExit('Refusing config edit: [%s] %s remained after removal.' % (sec, opt))
+            elif opt not in after_opts or _norm_cfg_value(after_opts[opt]) != _norm_cfg_value(target):
+                raise SystemExit('Refusing config edit: [%s] %s did not parse to the expected value.'
+                                 % (sec, opt))
+
+
 def plan_edits(mk, writes, checked):
     """Use the same files, parser and section checks for preview and Save."""
     moves, migration, _ = old_copies(mk)
@@ -888,7 +943,7 @@ def plan_edits(mk, writes, checked):
     if checked:
         checked.check(settings)
     originals = dict(files)
-    edited, record = [], {}
+    edited, record, expected = [], {}, {}
     for section, options in writes:
         name = section_file(files, section)
         if name is None:
@@ -896,10 +951,12 @@ def plan_edits(mk, writes, checked):
         before = option_lines(originals[name], section, options)
         record.setdefault(section, {}).update(
             {option: {'before': before[option], 'saved': value} for option, value in options.items()})
+        expected.setdefault(section, {}).update(options)
         files[name] = updated_options(files[name], section, options)
         if name not in edited:
             edited.append(name)
 
+    verify_edited_settings(originals, files, expected)
     return originals, {name: files[name] for name in edited}, record, moves, migration
 
 
@@ -1256,6 +1313,7 @@ def restore_last_save(mk, record: dict, moves: dict, migration: list, token: str
     conflicts = []
     when = datetime.fromtimestamp(record['time']).strftime('%Y-%m-%d %H:%M')
     lines, edited, gone = [], [], []
+    expected = {}
     for section, options in record['sections'].items():
         name = section_file(files, section)
         if name is None:
@@ -1268,6 +1326,11 @@ def restore_last_save(mk, record: dict, moves: dict, migration: list, token: str
                 if now[option] != option_values(entry['before'])}
         if not back:
             continue
+        expected.setdefault(section, {}).update({
+            option: ('\n'.join(vals) if vals else None)
+            for option, before in back.items()
+            for vals in (option_values(before),)
+        })
         files[name] = replaced_options(files[name], section, back)
         if name not in edited:
             edited.append(name)
@@ -1280,6 +1343,8 @@ def restore_last_save(mk, record: dict, moves: dict, migration: list, token: str
                     'Confirm to restore %s' % (section, option, saved,
                                                ', '.join(now[option]) or 'no such line',
                                                ', '.join(option_values(before)) or "Klipper's default"))
+    if edited:
+        verify_edited_settings(originals, files, expected)
     code = None
     if conflicts:
         code = review.review_id(lines + conflicts, [record, copies_digest(originals)])
