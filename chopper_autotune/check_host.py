@@ -185,7 +185,7 @@ def snapshot(warn=None) -> dict:
         motors[stepper] = driver
         if driver != UNKNOWN:
             query[driver + ' ' + stepper] = 'run_current'
-    mcus = [name for name in settings if re.fullmatch(r'mcu [a-zA-Z0-9_-]{1,32}', name)][:16]
+    mcus = [name for name in sorted(settings) if re.fullmatch(r'mcu [a-zA-Z0-9_-]{1,32}', name)][:16]
     query.update(dict.fromkeys(mcus, 'mcu_version'))
     if query:
         path = '/printer/objects/query?' + urlencode(query, quote_via=quote)

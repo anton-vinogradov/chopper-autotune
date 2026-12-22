@@ -121,28 +121,32 @@ def config_roots(config):
     # Other tools link their config directories here. Visit each directory once.
     seen = set()
     for folder, dirs, files in os.walk(config, followlinks=True):
+        dirs.sort()
         destination = os.path.realpath(folder)
         if destination in seen:
             dirs.clear()
             continue
         seen.add(destination)
-        for name in files:
+        for name in sorted(files):
             if name.endswith('.cfg') and not is_config_backup(name):
                 yield Path(folder) / name
 
 
 def config_files(config, target):
     # A backup or the file we installed matters only if another config includes it.
-    todo = [path for path in config_roots(config) if path != target]
+    todo = [path for path in reversed(list(config_roots(config))) if path != target]
     seen = set()
     recursive = None
     while todo:
         path = todo.pop()
-        if path in seen or not path.is_file():
+        if not path.is_file():
+            continue
+        visit_key = (os.path.realpath(path), os.path.realpath(path.parent))
+        if visit_key in seen:
             continue
         if len(seen) >= 4096:
             raise OSError('Too many config files. Check for recursive includes or directory links.')
-        seen.add(path)
+        seen.add(visit_key)
         lines = path.read_text(encoding='utf-8', errors='replace').splitlines()
         yield path, lines
         # Klipper resolves includes relative to the including file, even through
@@ -153,14 +157,14 @@ def config_files(config, target):
                 continue
             # Setup and Klipper may use different Python versions. Python 3.9
             # ends a header at the first ], newer versions at the last one.
-            for end in {header.index(']'), header.rindex(']')}:
+            for end in sorted({header.index(']'), header.rindex(']')}):
                 spec = header[9:end].strip()
                 # Kalico follows ** through directory links. Expanding one
                 # cycle can exhaust memory before we reach the file limit.
                 if '**' in Path(spec).parts:
                     recursive = (path, spec)
                     continue
-                for found in glob.iglob(str(path.parent / spec)):
+                for found in reversed(sorted(glob.iglob(str(path.parent / spec)))):
                     todo.append(Path(found))
     if recursive:
         raise OSError('Check recursive includes manually. Found %s [include %s].' % recursive)

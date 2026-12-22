@@ -38,9 +38,19 @@ def dataset_bases() -> 'tuple[Path, ...]':
 def dataset_dirs(bases=None) -> 'list[Path]':
     """Oldest to newest by actual data write time, not by name: a custom-named dataset
     would otherwise lexicographically shadow newer timestamped ones forever."""
-    return sorted((path for base in bases or dataset_bases() if base.is_dir()
-                   for path in base.iterdir() if (path / 'manifest.json').is_file()
-                   or (path / 'measurements.jsonl').is_file()), key=written)
+    seen = set()
+    found = []
+    for base in bases or dataset_bases():
+        if not base.is_dir():
+            continue
+        for path in base.iterdir():
+            if not ((path / 'manifest.json').is_file() or (path / 'measurements.jsonl').is_file()):
+                continue
+            resolved = path.resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                found.append(path)
+    return sorted(found, key=lambda path: (written(path), path.name))
 
 
 def validation_advice(path: Path, manifest: dict) -> str:
@@ -207,7 +217,7 @@ def rank(aggregates: 'list[dict]', driver: tmc.Driver, hearing: tmc.Hearing,
         a['audible'] = hearing.audible(a['chopper'], driver)
         a['score'] = penalized_score(a['chopper'], [a['magnitude']], driver, hearing,
                                      a.get('clicks', 0) / a['n'])
-    aggregates.sort(key=lambda a: a['score'])
+    aggregates.sort(key=lambda a: (a['score'], a['chopper'].sort_key()))
     return aggregates
 
 
@@ -1659,7 +1669,7 @@ def run_compare(args) -> int:
                                 ' and SKIP_AUDIBLE' if hearing.skip else ''))
         winner = ranked[0]
         sides.append({'path': path, 'winner': winner, 'hearing': hearing,
-                      'magnitudes': {a['chopper']: a['magnitude'] for a in aggregates}})
+                      'magnitudes': {a['chopper']: a['magnitude'] for a in ranked}})
 
     for tag, side in zip('AB', sides):
         print('%s: %s (%d combos)  winner %s -> %.1f'
@@ -1672,15 +1682,15 @@ def run_compare(args) -> int:
               % tuple(hearing_text(side['hearing']) for side in sides))
 
     a, b = sides[0]['magnitudes'], sides[1]['magnitudes']
-    common = sorted(set(a) & set(b), key=a.get)
+    common = sorted(set(a) & set(b), key=lambda c: (a[c], c.sort_key()))
     print('Common combos: %d' % len(common))
     if len(common) < 3:
         print('Too few common combos for correlation')
         return 0
 
     top = min(args.top, len(common))
-    top_a = set(sorted(common, key=a.get)[:top])
-    top_b = set(sorted(common, key=b.get)[:top])
+    top_a = set(sorted(common, key=lambda c: (a[c], c.sort_key()))[:top])
+    top_b = set(sorted(common, key=lambda c: (b[c], c.sort_key()))[:top])
     print('Spearman rank correlation: %.3f'
           % spearman([a[c] for c in common], [b[c] for c in common]))
     print('Top-%d overlap: %d/%d' % (top, len(top_a & top_b), top))
@@ -1695,7 +1705,7 @@ def newest_dataset(bases=None) -> Path:
                   if (path / 'measurements.jsonl').is_file()]
     if not candidates:
         raise SystemExit('no datasets found')
-    return max(candidates, key=lambda p: (p / 'measurements.jsonl').stat().st_mtime)
+    return candidates[-1]
 
 
 def run_status(args) -> int:

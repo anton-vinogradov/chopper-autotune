@@ -947,7 +947,12 @@ def steady_window(t_end: float, speed: float, accel: float, measure_time: float,
 def default_dataset_root(stamp: str) -> Path:
     """Under printer_data when present, so Mainsail/Fluidd file manager shows the results."""
     base = RESULTS_HOME / 'datasets' if RESULTS_HOME.parent.is_dir() else Path('datasets')
-    return base / stamp
+    root = base / stamp
+    index = 2
+    while (root / 'manifest.json').exists() or (root / 'measurements.jsonl').exists():
+        root = base / ('%s_%d' % (stamp, index))
+        index += 1
+    return root
 
 
 def capture_span(path: str) -> float:
@@ -1997,21 +2002,30 @@ def validate_top(hw: Hardware, ds: Dataset, args, speeds: 'list[int]', travel: f
     """
     from .analyze import aggregate, rank
     space = tmc.Space.of(args, hw.driver)
+    hearing = tmc.Hearing.of(args)
+    val_limit = args.iterations + VALIDATE_EXTRA_ITERATIONS
+    max_validated = MAX_VALIDATE_ROUNDS * max(args.validate, 0)
     ok = failed = 0
-    validated = set()
     # Include the search moves just taken, so only missing moves are repeated.
     done = done | ds.done_ids()
+    ranked = rank(aggregate(ds, False, args.trim), hw.driver, hearing, space)
+    validated = {
+        entry['chopper'] for entry in ranked
+        if all(measurement_id(entry['chopper'], speed, i, d) in done
+               for speed in speeds for i in range(args.iterations, val_limit) for d in (1, -1))
+    }
     for _ in range(MAX_VALIDATE_ROUNDS):
-        ranked = rank(aggregate(ds, False, args.trim), hw.driver, tmc.Hearing.of(args), space)
+        ranked = rank(aggregate(ds, False, args.trim), hw.driver, hearing, space)
+        budget = max(0, max_validated - len(validated))
         pending = [entry['chopper'] for entry in ranked[:args.validate]
-                   if entry['chopper'] not in validated]
+                   if entry['chopper'] not in validated][:budget]
         if not pending:
             break
         print('Validating %d candidate(s) with %d extra iterations each'
               % (len(pending), VALIDATE_EXTRA_ITERATIONS))
         for combo in pending:
             combo_ok, combo_failed, _, _ = measure_combo(
-                hw, ds, args, combo, speeds, args.iterations + VALIDATE_EXTRA_ITERATIONS, 0,
+                hw, ds, args, combo, speeds, val_limit, 0,
                 travel, accel, done, motion)
             ok += combo_ok
             failed += combo_failed
@@ -2019,7 +2033,7 @@ def validate_top(hw: Hardware, ds: Dataset, args, speeds: 'list[int]', travel: f
                 print('Could not finish the repeat measurements for %s' % combo.label())
                 return ok, failed, None, {}
             validated.add(combo)
-    ranked = rank(aggregate(ds, False, args.trim), hw.driver, tmc.Hearing.of(args), space)
+    ranked = rank(aggregate(ds, False, args.trim), hw.driver, hearing, space)
     winner = next((entry['chopper'] for entry in ranked if entry['chopper'] in validated), None)
     rounds = {}
     if winner is not None:
@@ -2093,7 +2107,7 @@ def run_descent(hw: Hardware, ds: Dataset, args, space: tmc.Space,
     stats = {'ok': 0, 'failed': 0, 'candidates': 0}
     hearing = tmc.Hearing.of(args)
     stock = tmc.stock_chopper(hw.driver, space.tpfd is not None)
-    history = dataset_history(ds, hw.driver)
+    history = dataset_history(ds, hw.driver, max_iterations=args.iterations)
     pending = ds.pending_moves() if done else {}
 
     cache = {combo: measured.score(combo, hw.driver, hearing) for combo, measured in history.items()

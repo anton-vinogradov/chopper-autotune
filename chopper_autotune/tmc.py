@@ -69,6 +69,10 @@ class Chopper:
         display use (without tpfd, which a 16-character LCD line has no room for)."""
         return '/'.join(str(value) for value in (self.tbl, self.toff, self.hstrt, self.hend))
 
+    def sort_key(self) -> 'tuple[int, int, int, int, int]':
+        return (self.tbl, self.toff, self.hstrt, self.hend,
+                -1 if self.tpfd is None else self.tpfd)
+
 
 # the registers Klipper programs when the config carries no driver_* lines — they
 # differ per driver (klippy/extras/tmcXXXX.py), so "stock" is a driver property
@@ -138,7 +142,8 @@ def baseline_chopper(registers: dict, tpfd: 'Optional[int]' = None,
 
 def validate(c: Chopper, driver: 'Optional[Driver]' = None) -> Optional[str]:
     for name, limits in COMMON_FIELDS.items():
-        if not limits.lo <= getattr(c, name) <= limits.hi:
+        value = getattr(c, name)
+        if type(value) is not int or not limits.lo <= value <= limits.hi:
             note = ' (0 disables the driver)' if name == 'toff' else ''
             return '%s out of range %d..%d%s' % (name, limits.lo, limits.hi, note)
     # datasheet limit is on effective values: (hstrt+1) + (hend-3) <= 16
@@ -149,8 +154,11 @@ def validate(c: Chopper, driver: 'Optional[Driver]' = None) -> Optional[str]:
             driver.hysteresis_raw_max, driver.name)
     if c.toff == 1 and c.tbl < 2:
         return 'toff=1 requires tbl >= 2 (datasheet blank time restriction)'
-    if c.tpfd is not None and c.tpfd not in TPFD_VALUES.values():
-        return 'tpfd out of range 0..15'
+    if c.tpfd is not None:
+        if driver is not None and not driver.has_tpfd:
+            return 'TMC%s has no TPFD register' % driver.name
+        if type(c.tpfd) is not int or c.tpfd not in TPFD_VALUES.values():
+            return 'tpfd out of range 0..15'
     return None
 
 

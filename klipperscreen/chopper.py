@@ -493,8 +493,10 @@ class Panel(ScreenPanel):
 
     def map_results(self):
         complete, earlier = {}, []
-        for name, entry in self.load_json(MAP_STATE).items():
-            if name not in ("A", "B") or not isinstance(entry, dict):
+        data = self.load_json(MAP_STATE)
+        for name in ("A", "B"):
+            entry = data.get(name)
+            if not isinstance(entry, dict):
                 continue
             if not all(isinstance(entry.get(key), list) and all(positive(v, 9999) for v in entry[key])
                        for key in ("peaks", "dips")):
@@ -508,10 +510,15 @@ class Panel(ScreenPanel):
         return complete, earlier
 
     def current_results(self):
-        return {name: row for name, row in self.load_json(CURRENT_STATE).items()
-                if name in ("A", "B") and isinstance(row, dict)
-                and positive(row.get("recommended"), 100)
-                and positive(row.get("threshold"), row["recommended"])}
+        data = self.load_json(CURRENT_STATE)
+        results = {}
+        for name in ("A", "B"):
+            row = data.get(name)
+            if (isinstance(row, dict)
+                    and positive(row.get("recommended"), 100)
+                    and positive(row.get("threshold"), row["recommended"])):
+                results[name] = row
+        return results
 
     def belt_result(self):
         """Return the pluck completion mark and its text in Results."""
@@ -539,9 +546,11 @@ class Panel(ScreenPanel):
             return match and float(match[1]) > 0
 
         data = self.load_json(ENVELOPE_STATE)
-        motors = {name: row for name, row in data.items()
-                  if name in ("A", "B") and isinstance(row, dict)
-                  and all(ceiling(row.get(field)) for field in ("speed", "accel"))}
+        motors = {}
+        for name in ("A", "B"):
+            row = data.get(name)
+            if isinstance(row, dict) and all(ceiling(row.get(field)) for field in ("speed", "accel")):
+                motors[name] = row
         limits = data.get("recommend")
         if not motors or not isinstance(limits, dict):
             return motors, None
@@ -791,9 +800,14 @@ class Panel(ScreenPanel):
             titles = {None: _("Last Tune"), "current": _("Last Current"), "extruder": _("Last Extruder")}
             text = (titles[review.get("kind")] + "\n" + "\n".join(review["lines"])
                     + "\n\n" + _("Loaded settings") + "\n" + text)
-            for motor, speeds in review.get("verify_lower", {}).items():
-                text = _("Verify %s. Lower vibration at %s mm/s in both directions.") % (
-                    motor, ", ".join(map(str, speeds))) + "\n\n" + text
+            lower = review.get("verify_lower", {})
+            lower_lines = [
+                _("Verify %s. Lower vibration at %s mm/s in both directions.") % (
+                    motor, ", ".join(map(str, lower[motor])))
+                for motor in ("A", "B") if motor in lower
+            ]
+            if lower_lines:
+                text = "\n\n".join(lower_lines) + "\n\n" + text
             if review.get("verify_warnings"):
                 text = self.verify_warnings(review) + "\n\n" + text
             verified = review.get("verify_lower", {}).keys() | review.get("verify_warnings", {}).keys()
@@ -811,7 +825,9 @@ class Panel(ScreenPanel):
                 if changed:
                     advice = _("Settings changed for %s since Tune. Repeat Tune before saving.") % changed
                     text = advice + "\n\n" + text
-                for motor, count in review.get("verify_speed_counts", {}).items():
+                counts = review.get("verify_speed_counts", {})
+                for motor in ("A", "B"):
+                    count = counts.get(motor)
                     if (count == 1 and motor not in verified and motor not in changed
                             and self.verify_supported(motor)):
                         text += "\n\n" + _("Only one speed for %s. Add another motor speed in the "
