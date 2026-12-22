@@ -10,10 +10,12 @@ import itertools
 import math
 import os
 import re
+import signal
 import statistics
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1127,11 +1129,47 @@ def confirmed(args) -> bool:
     return False
 
 
+@contextmanager
+def _defer_sigterm(flying):
+    """Hold SIGTERM until driver, heater, and homing cleanup finishes."""
+    previous = signal.getsignal(signal.SIGTERM)
+    if previous == signal.SIG_IGN:
+        yield
+        return
+    received = None
+
+    def record(signum, frame):
+        nonlocal received
+        received = signum, frame
+
+    try:
+        signal.signal(signal.SIGTERM, record)
+    except ValueError:
+        yield
+        return
+    normal_return = False
+    try:
+        yield
+        normal_return = True
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        if normal_return and received is not None and (flying is None or refused(flying)):
+            if callable(previous):
+                previous(*received)
+            else:
+                sys.exit(143)
+
+
 def run_restore(*steps, home: 'Klippy | None' = None, after=(), resync: str = '', before_home=None):
     """Finish independent cleanup even on a second Stop. A failed driver or motion
     restore rules out homing on the test settings. Only a successful cleanup may
     lead to another motor, a result or a save."""
     flying = sys.exc_info()[1]
+    with _defer_sigterm(flying):
+        return _run_restore(steps, home, after, resync, before_home, flying)
+
+
+def _run_restore(steps, home, after, resync, before_home, flying):
     failures = []
 
     def attempt(step):
@@ -1389,6 +1427,9 @@ def capture_stream(hw: Hardware, script: str, duration: float,
     """Run script and return the samples of its last `duration` seconds. Call check()
     after the queue drains, just before sending the script. Check a plain dwell (G4 P<ms>)
     in 1 s pieces because the motors still draw current at standstill (#133)."""
+    buffer_sec = getattr(hw.kl, 'buffer_sec', None)
+    if isinstance(buffer_sec, (int, float)) and duration > buffer_sec:
+        raise ValueError('capture window %.2fs exceeds %.2fs stream buffer' % (duration, buffer_sec))
     hw.kl.gcode('M400')
     dwell = re.fullmatch(r'G4 P(\d+)', script)
     if check is not None and dwell:
@@ -1507,6 +1548,8 @@ def measure_move(hw: Hardware, ds: Dataset, args, record: dict, speed: float, cr
                 sliced = window(data, *steady)
                 if len(sliced) < MIN_STEADY_SAMPLES:
                     raise ValueError('only %d samples in the steady window' % len(sliced))
+                if lost and attempt < attempts:
+                    raise ValueError('%d accelerometer overflow(s)' % lost)
                 record['steady'] = [round(steady[0], 6), round(steady[1], 6)]
                 record['score'] = vibration_score(sliced, 0.0)
                 if lost:
@@ -1609,7 +1652,7 @@ class ForceMove:
         check_force_move_xy(kl)
         self.kl = kl
         self.hw = hw
-        self.limit = hw.axis_span * MOVE_MARGIN
+        self.limit = min(hw.axis_span * MOVE_MARGIN, hw.axis_span / 2 - 10.0)
         self.default_accel = hw.max_accel / 10
         self.guard = None
         self.parker = None

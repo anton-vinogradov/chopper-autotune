@@ -555,7 +555,7 @@ def test_lost_reverse_move_cannot_make_identical_sets_look_better(monkeypatch, c
         if script.startswith('FORCE_MOVE'):
             attempts += 1
             magnitude = 3000 if 'DISTANCE=-' in script else 1000
-            if loss == 'overflow' and attempts == 14:
+            if loss == 'overflow' and attempts in (14, 15):  # the retry also overflows
                 hw.kl.overflows += 1
             if loss == 'timeout' and attempts in (14, 15):  # the retry also fails
                 raise TimeoutError('lost capture')

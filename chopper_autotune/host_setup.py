@@ -18,6 +18,7 @@ UPDATE = '[update_manager chopper-autotune]'
 OLD_SHELLS = {
     '895ce1567cf7c04db923faeb85796648f2b547ba164dc4ae9dc838504ea4c779',
     'd65456ab4743b5d155f62b41a8d14bc5fa9288db20b5ec4ac0a9d061ce7456c9',
+    '863505cd6c96319d69c8631e268edf2f53808917cf92e0921af81c8f6ef3a0c7',
 }
 
 
