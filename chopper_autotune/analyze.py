@@ -39,18 +39,20 @@ def dataset_bases() -> 'tuple[Path, ...]':
 def dataset_dirs(bases=None) -> 'list[Path]':
     """Oldest to newest by actual data write time, not by name: a custom-named dataset
     would otherwise lexicographically shadow newer timestamped ones forever."""
-    seen = set()
-    found = []
-    for base in bases or dataset_bases():
+    candidates = []
+    for base_index, base in enumerate(bases or dataset_bases()):
         if not base.is_dir():
             continue
         for path in base.iterdir():
-            if not ((path / 'manifest.json').is_file() or (path / 'measurements.jsonl').is_file()):
-                continue
-            resolved = path.resolve()
-            if resolved not in seen:
-                seen.add(resolved)
-                found.append(path)
+            if (path / 'manifest.json').is_file() or (path / 'measurements.jsonl').is_file():
+                candidates.append((path.is_symlink(), base_index, path.name, path))
+    seen = set()
+    found = []
+    for _, _, _, path in sorted(candidates):
+        resolved = path.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            found.append(path)
     return sorted(found, key=lambda path: (written(path), path.name))
 
 

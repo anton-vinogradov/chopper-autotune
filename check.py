@@ -36,19 +36,25 @@ def latest_runs(directory):
     latest = {}
     try:
         for path in directory.iterdir():
-            match = re.fullmatch(r'[0-9]{8}_[0-9]{6}_(?:(speed|map|demo)_)?([xy])', path.name)
+            match = re.fullmatch(
+                r'([0-9]{8}_[0-9]{6})_(?:(speed|map|demo)_)?([xy])(?:_([2-9]|[1-9][0-9]+))?',
+                path.name,
+            )
             if match:
-                key = match.groups()
+                prefix, mode, axis, suffix = match.groups()
+                key = (mode, axis)
+                order = int(suffix or 1)
                 try:
                     stamp = path.lstat().st_mtime if path.is_symlink() else written(path)
                 except OSError:
                     # Keep damaged datasets visible even if both files are missing.
                     stamp = path.lstat().st_mtime
-                if key not in latest or (stamp, path) > latest[key]:
-                    latest[key] = (stamp, path)
+                candidate = (stamp, prefix, order, path)
+                if key not in latest or candidate > latest[key]:
+                    latest[key] = candidate
     except FileNotFoundError:
         return []
-    return [path for _, path in sorted(latest.values())]
+    return [path for *_, path in sorted(latest.values())]
 
 
 def show_host(host):

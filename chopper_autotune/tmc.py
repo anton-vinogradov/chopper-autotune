@@ -331,7 +331,8 @@ def edge_penalty(c: Chopper, driver: Driver, hearing: Hearing) -> float:
     caution = hearing.limit_hz * CAUTION_RATIO
     penalty = 0.0
     if hearing.limit_hz <= freq < caution:
-        penalty += FREQ_MARGIN_WEIGHT * (caution - freq) / (caution - hearing.limit_hz)
+        weight = FREQ_MARGIN_WEIGHT if hearing.skip else min(FREQ_MARGIN_WEIGHT, hearing.weight)
+        penalty += weight * (caution - freq) / (caution - hearing.limit_hz)
     penalty += HYST_EDGE_WEIGHT * max(0, effective_hysteresis(c)) / HYST_CAP
     return penalty
 
