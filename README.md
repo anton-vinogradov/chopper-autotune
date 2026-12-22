@@ -2,7 +2,12 @@
 
 [Русский](README_RU.md) · [Install](#install) · [Quick start](#usage) · [Step-by-step tune-up](#advanced-tools) · [Diagnostics](docs/CHECK.md) · [Commands](docs/COMMANDS.md) · [![tests](https://github.com/anton-vinogradov/chopper-autotune/actions/workflows/ci.yml/badge.svg)](https://github.com/anton-vinogradov/chopper-autotune/actions/workflows/ci.yml)
 
-Chopper Autotune makes stepper motors quieter, cooler, and smoother on your Klipper or Kalico printer using live readings from your toolhead accelerometer. It finds each motor's resonance peak automatically, filters out clicks and high-pitched whine, and leaves `printer.cfg` untouched until you verify and confirm the result.
+Cut stepper noise and motor heat while unlocking higher acceleration on your 3D printer — with zero hardware upgrades. Chopper Autotune unlocks hidden headroom in your stock motors and TMC drivers on Klipper or Kalico using your Input Shaper accelerometer:
+
+- **Quieter prints without hum or whine:** damps mid-band gantry and extruder shake while filtering out clicks and high-pitched chopper whine. On the [CoreXY test rig](docs/SCIENCE.md#the-clicks-the-split-governs-them-not-the-total), gantry vibration dropped **1.86×** and extruder shake dropped **26%**.
+- **Cooler motors with zero skipped steps:** recovers torque lost to resonance and checks against physical endstops how far you can lower current. On the [test rig](docs/SCIENCE.md#run-current-the-master-knob), `run_current` dropped from `1.8` to `1.0 A` — **3.2× less winding heat**.
+- **Higher acceleration and cleaner walls:** verifies your step-free travel ceiling against endstops and maps quiet slicer speeds free of VFA ripples. Even at `1.0 A`, the [test rig](docs/SCIENCE.md#the-motor-envelope-where-the-torque-ceiling-actually-is) holds **`350+ mm/s` and `40,000 mm/s²`**.
+- **Zero risk to your config:** tests run in driver memory first and leave `printer.cfg` untouched until you confirm. Every save backs up your files for one-step rollback.
 
 | KlipperScreen (`More → Chopper`) | Resonance scan and selected peak |
 | --- | --- |
@@ -12,7 +17,7 @@ Chopper Autotune makes stepper motors quieter, cooler, and smoother on your Klip
 
 ## Why measure on the printer
 
-Motor datasheets do not know your belt tension, frame resonances, or power-supply ripple. On stock driver settings, mid-band resonance steals motor torque and shakes the toolhead, forcing many builders to crank up `run_current` and live with hot, noisy steppers. Chopper Autotune tunes each driver directly against your real mechanics.
+Two motors with the same part number behave differently once belt tension, frame stiffness, and power-supply voltage enter the picture. Static motor tables miss machine-specific resonances, while a full register grid sweep takes hours. Chopper Autotune finds a quiet setup directly from live sensor data in 20–30 minutes.
 
 | Approach | How registers are chosen | Time and effort | Safety and verification |
 | --- | --- | --- | --- |
@@ -24,7 +29,7 @@ Motor datasheets do not know your belt tension, frame resonances, or power-suppl
 
 ## Supported hardware
 
-Chopper Autotune uses the same toolhead accelerometer you already use for Input Shaper and installs its packages into an isolated `.venv` without touching `klippy-env`.
+No hardware modifications are needed: packages install into an isolated `.venv` without touching `klippy-env`.
 
 - **Firmware and host:** One instance of Klipper `v0.13+` or Kalico `v2026.08.00+`, Moonraker, Python `3.9+`, Git, and configuration in `~/printer_data/config`.
 - **TMC drivers:** `TMC2209`, `TMC2240`, `TMC5160`, `TMC2130`, `TMC2208`, and `TMC2660` (`Verify` and `Repeatability` are unavailable when X or Y uses `TMC2660`).
