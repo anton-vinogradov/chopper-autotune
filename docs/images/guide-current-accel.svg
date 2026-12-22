@@ -1,0 +1,56 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 274" width="960" height="274" role="img" aria-label="How Tune, Current, and Envelope cool motors and unlock acceleration headroom">
+  <title>How Tune, Current, and Envelope cool motors and unlock acceleration headroom</title>
+  <rect x="0" y="0" width="960" height="274" rx="16" fill="#f2f5f8"/>
+  <text x="20" y="28" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12" font-weight="800" fill="#086862">MEASURED ON REFERENCE ENDER-6 COREXY (TMC2209, 24 V) · WHY TUNE CURRENT &amp; HEADROOM</text>
+
+  <!-- Card 1 -->
+  <rect x="18" y="44" width="296" height="214" rx="12" fill="#ffffff" stroke="#e2b4ab" stroke-width="1.5"/>
+  <rect x="32" y="58" width="136" height="22" rx="6" fill="#fdecea"/>
+  <text x="100" y="73" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="10.5" font-weight="800" fill="#bd422a">BEFORE TUNING</text>
+  <text x="32" y="104" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="17" font-weight="800" fill="#183448">Forced to run 1.8 A</text>
+  <text x="32" y="128" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12" fill="#466276">On stock registers, resonance eats torque:</text>
+  <text x="32" y="146" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12" fill="#466276">motors skip steps already at 1.0–1.2 A.</text>
+  <rect x="32" y="164" width="268" height="36" rx="7" fill="#fef2f2"/>
+  <text x="42" y="180" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="11.5" font-weight="700" fill="#991b1b">✗ Hot motors (100% I²R winding heat)</text>
+  <text x="42" y="195" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="11.5" fill="#991b1b">✗ Heavy toolhead shake (2922)</text>
+  <!-- Heat bar -->
+  <rect x="32" y="214" width="268" height="12" rx="6" fill="#fee2e2"/>
+  <rect x="32" y="214" width="256" height="12" rx="6" fill="#dc2626"/>
+  <text x="32" y="242" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="10.5" fill="#991b1b">1.8 A · skip @ 1.0–1.2 A</text>
+
+  <!-- Arrow 1->2 -->
+  <path d="M318 150 L330 150 M326 145 L331 150 L326 155" stroke="#087d77" stroke-width="2.2" fill="none" stroke-linecap="round"/>
+
+  <!-- Card 2 -->
+  <rect x="334" y="44" width="292" height="214" rx="12" fill="#ffffff" stroke="#087d77" stroke-width="1.8"/>
+  <rect x="348" y="58" width="166" height="22" rx="6" fill="#e3f5f3"/>
+  <text x="431" y="73" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="10.5" font-weight="800" fill="#086862">AFTER TUNE + CURRENT</text>
+  <text x="348" y="104" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="17" font-weight="800" fill="#183448">Safe 1.0 A run_current</text>
+  <text x="348" y="128" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12" fill="#466276">Tune drops skip threshold 2.5× (to ~0.42 A).</text>
+  <text x="348" y="146" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12" fill="#466276">Endstops verify 1.0 A with a 2× safety margin.</text>
+  <rect x="348" y="164" width="264" height="36" rx="7" fill="#ecfdf5"/>
+  <text x="358" y="180" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="11.5" font-weight="700" fill="#166534">✓ 3.2× lower I²R motor heating</text>
+  <text x="358" y="195" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="11.5" fill="#166534">✓ Flat, quiet vibration (~940)</text>
+  <!-- Cool bar -->
+  <rect x="348" y="214" width="264" height="12" rx="6" fill="#dcfce7"/>
+  <rect x="348" y="214" width="84" height="12" rx="6" fill="#087d77"/>
+  <text x="348" y="242" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="10.5" fill="#086862">1.0 A · skip @ 0.42 A (×2.4)</text>
+
+  <!-- Arrow 2->3 -->
+  <path d="M630 150 L642 150 M638 145 L643 150 L638 155" stroke="#087d77" stroke-width="2.2" fill="none" stroke-linecap="round"/>
+
+  <!-- Card 3 -->
+  <rect x="646" y="44" width="296" height="214" rx="12" fill="#ffffff" stroke="#087d77" stroke-width="1.8"/>
+  <rect x="660" y="58" width="154" height="22" rx="6" fill="#eef2ff"/>
+  <text x="737" y="73" text-anchor="middle" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="10.5" font-weight="800" fill="#4338ca">ENVELOPE + SHAPER</text>
+  <text x="660" y="104" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="17" font-weight="800" fill="#183448">Verified speed &amp; accel caps</text>
+  <text x="660" y="128" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12" fill="#466276">Even at 1.0 A, motors hold 350+ mm/s and</text>
+  <text x="660" y="146" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12" fill="#466276">40,000 mm/s² (4× config) with zero skips!</text>
+  <rect x="660" y="164" width="268" height="36" rx="7" fill="#eef2ff"/>
+  <text x="670" y="180" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="11.2" font-weight="700" fill="#3730a3">✓ [printer] max_accel — fast travel moves</text>
+  <text x="670" y="195" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="11.2" fill="#3730a3">✓ print_accel (Shaper) — crisp outer walls</text>
+  <!-- Headroom bar -->
+  <rect x="660" y="214" width="268" height="12" rx="6" fill="#e0e7ff"/>
+  <rect x="660" y="214" width="268" height="12" rx="6" fill="#524bb0"/>
+  <text x="660" y="242" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="10.5" fill="#3730a3">350+ mm/s · 40 000 mm/s² (0 skips)</text>
+</svg>

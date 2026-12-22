@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 258" width="960" height="258" role="img" aria-label="Карта скоростей против ряби VFA (Map) и настройка экструдера (Extruder)">
+  <title>Карта скоростей против ряби VFA (Map) и настройка экструдера (Extruder)</title>
+  <rect x="0" y="0" width="960" height="258" rx="16" fill="#f2f5f8"/>
+  <!-- Left Card: Map / VFA -->
+  <rect x="18" y="16" width="454" height="226" rx="12" fill="#ffffff" stroke="#d5dfe8" stroke-width="1.4"/>
+  <rect x="32" y="28" width="426" height="22" rx="6" fill="#e3f5f3"/>
+  <text x="42" y="43" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="10.5" font-weight="800" fill="#086862">MAP (~2 МИН) · УБИРАЕМ ВЕРТИКАЛЬНУЮ РЯБЬ (VFA)</text>
+  <text x="32" y="73" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="15.5" font-weight="800" fill="#183448">Печатайте стенки во впадинах, а не на пике</text>
+  <text x="32" y="93" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="11.5" fill="#466276">Пример со стенда — выбираем впадину для внешних стенок:</text>
+
+  <!-- Mini speed curve -->
+  <rect x="32" y="105" width="426" height="123" rx="9" fill="#f8fafc" stroke="#e2e8f0"/>
+  <line x1="52" y1="198" x2="438" y2="198" stroke="#cbd5e1" stroke-width="1.2"/>
+  <path d="M56 184 C95 182, 125 188, 155 188 C188 188, 212 126, 245 126 C278 126, 305 188, 345 188 C378 188, 405 180, 434 178"
+        stroke="#087d77" stroke-width="2.8" fill="none"/>
+  <circle cx="155" cy="188" r="6" fill="#15803d"/>
+  <circle cx="245" cy="126" r="6.5" fill="#bd422a"/>
+  <circle cx="345" cy="188" r="6" fill="#15803d"/>
+  <text x="155" y="216" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="10.5" font-weight="700" fill="#15803d">✓ 160 мм/с · ТИХО</text>
+  <text x="245" y="117" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="10.5" font-weight="700" fill="#bd422a">✗ 200 мм/с · ПИК (рябь VFA)</text>
+  <text x="345" y="216" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="10.5" font-weight="700" fill="#15803d">✓ 240 мм/с · ТИХО</text>
+
+  <!-- Right Card: Extruder -->
+  <rect x="488" y="16" width="454" height="226" rx="12" fill="#ffffff" stroke="#d5dfe8" stroke-width="1.4"/>
+  <rect x="502" y="28" width="426" height="22" rx="6" fill="#eef2ff"/>
+  <text x="512" y="43" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="10.5" font-weight="800" fill="#4338ca">EXTRUDER (~10 МИН) · МОТОР ПОДАЧИ НА ГОЛОВЕ</text>
+  <text x="502" y="73" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="15.5" font-weight="800" fill="#183448">Тихая подача без лужи (−26% тряски на стенде)</text>
+  <rect x="502" y="96" width="426" height="132" rx="9" fill="#f8fafc" stroke="#e2e8f0"/>
+  <text x="510" y="126" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12.3" fill="#183448">1. Греет сопло до 200 °C (пруток остаётся внутри)</text>
+  <text x="510" y="154" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12.3" fill="#183448">2. Гоняет пруток на 0.8–3 мм туда-назад (ноль подачи)</text>
+  <text x="510" y="182" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12.3" fill="#183448">3. Находит тихие регистры для быстрой печати</text>
+  <text x="510" y="210" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12.3" fill="#183448">4. Выключает нагрев на выходе (проверьте остывание)</text>
+</svg>

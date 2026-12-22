@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 258" width="960" height="258" role="img" aria-label="Проверка натяжки ремней CoreXY за 4 шага">
+  <title>Проверка натяжки ремней CoreXY за 4 шага</title>
+  <rect x="0" y="0" width="960" height="258" rx="16" fill="#f2f5f8"/>
+  <text x="20" y="28" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12" font-weight="800" fill="#086862">ШАГ 1 (BELTS) · СРАВНЕНИЕ РЕМНЕЙ COREXY БЕЗ МИКРОФОНА И СМАРТФОНА</text>
+
+  <rect x="18" y="44" width="221" height="198" rx="12" fill="#ffffff" stroke="#d5dfe8" stroke-width="1.3"/>
+  <text x="32" y="68" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="13.5" font-weight="800" fill="#183448">1. Где ремень A и B?</text>
+  <rect x="32" y="76" width="193" height="20" rx="5" fill="#e3f5f3"/>
+  <text x="128.5" y="90" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="11" font-weight="700" fill="#086862">Motor A / Motor B</text>
+  
+  <rect x="82.5" y="102" width="92" height="50" rx="8" fill="#f2f5f8" stroke="#cbd5e1"/>
+  <circle cx="104.5" cy="127" r="13" fill="#ffffff" stroke="#087d77" stroke-width="2.2"/>
+  <text x="104.5" y="131" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="11" font-weight="700" fill="#087d77">A</text>
+  <path d="M124.5 127 L156.5 127 M150.5 121 L157.5 127 L150.5 133" stroke="#087d77" stroke-width="2.2" fill="none" stroke-linecap="round"/>
+  <text x="32" y="176" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12" fill="#183448">Принтер коротко шевельнёт</text>
+  <text x="32" y="194" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12" fill="#466276">один мотор и отпустит его</text>
+  <rect x="252" y="44" width="221" height="198" rx="12" fill="#ffffff" stroke="#d5dfe8" stroke-width="1.3"/>
+  <text x="266" y="68" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="13.5" font-weight="800" fill="#183448">2. Свободный доступ</text>
+  <rect x="266" y="76" width="193" height="20" rx="5" fill="#e3f5f3"/>
+  <text x="362.5" y="90" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="11" font-weight="700" fill="#086862">Нажмите Belts</text>
+  
+  <rect x="316.5" y="100" width="92" height="54" rx="6" fill="#f2f5f8" stroke="#cbd5e1"/>
+  <rect x="348.5" y="106" width="28" height="14" rx="3" fill="#183448"/>
+  <line x1="326.5" y1="112" x2="326.5" y2="146" stroke="#087d77" stroke-width="2.5"/>
+  <line x1="398.5" y1="112" x2="398.5" y2="146" stroke="#087d77" stroke-width="2.5"/>
+  <text x="362.5" y="143" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="10" fill="#086862">L = L</text>
+  <text x="266" y="176" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12" fill="#183448">Голова сама уедет назад,</text>
+  <text x="266" y="194" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12" fill="#466276">открыв длинные пролёты</text>
+  <rect x="486" y="44" width="221" height="198" rx="12" fill="#ffffff" stroke="#d5dfe8" stroke-width="1.3"/>
+  <text x="500" y="68" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="13.5" font-weight="800" fill="#183448">3. Щипните как струну</text>
+  <rect x="500" y="76" width="193" height="20" rx="5" fill="#e3f5f3"/>
+  <text x="596.5" y="90" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="11" font-weight="700" fill="#086862">По сигналу экрана</text>
+  
+  <rect x="550.5" y="102" width="92" height="50" rx="8" fill="#f2f5f8" stroke="#cbd5e1"/>
+  <path d="M562.5 127 Q596.5 107 630.5 127" stroke="#bd422a" stroke-width="2.4" fill="none"/>
+  <path d="M562.5 127 Q596.5 147 630.5 127" stroke="#bd422a" stroke-width="1.4" stroke-dasharray="3,3" fill="none"/>
+  <circle cx="596.5" cy="117" r="4" fill="#bd422a"/>
+  <text x="500" y="176" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12" fill="#183448">Легко щипните середину A,</text>
+  <text x="500" y="194" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12" fill="#466276">затем такой же пролёт B</text>
+  <rect x="720" y="44" width="221" height="198" rx="12" fill="#ffffff" stroke="#d5dfe8" stroke-width="1.3"/>
+  <text x="734" y="68" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="13.5" font-weight="800" fill="#183448">4. Сравните частоты</text>
+  <rect x="734" y="76" width="193" height="20" rx="5" fill="#e3f5f3"/>
+  <text x="830.5" y="90" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="11" font-weight="700" fill="#086862">A 114 / B 113 Гц</text>
+  
+  <rect x="778.5" y="102" width="104" height="50" rx="8" fill="#e8f7ee" stroke="#86efac"/>
+  <text x="830.5" y="124" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="12" font-weight="700" fill="#15803d">✓ Δ = 0.9%</text>
+  <text x="830.5" y="142" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="10.5" fill="#166534">114 Hz · 113 Hz</text>
+  <text x="734" y="176" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12" fill="#183448">Разница до 5% — норма.</text>
+  <text x="734" y="194" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="12" fill="#466276">Не перетягивайте вслепую!</text>
+</svg>

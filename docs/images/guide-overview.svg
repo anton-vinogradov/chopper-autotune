@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 258" width="960" height="258" role="img" aria-label="Two ways to use Chopper Autotune">
+  <title>Two ways to use Chopper Autotune</title>
+  <rect x="0" y="0" width="960" height="258" rx="16" fill="#f2f5f8"/>
+  <rect x="18" y="16" width="924" height="96" rx="12" fill="#ffffff" stroke="#087d77" stroke-width="2"/>
+  <rect x="18" y="16" width="8" height="96" rx="4" fill="#087d77"/>
+  <rect x="38" y="28" width="556" height="22" rx="6" fill="#e3f5f3"/>
+  <text x="48" y="43" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="11" font-weight="800" fill="#086862">EASY MODE (&quot;JUST MAKE IT QUIET&quot;) · ~25 MIN · CORE TUNING WITHOUT MANUAL MATH</text>
+  <text x="38" y="73" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="18" font-weight="800" fill="#183448">Tap Tune → check with Verify → confirm Save AB</text>
+  <text x="38" y="96" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="13" fill="#466276">Cuts X/Y motor resonance shake and whine automatically. You never have to touch Advanced unless you want more.</text>
+
+  <text x="22" y="136" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="11.5" font-weight="800" fill="#466276">OPTIONAL FULL PRINTER TUNE-UP (STEP BY STEP IN ADVANCED):</text>
+
+  <rect x="18" y="148" width="177" height="94" rx="11" fill="#ffffff" stroke="#d5dfe8" stroke-width="1.2"/>
+  <rect x="28" y="158" width="157" height="22" rx="6" fill="#e6eff5"/>
+  <text x="106.5" y="173" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700" fill="#183448">1. Belts</text>
+  <text x="30" y="201" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="13.5" font-weight="700" fill="#183448">Balanced belts</text>
+  <text x="30" y="222" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="11.5" fill="#466276">Pluck A &amp; B, no phone mic</text>  <path d="M197 195 L203 195 M200 191 L204 195 L200 199" stroke="#087d77" stroke-width="1.8" fill="none" stroke-linecap="round"/>
+  <rect x="205" y="148" width="177" height="94" rx="11" fill="#ffffff" stroke="#087d77" stroke-width="2"/>
+  <rect x="215" y="158" width="157" height="22" rx="6" fill="#087d77"/>
+  <text x="293.5" y="173" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700" fill="#ffffff">2. Tune</text>
+  <text x="217" y="201" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="13.5" font-weight="700" fill="#183448">Quiet X/Y motors</text>
+  <text x="217" y="222" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="11.5" fill="#466276">Cuts gantry shake &amp; whine</text>  <path d="M384 195 L390 195 M387 191 L391 195 L387 199" stroke="#087d77" stroke-width="1.8" fill="none" stroke-linecap="round"/>
+  <rect x="392" y="148" width="177" height="94" rx="11" fill="#ffffff" stroke="#d5dfe8" stroke-width="1.2"/>
+  <rect x="402" y="158" width="157" height="22" rx="6" fill="#e6eff5"/>
+  <text x="480.5" y="173" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700" fill="#183448">3. Current + Tune</text>
+  <text x="404" y="201" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="13.5" font-weight="700" fill="#183448">Cooler motors</text>
+  <text x="404" y="222" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="11.5" fill="#466276">Lower amps, zero skips</text>  <path d="M571 195 L577 195 M574 191 L578 195 L574 199" stroke="#087d77" stroke-width="1.8" fill="none" stroke-linecap="round"/>
+  <rect x="579" y="148" width="177" height="94" rx="11" fill="#ffffff" stroke="#d5dfe8" stroke-width="1.2"/>
+  <rect x="589" y="158" width="157" height="22" rx="6" fill="#e6eff5"/>
+  <text x="667.5" y="173" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700" fill="#183448">4. Extruder</text>
+  <text x="591" y="201" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="13.5" font-weight="700" fill="#183448">Smooth feeding</text>
+  <text x="591" y="222" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="11.5" fill="#466276">Quiets direct-drive head</text>  <path d="M758 195 L764 195 M761 191 L765 195 L761 199" stroke="#087d77" stroke-width="1.8" fill="none" stroke-linecap="round"/>
+  <rect x="766" y="148" width="177" height="94" rx="11" fill="#ffffff" stroke="#d5dfe8" stroke-width="1.2"/>
+  <rect x="776" y="158" width="157" height="22" rx="6" fill="#e6eff5"/>
+  <text x="854.5" y="173" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'DejaVu Sans Mono', monospace" font-size="11.5" font-weight="700" fill="#183448">5. Shaper + Envelope</text>
+  <text x="778" y="201" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="13.5" font-weight="700" fill="#183448">Accel &amp; walls</text>
+  <text x="778" y="222" font-family="system-ui, -apple-system, 'Segoe UI', Roboto, 'DejaVu Sans', Arial, sans-serif" font-size="11.5" fill="#466276">Travel caps &amp; VFA Map</text>
+</svg>
