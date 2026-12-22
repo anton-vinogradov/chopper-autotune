@@ -77,11 +77,12 @@ def _trend(point, groups, floor):
         return [groups[name, point['speed'], direction, i][0][0] for i in range(ROUNDS)]
 
     original = readings('original')
+    candidate = readings('candidate')
+    if (point['change_pct'] > 0 and min(candidate) > floor
+            and all(a > b for a, b in zip(candidate, original))):
+        return 'higher'
     if min(original) <= floor:
         return 'near_noise_floor'
-    candidate = readings('candidate')
-    if point['change_pct'] > 0 and all(a > b for a, b in zip(candidate, original)):
-        return 'higher'
     if point['change_pct'] < 0 and all(a < b for a, b in zip(candidate, original)):
         return 'lower'
     return 'inconclusive'

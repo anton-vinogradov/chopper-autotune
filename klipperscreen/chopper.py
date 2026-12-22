@@ -589,7 +589,9 @@ class Panel(ScreenPanel):
             return False
         managed = self.printer.get_config_section("autotune_tmc " + stepper)
         goal = str(managed.get("tuning_goal") or "auto").lower() if managed else None
-        if before.get("autotune") != goal or (goal and stepper == "extruder"):
+        removed_2208 = (stepper == "extruder" and driver == "tmc2208" and goal is None
+                        and isinstance(before.get("autotune"), str))
+        if (before.get("autotune") != goal and not removed_2208) or (goal and stepper == "extruder"):
             return False
         motion = self.printer.get_config_section(stepper) or {}
         printer = self.printer.get_config_section("printer") or {}

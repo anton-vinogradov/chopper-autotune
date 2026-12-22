@@ -126,7 +126,7 @@ def test_the_limit_is_a_frequency_and_the_weight_a_penalty(flag, value):
 
 def test_skip_audible_0_lifts_the_skip_a_dataset_recorded(tmp_path, capsys):
     parser = build_parser()
-    assert _gcode_args(['analyze', 'SKIP_AUDIBLE=0', 'DRY_RUN=0'], boolean_flags(parser)) \
+    assert _gcode_args(['analyze', 'SKIP_AUDIBLE=0', 'APPLY=0'], boolean_flags(parser)) \
         == ['analyze', '--no-skip-audible']
     run_analyze(macro('analyze', str(reported_dataset(tmp_path).root), 'NO_HTML=1',
                       'SKIP_AUDIBLE=0'))
