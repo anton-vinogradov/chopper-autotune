@@ -7,8 +7,8 @@ import re
 import sys
 
 from . import parameters, review
-from .collect import (GantryUnhomed, LCD_WIDTH, RunStopped, Screen, ThermalGuard, confirmed,
-                      coupled_xy, detect_hardware, full_steps_per_mm,
+from .collect import (GantryUnhomed, LCD_WIDTH, PrinterBusy, RunStopped, Screen, ThermalGuard,
+                      _SigtermHold, confirmed, coupled_xy, detect_hardware, full_steps_per_mm,
                       home_xy, motor_label, refuse_blind_z_hop, refuse_if_printing,
                       refuse_multi_motor, run_restore, xy_driver_sections)
 from .dataset import save_json
@@ -542,8 +542,15 @@ def current_tune(kl: Klippy, args) -> int:
     recommended, thresholds = {}, {}
     refuse_blind_z_hop(kl, settings)
     guard.preflight()
-    check_currents(kl, expected)
-    restores = motion_restores(kl, limits)
+    try:
+        check_currents(kl, expected)
+        restores = motion_restores(kl, limits)
+    except PrinterBusy:
+        raise
+    except BaseException:
+        run_restore(guard.undo_preflight)
+        raise
+    hold = _SigtermHold()
     try:
         home_xy(kl, 'G28 X Y\nG90')
         free_strokes(kl, settings, limits, restores)
@@ -586,11 +593,12 @@ def current_tune(kl: Klippy, args) -> int:
                   % (amps_text(threshold), amps_text(recommended[m]), args.margin))
             screen.update('Chopper: %s current %.2fA' % (label, recommended[m]), force=True,
                           short='%s run %.2fA' % (label, recommended[m]))
+        hold.hold()
     finally:
         run_restore(
             *[lambda m=m: kl.gcode('SET_TMC_CURRENT STEPPER=stepper_%s CURRENT=%r'
                                    % (m, configured[m])) for m in motors],
-            lambda: check_currents(kl, expected), *restores, home=kl)
+            lambda: check_currents(kl, expected), *restores, home=kl, hold=hold)
 
     unified = unify_recommendation(recommended, configured, coupled_xy(board.kinematics),
                                    args.per_motor)

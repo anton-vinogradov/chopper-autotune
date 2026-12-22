@@ -16,7 +16,7 @@ from datetime import datetime
 
 from . import __version__, tmc
 from .collect import (MOVE_MARGIN, DriverTooHot, Hardware, PrinterBusy, RunStopped, Screen,
-                      ThermalGuard, capture_stream, chopper_before_motion, coupled_xy,
+                      ThermalGuard, _SigtermHold, capture_stream, chopper_before_motion, coupled_xy,
                       current_registers, default_dataset_root, detect_hardware,
                       enter_spreadcycle, fit_measure_time, home_xy,
                       measure_baseline, motor_label, now, rail_of, rail_twins, refuse_after_shutdown,
@@ -340,8 +340,8 @@ def showcase_together(kl, args) -> int:
     # outside the try: after its release the finally would write toff into the switched-off
     # drivers, which re-energizes a hot one on a stepper without an enable pin
     refuse_blind_z_hop(kl, kl.settings())
+    guard.preflight()
     try:
-        guard.preflight()
         refuse_if_printing(kl)
         limits = live_limits(kl)
         settings = kl.settings()
@@ -369,16 +369,18 @@ def showcase_together(kl, args) -> int:
     except (DriverTooHot, PrinterBusy):
         raise
     except BaseException:
-        run_restore(lambda: release_gantry(kl))
+        run_restore(getattr(guard, 'undo_preflight', lambda: release_gantry(kl)))
         raise
+    hold = _SigtermHold()
     try:
         # home and hold at center with the motors ENABLED (park disables them) for G1 moves
         home_xy(kl, 'G28 X Y\nG90\nM204 S%.0f\nG1 X%.1f Y%.1f F6000\nM400' % (accel, *board.center))
         free_strokes(kl, settings, limits, restores)
         results = _play(kl, hw, args, tuned, default, screen,
                         lambda: _sweep(board, speed, actual, span, args, guard.check))
+        hold.hold()
     finally:
-        restore_drivers(kl, [hw[axis] for axis in MOTORS], *restores)
+        restore_drivers(kl, [hw[axis] for axis in MOTORS], *restores, hold=hold)
     return _verdict(kl, args, results, screen, tuned, default)
 
 
@@ -414,11 +416,13 @@ def _show_rails(kl, hw, args, speed, tuned, default, same_rounds: 'list[str]') -
     for line in same_rounds:
         screen.tell(line)
     motion.prepare()
+    hold = _SigtermHold()
     try:
         results = _play(kl, hw, args, tuned, default, screen,
                         lambda: _rail_sweep(board, motion, feed, accel, stroke, args))
+        hold.hold()
     finally:
-        motion.restore()
+        motion.restore(hold=hold)
     return _verdict(kl, args, results, screen, tuned, default)
 
 

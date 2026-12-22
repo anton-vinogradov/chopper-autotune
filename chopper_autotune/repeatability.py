@@ -160,27 +160,35 @@ def _measure(plan, motion, other, capture, run, path, screen):
     kl.subscribe_accel(hw.accel_chip)
     collect.refuse_if_printing(kl)
     motion.preflight()
+    park_started = False
     try:
         collect.refuse_if_printing(kl)
         check()
         # Leave an incomplete record if Stop or a crash interrupts the run.
         _store(path, run)
         collect.refuse_if_printing(kl)
+        park_started = True
         motion.park()
     except collect.PrinterBusy:
         raise
     except BaseException:
-        collect.run_restore(lambda: collect.release_gantry(kl))
+        collect.run_restore((lambda: collect.release_gantry(kl))
+                            if park_started else motion.undo_preflight)
         raise
 
+    hold = collect._SigtermHold()
     try:
         check(parked=True)
         _capture(motion, capture, run, check, screen)
+        hold.hold()
     finally:
         # Do not home or release motors underneath a print that started during the test.
         if not isinstance(sys.exc_info()[1], collect.PrinterBusy):
-            if not collect.run_restore(check, motion.guard.check, home=kl, before_home=_require_idle):
+            if not collect.run_restore(check, motion.guard.check, home=kl, before_home=_require_idle,
+                                       hold=hold):
                 screen.final('Repeatability interrupted. Check X/Y drivers before moving.', 'Check DUMP_TMC')
+        else:
+            hold.release(False, sys.exc_info()[1])
     check()
     run['cleanup_complete'] = True
 

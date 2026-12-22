@@ -14,7 +14,7 @@ from pathlib import Path
 
 from . import __version__
 from .collect import (OVERHEAD_CSV_SEC, OVERHEAD_STREAM_SEC, ForceMove, GantryUnhomed, RegistersStuck,
-                      PrinterBusy, RunStopped, Screen, check_motor_settings,
+                      PrinterBusy, RunStopped, Screen, _SigtermHold, check_motor_settings,
                       confirm_home_registers, confirmed, coupled_xy, default_dataset_root,
                       detect_hardware, exit_spreadcycle, fit_row, live_chopper,
                       live_stealth, measure_baseline, now, refuse_if_printing, refuse_multi_motor,
@@ -175,16 +175,18 @@ def read_map_settings(kl, hw, previous):
 def prepare_map(motion: ForceMove, previous: dict | None):
     kl, hw = motion.kl, motion.hw
     motion.preflight()
+    park_started = False
     try:
         refuse_if_printing(kl)
         # Thermal preflight enables the motors. This also lets us read the settings
         # klipper_tmc_autotune applies when a driver wakes up.
         read_map_settings(kl, hw, previous)
+        park_started = True
         motion.park()
     except PrinterBusy:
         raise  # A print that started during the temperature poll owns the motors.
     except BaseException:
-        run_restore(lambda: release_gantry(kl))
+        run_restore((lambda: release_gantry(kl)) if park_started else motion.undo_preflight)
         raise
 
 
@@ -271,6 +273,7 @@ def resonance_map(kl: Klippy, args) -> int:
     prepare_map(motion, stored['scan_registers'] if resume else None)
     live = hw.baseline
     started_sweep = False
+    hold = _SigtermHold()
     try:
         measure_baseline(hw, ds, args, done)         # the noise floor: motors still off
         hw.settled = True
@@ -285,17 +288,18 @@ def resonance_map(kl: Klippy, args) -> int:
         started_sweep = True
         print('Map registers: %s' % live)
         failed = run_sweep(hw, ds, args, plan, accel, screen, motion, done)
+        hold.hold()
     except RegistersStuck as failure:
         # Map has no candidate to undo. A later successful read cannot prove
         # which registers were active during the sweep.
         raise GantryUnhomed(str(failure)) from failure
     finally:
         unsafe = isinstance(sys.exc_info()[1], GantryUnhomed)
-        print('Checking driver settings before homing')
         checks = [lambda: exit_spreadcycle(kl, hw)]
         if hw.settled:
             checks.append(lambda: confirm_home_registers(kl, hw))
-        restored = run_restore(*checks, home=kl, after=(ds.flush_raw,))
+        restored = run_restore(*checks, home=kl, after=(ds.flush_raw,),
+                               banner='Checking driver settings before homing', hold=hold)
         if started_sweep and restored and not unsafe:
             ds.update_manifest(cleanup_complete=True)
 

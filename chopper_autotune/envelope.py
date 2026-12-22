@@ -11,10 +11,10 @@ import math
 import os
 
 from . import parameters
-from .collect import (KLIPPY_DIR, Screen, ThermalGuard, confirmed, coupled_xy, detect_hardware,
-                      enter_spreadcycle, exit_spreadcycle, fit_row, full_steps_per_mm, home_xy,
-                      rail_twins, refuse_blind_z_hop, refuse_corexz, refuse_if_printing,
-                      run_restore)
+from .collect import (KLIPPY_DIR, PrinterBusy, Screen, ThermalGuard, _SigtermHold, confirmed,
+                      coupled_xy, detect_hardware, enter_spreadcycle, exit_spreadcycle, fit_row,
+                      full_steps_per_mm, home_xy, rail_twins, refuse_blind_z_hop, refuse_corexz,
+                      refuse_if_printing, run_restore)
 from .current import (SLIP_HEAD_MM, Referee, accel_along, planned_limits, belt_cap, belt_top,
                       check_currents, check_xy_path, expected_currents, free_strokes,
                       live_limits, motion_restores, restore_axis_limits, start_strokes, stress_vector,
@@ -314,8 +314,15 @@ def envelope(kl: Klippy, args) -> int:
     speed_holds, accel_holds = {}, {}
     refuse_blind_z_hop(kl, settings)
     guard.preflight()
-    check_currents(kl, expected)
-    restores, shorts, skipped = motion_restores(kl, limits), {}, False
+    try:
+        check_currents(kl, expected)
+        restores, shorts, skipped = motion_restores(kl, limits), {}, False
+    except PrinterBusy:
+        raise
+    except BaseException:
+        run_restore(guard.undo_preflight)
+        raise
+    hold = _SigtermHold()
     try:
         home_xy(kl, 'G28 X Y\nG90')
         free_strokes(kl, settings, limits, restores)
@@ -364,8 +371,9 @@ def envelope(kl: Klippy, args) -> int:
             skipped = skipped or s_skip is not None
             if short:
                 shorts[label] = short
+        hold.hold()
     finally:
-        run_restore(*restores, lambda: check_currents(kl, expected), home=kl)
+        run_restore(*restores, lambda: check_currents(kl, expected), home=kl, hold=hold)
 
     finale = short = ''
     if achieved:

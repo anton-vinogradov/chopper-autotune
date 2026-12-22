@@ -17,10 +17,11 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import collect, parameters, review, tmc
-from .collect import (RunStopped, Screen, autotune_advice, autotune_goal, autotune_stealth, autotune_tag,
-                      capture_stream, confirmed, live_stealth, managed_registers,
-                      refuse_autotune_save, refuse_if_printing, refuse_nothing_to_try, round_order,
-                      run_restore, show_candidate, unexpected_stealth, wake_stepper)
+from .collect import (HeaterStuck, RunStopped, Screen, _SigtermHold, autotune_advice, autotune_goal,
+                      autotune_stealth, autotune_tag, capture_stream, confirmed, live_stealth,
+                      managed_registers, refuse_autotune_save, refuse_if_printing,
+                      refuse_nothing_to_try, round_order, run_restore, show_candidate,
+                      unexpected_stealth, wake_stepper)
 from .current import check_reported_currents, expected_current
 from .dataset import load_json, save_json, valid_magnitude
 from .klippy import Klippy, KlippyError, find_socket
@@ -217,10 +218,10 @@ def heater_off(kl: Klippy):
         reply = kl.request('objects/query', {'objects': {'extruder': ['target']}})
         target = reply['status']['extruder']['target']
     except (KlippyError, OSError, TypeError, KeyError) as error:
-        raise RunStopped('Cannot confirm heater shutdown (%s). Check the hotend target now.'
-                         % error) from error
+        raise HeaterStuck('Cannot confirm heater shutdown (%s). Check the hotend target now.'
+                          % error) from error
     if type(target) not in (int, float) or target != 0:
-        raise RunStopped('Cannot confirm heater shutdown. Check the hotend target now.')
+        raise HeaterStuck('Cannot confirm heater shutdown. Check the hotend target now.')
 
 
 def measure(hw, speed: float, min_temp: float) -> 'tuple[float, int]':
@@ -363,7 +364,8 @@ def comparison_refusal(state: dict, settings: dict) -> str:
     return ''
 
 
-def restore_extruder(kl: Klippy, driver: tmc.Driver, baseline: dict, stealth, untouched: bool):
+def restore_extruder(kl: Klippy, driver: tmc.Driver, baseline: dict, stealth, untouched: bool,
+                     hold: '_SigtermHold | None' = None):
     # Enable before writing so Klipper can switch the driver off again even without an enable pin.
     def registers():
         if not untouched:
@@ -380,7 +382,7 @@ def restore_extruder(kl: Klippy, driver: tmc.Driver, baseline: dict, stealth, un
             check_live(kl, driver, baseline, bool(stealth))
 
     run_restore(lambda: heater_off(kl), registers, mode, verify,
-                lambda: kl.gcode('SET_STEPPER_ENABLE STEPPER=extruder ENABLE=0'))
+                lambda: kl.gcode('SET_STEPPER_ENABLE STEPPER=extruder ENABLE=0'), hold=hold)
 
 
 def extruder_show(kl: Klippy, speed: float, driver: tmc.Driver, baseline_regs: dict,
@@ -401,6 +403,7 @@ def extruder_show(kl: Klippy, speed: float, driver: tmc.Driver, baseline_regs: d
     screen = Screen(kl, hw.display)
     magnitudes = {'defaults': [], 'tuned': []}
     untouched = True
+    hold = _SigtermHold()
     try:
         # the heater goes on INSIDE the try — a SIGTERM during the long heat-up must
         # still reach the heater off in the finally
@@ -430,8 +433,9 @@ def extruder_show(kl: Klippy, speed: float, driver: tmc.Driver, baseline_regs: d
                 magnitude, _ = measure(hw, speed, min_temp)
                 magnitudes[label].append(magnitude)
                 print('   magnitude %.0f' % magnitude)
+        hold.hold()
     finally:
-        restore_extruder(kl, driver, baseline_regs, stealth, untouched)
+        restore_extruder(kl, driver, baseline_regs, stealth, untouched, hold=hold)
 
     d = sum(magnitudes['defaults']) / len(magnitudes['defaults'])
     t = sum(magnitudes['tuned']) / len(magnitudes['tuned'])
@@ -512,6 +516,7 @@ def extruder_tune(kl: Klippy, args) -> int:
     screen = Screen(kl, hw.display)
 
     untouched = True
+    hold = _SigtermHold()
     try:
         # the heater goes on INSIDE the try: heating is the longest wait of the whole
         # run, and a SIGTERM/Ctrl-C there must still reach the heater off in the finally
@@ -556,8 +561,9 @@ def extruder_tune(kl: Klippy, args) -> int:
                            budget=budget, start=current)
         extra = (configured,) if configured != current else ()
         comparison = compare(hw, kl, driver, speed, min_temp, hearing, current, cache, extra=extra)
+        hold.hold()
     finally:
-        restore_extruder(kl, driver, baseline_regs, stealth, untouched)
+        restore_extruder(kl, driver, baseline_regs, stealth, untouched, hold=hold)
 
     winner = select_winner(comparison, current, driver, hearing)
     goal = autotune_goal(settings, 'extruder')
