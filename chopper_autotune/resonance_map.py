@@ -186,7 +186,7 @@ def prepare_map(motion: ForceMove, previous: dict | None):
     except PrinterBusy:
         raise  # A print that started during the temperature poll owns the motors.
     except BaseException:
-        run_restore((lambda: release_gantry(kl)) if park_started else motion.guard.undo_preflight)
+        run_restore((lambda: release_gantry(kl)) if park_started else motion.undo_preflight)
         raise
 
 

@@ -360,7 +360,7 @@ def run_verify(args):
             raise  # A print that started during the temperature poll owns the motors.
         except BaseException:
             collect.run_restore((lambda: collect.release_gantry(kl))
-                                if park_started else motion.guard.undo_preflight)
+                                if park_started else motion.undo_preflight)
             raise
         records = _measure(hw, plan, motion, original, candidate, screen)
         result = verification_report.summarize(records, plan['speeds'], original, candidate)

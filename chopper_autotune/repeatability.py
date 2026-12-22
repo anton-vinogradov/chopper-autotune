@@ -173,7 +173,7 @@ def _measure(plan, motion, other, capture, run, path, screen):
         raise
     except BaseException:
         collect.run_restore((lambda: collect.release_gantry(kl))
-                            if park_started else motion.guard.undo_preflight)
+                            if park_started else motion.undo_preflight)
         raise
 
     hold = collect._SigtermHold()

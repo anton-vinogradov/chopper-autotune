@@ -1211,19 +1211,6 @@ class _SigtermHold:
                 sys.exit(143)
 
 
-@contextmanager
-def _defer_sigterm(flying):
-    """Hold SIGTERM until driver, heater, and homing cleanup finishes."""
-    hold = _SigtermHold()
-    hold.hold()
-    normal_return = False
-    try:
-        yield
-        normal_return = True
-    finally:
-        hold.release(normal_return, flying)
-
-
 def run_restore(*steps, home: 'Klippy | None' = None, after=(), resync: str = '',
                 before_home=None, banner: 'str | None' = None, hold: '_SigtermHold | None' = None):
     """Finish independent cleanup even on a second Stop. A failed driver or motion
@@ -1268,19 +1255,20 @@ def _run_restore(steps, home, after, resync, before_home, flying):
         # A concurrent print rules out both homing and disabling its motors.
         if before_home is not None:
             before_home(home)
-        step_failures = [failure for failure in failures if not _is_stop(failure)]
-        if step_failures:
-            error = RegistersStuck('check the X/Y drivers (DUMP_TMC) and motion limits before '
-                                   'you home by hand: restore failed (%s)%s' % (step_failures[0], resync))
-            _log_restore('Not homing: a driver could not be put back or a motion setting failed. %s'
-                         % error)
+        if failures:
+            step_failures = [failure for failure in failures if not _is_stop(failure)]
+            if step_failures:
+                error = RegistersStuck('check the X/Y drivers (DUMP_TMC) and motion limits before '
+                                       'you home by hand: restore failed (%s)%s' % (step_failures[0], resync))
+                _log_restore('Not homing: a driver could not be put back or a motion setting failed. %s'
+                             % error)
         elif not isinstance(flying, GantryUnhomed):
             attempt(lambda: rehome_unless_hot(home))
             home_failures = [failure for failure in failures if not _is_stop(failure)]
             if home_failures and not isinstance(home_failures[0], ZNotHomed):
                 error = GantryUnhomed('home X and Y again: the final homing failed (%s)%s'
                                       % (' '.join(str(home_failures[0]).split()), resync))
-        if error or isinstance(flying, GantryUnhomed):
+        if failures or error or isinstance(flying, GantryUnhomed):
             attempt(lambda: release_gantry(home, cycle=True))
     for step in after:
         attempt(step)
@@ -1776,6 +1764,12 @@ class ForceMove:
         refuse_blind_z_hop(self.kl, settings)
         protect_toff(self.kl, settings)
         self.guard.preflight()
+
+    def undo_preflight(self):
+        if self.guard is not None:
+            self.guard.undo_preflight()
+        else:
+            release_gantry(self.kl)
 
     def park(self):
         print('Preparing: home XY, park at center, switch the gantry and head motors off')
