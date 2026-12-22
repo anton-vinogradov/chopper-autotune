@@ -16,9 +16,9 @@ Motor datasheets do not describe belt tension, gantry resonances, or power-suppl
 
 | Approach | How registers are chosen | Time and effort | Safety and verification |
 | --- | --- | --- | --- |
-| [`klipper_tmc_autotune`](docs/SETUP.md#with-klipper_tmc_autotune) | Calculated from a static motor datasheet table at Klipper startup | Automatic on boot | Ignores frame resonance, belt tension, and actual supply voltage |
-| Full CSV grid sweep | Accelerometer sweep across ~7000 register combinations | ~2 hours of motion plus manual plot inspection | Easy to pick a combination that clicks or whines |
-| **Chopper Autotune** | Multi-start coordinate descent on live accelerometer data | ~20–30 minutes from touchscreen or console | Filters clicks and whine, runs 4 paired rounds, verifies across speeds, and rolls back in one command |
+| [`klipper_tmc_autotune`](docs/SETUP.md#with-klipper_tmc_autotune) | ❌ **No printer measurement**<br>Calculated from a static motor datasheet table | ✅ **Zero effort**<br>Runs automatically on every Klipper start | ❌ **No printer feedback**<br>Ignores frame resonance, belt tension, and supply voltage |
+| Full CSV grid sweep | ✅ **Measured on printer**<br>Accelerometer sweep across ~7000 combinations | ❌ **Slow and manual**<br>~2 hours of motion plus manual plot inspection | ❌ **Whine and click risk**<br>No automatic penalty or multi-speed check |
+| **Chopper Autotune** | ✅ **Measured on printer**<br>Multi-start descent on live accelerometer stream | ✅ **Fast and automatic**<br>~20–30 minutes from touchscreen or console | ✅ **Verified before saving**<br>Filters clicks and whine, runs 4 paired rounds, checks speeds in `Verify`, and supports 1-step rollback |
 
 <a name="prerequisites"></a>
 
