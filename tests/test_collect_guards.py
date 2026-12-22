@@ -81,8 +81,8 @@ RAIL = {'stepper': 'stepper_x', 'motion': 'rail', 'steppers': ['stepper_x', 'ste
     (ONE, ONE, None),
     (RAIL, RAIL, None),
     ({}, RAIL, None),                       # pre-key dataset: nothing to compare
-    # one motor's dataset on one motor's run: as before rails, whichever motor (decision 19)
-    (ONE, {'stepper': 'stepper_y'}, None),
+    # one motor's dataset cannot be resumed by another motor; use SEED_FROM= instead
+    (ONE, {'stepper': 'stepper_y'}, 'SEED_FROM='),
     # a dataset from before rails is one motor's FORCE_MOVE
     (ONE, RAIL, 'this one moved stepper_x alone by FORCE_MOVE, this run moves stepper_x, '
                 'stepper_x1 together by G1'),

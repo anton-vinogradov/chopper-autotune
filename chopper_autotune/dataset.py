@@ -154,6 +154,7 @@ class Dataset:
         self._raw_writer = None
         self._raw_gate = None
         self._raw_errors = []
+        self._consecutive_overflows = 0
 
     @classmethod
     def create(cls, root, manifest: dict) -> 'Dataset':
@@ -199,6 +200,13 @@ class Dataset:
         manifest = self.manifest()
         manifest.update(fields)
         write_json(self.manifest_path, manifest)
+
+    def drop_manifest(self, *keys: str):
+        manifest = self.manifest()
+        if any(key in manifest for key in keys):
+            for key in keys:
+                manifest.pop(key, None)
+            write_json(self.manifest_path, manifest)
 
     def append(self, record: dict):
         with self.records_path.open('ab+') as f:
