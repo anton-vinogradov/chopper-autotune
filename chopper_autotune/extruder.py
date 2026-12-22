@@ -34,11 +34,14 @@ STATE = os.path.expanduser('~/printer_data/config/chopper-autotune/extruder.json
 
 
 def save_winner_state(driver_name: str, winner: tmc.Chopper, autotune: 'str | None',
-                      hearing: tmc.Hearing, settings: dict, speed: float, comparison: list) -> dict:
+                      hearing: tmc.Hearing, settings: dict, speed: float, comparison: list,
+                      *, compared: 'dict | None' = None) -> dict:
     """Bind the settings at measurement time to the final rounds and the selection."""
     state = {'driver': driver_name, 'fields': winner.fields(), **hearing.manifest_fields(),
              'before': review.measurement_settings(settings, 'E'), 'speed': speed,
              'comparison': comparison}
+    if compared is not None and compared != state['before']['registers']:
+        state['compared'] = compared
     if autotune:
         state['autotune'] = autotune
     state['id'] = review.review_id([], [state])
@@ -329,11 +332,17 @@ def comparison_refusal(state: dict, settings: dict) -> str:
     try:
         driver = tmc.DRIVERS[state['driver']]
         before = state['before']
-        current = replace(tmc.Chopper(**before['registers']), tpfd=None)
+        compared = state.get('compared', before['registers'])
+        current = replace(tmc.Chopper(**compared), tpfd=None)
+        if tmc.validate(current, driver) is not None:
+            return invalid
         winner = select_winner(state['comparison'], current, driver, tmc.Hearing.of(recorded=state))
         if winner == current or winner.fields() != state['fields']:
             return invalid
         for key, value in review.measurement_settings(settings, 'E').items():
+            if (key == 'autotune' and driver.name == '2208' and value is None
+                    and isinstance(before.get(key), str)):
+                continue
             if before.get(key) != value:
                 return 'Extruder comparison expired. Check %s and repeat CHOPPER_EXTRUDER.' % key
     except (KeyError, TypeError, ValueError, SystemExit, AttributeError):
@@ -535,7 +544,7 @@ def extruder_tune(kl: Klippy, args) -> int:
     winner = select_winner(comparison, current, driver, hearing)
     goal = autotune_goal(settings, 'extruder')
     state = save_winner_state(driver_name, winner, autotune_tag(driver_name, goal), hearing,
-                              settings, speed, comparison)
+                              settings, speed, comparison, compared=current.fields())
     if winner == current:
         text = 'E at %g mm/s: no clear improvement over your settings. Keeping %s.' % (speed, current.compact())
         if not args.save:

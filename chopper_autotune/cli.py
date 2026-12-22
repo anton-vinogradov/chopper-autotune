@@ -167,8 +167,16 @@ def add_ranges(parser: argparse.ArgumentParser):
                         % (space.max_hysteresis, tmc.HYST_CAP))
 
 
+class _BooleanFlags(frozenset):
+    """All boolean option strings, plus per-subcommand lookup so SAVE=0 on `save` fails."""
+    by_command: 'dict[str, frozenset[str]]'
+
+
 def _gcode_args(argv: 'list[str]', boolean_flags: 'frozenset[str]') -> 'list[str]':
     """Translate Klipper-style KEY=VALUE params (as passed by RUN_SHELL_COMMAND) into CLI flags."""
+    by_command = getattr(boolean_flags, 'by_command', None)
+    active = (by_command[argv[0]] if argv and by_command and argv[0] in by_command
+              else boolean_flags)
     out = []
     for arg in argv:
         match = re.fullmatch(r'([A-Za-z][A-Za-z0-9_]*)=(.*)', arg)
@@ -176,7 +184,7 @@ def _gcode_args(argv: 'list[str]', boolean_flags: 'frozenset[str]') -> 'list[str
             out.append(arg)
             continue
         flag = '--' + match.group(1).lower().replace('_', '-')
-        if flag in boolean_flags:
+        if flag in active:
             value = match.group(2).lower()
             if value in TRUE_VALUES:
                 out.append(flag)
@@ -184,13 +192,15 @@ def _gcode_args(argv: 'list[str]', boolean_flags: 'frozenset[str]') -> 'list[str
                 # NO_RAW=0 opts a speed scan in, SKIP_AUDIBLE=0 overrides a dataset.
                 if flag == '--no-raw':
                     out.append('--raw')
-                elif '--no-' + flag[2:] in boolean_flags:
+                elif '--no-' + flag[2:] in active:
                     out.append('--no-' + flag[2:])
             else:
                 # silently treating e.g. DRY_RUN=2 as "off" would move the printer; the
                 # action first: the display shows its first characters (failure_display)
                 raise SystemExit('fix %s=: expected 1 or 0, got %r'
                                  % (match.group(1), match.group(2)))
+        elif match.group(2).startswith('-'):
+            out.append('%s=%s' % (flag, match.group(2)))
         else:
             out.extend((flag, match.group(2)))
     return out
@@ -199,13 +209,19 @@ def _gcode_args(argv: 'list[str]', boolean_flags: 'frozenset[str]') -> 'list[str
 def boolean_flags(parser: argparse.ArgumentParser) -> 'frozenset[str]':
     """All on/off option strings across subcommands, so KEY=1 macro params map to flags."""
     flags = set()
+    by_command = {}
     subactions = [action for action in parser._actions
                   if isinstance(action, argparse._SubParsersAction)]
-    for subparser in subactions[0].choices.values():
+    for name, subparser in subactions[0].choices.items():
+        own = set()
         for action in subparser._actions:
             if isinstance(action, (argparse._StoreTrueAction, argparse.BooleanOptionalAction)):
-                flags.update(action.option_strings)
-    return frozenset(flags)
+                own.update(action.option_strings)
+        by_command[name] = frozenset(own)
+        flags.update(own)
+    result = _BooleanFlags(flags)
+    result.by_command = by_command
+    return result
 
 
 def macro_name(command: str) -> str:
@@ -486,7 +502,7 @@ def build_parser() -> argparse.ArgumentParser:
     m = sub.add_parser('compare', help='agreement between two datasets: winners, rank correlation, top overlap')
     m.add_argument('dataset_a')
     m.add_argument('dataset_b')
-    m.add_argument('--top', type=int, default=10)
+    m.add_argument('--top', type=_count, default=10)
     add_hearing(m, recorded=True)
 
     a = sub.add_parser('analyze', help='rank configurations from a dataset, report, optionally apply')
@@ -496,9 +512,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help='same as the positional argument, for DATASET= macro params')
     add_motor(a, False, 'motor a or b: take the newest run of this motor, not the newest run of '
                         'any motor; x/y also accepted', optional=True)
-    a.add_argument('--top', type=int, default=15, help='rows in the console table')
+    a.add_argument('--top', type=_count, default=15, help='rows in the console table')
     add_hearing(a, recorded=True)
-    a.add_argument('--trim', type=float, help='recompute with a new trim fraction on each side')
+    a.add_argument('--trim', type=_trim, help='recompute with a new trim fraction on each side')
     a.add_argument('--recompute', action='store_true', help='recompute metrics from raw csv')
     a.add_argument('--html', default=None, help='report path, default <dataset>/report.html')
     a.add_argument('--no-html', action='store_true')
@@ -618,7 +634,7 @@ def announce_failure(args, message: str):
     error reaches the console directly anyway."""
     if os.environ.get('CHOPPER_SYNC'):
         return
-    if getattr(args, 'command', None) == 'repeatability' and (not args.review or args.dry_run):
+    if getattr(args, 'command', None) == 'repeatability' and (args.review is None or args.dry_run):
         return
     try:
         from .klippy import Klippy, find_socket

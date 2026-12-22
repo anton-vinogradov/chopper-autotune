@@ -67,19 +67,27 @@ def _read(key: str, mk=None) -> dict:
 
 def _unresolved(previous: list, result: dict, speeds: list) -> list:
     # Only a successful comparison can clear a warning, and only at speeds it tested.
-    by_speed = {point['speed']: point for point in previous}
     if result['outcome'] == 'lower':
         return [point for point in previous if point['speed'] not in speeds]
-    if result['outcome'] == 'inconclusive':
+    by_speed = {point['speed']: point for point in previous}
+    comparisons = result.get('comparisons') or []
+    if not comparisons or 'incomplete' in result.get('issues', ()):
         for speed in speeds:
             by_speed.setdefault(speed, dict(speed=speed))
-    else:
-        for point in result['comparisons']:
-            if point['trend'] == 'higher':
-                speed = point['speed']
-                if point['change_pct'] > by_speed.get(speed, {}).get('change_pct', 0):
-                    by_speed[speed] = dict(speed=speed, direction=point['direction'],
-                                           change_pct=point['change_pct'])
+        return list(by_speed.values())
+    single = len(speeds) < 2
+    for speed in speeds:
+        points = [p for p in comparisons if p['speed'] == speed]
+        higher = [p for p in points if p['trend'] == 'higher']
+        if higher:
+            worst = max(higher, key=lambda p: p['change_pct'])
+            by_speed[speed] = dict(speed=speed, direction=worst['direction'],
+                                   change_pct=worst['change_pct'])
+        elif not single and points and all(
+                p['trend'] == 'lower' and not any(p.get('clicks', {}).values()) for p in points):
+            by_speed.pop(speed, None)
+        elif points:
+            by_speed[speed] = dict(speed=speed)
     return list(by_speed.values())
 
 

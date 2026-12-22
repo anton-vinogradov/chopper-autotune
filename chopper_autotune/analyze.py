@@ -15,6 +15,7 @@ import posixpath
 import re
 import statistics
 import time
+import zlib
 from collections import defaultdict
 from datetime import datetime
 from pathlib import Path
@@ -62,7 +63,7 @@ def validation_advice(path: Path, manifest: dict) -> str:
             % (path.name, motor_label(manifest['axis'])))
 
 
-def require_winner_data(ds: Dataset, manifest: dict):
+def require_winner_data(ds: Dataset, manifest: dict, *, recompute: bool = False):
     """A stored winner bypasses ranking. Check that the measurements still support it."""
     from .check_results import final_plan
 
@@ -73,7 +74,7 @@ def require_winner_data(ds: Dataset, manifest: dict):
     winner = manifest['winner']
     # Each forward stroke in ranking_moves already has a usable return stroke.
     pairs = {(move_combo(move), move['speed'], move['iteration'])
-             for move in ds.ranking_moves() if move.get('direction') == 1}
+             for move in ds.ranking_moves(recompute=recompute) if move.get('direction') == 1}
     if final:
         try:
             sets, rounds = final_plan(manifest, tmc.DRIVERS[manifest['driver']], winner)
@@ -175,7 +176,7 @@ def _recomputed_score(ds: Dataset, record: dict, manifest: dict, trim_fraction: 
             raise ValueError('invalid magnitude')
         score.update(transients(data))
         return score
-    except (TypeError, ValueError, EOFError, OSError) as error:
+    except (TypeError, ValueError, EOFError, OSError, zlib.error) as error:
         raise SystemExit('Cannot recompute %s (%s). Check the raw capture and trim setting.'
                          % (record.get('id', record['raw']), error)) from None
 
@@ -419,22 +420,80 @@ def _section_span(lines: 'list[str]', section: str) -> 'tuple[int, int]':
     return start, end
 
 
-def _option_re(options) -> 're.Pattern':
-    return re.compile(r'^\s*(%s)\s*[:=]' % '|'.join(map(re.escape, options)), re.IGNORECASE)
+_ANY_OPTION_RE = re.compile(r'^([ \t]*)([^:=\s][^:=]*?)\s*[:=]')
+
+
+def _section_entries(lines: 'list[str]', start: int, end: int):
+    """Yield (option_name | None, block_lines) keeping indented multiline values together."""
+    current_name = None
+    current_indent = 0
+    block, trailing = [], []
+    for raw in lines[start + 1:end]:
+        stripped = raw.strip()
+        if not stripped or stripped[0] in '#;':
+            if block:
+                trailing.append(raw)
+            else:
+                yield None, [raw]
+            continue
+        indent = len(raw) - len(raw.lstrip(' \t'))
+        if block and indent > current_indent:
+            block.extend(trailing)
+            trailing.clear()
+            block.append(raw)
+            continue
+        if block:
+            yield current_name, block
+            for line in trailing:
+                yield None, [line]
+            trailing.clear()
+        match = _ANY_OPTION_RE.match(raw)
+        if match:
+            current_name = match.group(2).strip()
+            current_indent = len(match.group(1))
+            block = [raw]
+        else:
+            current_name, block = None, []
+            yield None, [raw]
+    if block:
+        yield current_name, block
+        for line in trailing:
+            yield None, [line]
 
 
 def option_lines(text: str, section: str, options) -> 'dict[str, list[str]]':
     """The active lines of each option in one config section, as written."""
     lines = text.splitlines(keepends=True)
     start, end = _section_span(lines, section)
-    return {option: [line if line.endswith('\n') else line + '\n'
-                     for line in lines[start + 1:end] if _option_re([option]).match(line)]
-            for option in options}
+    entries = list(_section_entries(lines, start, end))
+    return {
+        option: [line if line.endswith('\n') else line + '\n'
+                 for name, blk in entries if name and name.lower() == option.lower()
+                 for line in blk]
+        for option in options
+    }
 
 
 def option_values(lines: 'list[str]') -> 'list[str]':
     """What Klipper reads from option lines: each value without its comment."""
-    return [re.split(r'#|\s;', re.split(r'[:=]', line, maxsplit=1)[1])[0].strip() for line in lines]
+    values = []
+    header_indent = 0
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped[0] in '#;':
+            continue
+        indent = len(line) - len(line.lstrip(' \t'))
+        if values and indent > header_indent:
+            part = re.split(r'#|\s;', stripped)[0].strip()
+            if part:
+                values[-1] = ('%s\n%s' % (values[-1], part)).strip()
+            continue
+        match = _ANY_OPTION_RE.match(line)
+        if match:
+            header_indent = len(match.group(1))
+            rhs = re.split(r'[:=]', line, maxsplit=1)[1]
+            values.append(re.split(r'#|\s;', rhs)[0].strip())
+    return values
 
 
 def replaced_options(text: str, section: str, lines: 'dict[str, list[str]]') -> str:
@@ -443,12 +502,13 @@ def replaced_options(text: str, section: str, lines: 'dict[str, list[str]]') -> 
     go right under the section header."""
     text_lines = text.splitlines(keepends=True)
     start, end = _section_span(text_lines, section)
-    drop = _option_re(lines)
+    drop = {option.lower() for option in lines}
     newline = '\r\n' if text_lines[start].endswith('\r\n') or (
         not text_lines[start].endswith('\n') and '\r\n' in text) else '\n'
     if not text_lines[start].endswith('\n'):
         text_lines[start] += newline
-    body = [line for line in text_lines[start + 1:end] if not drop.match(line)]
+    body = [raw for name, blk in _section_entries(text_lines, start, end)
+            if not (name and name.lower() in drop) for raw in blk]
     old = option_lines(text, section, lines)
     comment = re.compile(r'[ \t]*#.*|[ \t]+;.*')
     inserted = []
@@ -851,7 +911,8 @@ def preview_edits(mk, writes, checked):
 
 
 def _persist(mk, writes: 'list[tuple[str, dict[str, str]]]', what: str, lines: 'list[str]' = (),
-             checked: review.ReviewedSave | review.MeasurementSave | review.ExtruderSave | None = None):
+             checked: review.ReviewedSave | review.MeasurementSave | review.ExtruderSave | None = None,
+             *, restored: 'list[str] | tuple[str, ...]' = ()):
     """Write options (driver_*, run_current) into config sections through the Moonraker
     files API. Plan edits in memory before moving old copies. Back up every file and
     write LAST_SAVE before uploading the edits and restarting Klipper. A failure mid-upload
@@ -878,6 +939,8 @@ def _persist(mk, writes: 'list[tuple[str, dict[str, str]]]', what: str, lines: '
     tell(mk, lines)
     save_backups_and_journal(mk, originals, backups, journal, copies, checked)
     upload_edits(mk, originals, edits)
+    if restored:
+        _record_restore(list(restored))
     mk.gcode('RESTART')
     print('\nSaved %s to %s. Copies of these files from before the save are in %s. '
           'Klipper is restarting' % (what, ', '.join(edits), BACKUPS[:-1]))
@@ -1379,8 +1442,8 @@ def run_restore_config(args) -> int:
     print('Writing Klipper default registers into: %s (run_current untouched)'
           % ', '.join('%s (%s)' % (s, d.label()) for s, d in defaults.items()))
     _persist(mk, [(section, register_options(default.fields()))
-                  for section, default in defaults.items()], 'the Klipper default registers')
-    _record_restore(sections)
+                  for section, default in defaults.items()], 'the Klipper default registers',
+             restored=sections)
     return 0
 
 
@@ -1820,7 +1883,7 @@ def run_analyze(args) -> int:
         advice = validation_advice(ds.root, manifest)
     best = ranked[0]
     if recorded and not advice:
-        require_winner_data(ds, manifest)
+        require_winner_data(ds, manifest, recompute=args.recompute)
         validated = recorded
         if tmc.validate(validated, driver) is not None:
             print('\nThe winner recorded by the run, %s, is past the tmc%s limits: '
@@ -1849,7 +1912,8 @@ def run_analyze(args) -> int:
     if manifest.get('autotune'):
         print('\nBest measured (not for saving: %s):\n' % AUTOTUNE_MEASURED)
     elif manifest.get('tune_comparison') is not None and not review.compared(manifest):
-        print('\nBest measured. Not compared with your registers. Keep your settings.\n')
+        note = '' if args.save else ' Keep your settings.'
+        print('\nBest measured. Not compared with your registers.%s\n' % note)
     elif manifest.get('search') == 'grid' and manifest.get('validate') == 0 and not manifest.get('winner'):
         print('\nUnconfirmed ranking. No final comparison on this grid.\n')
     elif args.save and manifest.get('verification'):
