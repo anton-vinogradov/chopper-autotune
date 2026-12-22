@@ -16,7 +16,7 @@ REPORTS = ['report-speed', 'report-registers']
 def test_documentation_image_has_the_expected_viewport(name):
     data = (IMAGES / (name + '.png')).read_bytes()
     assert data.startswith(b'\x89PNG\r\n\x1a\n')
-    assert struct.unpack_from('>II', data, 16) == ((800, 480) if name in PANELS else (1200, 640))
+    assert struct.unpack_from('>II', data, 16) == ((800, 480) if name in PANELS else (1200, 720))
 
 
 def test_screenshots_fit_the_readme_download_budget():

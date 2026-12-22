@@ -1,163 +1,160 @@
-# chopper-autotune
+# Chopper Autotune
 
-[Русский](README_RU.md) · [Install](#install) · [Tune and verify](#usage) · [Check a printer or run](docs/CHECK.md) · [Commands](docs/COMMANDS.md) · [![tests](https://github.com/anton-vinogradov/chopper-autotune/actions/workflows/ci.yml/badge.svg)](https://github.com/anton-vinogradov/chopper-autotune/actions/workflows/ci.yml)
+[Русский](README_RU.md) · [Install](#install) · [Quick start](#usage) · [Advanced tools](#advanced-tools) · [Diagnostics](docs/CHECK.md) · [Commands](docs/COMMANDS.md) · [![tests](https://github.com/anton-vinogradov/chopper-autotune/actions/workflows/ci.yml/badge.svg)](https://github.com/anton-vinogradov/chopper-autotune/actions/workflows/ci.yml)
 
-Chopper Autotune measures toolhead vibration to tune TMC spreadCycle settings on your Klipper printer. Compare them with yours at the speeds you use before deciding what to save. **Less vibration doesn't guarantee quieter motors or a better print.**
+Chopper Autotune tunes TMC `spreadCycle` chopper registers on your Klipper or Kalico printer from live toolhead accelerometer readings. It finds each motor's resonance peak and penalizes clicks and audible chopper whine. Your `printer.cfg` stays untouched until you verify and confirm the result.
 
-| KlipperScreen → More → Chopper | Speed scan and selected peak |
+| KlipperScreen (`More → Chopper`) | Resonance scan and selected peak |
 | --- | --- |
-| [![Chopper controls for tuning and reviewing results](docs/images/panel-main.png)](docs/images/panel-main.png) | [![Vibration by belt speed, with the tuning speed marked](docs/images/report-speed.png)](docs/images/report-speed.png) |
+| [![KlipperScreen Chopper panel showing tuned registers and vibration reduction](docs/images/panel-main.png)](docs/images/panel-main.png) | [![Speed scan report showing vibration peaks by belt speed](docs/images/report-speed.png)](docs/images/report-speed.png) |
 
-*The screenshots use [simulated measurements](docs/IMAGES.md). Select an image to enlarge it.*
+*Screenshots come from the [deterministic CoreXY simulator](docs/IMAGES.md). Select any image to enlarge it.*
 
-| Method | How you choose |
-| --- | --- |
-| [Klipper TMC Autotune](docs/SETUP.md#with-klipper_tmc_autotune) | The module calculates settings from the motor specifications. |
-| Manual tuning | You compare plots of your measurements and pick settings. |
-| Chopper Autotune | Tune uses vibration at one speed. Verify compares the result with your settings at several speeds. |
+## Why measure on the printer
 
-## Prerequisites
+Motor datasheets do not describe belt tension, gantry resonances, or power-supply ripple on your machine. Chopper Autotune measures vibration directly on the printhead and checks candidate registers at real speeds before you save anything.
 
-- One instance of Klipper v0.13+ or Kalico v2026.08.00+, Moonraker, Python 3.9+ and config files in `~/printer_data/config`. CoreXZ is unsupported.
-- TMC2130, 2208, 2209, 2240, 2660 or 5160 drivers. Verify and Repeatability can't run with a TMC2660 on X or Y.
-- A [rigidly mounted toolhead accelerometer](docs/SETUP.md#prerequisites). In the Klipper console, check that `ACCELEROMETER_QUERY` returns readings. Aim for around 100 or less with `MEASURE_AXES_NOISE`.
+| Approach | How registers are chosen | Time and effort | Safety and verification |
+| --- | --- | --- | --- |
+| [`klipper_tmc_autotune`](docs/SETUP.md#with-klipper_tmc_autotune) | Calculated from a static motor datasheet table at Klipper startup | Automatic on boot | Ignores frame resonance, belt tension, and actual supply voltage |
+| Full CSV grid sweep | Accelerometer sweep across ~7000 register combinations | ~2 hours of motion plus manual plot inspection | Easy to pick a combination that clicks or whines |
+| **Chopper Autotune** | Multi-start coordinate descent on live accelerometer data | ~20–30 minutes from touchscreen or console | Filters clicks and whine, runs 4 paired rounds, verifies across speeds, and rolls back in one command |
 
-Before moving the printer, check the notes for [custom `G28`](docs/SETUP.md#homing-and-driver-temperature) and [X/Y offsets](docs/COMMANDS.md). Verify needs one motor on the selected axis. See [AWD](docs/AWD.md) for paired motors. [klipper_tmc_autotune](docs/SETUP.md#with-klipper_tmc_autotune) prevents Verify and Save on motors it controls.
+<a name="prerequisites"></a>
+
+## Supported hardware
+
+Chopper Autotune works with your existing Klipper resonance setup and installs its dependencies into an isolated `.venv` without modifying `klippy-env`.
+
+- **Firmware and host:** One instance of Klipper `v0.13+` or Kalico `v2026.08.00+`, Moonraker, Python `3.9+`, Git, and configuration in `~/printer_data/config`.
+- **TMC drivers:** `TMC2209`, `TMC2240`, `TMC5160`, `TMC2130`, `TMC2208`, and `TMC2660` (`Verify` and `Repeatability` are unavailable when X or Y uses `TMC2660`).
+- **Toolhead accelerometer:** A [rigidly mounted](docs/SETUP.md#prerequisites) `ADXL345`, `LIS2DW`, `LIS3DH`, `MPU-9250`, `ICM-20948`, `BMI160`, `Beacon RevH`, or onboard USB/CAN sensor (`EBB36/42`, `SB2209`, `KUSBA`). `ACCELEROMETER_QUERY` must return data and `MEASURE_AXES_NOISE` should stay around `100` or lower.
+- **Kinematics:** `CoreXY`, `Cartesian`, Kalico `limited_*`, and dual-motor [AWD axes](docs/AWD.md). `CoreXZ` is not supported.
 
 ## Install
 
-Already running this version? [Check the macros](#usage). Otherwise, review the [prerequisites](#prerequisites) and wait for prints and measurements to finish. A paused print still counts as busy. Keep the print queue empty until setup finishes. Connect over SSH as the printer user. You need Git and a working local Moonraker.
+Run one command over SSH as the printer user while the printer is idle (a paused print still counts as busy):
 
-**Already have a clone without `scripts/get.sh`?** [Update through Moonraker](docs/SETUP.md#updates) while idle before running the installer. Older scripts can restart Klipper without asking. Moonraker may restart services during updates.
+```sh
+curl -fsSL https://raw.githubusercontent.com/anton-vinogradov/chopper-autotune/main/scripts/get.sh | bash
+```
+
+The installer builds `~/chopper-autotune/.venv` and wires the Klipper macros, **KlipperScreen** panel, and **Mainsail / Fluidd** Update Manager. It runs host checks and asks before restarting active services, when the integration takes effect. Add ` -s -- --no-restart` after `bash` to restart manually later, or see [setup troubleshooting](docs/SETUP.md#repair-an-interrupted-setup) if a check stops.
 
 <a name="check-before-installing"></a>
 
 <details>
-<summary>Optional check before installation</summary>
+<summary>Manual git clone, pre-install check without changes, updates, KIAUH v6, and removal</summary>
 
-Clone once if `~/chopper-autotune` doesn't exist.
-
-```sh
-git clone https://github.com/anton-vinogradov/chopper-autotune.git ~/chopper-autotune
-```
-
-Run the read-only check over SSH. It queries Moonraker at `127.0.0.1:7125` and reads saved runs without sending printer commands.
-
-```sh
-python3 ~/chopper-autotune/check.py
-```
-
-[Read the report](docs/CHECK.md). Before your first run, `No saved runs found` is normal. If X/Y settings are missing, check Klipper and Moonraker. Continue with **Existing clone** below.
+- **Install from a git clone:**
+  ```sh
+  git clone https://github.com/anton-vinogradov/chopper-autotune.git ~/chopper-autotune && bash ~/chopper-autotune/install.sh
+  ```
+- **Read-only check before installing:** Clone the repository first. Then inspect your printer over SSH without editing files or moving motors:
+  ```sh
+  python3 ~/chopper-autotune/check.py
+  ```
+  See [how to read the diagnostic report](docs/CHECK.md). `No saved runs found` is normal before your first run.
+- **Update an existing installation:** Run `bash ~/chopper-autotune/scripts/get.sh` over SSH (or re-run the `curl | bash` command above). After updating through [Moonraker Update Manager](docs/SETUP.md#updates) in Mainsail or Fluidd, run `bash ~/chopper-autotune/install.sh` once while idle. Older clones without `scripts/get.sh` can update via the `curl | bash` command or Moonraker.
+- **KIAUH v6 menu extension:** Follow [`contrib/kiauh/README.md`](contrib/kiauh/README.md) in a separate KIAUH v6 checkout.
+- **Uninstall:** Run `bash ~/chopper-autotune/uninstall.sh` while idle. Saved datasets and config backups stay in `~/printer_data/config/chopper-autotune/`.
 
 </details>
 
-**Choose one command.** The installer adds the macros to `printer.cfg` and enables `FORCE_MOVE` unless you've overridden it. It may ask for `sudo` to install packages. Restarting services requires separate consent.
-
-**First install** if you don't have `~/chopper-autotune` yet
-
-```sh
-git clone https://github.com/anton-vinogradov/chopper-autotune.git ~/chopper-autotune && bash ~/chopper-autotune/install.sh
-```
-
-**Existing clone** after the optional check, for repair or after a [Moonraker update](docs/SETUP.md#updates)
-
-```sh
-bash ~/chopper-autotune/install.sh
-```
-
-**Update a clean main branch and reinstall** if you already have this script
-
-```sh
-bash ~/chopper-autotune/scripts/get.sh
-```
-
-Read the messages before agreeing to a restart. Press Enter to decline. To skip the question and leave services running, add `--no-restart`. [Resolve warnings](docs/SETUP.md#repair-an-interrupted-setup) first. If you postponed the restart, [restart only the active services](docs/SETUP.md#restart-services) when idle.
-
 ## Usage
 
-After Klipper starts, wait ten seconds **before any Chopper command**. Check the console and display for name conflicts or `Clash`. [Fix conflicting macro includes](docs/SETUP.md#macro-name-conflicts) first. Another tool can move the printer even with `DRY_RUN=1`.
-
-### 1. Preview the plan
-
-Open the Klipper console in Mainsail or Fluidd. This preview covers both motors without moving the printer.
-
-```gcode
-CHOPPER_TUNE DRY_RUN=1
-```
-
-Check travel and warnings. Read both `Plan` lines per motor. The first `ETA` covers the speed scan, the second the register search. The search estimate assumes 60 mm/s until the scan finds a peak. To test just one motor, add `MOTOR=A` (`stepper_x`) or `MOTOR=B` (`stepper_y`) to both the preview and the console command in step 2.
-
-### 2. Tune without saving
-
-Tune without saving and Verify change registers temporarily. They leave the config untouched and Klipper running. Keep a sample print and its G-code for comparison. Clear the bed. Check that X/Y offsets are zero for single-motor moves. Home all axes with `G28` and check nozzle clearance along the entire path. Stay with the printer.
-
-- **KlipperScreen** — **More → Chopper → Tune** asks you to confirm both motors.
-- **Console** — `CHOPPER_TUNE` **starts motion immediately** for both motors.
-
-Check progress with `CHOPPER_STATUS`. After `started`, the tool still needs to check the printer and drivers. Wait for the final result.
-
-After **Stop** or `CHOPPER_STOP`, the printer can still move to park. **Use the printer’s emergency stop if there’s immediate danger.** After a failure, [check the log, drivers with `DUMP_TMC`, cooling and axis positions](docs/SETUP.md#homing-and-driver-temperature). After a thermal stop, let the drivers cool. Confirm the original registers are back before homing or testing again.
+> [!IMPORTANT]
+> Wait 10 seconds after Klipper starts before running any Chopper command. If you see a `Clash` warning, [fix conflicting macro names](docs/SETUP.md#macro-name-conflicts) first. Clear the bed, keep X/Y offsets at zero, home with `G28`, and stay nearby. `Tune` and `Verify` test registers in memory without editing `printer.cfg`. **Stop** / `CHOPPER_STOP` restores settings and parks; use Emergency Stop for immediate danger.
 
 <a name="review"></a>
 <a name="check-the-result-before-saving"></a>
 
-### 3. Compare at several speeds
+### Tune, verify, and save in 4 steps
 
-Open **Results** or read `vs yours` in the console. Minus means less vibration, plus means more. Under `Mean vs yours by direction`, compare `forward` and `reverse` separately. [A good average](docs/COMMANDS.md#chopper_tune) can hide a worse return stroke.
+| Step | KlipperScreen (`More → Chopper`) | Mainsail / Fluidd Console |
+| --- | --- | --- |
+| **1. Preview** | Tap **Tune** to inspect the confirmation prompt before motion starts. | Run `CHOPPER_TUNE DRY_RUN=1` to inspect travel and time estimates without moving (`MOTOR=A` or `MOTOR=B` selects one motor). |
+| **2. Measure** | Confirm **Tune** to scan resonance speeds and search registers on motors A and B. | Run `CHOPPER_TUNE` (**starts motion immediately**). Check progress anytime with `CHOPPER_STATUS`. |
+| **3. Verify** | Open **Results**, then tap **Verify A** and **Verify B** to compare against your settings across speeds. | Run [`CHOPPER_VERIFY MOTOR=A`](docs/COMMANDS.md#chopper_verify) (add `SPEEDS=25,50` if needed), send the printed command with `REVIEW=…` to start motion, and repeat for `MOTOR=B`. |
+| **4. Save or roll back** | Tap **Save AB** (backs up config and restarts Klipper), or **Keep settings** to leave `printer.cfg` unchanged. | Run the printed [`CHOPPER_SAVE`](docs/COMMANDS.md#chopper_save) command with its exact `MOTOR` and `REVIEW` code (`DRY_RUN=1` previews; saving restarts Klipper). Undo via **Restore → Backup** or [`CHOPPER_RESTORE BACKUP=1`](docs/COMMANDS.md#chopper_restore). |
 
-If Tune says `unchanged`, skip Verify for that motor. You don't need to repeat Tune. Keep your settings if there was no clear peak or no comparison with yours.
+When `Tune` finishes, check the `vs yours` summary in **Results** or in the Klipper console:
 
-1. For each proposed change, tap **Verify A** or **Verify B**, or preview with [`CHOPPER_VERIFY MOTOR=A`](docs/COMMANDS.md#chopper_verify) in the console. Use `MOTOR=B` for B.
-2. Check the speeds and move count. With just one speed the panel hides Verify. To add speeds, use the console, for example `CHOPPER_VERIFY MOTOR=A SPEEDS=25,50`. Enter your belt speeds in whole mm/s within the scan range.
-3. Check the sensor mount and clearance. **Confirming starts motion.** Accept the plan on screen or send the entire Verify command with its `REVIEW` code. Reopen **Results** or read the console after each check.
+```text
+Chopper: A 1/4/5/0 at 96 mm/s only, 1.1 A. Vibration vs yours (Klipper defaults) -41.7% (4/4).
+Chopper:   Mean vs yours by direction: forward -42.0%, reverse -41.4%.
+Chopper: Preview multi-speed check: CHOPPER_VERIFY MOTOR=A
+Chopper: Save reviewed settings:    CHOPPER_SAVE MOTOR=AB REVIEW=97afb399df35fb14
+```
 
-**Keep your settings** if either direction gets worse at a speed you use. Do the same for unclear or missing results. **Keep settings** closes Results without saving or invalidating the confirmation code.
+Negative percentages mean lower vibration. Check `forward` and `reverse` separately. Keep your settings if either direction worsens at a speed you use, or if `Tune` says `unchanged`.
 
-If [readings vary](docs/CHECK.md#repeatability), [`CHOPPER_REPEATABILITY`](docs/COMMANDS.md#chopper_repeatability) tests one speed with fixed settings. Motion starts only after you confirm the plan.
-
-| Results after Tune and Verify | Register map for a saved run |
+| Results after Tune and Verify | Register landscape in `report.html` |
 | --- | --- |
-| [![Results with the verdict and available actions](docs/images/panel-results.png)](docs/images/panel-results.png) | [![Vibration by TBL and TOFF for motor A](docs/images/report-registers.png)](docs/images/report-registers.png) |
+| [![Results screen showing Verify verdicts and Save AB button](docs/images/panel-results.png)](docs/images/panel-results.png) | [![Heatmap of median vibration across TBL and TOFF registers](docs/images/report-registers.png)](docs/images/report-registers.png) |
 
-[`CHOPPER_ANALYZE MOTOR=A`](docs/COMMANDS.md#chopper_analyze) builds the map from a saved set of measurements for A. In Mainsail or Fluidd, download `report.html` from that run’s folder under `config/chopper-autotune/datasets/`. The speed scan has its own [report](docs/COMMANDS.md#chopper_find_speed).
+Run [`CHOPPER_ANALYZE MOTOR=A`](docs/COMMANDS.md#chopper_analyze) to generate an interactive HTML report from a saved dataset. Download `report.html` in Mainsail or Fluidd from `config/chopper-autotune/datasets/`.
 
-### 4. Save only the result you checked
+> [!NOTE]
+> **Sound and print quality:** The accelerometer measures mechanical vibration up to ~1.6 kHz, while audible whine sits higher. After saving, run `G28` and compare motor sound with **Show** (`CHOPPER_DEMO MOTOR=AB ROUNDS=2 REPEATS=2`). Print the same test G-code at the same motor current to compare surfaces. If a motor whines, re-run with [`SKIP_AUDIBLE=1` or a higher `AUDIBLE_KHZ`](docs/COMMANDS.md#chopper_tune). Preview multi-save rollback via **Restore → Undo all** or `CHOPPER_RESTORE ALL=1`.
 
-To keep your settings, stop here. **Save backs up the config, writes the changes and restarts Klipper.** Use the motors exactly as offered. A new Tune changes the confirmation code.
+<a name="advanced-tools"></a>
 
-- **Results** — check the motors on **Save A**, **Save B** or **Save AB**. Confirm only if there are no warnings.
-- **Console** — copy the full [`CHOPPER_SAVE`](docs/COMMANDS.md#chopper_save) command from Tune with its `MOTOR` and `REVIEW`. Add `DRY_RUN=1` to preview. If the run and registers match and there are no warnings, send the original command. Never substitute `AB` or drop `REVIEW`. You could save another result.
+## Advanced tools
 
-After the restart, home again with `G28`. Print the same G-code at the same motor current and compare the parts. If the print gets worse, undo the change before saving anything else.
+Open **Advanced** on KlipperScreen or run the corresponding macros from the console for full mechanical diagnostics.
 
-**To compare sound**, clear the bed and check [Show requirements for X/Y offsets and bed mesh](docs/COMMANDS.md#chopper_demo). **Show** (`CHOPPER_DEMO MOTOR=AB ROUNDS=2 REPEATS=2`) moves both motors and compares loaded registers with Klipper defaults.
+[<img src="docs/images/panel-advanced.png" alt="KlipperScreen Advanced menu showing Belts, Current, Extruder, Envelope, and Map" width="430">](docs/images/panel-advanced.png)
 
-Restore restarts Klipper if it changes the config. To undo the **last save** for every motor it changed, use **Restore → Backup** or [`CHOPPER_RESTORE BACKUP=1`](docs/COMMANDS.md#chopper_restore). For several saves, **Restore → Undo all** or [`CHOPPER_RESTORE ALL=1`](docs/COMMANDS.md#chopper_restore) shows a preview. Check the date, files and values before confirming. If recovery fails, stop and compare the save journal with the backups.
-
-### Advanced
-
-[![Advanced tools on KlipperScreen](docs/images/panel-advanced.png)](docs/images/panel-advanced.png)
-
-[Advanced](docs/WORKFLOW.md#advanced) includes **Belts**, **Current**, **Envelope**, **Motor A**, **Motor B** and **Map**. **Extruder heats the hotend to 200 °C and feeds filament.** Stay with the printer and check that the heater turns off.
+| Tool | Macro / Command | Purpose |
+| --- | --- | --- |
+| **Belts** | [`CHOPPER_BELTS`](docs/COMMANDS.md#chopper_belts) | Measure and compare belt pluck frequencies on motors A and B. |
+| **Current** | [`CHOPPER_CURRENT`](docs/COMMANDS.md#chopper_current) | Find minimum skip-free `run_current` between physical X/Y endstops before tuning registers. |
+| **Extruder** | [`CHOPPER_EXTRUDER`](docs/COMMANDS.md#chopper_extruder) | Heat the hotend to 200 °C, move loaded filament back and forth, and tune extruder registers. Stay nearby and confirm the heater turns off. |
+| **Envelope** | [`CHOPPER_ENVELOPE`](docs/COMMANDS.md#chopper_envelope) | Stress-test maximum speed and acceleration headroom against physical endstops. |
+| **Map** | [`CHOPPER_MAP`](docs/COMMANDS.md#chopper_map) | Map quiet and resonant belt speeds on motor A or B with your loaded registers. |
+| **Check** | [`check.py --offline`](docs/CHECK.md) | Audit saved runs over SSH and build a shareable `--report` bundle. |
 
 <details>
-<summary>Sensor limits, motor whine and diagnostics</summary>
+<summary>Special printer setups, troubleshooting, and thermal stops</summary>
 
-The [reference printer](docs/SCIENCE.md) uses CoreXY, TMC2209 drivers and an ADXL345. The accelerometer can't tell how loud the motor sounds. [`AUDIBLE_KHZ` and `SKIP_AUDIBLE=1`](docs/COMMANDS.md#chopper_tune) use an estimated switching frequency. Listen to the result yourself.
-
-For diagnostics over SSH, run [`python3 ~/chopper-autotune/check.py --offline`](docs/CHECK.md). Match the run directory to `tune.log`. To share a report, add `--report` and inspect the file before sending it.
+- **Two motors on one axis (AWD):** `Tune` and `Find Speed` drive paired motors together. `Verify` requires a single motor on the tested axis. See [AWD setup](docs/AWD.md).
+- **Using `klipper_tmc_autotune`:** `klipper_tmc_autotune` overwrites chopper registers on every Klipper start, so `Verify` and `Save` are blocked on motors it controls. Follow [how to migrate or coexist](docs/SETUP.md#with-klipper_tmc_autotune).
+- **Custom `G28`, offsets, and repeatability:** Review [custom homing macros and driver temperature guards](docs/SETUP.md#homing-and-driver-temperature) and [X/Y offset rules](docs/COMMANDS.md#chopper_demo). If readings scatter across rounds, test one speed with [`CHOPPER_REPEATABILITY`](docs/COMMANDS.md#chopper_repeatability).
+- **Interrupted runs or overheating:** After a failure or thermal stop, let drivers cool first. Check `~/printer_data/config/chopper-autotune/<command>.log`, `DUMP_TMC`, and axis positions before homing again.
 
 </details>
 
-## Contents
+## Documentation
 
-- <a name="command-reference"></a>[Command reference](docs/COMMANDS.md) · [Stop](docs/COMMANDS.md#chopper_stop) · [Restore](docs/COMMANDS.md#chopper_restore)
-- <a name="macro-name-conflicts"></a><a name="with-klipper_tmc_autotune"></a>[Macro name conflicts](docs/SETUP.md#macro-name-conflicts) · [With klipper_tmc_autotune](docs/SETUP.md#with-klipper_tmc_autotune)
-- <a name="two-motors-on-one-axis-awd"></a>[Two motors on one axis (AWD)](docs/AWD.md)
-- <a name="the-plan--getting-the-most-out-of-your-printer"></a><a name="the-simple-way--one-command"></a><a name="from-the-touchscreen--klipperscreen"></a><a name="the-manual-way--step-by-step"></a>[Tuning order and current](docs/WORKFLOW.md) · [KlipperScreen](docs/WORKFLOW.md#from-the-touchscreen--klipperscreen) · [Manual tuning](docs/WORKFLOW.md#the-manual-way--step-by-step)
-- <a name="if-mainsail-is-slow-to-start"></a><a name="which-runs-keep-raw-samples"></a><a name="two-runs-by-design"></a>[Slow Mainsail startup](docs/WORKFLOW.md#if-mainsail-is-slow-to-start) · [Raw samples](docs/WORKFLOW.md#which-runs-keep-raw-samples)
-- <a name="why"></a><a name="the-problem"></a><a name="the-approach"></a><a name="how-it-works-today"></a><a name="datasheet-driven-scoring-not-just-measurement"></a><a name="the-science"></a>[How tuning works](docs/METHOD.md) · [Experiments](docs/SCIENCE.md) · [Research log](docs/CHRONICLE.md)
-- <a name="stack"></a><a name="roadmap"></a><a name="prior-art--credits"></a><a name="datasheets"></a>[Stack](docs/METHOD.md#stack) · [Roadmap](docs/METHOD.md#roadmap) · [Prior art & credits](docs/METHOD.md#prior-art--credits) · [Datasheets](docs/METHOD.md#datasheets)
+<a name="command-reference"></a>
+<a name="macro-name-conflicts"></a>
+<a name="with-klipper_tmc_autotune"></a>
+<a name="two-motors-on-one-axis-awd"></a>
+<a name="the-plan--getting-the-most-out-of-your-printer"></a>
+<a name="the-simple-way--one-command"></a>
+<a name="from-the-touchscreen--klipperscreen"></a>
+<a name="the-manual-way--step-by-step"></a>
+<a name="if-mainsail-is-slow-to-start"></a>
+<a name="which-runs-keep-raw-samples"></a>
+<a name="two-runs-by-design"></a>
+<a name="why"></a>
+<a name="the-problem"></a>
+<a name="the-approach"></a>
+<a name="how-it-works-today"></a>
+<a name="datasheet-driven-scoring-not-just-measurement"></a>
+<a name="the-science"></a>
+<a name="stack"></a>
+<a name="roadmap"></a>
+<a name="prior-art--credits"></a>
+<a name="datasheets"></a>
+
+| Guide | What it covers |
+| --- | --- |
+| [Tuning workflow](docs/WORKFLOW.md) | Recommended tuning order (`Belts → Current → Tune → Extruder → Input Shaper`), [KlipperScreen controls](docs/WORKFLOW.md#from-the-touchscreen--klipperscreen), [manual step-by-step tuning](docs/WORKFLOW.md#the-manual-way--step-by-step), [slow Mainsail startup](docs/WORKFLOW.md#if-mainsail-is-slow-to-start), and [raw samples](docs/WORKFLOW.md#which-runs-keep-raw-samples) |
+| [Command reference](docs/COMMANDS.md) | Every `CHOPPER_*` macro, parameter defaults, [`CHOPPER_STOP`](docs/COMMANDS.md#chopper_stop), and [`CHOPPER_RESTORE`](docs/COMMANDS.md#chopper_restore) |
+| [Printer setup & special rigs](docs/SETUP.md) | [Macro name conflicts](docs/SETUP.md#macro-name-conflicts), [`klipper_tmc_autotune` migration](docs/SETUP.md#with-klipper_tmc_autotune), [AWD dual-motor axes](docs/AWD.md), and [diagnostics (`check.py`)](docs/CHECK.md) |
+| [Method & experiments](docs/METHOD.md) | [Search algorithm and scoring](docs/METHOD.md), [driver datasheets](docs/METHOD.md#datasheets), [CoreXY benchmark data](docs/SCIENCE.md), and [research chronicle](docs/CHRONICLE.md) |
 
 ## License
 
