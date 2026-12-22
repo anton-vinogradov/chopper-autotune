@@ -292,18 +292,21 @@ def save_latest(monkeypatch, tmp_path, argv, extruder_state=None):
     return saved
 
 
-def motor_dataset(root, winner: tmc.Chopper, measured: 'list[tmc.Chopper]'):
+def motor_dataset(root, winner: tmc.Chopper, measured: 'list[tmc.Chopper]',
+                  magnitudes: 'dict[tmc.Chopper, float] | None' = None):
     ds = Dataset.create(root, {'axis': 'x', 'search': 'descent', 'driver': '2209',
                                'stepper': 'stepper_x', 'trim': 0.1, 'winner': winner.fields()})
     for index, combo in enumerate(measured):
+        magnitude = magnitudes.get(combo, 1000.0) if magnitudes else 1000.0
         ds.append({'id': str(index), 'kind': 'move', 'status': 'ok', **combo.fields(),
-                   'score': {'median_magnitude': 1000.0}})
+                   'score': {'median_magnitude': magnitude}})
 
 
 def test_analyze_can_rank_a_repeated_candidate_above_the_recorded_choice(tmp_path, capsys):
-    # With the audible penalty switched off, TOFF 5 beats TOFF 4 on the frequency margin.
+    # With the 25% audible penalty active during the run, quiet (1000) beat audible (980 * 1.25);
+    # with AUDIBLE_WEIGHT=0 in offline analysis, audible's lower measured magnitude ranks first.
     quiet, audible = tmc.Chopper(3, 4, 0, 0), tmc.Chopper(3, 5, 0, 0)
-    motor_dataset(tmp_path, quiet, [quiet] * 14 + [audible] * 6)
+    motor_dataset(tmp_path, quiet, [quiet] * 14 + [audible] * 6, magnitudes={audible: 980.0})
     run_analyze(build_parser().parse_args(['analyze', str(tmp_path), '--no-html',
                                            '--audible-khz', '30', '--audible-weight', '0']))
     out = capsys.readouterr().out

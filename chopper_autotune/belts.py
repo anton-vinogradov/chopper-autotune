@@ -446,26 +446,64 @@ PAIR_RATIO = 1.35           # belts of one machine never differ 2x in tension: t
                             # mode with a 91 Hz one -> a nonsense +1107% verdict)
 
 
+def _is_octave(lower: dict, higher: dict) -> bool:
+    twice = 2 * lower['freq']
+    return abs(higher['freq'] - twice) <= FAMILY_TOLERANCE * twice
+
+
+def _same_polarized(fa: dict, fb: dict) -> bool:
+    return fa['cls'] == fb['cls'] and fa['cls'] in ('X', 'Y')
+
+
+def competing_suboctave(fams_a: 'list[dict]', fams_b: 'list[dict]',
+                        fam_a: dict, fam_b: dict) -> 'tuple[dict, dict] | None':
+    """Find an unpolarized shared sub-octave hypothesis that disputes a directed pair."""
+    if not _same_polarized(fam_a, fam_b):
+        return None
+    primary_gap = gap_pct(fam_a['freq'], fam_b['freq'])
+    candidates = []
+    for sa in fams_a:
+        if not _is_octave(sa, fam_a):
+            continue
+        for sb in fams_b:
+            if not _is_octave(sb, fam_b) or _same_polarized(sa, sb):
+                continue
+            ratio = max(sa['freq'], sb['freq']) / min(sa['freq'], sb['freq'])
+            if ratio <= PAIR_RATIO and abs(primary_gap - gap_pct(sa['freq'], sb['freq'])) >= 1.0:
+                candidates.append(((sa['tries'] + sb['tries'], -ratio, sa['snr'] + sb['snr']), sa, sb))
+    if not candidates:
+        return None
+    _, sub_a, sub_b = max(candidates, key=lambda item: item[0])
+    return sub_a, sub_b
+
+
 def resolve_pair(fams_a: 'list[dict]', fams_b: 'list[dict]') -> 'tuple[dict, dict] | None':
     """Compare observed peaks. Prefer the lower pair when both spectra also
-    contain its octave. A change in amplitude cannot establish harmonic order."""
-    def is_octave(lower, higher):
-        twice = 2 * lower['freq']
-        return abs(higher['freq'] - twice) <= FAMILY_TOLERANCE * twice
-
+    contain its octave, without letting an unpolarized shared mode suppress
+    two distinct directed belt peaks."""
     def has_octave(family, families):
-        return any(is_octave(family, f) for f in families)
+        return any(_is_octave(family, f) for f in families)
 
     pairs = [(fa, fb, max(fa['freq'], fb['freq']) / min(fa['freq'], fb['freq']))
              for fa in fams_a for fb in fams_b
              if max(fa['freq'], fb['freq']) / min(fa['freq'], fb['freq']) <= PAIR_RATIO]
     best = None
     for fa, fb, ratio in pairs:
-        same = fa['cls'] == fb['cls'] and fa['cls'] in ('X', 'Y')
+        same = _same_polarized(fa, fb)
         octaves = has_octave(fa, fams_a) and has_octave(fb, fams_b)
-        is_harmonic = any(is_octave(sa, fa) and is_octave(sb, fb) for sa, sb, _ in pairs)
-        score = (octaves and not is_harmonic, octaves, same, fa['tries'] + fb['tries'],
-                 -ratio, fa['snr'] + fb['snr'])
+        is_harmonic = any(
+            _is_octave(sa, fa) and _is_octave(sb, fb)
+            and (not same or _same_polarized(sa, sb))
+            for sa, sb, _ in pairs
+        )
+        score = (same and octaves and not is_harmonic,
+                 same and not is_harmonic,
+                 same,
+                 octaves and not is_harmonic,
+                 octaves,
+                 fa['tries'] + fb['tries'],
+                 -ratio,
+                 fa['snr'] + fb['snr'])
         if best is None or score > best[0]:
             best = (score, fa, fb)
     if best is None:
@@ -637,6 +675,17 @@ def pluck_mode(kl: Klippy, hw, args) -> int:
               % (label, family['freq'], family['cls'], family['tries']))
     fa, fb = fam_a['freq'], fam_b['freq']
     gap = gap_pct(fa, fb)
+    competing = competing_suboctave(families['A'], families['B'], fam_a, fam_b)
+    if competing is not None:
+        sub_a, sub_b = competing
+        sub_gap = gap_pct(sub_a['freq'], sub_b['freq'])
+        message = ('Ambiguous peaks: directed A %.1f / B %.1f Hz (gap %.2f%%) vs shared peak '
+                   'A %.1f / B %.1f Hz (axis %s/%s, gap %.2f%%). Harmonic unknown.'
+                   % (fa, fb, gap, sub_a['freq'], sub_b['freq'], sub_a['cls'], sub_b['cls'], sub_gap))
+        print(message)
+        print('Verify the peaks independently before adjusting a belt. Equal tension not recorded.')
+        screen.final(message + ' Motors off.', 'Ambiguous f?')
+        return 0
     verdict = 'within' if gap < args.tolerance else 'outside'
     message = ('Peaks A %.1f / B %.1f Hz, gap %.2f%% (%s %g%% tolerance). Harmonic unknown.'
                % (fa, fb, gap, verdict, args.tolerance))
