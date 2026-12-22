@@ -155,7 +155,7 @@ def test_extruder_on_tmc2208_remains_savable_after_removing_autotune_section(
     settings_during = {
         'printer': {'kinematics': 'corexy'},
         'extruder': {'rotation_distance': 22.67, 'min_extrude_temp': 170, 'microsteps': 16},
-        'tmc2208 extruder': {'run_current': 0.6, 'microsteps': 16, 'interpolate': True, 'driver_toff': 5},
+        'tmc2208 extruder': {'run_current': 0.6, 'microsteps': 16, 'interpolate': True},
         'autotune_tmc extruder': {'motor': 'ldo-36sth20-1004ahg', 'tuning_goal': 'auto'},
     }
     state_path = tmp_path / 'extruder.json'

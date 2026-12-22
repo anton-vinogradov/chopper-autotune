@@ -148,7 +148,7 @@ def changes(record, copies, files):
                 latest[option] = (values, [entry['saved']])
 
     lines = ['Undo saves since %s' % datetime.fromtimestamp(steps[0]['time']).strftime('%Y-%m-%d %H:%M')]
-    edits, rolled = {}, []
+    edits, rolled, expected = {}, [], {}
     for section, options in first.items():
         name = config.section_file(files, section)
         if name is None:
@@ -163,11 +163,19 @@ def changes(record, copies, files):
                 conflict(section, option)
             back[option] = before
         if back:
+            expected.setdefault(section, {}).update({
+                option: ('\n'.join(vals) if vals else None)
+                for option, before in back.items()
+                for vals in (config.option_values(before),)
+            })
             edits[name] = config.replaced_options(edits.get(name, files[name]), section, back)
             lines.append(config.rollback_text(name, section, back))
         # A previous BACKUP may already have returned this motor. Keep newer measurements.
         if back or config.last_restore(config.section_motor(section)) < saved_at[section]:
             rolled.append(section)
+    if edits:
+        merged = dict(files, **edits)
+        config.verify_edited_settings(files, merged, expected)
     return edits, lines, rolled
 
 
