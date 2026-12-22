@@ -572,12 +572,11 @@ def test_failed_restore_after_stop_warns_the_owner_in_the_console(printer, monke
         return send(client, script)
 
     monkeypatch.setattr(Klippy, 'gcode', fail_restore)
-    with pytest.raises(SystemExit) as stopped:
+    with pytest.raises(collect.RegistersStuck, match='register timeout'):
         main(preview(PLAN))
-    assert stopped.value.code == 143
     assert len(front.moves) == 3 and len(front.homings) == 1
     assert front.chips[SECTION].field('toff') != 6
-    assert any('restore unconfirmed' in line and 'DUMP_TMC' in line for line in front.console)
+    assert any('DUMP_TMC' in line and 'register timeout' in line for line in front.console)
 
 
 @pytest.mark.parametrize('moves', [0, 3], ids=['at rest', 'candidate'])

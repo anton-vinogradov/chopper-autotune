@@ -9,11 +9,11 @@ from __future__ import annotations
 import math
 
 from . import tmc
-from .collect import (ForceMove, GantryUnhomed, Hardware, RegistersStuck, RunStopped,
+from .collect import (ForceMove, GantryUnhomed, Hardware, PrinterBusy, RegistersStuck, RunStopped,
                       ThermalGuard, autotune_goal, check_force_move_xy,
                       confirm_home_registers, driver_of, exit_spreadcycle, gear_factor, home_xy, motor_label,
                       rail_steppers, rail_twins, refuse_after_shutdown, refuse_blind_z_hop, refuse_if_printing,
-                      restore_chopper, restore_drivers, run_restore,
+                      release_gantry, restore_chopper, restore_drivers, run_restore,
                       set_rail_fields, travel_for, xy_driver_sections)
 from .current import (accel_along, axis_limits, belt_cap, config_limits, free_strokes, live_limits,
                       motion_restores, stress_vector, velocity_caps, velocity_needs)
@@ -434,16 +434,21 @@ class RailMove:
         self.guard = ThermalGuard(kl, settings)
         refuse_blind_z_hop(kl, settings)        # before any motion or motor enable
         self.guard.preflight()
+        homing_started = False
         try:
             self.limits = limits = live_limits(kl)
             self.restores.extend(motion_restores(kl, limits))
             self.clear_mesh()
+            homing_started = True
             self.home()
             freed = len(self.restores)
             free_strokes(kl, settings, limits, self.restores)
             self.freed = self.restores[freed:]
+        except PrinterBusy:
+            raise
         except BaseException:
-            run_restore(*self.restores, *self.reloads)
+            cleanup = (lambda: release_gantry(kl)) if homing_started else self.guard.undo_preflight
+            run_restore(*self.restores, *self.reloads, cleanup)
             raise
 
     def clear_mesh(self):
@@ -552,7 +557,8 @@ class RailMove:
         raise RegistersStuck('check the X/Y drivers (DUMP_TMC): a register write around a re-home '
                              'failed (%s), so the run stopped' % ' '.join(str(failure).split()))
 
-    def restore(self, *after):
+    def restore(self, *after, banner: 'str | None' = None, hold=None):
         # Restore the motion limits before homing and reload the bed mesh afterwards.
         restore_drivers(self.kl, self.drives, *self.restores,
-                        after=(*self.reloads, *after), resync=self.resync)
+                        after=(*self.reloads, *after), resync=self.resync,
+                        banner=banner, hold=hold)

@@ -580,6 +580,10 @@ class RegistersStuck(RunStopped):
     """A register or mode write around a homing failed: no G28 on registers unknown."""
 
 
+class HeaterStuck(RunStopped):
+    """A requested hotend shutdown could not be confirmed: always surface this warning."""
+
+
 def refused(stop: BaseException) -> bool:
     """A refusal of one motor: a SystemExit with a message, not a RunStopped. The integer
     code is the SIGTERM handler's (CHOPPER_STOP), which stops everything."""
@@ -695,6 +699,7 @@ class ThermalGuard:
                   'hold_current below run_current: a change of current can move a motor'
                   % ', '.join(held))
         self.unreadable = set()
+        self.turned_on = []
         # SET_STEPPER_ENABLE leaves motors_sync's applied flag true: its macros would skip
         self.sync = '; then SYNC_MOTORS by hand' if 'motors_sync' in settings \
             and any(rail_twins(settings, axis) for axis in 'xy') else ''
@@ -725,19 +730,45 @@ class ThermalGuard:
                 raise DriverTooHot('%s overheating (%s): motors off, let it cool%s (#133)'
                                    % (section, why, hint))
 
+    def undo_preflight(self):
+        turned_on, self.turned_on = self.turned_on, []
+        if not turned_on:
+            return
+        try:
+            if hasattr(self.kl, 'is_printing') and self.kl.is_printing():
+                return
+        except BaseException:
+            pass
+        self.kl.gcode('\n'.join('SET_STEPPER_ENABLE STEPPER="%s" ENABLE=0' % name
+                                for name in turned_on))
+
     def preflight(self):
         """A driver still hot from an earlier stop must not get a fresh run. Off motors
         publish no status, so enable them (no motion), let Klipper poll, then check. Too
         hot: the gantry goes off again and Z keeps holding (release_gantry)."""
         if not self.sections:
             return
-        self.kl.gcode('\n'.join('SET_STEPPER_ENABLE STEPPER=%s ENABLE=1' % name.split(' ', 1)[1]
-                                for name in self.sections))
-        time.sleep(PREFLIGHT_SEC)
+        if hasattr(self.kl, 'is_printing'):
+            refuse_if_printing(self.kl)
+        steppers = [name.split(' ', 1)[1] for name in self.sections]
+        before = self.kl.stepper_states() if hasattr(self.kl, 'stepper_states') else {}
+        self.turned_on = [stepper for stepper in steppers if not before.get(stepper, False)]
+        self.kl.gcode('\n'.join('SET_STEPPER_ENABLE STEPPER=%s ENABLE=1' % stepper
+                                for stepper in steppers))
         try:
+            time.sleep(PREFLIGHT_SEC)
+            if hasattr(self.kl, 'is_printing'):
+                refuse_if_printing(self.kl)
             self.check()
+        except PrinterBusy:
+            self.turned_on = []
+            raise
         except DriverTooHot:
-            release_gantry(self.kl)
+            self.turned_on = []
+            run_restore(lambda: release_gantry(self.kl))
+            raise
+        except BaseException:
+            run_restore(self.undo_preflight)
             raise
 
 
@@ -754,7 +785,7 @@ def rehome_unless_hot(kl: Klippy):
     try:
         home_xy(kl, 'G28 X Y')
     except ZNotHomed as refused:
-        print('not re-homing: %s' % refused)
+        _log_restore('not re-homing: %s' % refused)
         release_gantry(kl, cycle=True)
         raise
 
@@ -1129,29 +1160,49 @@ def confirmed(args) -> bool:
     return False
 
 
-@contextmanager
-def _defer_sigterm(flying):
-    """Hold SIGTERM until driver, heater, and homing cleanup finishes."""
-    previous = signal.getsignal(signal.SIGTERM)
-    if previous == signal.SIG_IGN:
-        yield
-        return
-    received = None
+def _is_stop(exc: 'BaseException | None') -> bool:
+    return isinstance(exc, KeyboardInterrupt) or (
+        isinstance(exc, SystemExit) and not isinstance(exc.code, str))
 
-    def record(signum, frame):
-        nonlocal received
-        received = signum, frame
 
+def _log_restore(text: str):
     try:
-        signal.signal(signal.SIGTERM, record)
-    except ValueError:
-        yield
-        return
-    normal_return = False
-    try:
-        yield
-        normal_return = True
-    finally:
+        print(text)
+    except OSError:
+        pass
+
+
+class _SigtermHold:
+    """Hold SIGTERM across the transition into cleanup and through driver/heater/homing restore."""
+
+    def __init__(self):
+        self.previous = None
+        self.received = None
+        self.active = False
+
+    def hold(self):
+        if self.active:
+            return
+        previous = signal.getsignal(signal.SIGTERM)
+        if previous == signal.SIG_IGN:
+            return
+
+        def record(signum, frame):
+            self.received = signum, frame
+
+        try:
+            signal.signal(signal.SIGTERM, record)
+        except ValueError:
+            return
+        self.previous = previous
+        self.active = True
+
+    def release(self, normal_return: bool, flying):
+        if not self.active:
+            return
+        previous, received = self.previous, self.received
+        self.previous = self.received = None
+        self.active = False
         signal.signal(signal.SIGTERM, previous)
         if normal_return and received is not None and (flying is None or refused(flying)):
             if callable(previous):
@@ -1160,13 +1211,37 @@ def _defer_sigterm(flying):
                 sys.exit(143)
 
 
-def run_restore(*steps, home: 'Klippy | None' = None, after=(), resync: str = '', before_home=None):
+@contextmanager
+def _defer_sigterm(flying):
+    """Hold SIGTERM until driver, heater, and homing cleanup finishes."""
+    hold = _SigtermHold()
+    hold.hold()
+    normal_return = False
+    try:
+        yield
+        normal_return = True
+    finally:
+        hold.release(normal_return, flying)
+
+
+def run_restore(*steps, home: 'Klippy | None' = None, after=(), resync: str = '',
+                before_home=None, banner: 'str | None' = None, hold: '_SigtermHold | None' = None):
     """Finish independent cleanup even on a second Stop. A failed driver or motion
     restore rules out homing on the test settings. Only a successful cleanup may
     lead to another motor, a result or a save."""
     flying = sys.exc_info()[1]
-    with _defer_sigterm(flying):
-        return _run_restore(steps, home, after, resync, before_home, flying)
+    if hold is None:
+        hold = _SigtermHold()
+    hold.hold()
+    normal_return = False
+    try:
+        if banner is not None:
+            _log_restore(banner)
+        result = _run_restore(steps, home, after, resync, before_home, flying)
+        normal_return = True
+        return result
+    finally:
+        hold.release(normal_return, flying)
 
 
 def _run_restore(steps, home, after, resync, before_home, flying):
@@ -1177,7 +1252,7 @@ def _run_restore(steps, home, after, resync, before_home, flying):
             step()
         except BaseException as failure:
             failures.append(failure)
-            print('restore step failed: %s' % failure)
+            _log_restore('restore step failed: %s' % failure)
 
     if home is not None and isinstance(flying, PrinterBusy):
         # A periodic re-home already put the original registers back. Only finish file writes.
@@ -1193,35 +1268,47 @@ def _run_restore(steps, home, after, resync, before_home, flying):
         # A concurrent print rules out both homing and disabling its motors.
         if before_home is not None:
             before_home(home)
-        if failures:
+        step_failures = [failure for failure in failures if not _is_stop(failure)]
+        if step_failures:
             error = RegistersStuck('check the X/Y drivers (DUMP_TMC) and motion limits before '
-                                   'you home by hand: restore failed (%s)%s' % (failures[0], resync))
-            print('Not homing: a driver could not be put back or a motion setting failed. %s' % error)
+                                   'you home by hand: restore failed (%s)%s' % (step_failures[0], resync))
+            _log_restore('Not homing: a driver could not be put back or a motion setting failed. %s'
+                         % error)
         elif not isinstance(flying, GantryUnhomed):
             attempt(lambda: rehome_unless_hot(home))
-            if failures and not isinstance(failures[0], ZNotHomed):
+            home_failures = [failure for failure in failures if not _is_stop(failure)]
+            if home_failures and not isinstance(home_failures[0], ZNotHomed):
                 error = GantryUnhomed('home X and Y again: the final homing failed (%s)%s'
-                                      % (' '.join(str(failures[0]).split()), resync))
+                                      % (' '.join(str(home_failures[0]).split()), resync))
         if error or isinstance(flying, GantryUnhomed):
             attempt(lambda: release_gantry(home, cycle=True))
     for step in after:
         attempt(step)
 
-    # Keep the original failure or Stop, but never let DEMO skip to the next
-    # motor after a per-motor refusal followed by a failed restore.
-    if not failures or (flying is not None and not refused(flying)):
-        return not failures
-    for failure in failures:
-        if isinstance(failure, KeyboardInterrupt) or (
-                isinstance(failure, SystemExit) and not isinstance(failure.code, str)):
-            raise failure
-    if isinstance(failures[0], ZNotHomed):
+    if not failures:
+        return True
+    real = [failure for failure in failures if not _is_stop(failure)]
+    if not real:
+        if flying is not None and not refused(flying) and not _is_stop(flying):
+            return False
         raise failures[0]
-    refuse_after_shutdown(failures[0])
+    # Keep an already-flying run error (other than Stop or a per-motor refusal),
+    # unless a hotend shutdown remained unconfirmed.
+    if (flying is not None and not refused(flying) and not _is_stop(flying)
+            and not any(isinstance(failure, HeaterStuck) for failure in real)):
+        return False
+    for failure in real:
+        if isinstance(failure, HeaterStuck):
+            raise failure
+    if isinstance(real[0], ZNotHomed):
+        raise real[0]
+    refuse_after_shutdown(real[0])
     if error is not None:
         raise error
+    if isinstance(real[0], RunStopped):
+        raise real[0]
     raise RunStopped('restore failed: %s. Check the log and printer settings before continuing'
-                     % failures[0])
+                     % real[0])
 
 
 def confirm_home_registers(kl: Klippy, hw: Hardware):
@@ -1231,12 +1318,13 @@ def confirm_home_registers(kl: Klippy, hw: Hardware):
                             % hw.stepper)
 
 
-def restore_drivers(kl: Klippy, drives, *limits, after=(), resync: str = ''):
+def restore_drivers(kl: Klippy, drives, *limits, after=(), resync: str = '',
+                    banner: 'str | None' = None, hold: '_SigtermHold | None' = None):
     return run_restore(*[lambda drive=drive: restore_chopper(kl, drive) for drive in drives],
                        *[lambda drive=drive: exit_spreadcycle(kl, drive) for drive in drives],
                        *[lambda drive=drive: confirm_home_registers(kl, drive)
                          for drive in drives if drive.settled],
-                       *limits, home=kl, after=after, resync=resync)
+                       *limits, home=kl, after=after, resync=resync, banner=banner, hold=hold)
 
 
 def accepted_commands(kl: Klippy) -> 'set[str] | None':
@@ -1687,13 +1775,7 @@ class ForceMove:
         self.guard = ThermalGuard(self.kl, settings)
         refuse_blind_z_hop(self.kl, settings)
         protect_toff(self.kl, settings)
-        try:
-            self.guard.preflight()
-        except DriverTooHot:
-            raise  # ThermalGuard already released the gantry.
-        except BaseException:
-            run_restore(lambda: release_gantry(self.kl))
-            raise
+        self.guard.preflight()
 
     def park(self):
         print('Preparing: home XY, park at center, switch the gantry and head motors off')
@@ -1706,8 +1788,8 @@ class ForceMove:
     def failed(self, error: Exception):
         """The retry runs the same move again."""
 
-    def restore(self, *after):
-        restore_drivers(self.kl, self.hw.rail, after=after)
+    def restore(self, *after, banner: 'str | None' = None, hold: '_SigtermHold | None' = None):
+        restore_drivers(self.kl, self.hw.rail, after=after, banner=banner, hold=hold)
 
 
 def measure_combo(hw: Hardware, ds: Dataset, args, combo: tmc.Chopper, speeds: 'list[int]',
@@ -2496,6 +2578,7 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
     ds.update_manifest(cleanup_complete=False)
     save_json(RESULTS_HOME / 'state.json', {args.axis: {}}, merge=True)
     motion.prepare()
+    hold = _SigtermHold()
     try:
         started = time.time()
         # the noise floor: one motor's are off, a rail's hold (motion.standstill)
@@ -2515,9 +2598,9 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
                 hw, ds, args, speeds, travel, accel, done, motion)
             ok += extra_ok
             failed += extra_failed
+        hold.hold()
     finally:
-        print('Restoring baseline registers, homing')
-        motion.restore(ds.flush_raw)
+        motion.restore(ds.flush_raw, banner='Restoring baseline registers, homing', hold=hold)
 
     if not failed and (winner is not None or (not args.validate and args.search == 'descent')):
         report_winner(hw, ds, args, screen, max(10, args.validate), winner, rounds)

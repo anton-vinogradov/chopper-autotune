@@ -9,9 +9,9 @@ from pathlib import Path
 
 from . import __version__, check_results, parameters
 from .collect import (OVERHEAD_CSV_SEC, OVERHEAD_STREAM_SEC, ForceMove, RunStopped, Screen,
-                      check_motor_settings, confirmed, default_dataset_root, detect_hardware,
-                      enter_spreadcycle, measure_baseline, measure_move, motor_label, now,
-                      rail_of, refuse_if_printing, refuse_live_changes,
+                      _SigtermHold, check_motor_settings, confirmed, default_dataset_root,
+                      detect_hardware, enter_spreadcycle, measure_baseline, measure_move,
+                      motor_label, now, rail_of, refuse_if_printing, refuse_live_changes,
                       refuse_multi_motor, refuse_other_motion, report_motor_settings,
                       set_rail_fields, tell_next, travel_for)
 from .dataset import Dataset, scan_id, valid_move
@@ -349,6 +349,7 @@ def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | 
     screen = Screen(kl, hw.display, popup)
     planned = planned_ids(plan, args.iterations)
     motion.prepare()
+    hold = _SigtermHold()
     try:
         started = time.time()
         # the noise floor: one motor's are off, a rail's hold (motion.standstill)
@@ -385,9 +386,9 @@ def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | 
             failed += run_sweep(hw, ds, args, extension, accel, screen, motion, done)
             curve = build_curve(ds)
             peaks = find_peaks(smooth([magnitude for _, magnitude in curve]))
+        hold.hold()
     finally:
-        print('Restoring registers, homing')
-        motion.restore(ds.flush_raw)
+        motion.restore(ds.flush_raw, banner='Restoring registers, homing', hold=hold)
 
     refuse_a_failed_scan(ds, hw.motor, planned)
     if not curve:

@@ -332,9 +332,12 @@ class Dataset:
         if self._raw_writer is not None:
             self._raw_writer.shutdown(wait=True)
             self._raw_writer = None
-        for failure in self._raw_errors:
-            print('Warning: raw capture not stored (%s)' % failure)
-        self._raw_errors = []
+        errors, self._raw_errors = self._raw_errors, []
+        for failure in errors:
+            try:
+                print('Warning: raw capture not stored (%s)' % failure)
+            except OSError:
+                pass
 
     def open_raw(self, record: dict):
         self.flush_raw()

@@ -274,6 +274,7 @@ def _measure(hw, plan, motion, original, candidate, screen):
     # No test registers have been written yet.
     _check_setup(hw, plan)
     _check_driver(hw, plan, original, stealth, before=True)
+    hold = collect._SigtermHold()
     try:
         collect.measure_baseline(hw, records, args, set())
         if records[0]['score'].get('overflows'):
@@ -297,13 +298,13 @@ def _measure(hw, plan, motion, original, candidate, screen):
                     screen.update('Verify %s at %d mm/s, round %d/%d'
                                   % (hw.motor, speed, i + 1, plan['rounds']),
                                   short='Verify %s %d/%d' % (hw.motor, i + 1, plan['rounds']))
+        hold.hold()
     finally:
         # A failed readback must stop the final home as well as the verdict.
         restored = collect.restore_drivers(
             kl, hw.rail, lambda: _check_driver(hw, plan, original, stealth),
-            lambda: _check_setup(hw, plan))
+            lambda: _check_setup(hw, plan), hold=hold)
         if not restored:
-            # Stop keeps its original exit code even if cleanup failed.
             screen.final('Verify: restore unconfirmed. Check DUMP_TMC and verify.log before moving.',
                          'Check DUMP_TMC')
     _check_driver(hw, plan, original, stealth)
@@ -347,16 +348,19 @@ def run_verify(args):
         report = dataset.RESULTS_HOME / 'verification.json'
         screen = collect.Screen(kl, hw.display)
         _preflight(hw, plan, original, motion)
+        park_started = False
         try:
             collect.refuse_if_printing(kl)
             # Even a stop during the first G28 must block Save.
             previous = verify_save.begin(plan, args.review)
             report.unlink(missing_ok=True)
+            park_started = True
             motion.park()
         except collect.PrinterBusy:
             raise  # A print that started during the temperature poll owns the motors.
         except BaseException:
-            collect.run_restore(lambda: collect.release_gantry(kl))
+            collect.run_restore((lambda: collect.release_gantry(kl))
+                                if park_started else motion.guard.undo_preflight)
             raise
         records = _measure(hw, plan, motion, original, candidate, screen)
         result = verification_report.summarize(records, plan['speeds'], original, candidate)

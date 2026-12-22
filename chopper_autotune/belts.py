@@ -7,16 +7,18 @@ The optional sweep measures structural response separately on each diagonal.
 from __future__ import annotations
 
 import os
+import sys
 import time
 from pathlib import Path
 
 import numpy as np
 
 from . import parameters
-from .collect import (CAPTURE_MTIME_SLACK_SEC, Screen, ThermalGuard, await_flushed, capture_files,
-                      capture_pattern, capture_span, confirmed, coupled_xy, detect_hardware,
-                      home_xy, motor_label, refuse_blind_z_hop, refuse_if_printing,
-                      rehome_unless_hot, release_gantry, run_restore, searched, written_files)
+from .collect import (CAPTURE_MTIME_SLACK_SEC, PrinterBusy, Screen, ThermalGuard, _SigtermHold,
+                      await_flushed, capture_files, capture_pattern, capture_span, confirmed,
+                      coupled_xy, detect_hardware, home_xy, motor_label, refuse_blind_z_hop,
+                      refuse_if_printing, rehome_unless_hot, release_gantry, run_restore,
+                      searched, written_files)
 from .current import live_limits, stress_vector
 from .dataset import load_json, save_json
 from .klippy import ConsoleFenceLost, Klippy, find_socket
@@ -236,6 +238,8 @@ def belts(kl: Klippy, args) -> int:
             ThermalGuard(kl, settings).preflight()  # not on a hot driver (#133)
             home_xy(kl, 'G28 X Y\nM400')
             identify_belt(kl, hw, motor, screen)
+        except PrinterBusy:
+            raise
         except BaseException:
             run_restore(lambda: release_gantry(kl))    # a failure or Stop: motors off too
             raise
@@ -273,8 +277,9 @@ def belts(kl: Klippy, args) -> int:
     screen = Screen(kl, hw.display)
     peaks = {}
     guard = ThermalGuard(kl, settings)
+    guard.preflight()                               # not on a hot driver (#133)
+    hold = _SigtermHold()
     try:
-        guard.preflight()                           # not on a hot driver (#133)
         print('Homing X/Y (TEST_RESONANCES moves to the probe point)')
         home_xy(kl, 'G28 X Y\nM400')
         for motor in ('x', 'y'):
@@ -301,9 +306,10 @@ def belts(kl: Klippy, args) -> int:
             print('   belt %s: resonance %.1f Hz (peaks: %s)%s'
                   % (label, peak, ', '.join('%.0f' % f for f in top_peaks(freqs, psd, band)), edge))
         guard.check()                               # the last sweep heats too: before the G28
+        hold.hold()
     finally:
         # after a thermal stop the motors go off instead: a G28 would re-energize them
-        run_restore(lambda: rehome_unless_hot(kl))
+        run_restore(lambda: rehome_unless_hot(kl), hold=hold)
 
     prev = load_state(SWEEP_STATE)                  # the previous run, to show what changed
     save_state(peaks['A'], peaks['B'], SWEEP_STATE)
@@ -635,6 +641,7 @@ def pluck_mode(kl: Klippy, hw, args) -> int:
                          'mid-span, and re-run' % (label, args.plucks))
 
     families = {}
+    sigterm_hold = _SigtermHold()
     try:
         guard.preflight()                           # not on a hot driver
         Path(STATE).unlink(missing_ok=True)
@@ -654,11 +661,15 @@ def pluck_mode(kl: Klippy, hw, args) -> int:
                                         'ambiguous, comparing peaks without direction'))
         for label in ('A', 'B'):
             families[label] = measure_belt(label, ambient, rot)
+        sigterm_hold.hold()
     finally:
         # hand the gantry over on every exit — verdict, failed plucks, Stop or a hot
         # driver — the user's next move is a tensioner screw; no parting G28: the
         # release forgets the homing (hands move the head) and every next job homes first
-        run_restore(lambda: release_gantry(kl))
+        if not isinstance(sys.exc_info()[1], PrinterBusy):
+            run_restore(lambda: release_gantry(kl), hold=sigterm_hold)
+        else:
+            sigterm_hold.release(False, sys.exc_info()[1])
 
     pair = resolve_pair(families['A'], families['B'])
     if pair is None:
