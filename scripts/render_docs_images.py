@@ -219,7 +219,9 @@ def render_reports(home, output):
                 return window.Plotly && document.fonts.status === 'loaded' &&
                        document.querySelector('section .plotly .trace, section .plotly .heatmaplayer image')
             """))
-            browser.execute_script("""
+            browser.set_script_timeout(15)
+            error = browser.execute_async_script("""
+                const done = arguments[arguments.length - 1];
                 document.head.insertAdjacentHTML('beforeend', `
                     <style>
                         .modebar-container, .modebar { display: none !important; }
@@ -228,8 +230,12 @@ def render_reports(home, output):
                         header, section { padding: 16px 22px !important; margin-bottom: 12px !important; }
                     </style>
                 `);
-                document.querySelectorAll('.js-plotly-plot').forEach(el => Plotly.Plots.resize(el));
+                const plots = Array.from(document.querySelectorAll('.js-plotly-plot'));
+                Promise.all(plots.map(el => Plotly.Plots.resize(el)))
+                    .then(() => done(null), err => done(String(err)));
             """)
+            if error:
+                raise RuntimeError('Could not resize ' + name + ': ' + error)
             browser.execute_cdp_cmd('Input.dispatchMouseEvent', {'type': 'mouseMoved', 'x': 2, 'y': 2})
             WebDriverWait(browser, 15).until(lambda b: b.execute_script("""
                 const plot = document.querySelector('section .js-plotly-plot');

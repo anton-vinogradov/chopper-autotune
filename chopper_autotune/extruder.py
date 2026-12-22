@@ -314,7 +314,7 @@ def select_winner(comparison: list, current: tmc.Chopper, driver: tmc.Driver,
                 and all(a < b for a, b in zip(scores, old_scores))
                 and review.vibration_ratio(values, original) > 1):
             eligible[combo] = statistics.mean(scores)
-    return min(eligible, key=eligible.get) if eligible else current
+    return min(eligible, key=lambda c: (eligible[c], c.sort_key())) if eligible else current
 
 
 def comparison_refusal(state: dict, settings: dict) -> str:

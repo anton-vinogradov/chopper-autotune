@@ -119,10 +119,13 @@ class Measurements:
                                self.clicks / len(self.magnitudes))
 
 
-def dataset_history(ds: Dataset, driver: 'tmc.Driver | None' = None) -> 'dict[tmc.Chopper, Measurements]':
+def dataset_history(ds: Dataset, driver: 'tmc.Driver | None' = None,
+                    *, max_iterations: 'int | None' = None) -> 'dict[tmc.Chopper, Measurements]':
     """With a driver, include only combinations its config can hold."""
     history = defaultdict(Measurements)
     for record in ds.ranking_moves():
+        if max_iterations is not None and (record.get('iteration') or 0) >= max_iterations:
+            continue
         combo = move_combo(record)
         if driver is not None and tmc.validate(combo, driver) is not None:
             continue
@@ -162,10 +165,11 @@ def seed_start(ds: Dataset, driver: tmc.Driver, hearing: tmc.Hearing) -> tmc.Cho
     Used to start the descent for one motor from the winner of another: the seed
     only positions the search, every candidate is still measured on this motor.
     """
-    history = dataset_history(ds, driver)
+    history = dataset_history(ds, replace(driver, has_tpfd=True))
     if not history:
         raise SystemExit('no successful measurements in the seed dataset %s' % ds.root)
-    best = min(history, key=lambda combo: history[combo].score(combo, driver, hearing))
+    best = min(history, key=lambda combo: (history[combo].score(combo, driver, hearing),
+                                           combo.sort_key()))
     if not driver.has_tpfd and best.tpfd is not None:
         best = replace(best, tpfd=None)
     return best
@@ -265,6 +269,8 @@ def run_simulate(args) -> int:
     start = tmc.baseline_chopper(registers, default=driver.default)
     if space.tpfd is None:
         start = replace(start, tpfd=None)
+    elif start.tpfd is None:
+        start = replace(start, tpfd=driver.default.tpfd)
     start = space.nearest(start, driver)
 
     visited = set()
@@ -294,7 +300,7 @@ def run_simulate(args) -> int:
         print('Descent best: %s -> %.1f' % (best.label(), lookup[best]))
     else:
         print('Descent could not reach a measured combination')
-    recorded = min(lookup, key=lookup.get)
+    recorded = min(lookup, key=lambda c: (lookup[c], c.sort_key()))
     if len(lookup) == size and not missing:
         print('Global best:  %s -> %.1f' % (recorded.label(), lookup[recorded]))
         print('Gap to global optimum: %.1f%%' % ((lookup[best] / lookup[recorded] - 1) * 100))

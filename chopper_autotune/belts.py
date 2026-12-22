@@ -415,15 +415,15 @@ def tone_families(tries: 'list[list[tuple]]', tol: float = FAMILY_TOLERANCE) -> 
         for tone in tones:
             freq = tone[0]
             for fam in families:
-                if abs(freq - fam['freq']) <= tol * freq:
+                if abs(freq - fam['freq']) <= tol * 0.5 * (freq + fam['freq']):
                     if try_no not in fam['try_nos']:
                         fam['try_nos'].add(try_no)
                         fam['freqs'].append(freq)
                         fam['freq'] = sum(fam['freqs']) / len(fam['freqs'])
+                        cls = polar_class(tone)
+                        if cls != '?':
+                            fam['classes'].append(cls)
                     fam['snr'] = max(fam['snr'], tone[1])
-                    cls = polar_class(tone)
-                    if cls != '?':
-                        fam['classes'].append(cls)
                     break
             else:
                 cls = polar_class(tone)
