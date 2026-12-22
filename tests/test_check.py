@@ -10,7 +10,7 @@ from urllib.parse import parse_qs
 
 import pytest
 
-from chopper_autotune import check_host, dataset
+from chopper_autotune import __version__, check_host, dataset
 from test_klipper_front import SOURCES, klipper_front, printer_cfg, require
 
 
@@ -303,3 +303,39 @@ def test_host_only_cannot_be_combined_with_report_options(check, other):
     with pytest.raises(SystemExit) as error:
         check(['--host-only', *other])
     assert error.value.code == 2
+
+
+def test_tool_version_reports_git_revision_beyond_current_release_tag(tmp_path):
+    tool_version = runpy.run_path(str(SCRIPT))['tool_version']
+    repo = tmp_path / 'repo'
+    repo.mkdir()
+    subprocess.run(['git', 'init', '-q', str(repo)], check=True)
+    subprocess.run(['git', '-C', str(repo), 'config', 'user.email', 'test@example.com'], check=True)
+    subprocess.run(['git', '-C', str(repo), 'config', 'user.name', 'Test'], check=True)
+    tracked = repo / 'tracked.txt'
+    tracked.write_text('release\n')
+    subprocess.run(['git', '-C', str(repo), 'add', 'tracked.txt'], check=True)
+    subprocess.run(['git', '-C', str(repo), 'commit', '-q', '-m', 'release'], check=True)
+    subprocess.run(['git', '-C', str(repo), 'tag', 'v' + __version__], check=True)
+    tracked.write_text('post-release\n')
+    subprocess.run(['git', '-C', str(repo), 'commit', '-q', '-am', 'next'], check=True)
+    short = subprocess.check_output(['git', '-C', str(repo), 'rev-parse', '--short=7', 'HEAD'],
+                                    text=True).strip()
+    assert tool_version(repo) == f'v{__version__}-1-g{short}'
+    tracked.write_text('dirty\n')
+    assert tool_version(repo) == f'v{__version__}-1-g{short}-dirty'
+
+
+def test_tool_version_ignores_parent_git_repository_when_unpacked_without_git(tmp_path):
+    tool_version = runpy.run_path(str(SCRIPT))['tool_version']
+    subprocess.run(['git', 'init', '-q', str(tmp_path)], check=True)
+    subprocess.run(['git', '-C', str(tmp_path), 'config', 'user.email', 'test@example.com'], check=True)
+    subprocess.run(['git', '-C', str(tmp_path), 'config', 'user.name', 'Test'], check=True)
+    (tmp_path / 'parent.txt').write_text('parent\n')
+    subprocess.run(['git', '-C', str(tmp_path), 'add', 'parent.txt'], check=True)
+    subprocess.run(['git', '-C', str(tmp_path), 'commit', '-q', '-m', 'parent'], check=True)
+    subprocess.run(['git', '-C', str(tmp_path), 'tag', 'v' + __version__], check=True)
+    (tmp_path / 'parent.txt').write_text('dirty\n')
+    unpacked = tmp_path / 'chopper-autotune'
+    unpacked.mkdir()
+    assert tool_version(unpacked) == __version__

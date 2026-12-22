@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chopper-autotune"
-version = "0.3.0"
+dynamic = ["version"]
 description = "Measurement-driven auto-tuning of TMC chopper registers for Klipper"
 readme = "README.md"
 license = { file = "LICENSE.TXT" }
@@ -21,3 +21,6 @@ chopper-autotune = "chopper_autotune.cli:main"
 
 [tool.setuptools]
 packages = ["chopper_autotune"]
+
+[tool.setuptools.dynamic]
+version = { attr = "chopper_autotune.__version__" }

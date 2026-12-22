@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -14,6 +15,20 @@ if __name__ == '__main__':
 from chopper_autotune import (__version__, check_host, check_results, repeatability_report,
                               repeats, tmc, verification_report)
 from chopper_autotune.dataset import RESULTS_HOME, valid_move, written
+
+
+def tool_version(root=Path(__file__).resolve().parent):
+    if not (root / '.git').exists():
+        return __version__
+    try:
+        raw = subprocess.check_output(
+            ['git', '--no-optional-locks', '-C', str(root), 'describe', '--tags', '--long',
+             '--dirty', '--match', 'v' + __version__],
+            stderr=subprocess.DEVNULL, text=True, timeout=2).strip()
+    except (OSError, subprocess.SubprocessError, UnicodeError):
+        return __version__
+    version = check_host._version(raw)
+    return version if version != check_host.UNKNOWN else __version__
 
 
 def latest_runs(directory):
@@ -179,7 +194,7 @@ def main(argv=None):
         parser.error('--host-only cannot be combined with --offline, --printer or --report')
     if args.printer is not None and not 1 <= args.printer <= 99:
         parser.error('--printer takes a number from 1 to 99')
-    report = dict(schema=1, check_version=__version__, runs=[])
+    report = dict(schema=1, check_version=tool_version(), runs=[])
     if args.printer is not None:
         report['printer'] = args.printer
         print('Printer label:', args.printer)
