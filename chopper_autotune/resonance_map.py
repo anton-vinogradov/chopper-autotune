@@ -292,8 +292,10 @@ def resonance_map(kl: Klippy, args) -> int:
     finally:
         unsafe = isinstance(sys.exc_info()[1], GantryUnhomed)
         print('Checking driver settings before homing')
-        restored = run_restore(lambda: exit_spreadcycle(kl, hw),
-                               lambda: confirm_home_registers(kl, hw), home=kl, after=(ds.flush_raw,))
+        checks = [lambda: exit_spreadcycle(kl, hw)]
+        if hw.settled:
+            checks.append(lambda: confirm_home_registers(kl, hw))
+        restored = run_restore(*checks, home=kl, after=(ds.flush_raw,))
         if started_sweep and restored and not unsafe:
             ds.update_manifest(cleanup_complete=True)
 

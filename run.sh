@@ -52,6 +52,7 @@ while [ -e "$stage" ] && kill -0 "$pid" 2>/dev/null; do
         # If the rename already won, the command has started. Otherwise removing
         # its staging file makes the rename fail before dispatch.
         if unlink "$stage" 2>/dev/null; then
+            kill "$pid" 2>/dev/null
             echo "ERROR: chopper-autotune $cmd did not start in time. Check the installation."
             exit 1
         fi

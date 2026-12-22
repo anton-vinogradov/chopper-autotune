@@ -214,12 +214,15 @@ class Dataset:
         if not self.records_path.exists():
             return []
         result = []
-        with self.records_path.open() as f:
-            for line in f:
-                if not line.strip():
+        with self.records_path.open('rb') as f:
+            for raw in f:
+                if not raw.strip():
                     continue
                 try:
-                    result.append(json.loads(line))
+                    row = json.loads(raw.decode('utf-8'))
+                    if not isinstance(row, dict):
+                        raise ValueError('expected JSON object')
+                    result.append(row)
                 except ValueError:
                     # a crash mid-append leaves a truncated tail line; dropping that one
                     # measurement beats refusing to resume/analyze the whole dataset
@@ -336,10 +339,13 @@ class Dataset:
     def open_raw(self, record: dict):
         self.flush_raw()
         filename, _, capture_id = record['raw'].partition('#')
-        path = self.root / filename
+        root = self.root.resolve()
+        path = (self.root / filename).resolve()
         # A resumed run can have both old CSV files and new captures in SQLite.
         errors = (OSError,)
         try:
+            if not filename or not path.is_relative_to(root) or path == root:
+                raise OSError('raw path escapes dataset directory')
             if filename != RAW_DB:
                 return gzip.open(path, 'rt')
             sqlite3 = raw_storage()

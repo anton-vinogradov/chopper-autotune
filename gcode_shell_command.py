@@ -79,7 +79,11 @@ class ShellCommand:
 
     def cmd_RUN_SHELL_COMMAND(self, params):
         gcode_params = params.get('PARAMS', '')
-        gcode_params = shlex.split(gcode_params)
+        try:
+            gcode_params = shlex.split(gcode_params)
+        except ValueError as e:
+            raise self.gcode.error(
+                "Error parsing parameters for {%s}: %s" % (self.name, e))
         reactor = self.printer.get_reactor()
         try:
             proc = subprocess.Popen(

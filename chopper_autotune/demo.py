@@ -15,14 +15,14 @@ from dataclasses import replace
 from datetime import datetime
 
 from . import __version__, tmc
-from .collect import (MOVE_MARGIN, Hardware, RunStopped, Screen, ThermalGuard, capture_stream,
-                      chopper_before_motion, coupled_xy, current_registers, default_dataset_root,
-                      detect_hardware,
+from .collect import (MOVE_MARGIN, DriverTooHot, Hardware, PrinterBusy, RunStopped, Screen,
+                      ThermalGuard, capture_stream, chopper_before_motion, coupled_xy,
+                      current_registers, default_dataset_root, detect_hardware,
                       enter_spreadcycle, fit_measure_time, home_xy,
                       measure_baseline, motor_label, now, rail_of, rail_twins, refuse_after_shutdown,
                       refuse_blind_z_hop, refuse_if_printing, refuse_multi_motor, refused,
-                      report_motor_settings, restore_drivers, round_order,
-                      run_measurement, set_rail_fields, tell_next, travel_for,
+                      release_gantry, report_motor_settings, restore_drivers, round_order,
+                      run_measurement, run_restore, set_rail_fields, tell_next, travel_for,
                       untouched_autotune)
 from .current import (accel_along, axis_limits, check_xy_path, free_strokes, live_limits,
                       motion_restores, velocity_caps)
@@ -114,6 +114,7 @@ def run_demo(args) -> int:
             return showcase_together(kl, args)          # both motors together, like printing
         axes = rails_first(kl, settings, axes, 'demo')
         worst = 0
+        skipped = []
         for axis in axes:
             per_motor = Namespace(**vars(args))
             per_motor.axis = axis
@@ -123,7 +124,10 @@ def run_demo(args) -> int:
                 if len(axes) == 1 or not refused(skip):
                     raise
                 print('motor %s skipped: %s' % (motor_label(axis), skip))
+                skipped.append(skip)
                 worst = max(worst, 2)
+        if len(skipped) == len(axes):
+            raise skipped[0]
         return worst
     finally:
         kl.close()
@@ -336,30 +340,37 @@ def showcase_together(kl, args) -> int:
     # outside the try: after its release the finally would write toff into the switched-off
     # drivers, which re-energizes a hot one on a stepper without an enable pin
     refuse_blind_z_hop(kl, kl.settings())
-    guard.preflight()
-    limits = live_limits(kl)
-    settings = kl.settings()
-    check_xy_path(kl, settings, limits)
-    vx, vy = head_velocity(board.kinematics, speed['x'], speed['y'])
-    feed = math.hypot(vx, vy)
-    unit = vx / feed, vy / feed
-    per_axis = axis_limits(kl, board.kinematics)
-    if board.kinematics == 'limited_corexy':
-        refuse_cut(velocity_caps(board.kinematics, unit, limits['max_velocity']),
-                   max(speed.values()), 'the faster belt')
-    else:
-        refuse_cut(velocity_caps(board.kinematics, unit, limits['max_velocity']), feed, 'the head')
-        if per_axis:
-            for axis, cap in zip(MOTORS, per_axis['velocities']):
-                refuse_cut({'max_%s_velocity' % axis: (cap, cap)}, speed[axis], hw[axis].motor)
-    actual = accel_along(board.kinematics, unit, accel, per_axis)
-    peak = math.sqrt(actual * span * MOVE_MARGIN)
-    if peak < feed:
-        print('Short stroke. Belt speeds peak at A %.1f and B %.1f mm/s, below the recorded speeds.'
-              % (speed['x'] * peak / feed, speed['y'] * peak / feed))
-    restores = motion_restores(kl, limits)
-    for line in same_rounds:
-        screen.tell(line)
+    try:
+        guard.preflight()
+        refuse_if_printing(kl)
+        limits = live_limits(kl)
+        settings = kl.settings()
+        check_xy_path(kl, settings, limits)
+        vx, vy = head_velocity(board.kinematics, speed['x'], speed['y'])
+        feed = math.hypot(vx, vy)
+        unit = vx / feed, vy / feed
+        per_axis = axis_limits(kl, board.kinematics)
+        if board.kinematics == 'limited_corexy':
+            refuse_cut(velocity_caps(board.kinematics, unit, limits['max_velocity']),
+                       max(speed.values()), 'the faster belt')
+        else:
+            refuse_cut(velocity_caps(board.kinematics, unit, limits['max_velocity']), feed, 'the head')
+            if per_axis:
+                for axis, cap in zip(MOTORS, per_axis['velocities']):
+                    refuse_cut({'max_%s_velocity' % axis: (cap, cap)}, speed[axis], hw[axis].motor)
+        actual = accel_along(board.kinematics, unit, accel, per_axis)
+        peak = math.sqrt(actual * span * MOVE_MARGIN)
+        if peak < feed:
+            print('Short stroke. Belt speeds peak at A %.1f and B %.1f mm/s, below the recorded speeds.'
+                  % (speed['x'] * peak / feed, speed['y'] * peak / feed))
+        restores = motion_restores(kl, limits)
+        for line in same_rounds:
+            screen.tell(line)
+    except (DriverTooHot, PrinterBusy):
+        raise
+    except BaseException:
+        run_restore(lambda: release_gantry(kl))
+        raise
     try:
         # home and hold at center with the motors ENABLED (park disables them) for G1 moves
         home_xy(kl, 'G28 X Y\nG90\nM204 S%.0f\nG1 X%.1f Y%.1f F6000\nM400' % (accel, *board.center))
