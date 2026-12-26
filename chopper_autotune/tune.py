@@ -8,12 +8,12 @@ from __future__ import annotations
 from dataclasses import fields
 from pathlib import Path
 
-from . import parameters, review, tmc, verify
+from . import jobs, parameters, review, tmc, verify
 from .cli import command_line
-from .collect import (Screen, autotune_advice, autotune_goal, autotune_manages, collect,
-                      detect_hardware, driver_of, motor_label, rail_of, rail_snippet, rail_steppers,
-                      rail_twins, refuse_autotune_save, refuse_if_printing, refuse_live_changes,
-                      refuse_multi_motor, refuse_nothing_to_try,
+from .collect import (Screen, _log_restore, autotune_advice, autotune_goal, autotune_manages,
+                      collect, detect_hardware, driver_of, motor_label, rail_of, rail_snippet,
+                      rail_steppers, rail_twins, refuse_autotune_save, refuse_if_printing,
+                      refuse_live_changes, refuse_multi_motor, refuse_nothing_to_try,
                       run_motors, save_command, tell_next, worth_saving)
 from .dataset import Dataset, measured_steppers, validation_incomplete
 from .find_speed import no_peak, scan, tune_at
@@ -173,6 +173,13 @@ def run_tune(args) -> int:
         for axis in axes:
             rail = rail_steppers(settings, axis)
             refuse_autotune_save(settings, driver_of(settings, rail[0]) or 'XXXX', *rail)
+        if not args.dry_run:
+            from .analyze import active_config_files
+            from .moonraker import MoonrakerError
+            try:
+                active_config_files(Moonraker(args.url))
+            except MoonrakerError:
+                pass
     screen = Screen(kl, True)
     winners, roots = [], []
     scans = {}
@@ -184,7 +191,7 @@ def run_tune(args) -> int:
         motor = motor_label(axis)
         text = ('Tune incomplete on motor %s during %s. No motors saved. '
                 'Check tune.log and repeat the run.' % (motor, stage))
-        print(text)
+        _log_restore(text)
         screen.final(text, '%s incomplete' % motor)
 
     try:
@@ -192,12 +199,14 @@ def run_tune(args) -> int:
             check_second_motor(kl, axes[1])
         seed_root = None
         for axis in axes:
+            jobs.raise_if_stopped()
             print('=== Motor %s ===' % motor_label(axis))
             speed = args.speed
             sweep = None
             if speed is None:
                 sweep = scan_args(args, axis)
                 code, recommended, loudest = scan(kl, sweep, popup=False)
+                jobs.raise_if_stopped()
                 if code:
                     incomplete(axis, 'the speed scan')
                     return code
@@ -216,6 +225,7 @@ def run_tune(args) -> int:
                 scans[axis] = verify.scan_context(axis, sweep, speed)
                 search.tune_scan = scans[axis]
             code, root = collect(kl, search, popup=False)
+            jobs.raise_if_stopped()
             if code:
                 incomplete(axis, 'the register search')
                 return code
@@ -223,6 +233,7 @@ def run_tune(args) -> int:
                 winners.append(winner_of(root, args))
                 roots.append(Path(root))
                 seed_root = root
+        jobs.raise_if_stopped()
         if unpeaked and not winners:
             raise SystemExit(unpeaked.pop())
         winners.sort(key=lambda winner: winner[0]['stepper'])      # A, B: the order shown
@@ -289,6 +300,7 @@ def run_tune(args) -> int:
     if warning:
         print(warning)
     if autosave and checked:
+        jobs.raise_if_stopped()
         from .analyze import run_save_latest
         run_save_latest(args, run_motors(checked), roots, expected=changed)
     elif changed:

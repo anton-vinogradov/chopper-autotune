@@ -7,7 +7,7 @@ import re
 import signal
 import sys
 
-from . import parameters, tmc
+from . import jobs, parameters, tmc
 from .jobs import printer_lock
 from .tmc import Range                  # not from collect: parse before numpy loads
 
@@ -293,8 +293,12 @@ def command_line(command: str, args=None, **changes) -> str:
 def install_sigterm_handler():
     """gcode_shell_command timeouts and service restarts send SIGTERM: turn it into
     SystemExit so the finally blocks restore registers, spreadCycle and homing."""
+    def _handle_sigterm(signum, frame):
+        jobs.mark_stopped()
+        sys.exit(143)
+
     try:
-        signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(143))
+        signal.signal(signal.SIGTERM, _handle_sigterm)
     except ValueError:
         pass
 
@@ -659,9 +663,17 @@ def announce_failure(args, message: str):
         pass
 
 
+def _safe_stderr(text: str):
+    try:
+        print(text, file=sys.stderr)
+    except OSError:
+        pass
+
+
 def main(argv=None) -> int:
     if hasattr(sys.stdout, 'reconfigure'):
         sys.stdout.reconfigure(line_buffering=True)
+    jobs.clear_stop()
     install_sigterm_handler()
 
     stage = os.environ.pop('CHOPPER_STAGE', None)
@@ -675,7 +687,7 @@ def main(argv=None) -> int:
             else failure.code
         if isinstance(reason, str):
             if stage or os.environ.get('CHOPPER_SYNC') or command == 'repeatability':
-                print(reason, file=sys.stderr)
+                _safe_stderr(reason)
             else:
                 announce_failure(None, '%s FAILED: %s' % (command, reason))
         raise
@@ -701,6 +713,23 @@ def main(argv=None) -> int:
     except SystemExit as failure:
         if not stage and isinstance(failure.code, str):
             announce_failure(args, '%s FAILED: %s' % (args.command, failure.code))
+        raise
+    except OSError as failure:
+        from . import review
+        from .dataset import format_disk_write_error, is_disk_write_error
+        if is_disk_write_error(failure):
+            inv_warn = ''
+            if args.command in ('tune', 'collect', 'current', 'extruder', 'save', 'restore'):
+                inv_warn = review.try_invalidate()
+            reason = format_disk_write_error(
+                failure, raw_hint=bool(getattr(args, 'raw', False)))
+            if inv_warn:
+                reason = '%s (%s)' % (reason, inv_warn)
+            if not stage:
+                announce_failure(args, '%s FAILED: %s' % (args.command, reason))
+            raise SystemExit(reason) from None
+        if not stage:
+            announce_failure(args, '%s FAILED: %s' % (args.command, failure))
         raise
     except Exception as failure:
         if not stage:

@@ -819,7 +819,8 @@ def test_a_resume_drops_an_unpaired_move_from_an_earlier_comparison(
     # With seven search iterations the missing stroke has just been measured.
     assert len(dataset_history(ds)[uneven].magnitudes) == (14 if iterations == 7 else 12)
     validate_and_report(hw, ds, args, [58], 70, 1000, done, None, screen)
-    assert ds.manifest()['winner'] == steady.fields()
+    expected = steady if iterations >= 5 else uneven
+    assert ds.manifest()['winner'] == expected.fields()
     assert measurement_id(uneven, 58, 6, 1) in ds.done_ids()
     if iterations == 1:
         # Only the new four rounds on the winner and stock need fresh moves.

@@ -9,16 +9,18 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 
 from . import parameters
 from .collect import (KLIPPY_DIR, PrinterBusy, Screen, ThermalGuard, _SigtermHold, confirmed,
                       coupled_xy, detect_hardware, enter_spreadcycle, exit_spreadcycle, fit_row,
-                      full_steps_per_mm, home_xy, rail_twins, refuse_blind_z_hop, refuse_corexz,
-                      refuse_if_printing, run_restore)
-from .current import (SLIP_HEAD_MM, Referee, accel_along, planned_limits, belt_cap, belt_top,
-                      check_currents, check_xy_path, expected_currents, free_strokes,
-                      live_limits, motion_restores, restore_axis_limits, start_strokes, stress_vector,
-                      stroke_accel, stroke_peak, velocity_caps, velocity_needs)
+                      full_steps_per_mm, home_xy, motion_started, rail_twins, refuse_blind_z_hop,
+                      refuse_corexz, refuse_if_printing, release_gantry_if_idle, run_restore)
+from .current import (MotionSession, SLIP_HEAD_MM, Referee, _session_for, accel_along,
+                      planned_limits, belt_cap, belt_top, check_currents, check_xy_path,
+                      expected_currents, free_strokes, live_limits, motion_restores,
+                      restore_axis_limits, start_strokes, stress_vector, stroke_accel, stroke_peak,
+                      velocity_caps, velocity_needs)
 from .dataset import save_json
 from .klippy import Klippy, find_socket
 
@@ -148,11 +150,16 @@ STRESS_REPS = 3
 
 
 def stress_burst(kl: Klippy, board, motor: str, vec: 'tuple[float, float]',
-                 speed: float, accel: float, span: float, check=lambda: None, per_axis=None):
+                 speed: float, accel: float, span: float, check=lambda: None, per_axis=None,
+                 session: 'MotionSession | None' = None):
     """One single-motor stress burst at (speed, accel): a diagonal that loads only this
     motor on coupled-XY, a few back-and-forth passes, net-zero. check() runs before
     every pass (see current.run_rung)."""
+    if session is None:
+        session = _session_for(kl)
     cx, cy = board.center
+    x0 = float('%.1f' % (cx - span * vec[0]))
+    y0 = float('%.1f' % (cy - span * vec[1]))
     feed = speed / math.hypot(*vec) * 60.0
     check()
     start_strokes(kl, board, motor, vec, span, accel, per_axis)
@@ -161,8 +168,13 @@ def stress_burst(kl: Klippy, board, motor: str, vec: 'tuple[float, float]',
         kl.gcode('G1 X%.1f Y%.1f F%.0f\nG1 X%.1f Y%.1f F%.0f\nM400'
                  % (cx + span * vec[0], cy + span * vec[1], feed,
                     cx - span * vec[0], cy - span * vec[1], feed))
+        if session is not None:
+            session.note_xy(x0, y0)
     if per_axis:
+        check()
         restore_axis_limits(kl, board.kinematics, per_axis)
+        if session is not None:
+            session.note_lifted('')
 
 
 def stroke_ladders(kinematics: str, motor: str, axis_span: float, speeds, accel: float, accels,
@@ -279,6 +291,7 @@ def envelope(kl: Klippy, args) -> int:
                for m in motors}
 
     expected = expected_currents(settings)
+    session = MotionSession(kl, settings, limits, per_axis, board.kinematics)
     ref = Referee(kl, settings, limits, expected)
     print('Motion envelope on motor(s) %s at the configured run current: worst-case '
           'single-motor stress, endstop referee.' % '+'.join(motor_label(m) for m in motors))
@@ -320,14 +333,20 @@ def envelope(kl: Klippy, args) -> int:
     except PrinterBusy:
         raise
     except BaseException:
-        run_restore(guard.undo_preflight)
+        run_restore(getattr(guard, 'undo_preflight', lambda: release_gantry_if_idle(kl)))
         raise
+    homed = False
     hold = _SigtermHold()
+    session.bind()
     try:
         home_xy(kl, 'G28 X Y\nG90')
+        homed = True
+        session.record_homed(getattr(ref, 'home', board.center))
+        guard.check()
         free_strokes(kl, settings, limits, restores)
         if per_axis:
-            restores.append(lambda: restore_axis_limits(kl, board.kinematics, per_axis))
+            session.register_per_axis()
+            restores.append(session.applied['per_axis']['restore'])
         for m in motors:
             label = motor_label(m)
             span, vec, motor_speeds, motor_accels, short = ladders[m]
@@ -344,7 +363,8 @@ def envelope(kl: Klippy, args) -> int:
 
             # Register the way back before a mode switch that may reach the driver
             # even if its acknowledgement never arrives.
-            restores.append(lambda mm=m: exit_spreadcycle(kl, hw[mm]))
+            guard.check()
+            session.enter_drive_spreadcycle(hw[m], exit_fn=exit_spreadcycle)
             enter_spreadcycle(kl, hw[m], restores=False)
             guard.check()
             ref.calibrate()
@@ -357,12 +377,16 @@ def envelope(kl: Klippy, args) -> int:
             print(' accel ceiling (speed %d mm/s):' % args.accel_probe_speed)
             a_hold, a_skip = ceiling(
                 motor_accels,
-                lambda a: stress_burst(kl, board, m, vec, args.accel_probe_speed, a, span, guard.check, per_axis)
+                lambda a: stress_burst(kl, board, m, vec, args.accel_probe_speed, a, span, guard.check,
+                                       per_axis)
                 or guard.check() or skips(ref.slipped()),
                 lambda a, sk: report(a, sk, 'mm/s2'))
+            guard.check()
+            session.note_accel(limits['max_accel'])
             kl.gcode('M204 S%s' % limits['max_accel'])
-            restores[-1]()
-            restores.pop()
+            guard.check()
+            exit_spreadcycle(kl, hw[m])
+            session.exit_drive_spreadcycle(hw[m])
             print(' => speed: %s' % verdict(s_hold, s_skip, 'mm/s'))
             print(' => accel: %s' % verdict(a_hold, a_skip, 'mm/s2'))
             achieved[label] = {'speed': ceiling_label(s_hold, s_skip),
@@ -372,8 +396,21 @@ def envelope(kl: Klippy, args) -> int:
             if short:
                 shorts[label] = short
         hold.hold()
+    except BaseException:
+        hold.hold()
+        raise
     finally:
-        run_restore(*restores, lambda: check_currents(kl, expected), home=kl, hold=hold)
+        try:
+            hold.hold()
+            if not (homed or motion_started(kl)):
+                run_restore(getattr(guard, 'undo_preflight', lambda: release_gantry_if_idle(kl)),
+                            hold=hold)
+            else:
+                session.restore(sys.exc_info()[1], restores=restores, hold=hold,
+                                check_all_currents=lambda: check_currents(kl, expected),
+                                restore_runner=run_restore)
+        finally:
+            session.unbind()
 
     finale = short = ''
     if achieved:

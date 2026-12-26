@@ -95,6 +95,7 @@ def _moves(root, driver, scan, report):
     ids = set()
     failed_ids = set()
     losses = set()
+    flagged = set()
     with _source(root, 'measurements.jsonl', MEASUREMENT_BYTES) as source:
         for index, line in enumerate(iter(lambda: source.readline(32 * 1024), b'')):
             if index >= MAX_RECORDS or len(line) >= 32 * 1024 or source.tell() > MEASUREMENT_BYTES:
@@ -111,7 +112,19 @@ def _moves(root, driver, scan, report):
                 if row.get('kind') != ('speed' if scan else 'move'):
                     raise ValueError
                 identifier = row.get('id')
+                if 'retry_reason' in row and not isinstance(row['retry_reason'], str):
+                    raise ValueError
                 if row.get('status') == 'failed':
+                    retried = row.get('retried_overflows', 0)
+                    attempts = row.get('attempts', 1)
+                    if type(retried) is not int or retried < 0 or type(attempts) is not int or attempts < 1:
+                        raise ValueError
+                    if retried:
+                        ref = identifier if isinstance(identifier, str) else ('failed', index)
+                        if ref not in flagged:
+                            flagged.add(ref)
+                            quality['overflow_flags'] += 1
+                        losses.add(identifier if isinstance(identifier, str) else index)
                     quality['failed'] += 1
                     failed_ids.add(identifier if isinstance(identifier, str) else None)
                     continue
@@ -133,8 +146,6 @@ def _moves(root, driver, scan, report):
                 if (type(retried) is not int or retried < 0
                         or type(attempts) is not int or attempts < 1):
                     raise ValueError
-                if retried:
-                    quality['overflow_flags'] += 1
                 clicks = score.get('clicks')
                 if clicks is not None and (type(clicks) is not int or not 0 <= clicks <= 1e9):
                     raise ValueError
@@ -147,15 +158,19 @@ def _moves(root, driver, scan, report):
                 if key in seen or identifier in ids:
                     quality['duplicates'] += 1
                     continue
-                if overflow:
+                ref = identifier if isinstance(identifier, str) else key
+                if (retried or overflow) and ref not in flagged:
+                    flagged.add(ref)
                     quality['overflow_flags'] += 1
+                if overflow:
                     losses.add(key)
                     continue
                 losses.discard(key)
-                seen.add(key)
                 if identifier is not None:
+                    losses.discard(identifier)
                     ids.add(identifier)
                     failed_ids.discard(identifier)
+                seen.add(key)
                 quality['ok'] += 1
                 quality['raw_references'] += int(bool(row.get('raw')))
             except (KeyError, TypeError, ValueError, RecursionError):

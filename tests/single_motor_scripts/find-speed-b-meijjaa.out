@@ -17,6 +17,7 @@ Highest magnitude 299 at 50 mm/s
   "created": "<time>",
   "mode": "find-speed",
   "capture": "stream",
+  "raw": false,
   "axis": "y",
   "stepper": "stepper_y",
   "driver": "5160",
@@ -59,6 +60,9 @@ Highest magnitude 299 at 50 mm/s
     40,
     50
   ],
+  "rail_tpfd": {
+    "stepper_y": 4
+  },
   "klippy_socket": "<front>"
 }
 === measurements.jsonl ===

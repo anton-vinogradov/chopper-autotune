@@ -1,10 +1,15 @@
 """On-disk dataset shared by collect and analyze: manifest, measurements and raw captures."""
 from __future__ import annotations
 
+import errno
 import gzip
 import io
 import json
 import os
+import re
+import shutil
+import stat
+import threading
 from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
@@ -13,7 +18,44 @@ from .tmc import Chopper
 
 RESULTS_HOME = Path('~/printer_data/config/chopper-autotune').expanduser()
 RAW_DB = 'raw.sqlite3'
+RAW_HEADROOM_BYTES = 8 * 1024 * 1024
 NON_TUNING_MODES = ('find-speed', 'demo', 'resonance-map')
+
+
+def disk_free_bytes(path: Path) -> 'int | None':
+    """O(1) filesystem free-space check via statvfs; None when unavailable."""
+    try:
+        return shutil.disk_usage(path).free
+    except OSError:
+        return None
+
+
+def _is_storage_full_error(error: BaseException) -> bool:
+    if isinstance(error, OSError) and error.errno in (
+            errno.ENOSPC, getattr(errno, 'EDQUOT', -1)):
+        return True
+    code = getattr(error, 'sqlite_errorcode', None)
+    if type(code) is int and (code & 0xff) == 13:  # SQLITE_FULL
+        return True
+    text = str(error).lower()
+    return any(marker in text for marker in (
+        'no space left', 'disk quota exceeded', 'database or disk is full', 'disk full'))
+
+
+def is_disk_write_error(error: BaseException) -> bool:
+    return isinstance(error, OSError) and bool(getattr(error, '_chopper_disk_write', None))
+
+
+def format_disk_write_error(error: OSError, *, raw_hint: bool = False) -> str:
+    target = getattr(error, '_chopper_disk_write', None) or str(RESULTS_HOME)
+    reason = error.strerror or str(error)
+    if _is_storage_full_error(error):
+        hint = (' Skip optional raw captures on the next run with NO_RAW=1.'
+                if raw_hint else '')
+        return ('Disk full while writing %s (%s). Free space on %s (check df -h and df -i).%s '
+                'No settings saved.' % (target, reason, RESULTS_HOME, hint))
+    return ('Cannot write %s (%s). Check disk space and permissions in %s. '
+            'No settings saved.' % (target, reason, RESULTS_HOME))
 
 
 def raw_storage():
@@ -78,23 +120,27 @@ def load_json(path) -> dict:
 
 def write_json(path: Path, data: dict):
     """Readers see either complete version. Keep the previous file if writing fails."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name('.%s.%s.tmp' % (path.name, uuid4().hex))
-    handle = tmp.open('x')
     try:
-        with handle as out:
-            json.dump(data, out, indent=2)
-            out.write('\n')
-            out.flush()
-            os.fsync(out.fileno())
-        os.replace(tmp, path)
-        directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name('.%s.%s.tmp' % (path.name, uuid4().hex))
+        handle = tmp.open('x')
         try:
-            os.fsync(directory)
+            with handle as out:
+                json.dump(data, out, indent=2)
+                out.write('\n')
+                out.flush()
+                os.fsync(out.fileno())
+            os.replace(tmp, path)
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
         finally:
-            os.close(directory)
-    finally:
-        tmp.unlink(missing_ok=True)
+            tmp.unlink(missing_ok=True)
+    except OSError as error:
+        error._chopper_disk_write = str(path)
+        raise
 
 
 def save_json(path, data: dict, merge: bool = False):
@@ -114,6 +160,30 @@ def written(path: Path) -> float:
     return (records if records.is_file() else path / 'manifest.json').stat().st_mtime
 
 
+STANDARD_RUN_RE = re.compile(
+    r'([0-9]{8}_[0-9]{6})_(?:(speed|map|demo)_)?([xy])(?:_([2-9]|[1-9][0-9]+))?'
+)
+
+
+def standard_run_parts(name: str) -> 'tuple[str, str | None, str, int] | None':
+    """Parse `<YYYYMMDD_HHMMSS>_[speed_|map_|demo_]<x|y>[_<n>=2..]` into its parts."""
+    match = STANDARD_RUN_RE.fullmatch(name)
+    if not match:
+        return None
+    prefix, mode, axis, suffix = match.groups()
+    return prefix, mode, axis, int(suffix or 1)
+
+
+def dataset_name_key(name: str) -> 'tuple[str, int]':
+    """Order standard same-second suffixes numerically (`_2` < `_10`), custom names by string."""
+    parts = standard_run_parts(name)
+    if parts is not None:
+        prefix, mode, axis, order = parts
+        base = '%s_%s_%s' % (prefix, mode, axis) if mode else '%s_%s' % (prefix, axis)
+        return base, order
+    return name, 0
+
+
 def validation_incomplete(manifest: dict) -> bool:
     """A search that requested repeat measurements records a winner only after they finish.
     Even a grid with VALIDATE=0 needs a completed restore. Older runs may omit both fields."""
@@ -121,6 +191,29 @@ def validation_incomplete(manifest: dict) -> bool:
         return True
     count = manifest.get('validate')
     return type(count) is int and count > 0 and not manifest.get('winner')
+
+
+def retired_iteration_set(manifest: 'dict | None') -> 'set[int]':
+    raw = manifest.get('retired_iterations') if isinstance(manifest, dict) else None
+    if not isinstance(raw, list):
+        return set()
+    return {i for i in raw if type(i) is int and i >= 0}
+
+
+def active_iteration_slots(count: int, retired: 'set[int] | frozenset[int]' = frozenset(),
+                           start_index: int = 0) -> 'list[int]':
+    if count <= 0:
+        return []
+    if not retired:
+        return list(range(start_index, start_index + count))
+    slots: 'list[int]' = []
+    target = start_index + count
+    idx = 0
+    while len(slots) < target:
+        if idx not in retired:
+            slots.append(idx)
+        idx += 1
+    return slots[start_index:]
 
 
 def measured_steppers(manifest: dict) -> 'list[str]':
@@ -153,13 +246,23 @@ class Dataset:
         self._appended = False
         self._raw_writer = None
         self._raw_gate = None
+        self._raw_lock = threading.Lock()
         self._raw_errors = []
+        self._raw_stopped = False
+        self._raw_abort_queued = False
+        self._raw_skipped = 0
+        self._raw_attempted = False
         self._consecutive_overflows = 0
+        self._move_phase = None
 
     @classmethod
     def create(cls, root, manifest: dict) -> 'Dataset':
         ds = cls(root)
-        ds.root.mkdir(parents=True, exist_ok=True)
+        try:
+            ds.root.mkdir(parents=True, exist_ok=True)
+        except OSError as error:
+            error._chopper_disk_write = str(ds.root)
+            raise
         if not ds.manifest_path.exists():
             if ds.records_path.exists():
                 raise SystemExit('measurements.jsonl has no manifest.json. Start a new dataset '
@@ -209,13 +312,33 @@ class Dataset:
             write_json(self.manifest_path, manifest)
 
     def append(self, record: dict):
-        with self.records_path.open('ab+') as f:
-            # A crash can leave an unfinished line. Keep it separate from the first retry.
-            if not self._appended and f.tell():
-                f.seek(-1, os.SEEK_END)
-                if f.read(1) != b'\n':
-                    f.write(b'\n')
-            f.write((json.dumps(record) + '\n').encode())
+        if record.get('kind') == 'move' and 'phase' not in record and self._move_phase:
+            record = dict(record, phase=self._move_phase)
+        payload = (json.dumps(record) + '\n').encode('utf-8')
+        try:
+            with self.records_path.open('ab+') as f:
+                f.seek(0, os.SEEK_END)
+                start_pos = f.tell()
+                try:
+                    # A crash can leave an unfinished line. Keep it separate from the first retry.
+                    if not self._appended and start_pos:
+                        f.seek(-1, os.SEEK_END)
+                        if f.read(1) != b'\n':
+                            f.write(b'\n')
+                            f.flush()
+                            start_pos = f.tell()
+                    f.write(payload)
+                    f.flush()
+                except OSError:
+                    try:
+                        f.seek(start_pos)
+                        f.truncate(start_pos)
+                    except OSError:
+                        pass
+                    raise
+        except OSError as error:
+            error._chopper_disk_write = str(self.records_path)
+            raise
         self._appended = True
 
     def records(self) -> 'list[dict]':
@@ -296,17 +419,34 @@ class Dataset:
         usable, _ = self._usable_records()
         return {row['id'] for row in usable if 'id' in row}
 
-    def store_raw_samples(self, measurement_id: str, samples) -> str:
-        """Queue the raw capture and return its file and row as raw.sqlite3#<capture_id>.
+    def store_raw_samples(self, measurement_id: str, samples) -> 'str | None':
+        """Queue the raw capture and return its file and row as raw.sqlite3#<capture_id>,
+        or None once raw storage hits low headroom or disk full.
         Formatting + gzipping ~5k lines between moves added 7-10 minutes to a full
         grid (measured) — the writer thread does it while the next move runs. The
         semaphore bounds how many captures wait in RAM; flush_raw() joins the queue."""
         sqlite3 = raw_storage()
-        if self._raw_writer is None:
-            from concurrent.futures import ThreadPoolExecutor
-            from threading import Semaphore
-            self._raw_writer = ThreadPoolExecutor(max_workers=1)
-            self._raw_gate = Semaphore(4)
+        self._raw_attempted = True
+        with self._raw_lock:
+            if self._raw_stopped:
+                self._raw_skipped += 1
+                return None
+            free = disk_free_bytes(self.root)
+            if free is not None and free < RAW_HEADROOM_BYTES:
+                self._raw_stopped = True
+                self._raw_errors.append(
+                    '%s: free disk space below %d MiB (%d KiB available); '
+                    'skipping remaining raw captures'
+                    % (measurement_id, RAW_HEADROOM_BYTES // (1024 * 1024), free // 1024)
+                )
+                return None
+            if self._raw_writer is None:
+                from concurrent.futures import ThreadPoolExecutor
+                from threading import Semaphore
+                self._raw_writer = ThreadPoolExecutor(max_workers=1)
+                self._raw_gate = Semaphore(4)
+            writer = self._raw_writer
+            gate = self._raw_gate
 
         # A stop can leave a capture without its JSONL record. A failed retry of
         # the same move must never read that earlier capture.
@@ -314,6 +454,10 @@ class Dataset:
 
         def write():
             try:
+                with self._raw_lock:
+                    if self._raw_abort_queued:
+                        self._raw_skipped += 1
+                        return
                 lines = ['#time,accel_x,accel_y,accel_z']
                 lines += ['%.6f,%.6f,%.6f,%.6f' % (s[0], s[1], s[2], s[3]) for s in samples]
                 # level 1: ~3x faster than the default 9, ~8% larger files
@@ -326,12 +470,16 @@ class Dataset:
                     db.execute('INSERT INTO captures (id, csv_gz) VALUES (?, ?)', (capture_id, data))
                     db.commit()
             except (OSError, sqlite3.Error) as e:
-                self._raw_errors.append('%s: %s' % (measurement_id, e))
+                with self._raw_lock:
+                    self._raw_errors.append('%s: %s' % (measurement_id, e))
+                    if _is_storage_full_error(e):
+                        self._raw_stopped = True
+                        self._raw_abort_queued = True
             finally:
-                self._raw_gate.release()
+                gate.release()
 
-        self._raw_gate.acquire()
-        self._raw_writer.submit(write)
+        gate.acquire()
+        writer.submit(write)
         return RAW_DB + '#' + capture_id
 
     def flush_raw(self):
@@ -340,16 +488,152 @@ class Dataset:
         if self._raw_writer is not None:
             self._raw_writer.shutdown(wait=True)
             self._raw_writer = None
-        errors, self._raw_errors = self._raw_errors, []
+        with self._raw_lock:
+            errors, self._raw_errors = self._raw_errors, []
+            skipped, self._raw_skipped = self._raw_skipped, 0
         for failure in errors:
             try:
                 print('Warning: raw capture not stored (%s)' % failure)
             except OSError:
                 pass
+        if skipped:
+            try:
+                print('Warning: %d additional raw capture(s) skipped; '
+                      'recorded scores remain usable without RECOMPUTE=1' % skipped)
+            except OSError:
+                pass
+
+    def confirmed_sqlite_ids(self) -> 'set[str]':
+        """Return capture IDs actually committed in raw.sqlite3 without reading blobs."""
+        self.flush_raw()
+        db_path = self.root / RAW_DB
+        try:
+            if not stat.S_ISREG(db_path.lstat().st_mode):
+                return set()
+        except OSError:
+            return set()
+        try:
+            sqlite3 = raw_storage()
+        except SystemExit:
+            return set()
+        try:
+            with closing(sqlite3.connect(db_path.resolve().as_uri() + '?mode=ro', uri=True)) as db:
+                return {row[0] for row in db.execute('SELECT id FROM captures')
+                        if isinstance(row[0], str)}
+        except (OSError, sqlite3.Error):
+            return set()
+
+    def raw_capture_exists(self, record: dict,
+                           sqlite_ids: 'set[str] | None' = None) -> bool:
+        raw_ref = record.get('raw')
+        if not isinstance(raw_ref, str) or not raw_ref:
+            return False
+        filename, sep, capture_id = raw_ref.partition('#')
+        if not filename:
+            return False
+        try:
+            root = self.root.resolve()
+            path = (self.root / filename).resolve()
+            if not path.is_relative_to(root) or path == root:
+                return False
+        except OSError:
+            return False
+        if filename == RAW_DB:
+            key = capture_id if sep else record.get('id')
+            if not isinstance(key, str) or not key:
+                return False
+            if sqlite_ids is None:
+                sqlite_ids = self.confirmed_sqlite_ids()
+            return key in sqlite_ids
+        try:
+            st = (self.root / filename).lstat()
+            return stat.S_ISREG(st.st_mode) and st.st_size > 0
+        except OSError:
+            return False
+
+    def raw_completeness(self, manifest: 'dict | None' = None) -> 'tuple[bool, int, int]':
+        """Return (raw_expected, confirmed_stored, total_usable) across the dataset."""
+        self.flush_raw()
+        if isinstance(manifest, dict):
+            run = manifest
+        elif self.manifest_path.exists():
+            try:
+                run = self.manifest()
+            except SystemExit:
+                run = {}
+        else:
+            run = {}
+        rows = self.records()
+        try:
+            db_is_reg = stat.S_ISREG((self.root / RAW_DB).lstat().st_mode)
+        except OSError:
+            db_is_reg = False
+        raw_expected = bool(
+            run.get('raw') is True
+            or run.get('raw_incomplete')
+            or self._raw_attempted
+            or db_is_reg
+            or any(isinstance(r.get('raw'), str) and r.get('raw') for r in rows)
+        )
+        usable_moves = {}
+        usable_other = {}
+        for idx, row in enumerate(rows):
+            if row.get('status') != 'ok':
+                continue
+            kind = row.get('kind')
+            if kind in ('move', 'speed') and not valid_score(row.get('score')):
+                continue
+            ident = row.get('id')
+            key = ('id', ident) if isinstance(ident, str) and ident else ('idx', idx)
+            if kind in ('move', 'speed'):
+                usable_moves[key] = row
+            else:
+                usable_other[key] = row
+        targets = list(usable_moves.values()) if usable_moves else list(usable_other.values())
+        if not raw_expected or not targets:
+            return raw_expected, 0, len(targets)
+        sqlite_ids = self.confirmed_sqlite_ids()
+        stored = sum(1 for row in targets if self.raw_capture_exists(row, sqlite_ids))
+        return raw_expected, stored, len(targets)
+
+    def finalize_raw_state(self, warn: bool = False) -> 'tuple[bool, int, int]':
+        """Sync raw manifest flags after a run and warn once when optional captures are incomplete."""
+        self.flush_raw()
+        try:
+            run = self.manifest()
+        except SystemExit:
+            run = {}
+        rows = self.records()
+        try:
+            db_is_reg = stat.S_ISREG((self.root / RAW_DB).lstat().st_mode)
+        except OSError:
+            db_is_reg = False
+        if (run.get('raw') is True and not self._raw_attempted
+                and not run.get('raw_incomplete') and not db_is_reg
+                and not any(isinstance(r.get('raw'), str) and r.get('raw') for r in rows)):
+            try:
+                self.update_manifest(raw=False)
+                run['raw'] = False
+            except OSError:
+                pass
+        raw_expected, raw_stored, raw_total = self.raw_completeness(run)
+        if raw_expected and raw_total > 0 and raw_stored < raw_total:
+            try:
+                self.update_manifest(raw_incomplete=True)
+            except OSError:
+                pass
+            if warn:
+                try:
+                    print('Warning: raw captures are incomplete (%d of %d stored); '
+                          'recorded scores remain usable without RECOMPUTE=1.'
+                          % (raw_stored, raw_total))
+                except OSError:
+                    pass
+        return raw_expected, raw_stored, raw_total
 
     def open_raw(self, record: dict):
         self.flush_raw()
-        filename, _, capture_id = record['raw'].partition('#')
+        filename, sep, capture_id = record['raw'].partition('#')
         root = self.root.resolve()
         path = (self.root / filename).resolve()
         # A resumed run can have both old CSV files and new captures in SQLite.
@@ -361,12 +645,16 @@ class Dataset:
                 return gzip.open(path, 'rt')
             sqlite3 = raw_storage()
             errors = (OSError, sqlite3.Error)
+            key = capture_id if sep else record['id']
+            if not key:
+                raise OSError('no capture for %s; raw captures are incomplete'
+                              % record.get('id', 'move'))
             with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as db:
                 # The first SQLite builds keyed captures by move ID.
-                row = db.execute('SELECT csv_gz FROM captures WHERE id = ?',
-                                 (capture_id or record['id'],)).fetchone()
+                row = db.execute('SELECT csv_gz FROM captures WHERE id = ?', (key,)).fetchone()
             if row is None:
-                raise OSError('no capture for %s' % record['id'])
+                raise OSError('no capture for %s; raw captures are incomplete'
+                              % record.get('id', key))
         except errors as error:
             raise SystemExit('cannot read %s (%s). Restore the file or run CHOPPER_ANALYZE '
                              'without RECOMPUTE=1' % (path, error)) from error

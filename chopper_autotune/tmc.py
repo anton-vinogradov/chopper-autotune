@@ -366,5 +366,32 @@ def parse_dump_field(lines: 'list[str]', register: str, field: str) -> 'int | No
 
 
 def set_fields_script(stepper: str, fields: dict) -> str:
+    ordered = []
+    if 'tbl' in fields and 'toff' in fields:
+        if fields['tbl'] < 2 and fields['toff'] >= 2:
+            ordered.extend((('toff', fields['toff']), ('tbl', fields['tbl'])))
+        else:
+            ordered.extend((('tbl', fields['tbl']), ('toff', fields['toff'])))
+    else:
+        for name in ('tbl', 'toff'):
+            if name in fields:
+                ordered.append((name, fields[name]))
+
+    if 'hstrt' in fields and 'hend' in fields:
+        hstrt, hend = fields['hstrt'], fields['hend']
+        if hstrt <= 0:
+            ordered.extend((('hstrt', hstrt), ('hend', hend)))
+        elif hend <= 8:
+            ordered.extend((('hend', hend), ('hstrt', hstrt)))
+        else:
+            ordered.extend((('hstrt', 0), ('hend', hend), ('hstrt', hstrt)))
+    else:
+        for name in ('hstrt', 'hend'):
+            if name in fields:
+                ordered.append((name, fields[name]))
+
+    for name, value in fields.items():
+        if name not in ('tbl', 'toff', 'hstrt', 'hend'):
+            ordered.append((name, value))
     return '\n'.join('SET_TMC_FIELD STEPPER=%s FIELD=%s VALUE=%d' % (stepper, name, value)
-                     for name, value in fields.items())
+                     for name, value in ordered)

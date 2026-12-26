@@ -463,7 +463,7 @@ def test_partial_apply_on_one_driver_restores_its_loaded_registers_or_warns(rest
             return
         writes.append(script)
         for field, value in re.findall(r'FIELD=(\w+) VALUE=(\d+)', script):
-            if (field == 'toff' and len(writes) == 1) or (restore_fails and len(writes) == 2):
+            if (field == 'hend' and len(writes) == 1) or (restore_fails and len(writes) == 2):
                 raise MoonrakerError('partial write')
             held[field] = int(value)
     mk.gcode = apply
@@ -629,7 +629,9 @@ def runs(tmp_path, monkeypatch):
         if winner:
             ds.update_manifest(winner=winner.fields(), kept=kept)
         if top or winner:
-            for combo, magnitude in ((top or winner, 900.0), (tmc.Chopper(2, 3, 5, 0), 1000.0)):
+            lead = top or winner
+            fallback = tmc.Chopper(2, 3, 5, 0, 4 if lead.tpfd is not None else None)
+            for combo, magnitude in ((lead, 900.0), (fallback, 1000.0)):
                 ds.append({'id': combo.label(), 'kind': 'move', 'status': 'ok', **combo.fields(),
                            'score': {'median_magnitude': magnitude}})
         when = time.time() - age
@@ -1701,11 +1703,11 @@ def test_a_rail_run_ending_on_what_klipper_runs_is_saved_once_a_copy_moved_witho
         runs, save, kept):
     # a CHOPPER_SAVE with nothing to write moved the copy: Klipper runs O until it restarts,
     # the file gives W
-    runs('01_x', 'x', O, kept=kept, **RAIL_RUN)
     mk = started({'config/steppers.cfg': rail_on(RAIL_STEPPERS, W),
                   'config/steppers.chopper-backup.cfg': rail_on(RAIL_STEPPERS, O)})
-    save('MOTOR=B', mk=mk)
+    save('MOTOR=ABE', mk=mk)
     assert 'config/steppers.chopper-backup.cfg' not in mk.files and 'RESTART' not in mk.scripts
+    runs('01_x', 'x', O, kept=kept, **RAIL_RUN)
     mk.scripts = []
     save('MOTOR=A', mk=mk)
     assert console(mk) == [RAIL_SAVING % O.label() + TBL0_A] and mk.scripts[-1] == 'RESTART'
@@ -1764,11 +1766,11 @@ def test_a_run_ending_on_what_klipper_runs_is_saved_once_a_copy_moved_without_a_
         runs, save, kept):
     # a CHOPPER_SAVE with nothing to write moved the copy: Klipper runs O until it restarts,
     # the file gives W
-    runs('01_x', 'x', O, kept=kept)
     mk = started({'config/steppers.cfg': config_on(STEPPERS, stepper_x=W),
                   'config/steppers.chopper-backup.cfg': config_on(STEPPERS, stepper_x=O)})
-    save('MOTOR=B', mk=mk)
+    save('MOTOR=ABE', mk=mk)
     assert 'config/steppers.chopper-backup.cfg' not in mk.files and 'RESTART' not in mk.scripts
+    runs('01_x', 'x', O, kept=kept)
     mk.scripts = []
     save('MOTOR=A', mk=mk)
     assert console(mk) == [(SAVING + '%s') % (O.label(), TBL0_A)] and mk.scripts[-1] == 'RESTART'
@@ -1904,7 +1906,7 @@ def test_a_save_without_a_record_needs_confirmation_before_replacing_files(monke
     # a save of an older version wrote no record
     mk = FakeMoonraker({'printer.cfg': BEFORE_SAVE + AUTOSAVE, 'extra.cfg': EXTRA_CFG,
                         'chopper-autotune/backups/printer.cfg.bak': BEFORE_SAVE,
-                        'chopper-autotune/backups/extra.cfg.bak': 'pristine'})
+                        'chopper-autotune/backups/extra.cfg.bak': '# pristine\n'})
     files = dict(mk.files)
     confirmation = preview_whole_files(mk, monkeypatch)
     assert mk.files == files and not mk.uploads and not mk.deletes and 'RESTART' not in mk.scripts
@@ -1912,7 +1914,7 @@ def test_a_save_without_a_record_needs_confirmation_before_replacing_files(monke
     assert 'printer.cfg' in preview and 'extra.cfg' in preview and 'SAVE_CONFIG' in preview
     mk.scripts.clear()
     restore(mk, monkeypatch, 'BACKUP', confirmation)
-    assert mk.files['printer.cfg'] == BEFORE_SAVE and mk.files['extra.cfg'] == 'pristine'
+    assert mk.files['printer.cfg'] == BEFORE_SAVE and mk.files['extra.cfg'] == '# pristine\n'
     assert console(mk) == [WHOLE_FILES, LOST]
     assert [script.startswith('RESPOND') for script in mk.scripts] == [True, False]
     assert mk.scripts[-1] == 'RESTART'
@@ -1999,9 +2001,9 @@ def test_confirmation_cannot_override_a_record_or_reset_defaults(monkeypatch, mo
 def test_whole_files_go_back_from_the_copies_in_either_place(monkeypatch, printer, extra):
     # an older version keeps its copies beside the files
     mk = FakeMoonraker({'printer.cfg': BEFORE_SAVE + AUTOSAVE, 'extra.cfg': EXTRA_CFG,
-                        printer: BEFORE_SAVE, extra: 'pristine'})
+                        printer: BEFORE_SAVE, extra: '# pristine\n'})
     confirm_whole_files(mk, monkeypatch)
-    assert mk.files['printer.cfg'] == BEFORE_SAVE and mk.files['extra.cfg'] == 'pristine'
+    assert mk.files['printer.cfg'] == BEFORE_SAVE and mk.files['extra.cfg'] == '# pristine\n'
     assert sorted(console(mk)[-2].split(': ', 1)[1].split(', ')) \
         == sorted(WHOLE_FILES.split(': ', 1)[1].split(', '))
     assert console(mk)[-1] == LOST

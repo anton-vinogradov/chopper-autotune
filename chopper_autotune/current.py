@@ -7,10 +7,11 @@ import re
 import sys
 
 from . import parameters, review
-from .collect import (GantryUnhomed, LCD_WIDTH, PrinterBusy, RunStopped, Screen, ThermalGuard,
-                      _SigtermHold, confirmed, coupled_xy, detect_hardware, full_steps_per_mm,
-                      home_xy, motor_label, refuse_blind_z_hop, refuse_if_printing,
-                      refuse_multi_motor, run_restore, xy_driver_sections)
+from .collect import (DriverTooHot, GantryUnhomed, LCD_WIDTH, PrinterBusy, RunStopped, Screen,
+                      ThermalGuard, _SigtermHold, _is_stop, _log_restore, confirmed,
+                      coupled_xy, detect_hardware, exit_spreadcycle, finalize_thermal_stop, full_steps_per_mm, home_xy,
+                      motion_started, motor_label, refuse_blind_z_hop, refuse_if_printing,
+                      refuse_multi_motor, release_gantry_if_idle, run_restore, xy_driver_sections)
 from .dataset import save_json
 from .klippy import Klippy, KlippyError, find_socket
 
@@ -112,11 +113,22 @@ class Referee:
         return ((x + y) / 2, (x - y) / 2) if self.coupled else (x, y)
 
     def calibrate(self):
+        session = _session_for(self.kl)
         if self.currents:
             check_currents(self.kl, self.currents)
         self.start = self._read(self.home)
+        if session is not None:
+            session.note_xy(*self.home)
+        if hasattr(self.kl, 'is_printing'):
+            refuse_if_printing(self.kl)
         self.kl.gcode('G90\nG1 X%.3f Y%.3f F600\nM400' % tuple(self.probe))
+        if session is not None:
+            session.note_xy(*self.probe)
+        if hasattr(self.kl, 'is_printing'):
+            refuse_if_printing(self.kl)
         dx, dy = self._delta(self._read(self.probe))
+        if hasattr(self.kl, 'is_printing'):
+            refuse_if_printing(self.kl)
         if any(abs(actual - (target - end)) > 0.05 for actual, target, end in
                zip((dx, dy), self.probe, self.home)):
             raise SystemExit('X/Y step counters failed the known-distance check. Check GET_POSITION.')
@@ -125,15 +137,24 @@ class Referee:
 
     def slipped(self) -> float:
         """Re-home both axes directly. Do not approach the switches with a G1 after a slip."""
+        session = _session_for(self.kl)
         if self.currents:
             check_currents(self.kl, self.currents)
+        if hasattr(self.kl, 'is_printing'):
+            refuse_if_printing(self.kl)
+        if session is not None:
+            session.note_accel(self.accel)
         try:
             home_xy(self.kl, 'M204 S%s\nG28 X Y' % self.accel)
         except (KlippyError, TimeoutError, OSError) as failure:
             raise GantryUnhomed('X/Y homing failed (%s). Check both axes before retrying.' % failure)
+        if session is not None:
+            session.note_xy(*self.home)
         if self.currents:
             check_currents(self.kl, self.currents)
         end = self._read(self.home)
+        if hasattr(self.kl, 'is_printing'):
+            refuse_if_printing(self.kl)
         delta = self._delta(end)
         self.start = end
         return -max(delta, key=abs)
@@ -284,9 +305,13 @@ def live_limits(kl: Klippy) -> dict:
 
 def motion_restores(kl: Klippy, limits: dict) -> list:
     """Register the way back before the first G28 and G90, even on a Stop."""
-    steps = [lambda: kl.gcode('M204 S%s' % limits['max_accel'])]
+    restore_accel = lambda: kl.gcode('M204 S%s' % limits['max_accel'])
+    restore_accel._applied_key = 'max_accel'
+    steps = [restore_accel]
     if not limits['absolute_coordinates']:
-        steps.append(lambda: kl.gcode('G91'))
+        restore_mode = lambda: kl.gcode('G91')
+        restore_mode._applied_key = 'absolute_coordinates'
+        steps.append(restore_mode)
     return steps
 
 
@@ -387,7 +412,467 @@ def shaper_freqs(kl: Klippy) -> 'dict[str, str]':
     return dict(re.findall(r'shaper_freq_([xy]):(\S+)', '\n'.join(kl.gcode_output('SET_INPUT_SHAPER'))))
 
 
-def free_strokes(kl: Klippy, settings: dict, limits: dict, restores: list):
+def untouched_limits_taken(initial_limits: dict, live_now: dict, applied: dict) -> 'list[str]':
+    taken = []
+    if not math.isclose(float(live_now['max_velocity']), float(initial_limits['max_velocity']),
+                        rel_tol=0.0, abs_tol=1e-3):
+        taken.append('max_velocity (%g)' % live_now['max_velocity'])
+    if 'max_accel' not in applied and not math.isclose(
+            float(live_now['max_accel']), float(initial_limits['max_accel']),
+            rel_tol=0.0, abs_tol=1e-2):
+        taken.append('M204 acceleration (%g)' % live_now['max_accel'])
+    if 'absolute_coordinates' not in applied and (
+            bool(live_now.get('absolute_coordinates', True))
+            is not bool(initial_limits.get('absolute_coordinates', True))):
+        taken.append('coordinate mode (%s)'
+                     % ('G90' if live_now.get('absolute_coordinates', True) else 'G91'))
+    if 'minimum_cruise_ratio' not in applied and not math.isclose(
+            float(live_now['minimum_cruise_ratio']), float(initial_limits['minimum_cruise_ratio']),
+            rel_tol=0.0, abs_tol=1e-6):
+        taken.append('minimum_cruise_ratio (%g)' % live_now['minimum_cruise_ratio'])
+    if 'speed_factor' not in applied and not math.isclose(
+            float(live_now['speed_factor']), float(initial_limits['speed_factor']),
+            rel_tol=1e-6, abs_tol=1e-6):
+        taken.append('M220 speed factor (%g%%)' % (live_now['speed_factor'] * 100))
+    return taken
+
+
+_ACTIVE_SESSIONS: 'dict[int, MotionSession]' = {}
+
+
+def _session_for(kl) -> 'MotionSession | None':
+    return _ACTIVE_SESSIONS.get(id(kl))
+
+
+class MotionSession:
+    """Track temporary motion settings, forced driver modes, and active trial currents so
+    normal and print-interrupted cleanups check live ownership before every restore write."""
+
+    def __init__(self, kl: Klippy, settings: dict, limits: dict,
+                 per_axis: 'dict | None' = None, kinematics: str = ''):
+        self.kl = kl
+        self.settings = settings
+        self.limits = limits
+        self.per_axis = per_axis
+        self.kinematics = kinematics
+        self.applied: dict = {}
+        self.expected_xy: 'tuple[float, float] | None' = None
+        self.chopper_accel = float(limits['max_accel'])
+        self.lifted_axes = ''
+        self.forced_drives: list = []
+        self._drive_exit: dict = {}
+
+    def bind(self):
+        _ACTIVE_SESSIONS[id(self.kl)] = self
+
+    def unbind(self):
+        if _ACTIVE_SESSIONS.get(id(self.kl)) is self:
+            _ACTIVE_SESSIONS.pop(id(self.kl), None)
+
+    def note_xy(self, x: float, y: float):
+        self.expected_xy = (round(float(x), 3), round(float(y), 3))
+
+    def note_accel(self, accel_val: float):
+        prior_accel = float(self.limits['max_accel'])
+        self.chopper_accel = float(accel_val)
+        if 'max_accel' in self.applied:
+            self.applied['max_accel']['changed'] = not math.isclose(
+                self.chopper_accel, prior_accel, rel_tol=0.0, abs_tol=1e-2)
+            self.applied['max_accel']['summary'] = (
+                'M204 acceleration %g (was %g)' % (self.chopper_accel, prior_accel))
+
+    def record_homed(self, home_pos):
+        self.note_xy(home_pos[0], home_pos[1])
+        prior_abs = bool(self.limits.get('absolute_coordinates', True))
+        prior_accel = float(self.limits['max_accel'])
+        restore_accel = lambda: self.kl.gcode('M204 S%s' % self.limits['max_accel'])
+        restore_accel._applied_key = 'max_accel'
+        self.applied['max_accel'] = {
+            'changed': not math.isclose(self.chopper_accel, prior_accel, rel_tol=0.0, abs_tol=1e-2),
+            'summary': 'M204 acceleration %g (was %g)' % (self.chopper_accel, prior_accel),
+            'check': 'M204 acceleration',
+            'ours': lambda state: math.isclose(float(state['limits']['max_accel']),
+                                               self.chopper_accel, rel_tol=0.0, abs_tol=1e-2),
+            'prior': lambda state: math.isclose(float(state['limits']['max_accel']),
+                                                prior_accel, rel_tol=0.0, abs_tol=1e-2),
+            'restore': restore_accel,
+            'taken': lambda state: 'M204 acceleration (%g)' % state['limits']['max_accel'],
+        }
+        restore_mode = None
+        if not prior_abs:
+            restore_mode = lambda: self.kl.gcode('G91')
+            restore_mode._applied_key = 'absolute_coordinates'
+        self.applied['absolute_coordinates'] = {
+            'changed': not prior_abs,
+            'summary': 'coordinate mode G90 (was G91)',
+            'check': 'coordinate mode (G90/G91)',
+            'ours': lambda state: bool(state['limits']['absolute_coordinates']) is True,
+            'prior': lambda state: bool(state['limits']['absolute_coordinates']) is prior_abs,
+            'restore': restore_mode,
+            'taken': lambda state: 'coordinate mode (G91)',
+        }
+
+    def register_per_axis(self):
+        if not self.per_axis:
+            return
+        restore_fn = lambda: restore_axis_limits(self.kl, self.kinematics, self.per_axis)
+        restore_fn._applied_key = 'per_axis'
+
+        def expected_caps():
+            if not self.lifted_axes:
+                return self.per_axis
+            accels = [AXIS_LIMIT_LIFTED if a in self.lifted_axes else v
+                      for a, v in zip('xy', self.per_axis['accels'])]
+            return {'accels': accels, 'velocities': self.per_axis['velocities'], 'scale': False}
+
+        self.applied['per_axis'] = {
+            'changed': False,
+            'summary': 'SET_KINEMATICS_LIMIT lifted',
+            'check': 'SET_KINEMATICS_LIMIT',
+            'ours': lambda state: state.get('per_axis') == expected_caps(),
+            'prior': lambda state: state.get('per_axis') == self.per_axis,
+            'restore': restore_fn,
+            'taken': lambda state: 'SET_KINEMATICS_LIMIT (%s)' % state.get('per_axis'),
+        }
+
+    def note_lifted(self, axes: str):
+        if not self.per_axis:
+            return
+        if 'per_axis' not in self.applied:
+            self.register_per_axis()
+        self.lifted_axes = axes
+        self.applied['per_axis']['changed'] = bool(axes)
+        self.applied['per_axis']['summary'] = (
+            'SET_KINEMATICS_LIMIT lifted on %s' % axes.upper() if axes
+            else 'SET_KINEMATICS_LIMIT')
+
+    def enter_drive_spreadcycle(self, drive, exit_fn=None):
+        if drive not in self.forced_drives:
+            self.forced_drives.append(drive)
+        self._drive_exit[id(drive)] = exit_fn or exit_spreadcycle
+
+    def exit_drive_spreadcycle(self, drive):
+        if drive in self.forced_drives:
+            self.forced_drives.remove(drive)
+        self._drive_exit.pop(id(drive), None)
+
+    def _query_live_state(self) -> dict:
+        limits = live_limits(self.kl)
+        objects = {'gcode_move': ['gcode_position']}
+        if 'bed_mesh' in self.settings:
+            objects['bed_mesh'] = ['profile_name']
+        queried = self.kl.request('objects/query', {'objects': objects})['status']
+        pos = (queried.get('gcode_move') or {}).get('gcode_position')
+        gcode_xy = tuple(float(v) for v in pos[:2]) if pos and len(pos) >= 2 else None
+        mesh_name = (queried.get('bed_mesh') or {}).get('profile_name') or ''
+        shaper = shaper_freqs(self.kl) if 'input_shaper' in self.applied else {}
+        axis_now = (axis_limits(self.kl, self.kinematics)
+                    if 'per_axis' in self.applied and self.per_axis else None)
+        return {'limits': limits, 'gcode_xy': gcode_xy, 'mesh': mesh_name,
+                'shaper': shaper, 'per_axis': axis_now}
+
+    def _warn_busy(self, busy: BaseException, left: 'list[str]', checks: 'list[str]',
+                   note: str = '', *, raise_exc: bool = True) -> str:
+        inv_warn = review.try_invalidate()
+        if inv_warn:
+            note = ('%s; %s' % (note, inv_warn)) if note else inv_warn
+        checks_text = ', '.join(dict.fromkeys(checks)) or 'active print settings'
+        left_text = ', '.join(dict.fromkeys(left)) or 'temporary tuning settings'
+        detail = ' (%s)' % note if note else ''
+        warning = ('check %s: print is active%s; left changed by Chopper: %s. '
+                   'This run cannot be saved' % (checks_text, detail, left_text))
+        if not raise_exc:
+            return warning
+        _log_restore(warning)
+        try:
+            Screen(self.kl, False).tell(warning)
+        except Exception:
+            pass
+        cause = ' '.join(str(busy).split())
+        if cause and cause not in warning:
+            warning = '%s (after: %s)' % (warning, cause)
+        exc_cls = PrinterBusy if isinstance(busy, PrinterBusy) else RunStopped
+        raise exc_cls(warning) from busy
+
+    def _restore_on_busy(self, busy: BaseException, *, flying, current_info=None,
+                         raise_on_unconfirmed: bool = True) -> str:
+        inv_warn = review.try_invalidate()
+        if inv_warn:
+            _log_restore('WARNING: ' + inv_warn)
+            try:
+                Screen(self.kl, False).tell('WARNING: ' + inv_warn)
+            except Exception:
+                pass
+        taken_by_print: 'list[str]' = []
+        errors: 'list[str]' = []
+        left: 'list[str]' = []
+        checks: 'list[str]' = []
+
+        if current_info is not None:
+            motors_order, hw, configured, expected_cfg, unrestored, trial_map = current_info
+            pending_motors = [m for m in motors_order if m in unrestored]
+            if pending_motors:
+                sec_for = {m: 'tmc%s stepper_%s' % (hw[m].driver.name, m) for m in pending_motors}
+                try:
+                    cur_status = self.kl.request(
+                        'objects/query',
+                        {'objects': {sec: ['run_current'] for sec in sec_for.values()}})['status']
+                except (KlippyError, OSError, TimeoutError, KeyError, TypeError) as failure:
+                    errors.append(str(failure))
+                    for m in pending_motors:
+                        left.append('run_current on stepper_%s' % m)
+                        checks.append('SET_TMC_CURRENT on stepper_%s' % m)
+                else:
+                    for m in pending_motors:
+                        sec = sec_for[m]
+                        data = cur_status.get(sec) if isinstance(cur_status, dict) else None
+                        live_cur = data.get('run_current') if isinstance(data, dict) else None
+                        want_cfg = expected_cfg[sec]
+                        want_trial = trial_map.get(m, want_cfg)
+                        if type(live_cur) in (int, float) and math.isclose(live_cur, want_cfg):
+                            unrestored.discard(m)
+                        elif type(live_cur) in (int, float) and math.isclose(live_cur, want_trial):
+                            try:
+                                self.kl.gcode('SET_TMC_CURRENT STEPPER=stepper_%s CURRENT=%r'
+                                              % (m, configured[m]))
+                                check_reported_currents(self.kl, {sec: want_cfg})
+                                unrestored.discard(m)
+                            except BaseException as failure:
+                                if _is_stop(failure):
+                                    raise
+                                errors.append(str(failure))
+                                left.append('run_current on stepper_%s' % m)
+                                checks.append('SET_TMC_CURRENT on stepper_%s' % m)
+                        elif type(live_cur) in (int, float):
+                            taken_by_print.append('run_current on stepper_%s (%g A)' % (m, live_cur))
+                        else:
+                            left.append('run_current on stepper_%s' % m)
+                            checks.append('SET_TMC_CURRENT on stepper_%s' % m)
+
+        dirty_drives = [d for d in self.forced_drives if getattr(d, 'stealth', None)]
+        changed_items = [item for item in self.applied.values()
+                         if item['changed'] and not item.get('restored_in_close')]
+        if not self.applied and not dirty_drives and not taken_by_print and not left and not errors:
+            if flying is None and raise_on_unconfirmed:
+                raise busy
+            return ''
+
+        try:
+            state = self._query_live_state()
+        except (KlippyError, OSError, TimeoutError, KeyError, TypeError) as failure:
+            for item in changed_items:
+                left.append(item['summary'])
+                checks.append(item['check'])
+            for drive in dirty_drives:
+                left.append('TMC mode on ' + drive.stepper)
+                checks.append('DUMP_TMC on ' + drive.stepper)
+            return self._warn_busy(
+                busy, left, checks, 'could not read live state: %s' % failure,
+                raise_exc=raise_on_unconfirmed)
+
+        live_xy = state.get('gcode_xy')
+        if (self.expected_xy is not None and live_xy is not None
+                and any(abs(a - b) > 1e-2 for a, b in zip(live_xy, self.expected_xy))):
+            taken_by_print.append('toolhead position X%.1f Y%.1f' % live_xy)
+        if 'bed_mesh' in self.settings and state['mesh']:
+            taken_by_print.append('bed_mesh (%s)' % state['mesh'])
+        taken_by_print.extend(untouched_limits_taken(self.limits, state['limits'], self.applied))
+
+        still_chopper = []
+        for item in self.applied.values():
+            if item.get('restored_in_close'):
+                if not item['prior'](state):
+                    taken_by_print.append(item['taken'](state))
+                continue
+            if item['ours'](state):
+                if item['changed']:
+                    still_chopper.append(item)
+            else:
+                taken_by_print.append(item['taken'](state))
+
+        if taken_by_print:
+            for item in still_chopper:
+                left.append(item['summary'])
+                checks.append(item['check'])
+            for drive in dirty_drives:
+                left.append('TMC mode on ' + drive.stepper)
+                checks.append('DUMP_TMC on ' + drive.stepper)
+            if left or errors:
+                note = 'print already set ' + ', '.join(dict.fromkeys(taken_by_print))
+                if errors:
+                    note += '; ' + '; '.join(errors)
+                return self._warn_busy(
+                    busy, left, checks, note, raise_exc=raise_on_unconfirmed)
+            if flying is None and raise_on_unconfirmed:
+                raise busy
+            return ''
+
+        for drive in list(dirty_drives):
+            try:
+                fn = self._drive_exit.get(id(drive), exit_spreadcycle)
+                fn(self.kl, drive)
+                self.exit_drive_spreadcycle(drive)
+            except BaseException as failure:
+                if _is_stop(failure):
+                    raise
+                errors.append(str(failure))
+                left.append('TMC mode on ' + drive.stepper)
+                checks.append('DUMP_TMC on ' + drive.stepper)
+
+        restored_items = []
+        for idx, item in enumerate(still_chopper):
+            if item['restore'] is None:
+                left.append(item['summary'])
+                checks.append(item['check'])
+                continue
+            if idx > 0:
+                try:
+                    latest = self._query_live_state()
+                except (KlippyError, OSError, TimeoutError, KeyError, TypeError) as failure:
+                    errors.append(str(failure))
+                    for rem in still_chopper[idx:]:
+                        left.append(rem['summary'])
+                        checks.append(rem['check'])
+                    break
+                if not item['ours'](latest):
+                    taken_now = item['taken'](latest)
+                    for rem in still_chopper[idx:]:
+                        if rem is not item:
+                            left.append(rem['summary'])
+                            checks.append(rem['check'])
+                    if left or errors:
+                        return self._warn_busy(
+                            busy, left, checks, 'print already set ' + taken_now,
+                            raise_exc=raise_on_unconfirmed)
+                    break
+            try:
+                item['restore']()
+                restored_items.append(item)
+            except BaseException as failure:
+                if _is_stop(failure):
+                    raise
+                errors.append(str(failure))
+                left.append(item['summary'])
+                checks.append(item['check'])
+
+        if restored_items:
+            try:
+                after_state = self._query_live_state()
+            except (KlippyError, OSError, TimeoutError, KeyError, TypeError) as failure:
+                errors.append(str(failure))
+                for item in restored_items:
+                    left.append(item['summary'])
+                    checks.append(item['check'])
+            else:
+                for item in restored_items:
+                    if not item['prior'](after_state):
+                        left.append(item['summary'])
+                        checks.append(item['check'])
+
+        if left or errors:
+            return self._warn_busy(
+                busy, left, checks, '; '.join(errors), raise_exc=raise_on_unconfirmed)
+        if flying is None and raise_on_unconfirmed:
+            raise busy
+        return ''
+
+    def restore(self, flying, *, restores: list, hold: _SigtermHold,
+                current_info=None, idle_current_steps=(), check_all_currents=None,
+                restore_runner=None):
+        runner = restore_runner or run_restore
+        busy = flying if isinstance(flying, PrinterBusy) else None
+        busy_err = ''
+        if busy is None and hasattr(self.kl, 'is_printing'):
+            try:
+                if self.kl.is_printing() is not False:
+                    busy = PrinterBusy('final homing skipped; leaving the motors to the print')
+            except BaseException as exc:
+                if _is_stop(exc):
+                    raise
+                busy_err = ' '.join(str(exc).split())
+                busy = PrinterBusy('cannot check print state — final homing skipped (%s)' % exc)
+        if busy is not None:
+            if isinstance(flying, DriverTooHot):
+                hold.hold()
+                normal_return = False
+                try:
+                    extra = self._restore_on_busy(
+                        busy, flying=flying, current_info=current_info,
+                        raise_on_unconfirmed=False)
+                    updated = finalize_thermal_stop(
+                        self.kl, flying, busy=not busy_err, busy_error=busy_err,
+                        extra_notes=(extra,) if extra else ())
+                    normal_return = True
+                    if updated is not flying:
+                        raise updated from flying
+                    return
+                finally:
+                    hold.release(normal_return, flying)
+            self._restore_on_busy(busy, flying=flying, current_info=current_info)
+            return
+
+        mid_busy: 'list[PrinterBusy | None]' = [None]
+
+        def guard_print() -> bool:
+            if mid_busy[0] is not None:
+                return False
+            if hasattr(self.kl, 'is_printing'):
+                try:
+                    refuse_if_printing(
+                        self.kl, 'final homing skipped; leaving the motors to the print')
+                except PrinterBusy as exc:
+                    mid_busy[0] = exc
+                    return False
+            return True
+
+        steps = []
+        for fn in idle_current_steps:
+            steps.append(lambda fn=fn: fn() if guard_print() else None)
+        for drive in list(self.forced_drives):
+            exit_fn = self._drive_exit.get(id(drive), exit_spreadcycle)
+
+            def restore_mode(drive=drive, exit_fn=exit_fn):
+                if not guard_print():
+                    return
+                exit_fn(self.kl, drive)
+                self.exit_drive_spreadcycle(drive)
+            steps.append(restore_mode)
+        for fn in restores:
+            key = getattr(fn, '_applied_key', None)
+
+            def restore_limit(fn=fn, key=key):
+                if not guard_print():
+                    return
+                fn()
+                if key and key in self.applied:
+                    self.applied[key]['restored_in_close'] = True
+            steps.append(restore_limit)
+        if check_all_currents is not None:
+            steps.append(lambda: check_all_currents() if guard_print() else None)
+
+        try:
+            runner(*steps, home=self.kl, hold=hold)
+        except DriverTooHot:
+            if mid_busy[0] is not None and isinstance(flying, DriverTooHot):
+                extra = self._restore_on_busy(
+                    mid_busy[0], flying=flying, current_info=current_info,
+                    raise_on_unconfirmed=False)
+                updated = finalize_thermal_stop(
+                    self.kl, flying, busy=True, extra_notes=(extra,) if extra else ())
+                if updated is not flying:
+                    raise updated from flying
+                return
+            raise
+        except PrinterBusy as late_busy:
+            self._restore_on_busy(mid_busy[0] or late_busy, flying=flying,
+                                  current_info=current_info)
+            return
+        if mid_busy[0] is not None:
+            self._restore_on_busy(mid_busy[0], flying=flying, current_info=current_info)
+
+
+def free_strokes(kl: Klippy, settings: dict, limits: dict, restores: list,
+                 applied: 'dict | None' = None):
     """Let the strokes run as planned, each change's way back registered before the change
     (a Stop may land on any command):
     - minimum_cruise_ratio 0: Klipper brakes short moves early (0.5 by default), a 50 mm
@@ -395,41 +880,140 @@ def free_strokes(kl: Klippy, settings: dict, limits: dict, restores: list):
     - M220 S100: a speed factor left from a print scales every stroke;
     - no input shaping: it smooths what the motors get below the planned move, a
       stroke's peak and its accel alike (unshaped is the harder load)."""
-    restores.append(lambda: kl.gcode('SET_VELOCITY_LIMIT MINIMUM_CRUISE_RATIO=%s'
-                                     % limits['minimum_cruise_ratio']))
+    if applied is None:
+        active = _session_for(kl)
+        if active is not None:
+            applied = active.applied
+    if hasattr(kl, 'is_printing'):
+        refuse_if_printing(kl)
+    prior_cruise = float(limits['minimum_cruise_ratio'])
+    restore_cruise = lambda: kl.gcode('SET_VELOCITY_LIMIT MINIMUM_CRUISE_RATIO=%s'
+                                      % limits['minimum_cruise_ratio'])
+    restore_cruise._applied_key = 'minimum_cruise_ratio'
+    restores.append(restore_cruise)
+    if applied is not None:
+        applied['minimum_cruise_ratio'] = {
+            'changed': not math.isclose(prior_cruise, 0.0, rel_tol=0.0, abs_tol=1e-6),
+            'summary': 'minimum_cruise_ratio 0 (was %g)' % prior_cruise,
+            'check': 'SET_VELOCITY_LIMIT MINIMUM_CRUISE_RATIO',
+            'ours': lambda state: math.isclose(float(state['limits']['minimum_cruise_ratio']),
+                                               0.0, rel_tol=0.0, abs_tol=1e-6),
+            'prior': lambda state: math.isclose(float(state['limits']['minimum_cruise_ratio']),
+                                                prior_cruise, rel_tol=0.0, abs_tol=1e-6),
+            'restore': restore_cruise,
+            'taken': lambda state: 'minimum_cruise_ratio (%g)'
+                                   % state['limits']['minimum_cruise_ratio'],
+        }
     kl.gcode('SET_VELOCITY_LIMIT MINIMUM_CRUISE_RATIO=0')
+    if hasattr(kl, 'is_printing'):
+        refuse_if_printing(kl)
+    prior_sf = float(limits['speed_factor'])
     if limits['speed_factor'] != 1:
-        restores.append(lambda: kl.gcode('M220 S%s' % (limits['speed_factor'] * 100)))
+        restore_sf = lambda: kl.gcode('M220 S%s' % (limits['speed_factor'] * 100))
+        restore_sf._applied_key = 'speed_factor'
+        restores.append(restore_sf)
+        if applied is not None:
+            applied['speed_factor'] = {
+                'changed': True,
+                'summary': 'M220 speed factor 100%% (was %g%%)' % (prior_sf * 100),
+                'check': 'M220 speed factor',
+                'ours': lambda state: math.isclose(float(state['limits']['speed_factor']),
+                                                   1.0, rel_tol=0.0, abs_tol=1e-4),
+                'prior': lambda state: math.isclose(float(state['limits']['speed_factor']),
+                                                    prior_sf, rel_tol=1e-6, abs_tol=1e-6),
+                'restore': restore_sf,
+                'taken': lambda state: 'M220 speed factor (%g%%)'
+                                       % (state['limits']['speed_factor'] * 100),
+            }
         kl.gcode('M220 S100')
+    elif applied is not None:
+        applied['speed_factor'] = {
+            'changed': False,
+            'summary': 'M220 speed factor 100%',
+            'check': 'M220 speed factor',
+            'ours': lambda state: math.isclose(float(state['limits']['speed_factor']),
+                                               1.0, rel_tol=0.0, abs_tol=1e-4),
+            'prior': lambda state: math.isclose(float(state['limits']['speed_factor']),
+                                                1.0, rel_tol=0.0, abs_tol=1e-4),
+            'restore': None,
+            'taken': lambda state: 'M220 speed factor (%g%%)'
+                                   % (state['limits']['speed_factor'] * 100),
+        }
     if 'input_shaper' in settings:
+        if hasattr(kl, 'is_printing'):
+            refuse_if_printing(kl)
         freqs = shaper_freqs(kl)
         if any(float(freq) for freq in freqs.values()):
-            restores.append(lambda: kl.gcode('SET_INPUT_SHAPER ' + ' '.join(
-                'SHAPER_FREQ_%s=%s' % (axis.upper(), freq) for axis, freq in sorted(freqs.items()))))
+            if hasattr(kl, 'is_printing'):
+                refuse_if_printing(kl)
+            restore_shaper = lambda: kl.gcode('SET_INPUT_SHAPER ' + ' '.join(
+                'SHAPER_FREQ_%s=%s' % (axis.upper(), freq) for axis, freq in sorted(freqs.items())))
+            restore_shaper._applied_key = 'input_shaper'
+            restores.append(restore_shaper)
+            if applied is not None:
+                prior_freqs = {axis: float(freq) for axis, freq in freqs.items()}
+                applied['input_shaper'] = {
+                    'changed': True,
+                    'summary': 'input_shaper off (was %s)'
+                               % ', '.join('%s=%s' % item for item in sorted(freqs.items())),
+                    'check': 'SET_INPUT_SHAPER',
+                    'ours': lambda state: all(math.isclose(float(state['shaper'].get(a, 0.0)),
+                                                           0.0, rel_tol=0.0, abs_tol=1e-3)
+                                              for a in prior_freqs),
+                    'prior': lambda state: all(math.isclose(float(state['shaper'].get(a, -1.0)),
+                                                            val, rel_tol=0.0, abs_tol=1e-2)
+                                               for a, val in prior_freqs.items()),
+                    'restore': restore_shaper,
+                    'taken': lambda state: 'SET_INPUT_SHAPER (%s)'
+                                           % ', '.join('%s=%s' % item
+                                                       for item in sorted(state['shaper'].items())),
+                }
             kl.gcode('SET_INPUT_SHAPER ' + ' '.join(
                 'SHAPER_FREQ_%s=0' % axis.upper() for axis in sorted(freqs)))
 
 
-def start_strokes(kl, board, motor, vec, span, accel, per_axis):
+def start_strokes(kl, board, motor, vec, span, accel, per_axis, session: 'MotionSession | None' = None):
     # The approach can move the heavy bed even when testing only X. Finish
     # it under the printer's limits before applying the stress acceleration.
+    if session is None:
+        session = _session_for(kl)
     cx, cy = board.center
-    kl.gcode('G90\nG1 X%.1f Y%.1f F6000\nM400' % (cx - span * vec[0], cy - span * vec[1]))
+    x0 = float('%.1f' % (cx - span * vec[0]))
+    y0 = float('%.1f' % (cy - span * vec[1]))
+    kl.gcode('G90\nG1 X%.1f Y%.1f F6000\nM400' % (x0, y0))
+    if session is not None:
+        session.note_xy(x0, y0)
+    if hasattr(kl, 'is_printing'):
+        refuse_if_printing(kl)
     if per_axis:
         lift_axis_limits(kl, board.kinematics, per_axis, motor)
+        if session is not None:
+            session.note_lifted('xy' if coupled_xy(board.kinematics) else motor)
+        if hasattr(kl, 'is_printing'):
+            refuse_if_printing(kl)
+    if session is not None:
+        session.note_accel(float('%.0f' % accel))
     kl.gcode('M204 S%.0f' % accel)
 
 
 def run_rung(kl: Klippy, board, motor: str, current: float, configured: float,
              vec: 'tuple[float, float]', span: float, accel: float, check=lambda: None,
-             expected: 'dict | None' = None, per_axis=None):
+             expected: 'dict | None' = None, per_axis=None,
+             before_write=lambda: None, after_restore=lambda: None,
+             session: 'MotionSession | None' = None):
     """One rung at `current`. check() runs before every stroke pair (about a second each,
     Klipper's own polling cadence): a whole rung is 15-30 s of load, a driver that
     warns of over-temperature may shut down within seconds (#133)."""
+    if session is None:
+        session = _session_for(kl)
     cx, cy = board.center
+    x0 = float('%.1f' % (cx - span * vec[0]))
+    y0 = float('%.1f' % (cy - span * vec[1]))
     check()
     start_strokes(kl, board, motor, vec, span, accel, per_axis)
+    check()
     # %r: the exact current (the bisection's 3 decimals, the config's 0.566), not 0.57
+    before_write()
     kl.gcode('SET_TMC_CURRENT STEPPER=stepper_%s CURRENT=%r' % (motor, current))
     if expected is not None:
         check_currents(kl, expected)
@@ -442,9 +1026,16 @@ def run_rung(kl: Klippy, board, motor: str, current: float, configured: float,
             kl.gcode('G1 X%.1f Y%.1f F%.0f\nG1 X%.1f Y%.1f F%.0f\nM400'
                      % (cx + span * vec[0], cy + span * vec[1], feed,
                         cx - span * vec[0], cy - span * vec[1], feed))
+            if session is not None:
+                session.note_xy(x0, y0)
+    check()
     kl.gcode('SET_TMC_CURRENT STEPPER=stepper_%s CURRENT=%r' % (motor, configured))
+    after_restore()
     if per_axis:
+        check()
         restore_axis_limits(kl, board.kinematics, per_axis)
+        if session is not None:
+            session.note_lifted('')
 
 
 def unify_recommendation(recommended: 'dict[str, float]', configured: 'dict[str, float]',
@@ -515,6 +1106,7 @@ def current_tune(kl: Klippy, args) -> int:
                                 stroke_peak(span, vec, accels[m]), top))
 
     expected = expected_currents(settings)  # G28 X Y uses both axes even for MOTOR=A
+    session = MotionSession(kl, settings, limits, per_axis, board.kinematics)
     ref = Referee(kl, settings, limits, expected)
     print('Current tuning on motor(s) %s: free-air pattern (single-motor load, belts %s mm/s, '
           '±%.0f mm), endstop referee, margin %.1fx over the measured skip threshold'
@@ -548,14 +1140,24 @@ def current_tune(kl: Klippy, args) -> int:
     except PrinterBusy:
         raise
     except BaseException:
-        run_restore(guard.undo_preflight)
+        run_restore(getattr(guard, 'undo_preflight', lambda: release_gantry_if_idle(kl)))
         raise
+    homed = False
+    dirty_motors: 'set[str]' = set()
+    unrestored_motors: 'set[str]' = set()
+    active_trial_expected: 'dict[str, float]' = {}
     hold = _SigtermHold()
+    session.bind()
     try:
         home_xy(kl, 'G28 X Y\nG90')
+        homed = True
+        session.record_homed(getattr(ref, 'home', board.center))
+        guard.check()
         free_strokes(kl, settings, limits, restores)
         if per_axis:
-            restores.append(lambda: restore_axis_limits(kl, board.kinematics, per_axis))
+            session.register_per_axis()
+            restore_pa = session.applied['per_axis']['restore']
+            restores.append(restore_pa)
         for m in motors:
             label = motor_label(m)
             guard.check()
@@ -564,10 +1166,25 @@ def current_tune(kl: Klippy, args) -> int:
             rungs = []
 
             def holds(current, m=m, vec=vec, ref=ref, label=label):
+                sec = 'tmc%s stepper_%s' % (hw[m].driver.name, m)
+                trial_expected = expected_currents(settings, m, current)[sec]
+
+                def mark_dirty(m=m, trial_expected=trial_expected):
+                    dirty_motors.add(m)
+                    unrestored_motors.add(m)
+                    active_trial_expected[m] = trial_expected
+
+                def mark_restored(m=m):
+                    check_currents(kl, expected_currents(settings, m))
+                    unrestored_motors.discard(m)
+                    active_trial_expected.pop(m, None)
+
                 screen.update('Chopper current %s @ %.2fA' % (label, current), force=True,
                               short='%s test %.2fA' % (label, current))
                 run_rung(kl, board, m, current, configured[m], vec, span, accels[m], guard.check,
-                         expected | expected_currents(settings, m, current), per_axis)
+                         expected | expected_currents(settings, m, current), per_axis,
+                         mark_dirty, mark_restored)
+                dirty_motors.add(m)
                 guard.check()
                 slip = ref.slipped()
                 held = slip is not None and abs(slip) < SLIP_HEAD_MM
@@ -594,11 +1211,34 @@ def current_tune(kl: Klippy, args) -> int:
             screen.update('Chopper: %s current %.2fA' % (label, recommended[m]), force=True,
                           short='%s run %.2fA' % (label, recommended[m]))
         hold.hold()
+    except BaseException:
+        hold.hold()
+        raise
     finally:
-        run_restore(
-            *[lambda m=m: kl.gcode('SET_TMC_CURRENT STEPPER=stepper_%s CURRENT=%r'
-                                   % (m, configured[m])) for m in motors],
-            lambda: check_currents(kl, expected), *restores, home=kl, hold=hold)
+        try:
+            hold.hold()
+            if not (homed or motion_started(kl)):
+                run_restore(getattr(guard, 'undo_preflight', lambda: release_gantry_if_idle(kl)),
+                            hold=hold)
+            else:
+                flying = sys.exc_info()[1]
+                restore_motors = [m for m in motors if m in dirty_motors]
+                idle_current_steps = [
+                    *[lambda m=m: (kl.gcode('SET_TMC_CURRENT STEPPER=stepper_%s CURRENT=%r'
+                                            % (m, configured[m])),
+                                   unrestored_motors.discard(m),
+                                   active_trial_expected.pop(m, None))
+                      for m in restore_motors],
+                ]
+                current_info = (motors, hw, configured, expected,
+                                unrestored_motors, active_trial_expected)
+                session.restore(flying, restores=restores, hold=hold,
+                                current_info=current_info,
+                                idle_current_steps=idle_current_steps,
+                                check_all_currents=lambda: check_currents(kl, expected),
+                                restore_runner=run_restore)
+        finally:
+            session.unbind()
 
     unified = unify_recommendation(recommended, configured, coupled_xy(board.kinematics),
                                    args.per_motor)

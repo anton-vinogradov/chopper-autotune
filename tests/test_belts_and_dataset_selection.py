@@ -177,3 +177,158 @@ def test_skip_audible_and_hysteresis_edge_penalty_stay_unchanged_at_zero_audible
 
     noskip_zero = tmc.Hearing(limit_hz=30000.0, weight=0.0, skip=False)
     assert tmc.edge_penalty(above_with_hyst, driver, noskip_zero) == pytest.approx(hyst_part)
+
+
+def test_weak_polarized_single_line_does_not_override_two_harmonic_belt_series(
+        tmp_path, monkeypatch):
+    monkeypatch.setattr(belts_mod, 'STATE', str(tmp_path / 'belts.json'))
+    real_pluck_tones = belts_mod.pluck_tones
+    rot = (np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]))
+    diag = (rot[0] + rot[1]) / np.sqrt(2.0)
+
+    def diag_window(freq):
+        t = np.arange(0, 5.0, 1.0 / 3200.0)
+        rng = np.random.default_rng(int(freq * 10) if freq else 1)
+        acc = rng.normal(0.0, 0.02, (t.size, 3))
+        if freq:
+            ring = np.where(t > 1.8, np.exp(-3.0 * (t - 1.8)), 0.0)
+            belt = (np.sin(2.0 * np.pi * freq * t) + 0.45 * np.sin(4.0 * np.pi * freq * t)) * ring
+            acc += belt[:, None] * (np.sqrt(2.0) * diag)[None, :]
+            acc[:, 1] += 0.14 * np.sin(2.0 * np.pi * 73.0 * t) * ring
+        return np.column_stack([t, acc])
+
+    _, _, run = pluck_session(monkeypatch)
+    monkeypatch.setattr(belts_mod, 'pluck_tones', real_pluck_tones)
+    monkeypatch.setattr(belts_mod, 'machine_axes', lambda hw, kl: rot)
+    streams = iter([(0.0, diag_window(0.0)), (0.0, diag_window(107.0)), (0.0, diag_window(107.0)),
+                    (0.0, diag_window(115.0)), (0.0, diag_window(115.0))])
+    monkeypatch.setattr(collect_mod, 'capture_stream', lambda *a, **kw: next(streams))
+
+    assert run() == 0
+    state = load_state()
+    assert state is not None
+    assert [state['A'], state['B']] == pytest.approx([107.0, 115.0], abs=0.25)
+
+
+def test_uncalibrated_common_suboctave_tone_reports_ambiguity_without_saving_equal_belts(
+        tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(belts_mod, 'STATE', str(tmp_path / 'belts.json'))
+    real_pluck_tones = belts_mod.pluck_tones
+    rot = (np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]))
+    quiet = _synth_pluck_window([], rot, total=2.8, burst_at=0.5, burst_len=0.1)
+    pluck_a = _synth_pluck_window([(107.5, 1.0, 'X'), (215.0, 0.45, 'X'), (55.0, 0.14, 'Z')], rot)
+    pluck_b = _synth_pluck_window([(112.5, 1.0, 'X'), (225.0, 0.45, 'X'), (55.0, 0.14, 'Z')], rot)
+
+    _, _, run = pluck_session(monkeypatch)
+    monkeypatch.setattr(belts_mod, 'pluck_tones', real_pluck_tones)
+    monkeypatch.setattr(belts_mod, 'machine_axes', lambda hw, kl: None)
+    streams = iter([(0.0, quiet), (0.0, pluck_a), (0.0, pluck_a), (0.0, pluck_b), (0.0, pluck_b)])
+    monkeypatch.setattr(collect_mod, 'capture_stream', lambda *a, **kw: next(streams))
+
+    assert run() == 0
+    out = capsys.readouterr().out
+    assert 'Ambiguous' in out
+    assert load_state() is None
+
+
+@pytest.mark.parametrize('suffixes,expected_winner', [
+    ((2, 3), 3),
+    ((2, 10), 10),
+    ((9, 10), 10),
+])
+def test_standard_numeric_suffix_tiebreak_matches_across_check_and_analyze(
+        tmp_path, suffixes, expected_winner):
+    from chopper_autotune import dataset
+    check_mod = _load_check_module()
+    for suffix in suffixes:
+        path = tmp_path / ('20261222_120000_x_%d' % suffix)
+        ds = dataset.Dataset.create(path, {'axis': 'x', 'search': 'grid', 'driver': '2209',
+                                           'stepper': 'stepper_x'})
+        ds.append({'kind': 'move', 'status': 'ok'})
+        os.utime(path / 'measurements.jsonl', (1_700_000_000, 1_700_000_000))
+    expected_path = tmp_path / ('20261222_120000_x_%d' % expected_winner)
+    assert check_mod.latest_runs(tmp_path) == [expected_path]
+    assert analyze.newest_dataset([tmp_path]) == expected_path
+    assert Path(analyze.latest_dataset([tmp_path], axis='x')) == expected_path
+
+
+@pytest.mark.parametrize('frame_hz', [68.0, 73.0, 82.0])
+def test_vertical_harmonic_pair_does_not_override_inplane_belt_fundamentals(
+        tmp_path, monkeypatch, capsys, frame_hz):
+    monkeypatch.setattr(belts_mod, 'STATE', str(tmp_path / ('belts_%d.json' % frame_hz)))
+    real_pluck_tones = belts_mod.pluck_tones
+    rot = (np.array([1.0, 0.0, 0.0]), np.array([0.0, 1.0, 0.0]))
+
+    def pluck_window(seed, belt_hz=None):
+        t = np.arange(5 * 3200) / 3200.0
+        data = np.random.default_rng(seed).normal(0.0, 0.02, (len(t), 3))
+        if belt_hz is not None:
+            elapsed = np.maximum(0.0, t - 1.8)
+            ring = (1.0 - np.exp(-elapsed / 0.01)) * np.exp(-3.0 * elapsed)
+            data[:, 0] += ring * np.sin(2.0 * np.pi * belt_hz * t)
+            data[:, 2] += 0.14 * ring * np.sin(2.0 * np.pi * frame_hz * t)
+            data[:, 2] += 0.07 * ring * np.sin(2.0 * np.pi * (2.0 * frame_hz) * t)
+        return np.column_stack((t, data))
+
+    _, _, run = pluck_session(monkeypatch)
+    monkeypatch.setattr(belts_mod, 'pluck_tones', real_pluck_tones)
+    monkeypatch.setattr(belts_mod, 'machine_axes', lambda hw, kl: rot)
+    streams = iter((0.0, pluck_window(seed, freq))
+                   for seed, freq in enumerate((None, 107.0, 107.0, 115.0, 115.0)))
+    monkeypatch.setattr(collect_mod, 'capture_stream', lambda *a, **kw: next(streams))
+
+    assert run() == 0
+    state = load_state()
+    assert state is not None
+    assert [state['A'], state['B']] == pytest.approx([107.0, 115.0], abs=0.25)
+
+
+@pytest.mark.parametrize('case,calibrated,background', [
+    ('z_uncalibrated', False, ((73.0, 0.14, 2), (146.0, 0.07, 2))),
+    ('y_calibrated', True, ((73.0, 0.14, 1), (146.0, 0.07, 1))),
+    ('y_disputed_moderate', True, ((73.0, 0.35, 1), (146.0, 0.175, 1))),
+])
+def test_belt_pluck_rejects_weak_shared_harmonic_pair_or_marks_ambiguous(
+        tmp_path, monkeypatch, capsys, case, calibrated, background):
+    real_pluck_tones = belts_mod.pluck_tones
+    rot = tuple(np.eye(3)[:2]) if calibrated else None
+
+    def pluck_window(seed, belt_hz=None, bg=background, harmonic=0.0):
+        t = np.arange(5 * 3200) / 3200.0
+        data = np.random.default_rng(seed).normal(0.0, 0.02, (len(t), 3))
+        if belt_hz is not None:
+            elapsed = np.maximum(0.0, t - 1.8)
+            ring = (1.0 - np.exp(-elapsed / 0.01)) * np.exp(-3.0 * elapsed)
+            data[:, 0] += ring * np.sin(2.0 * np.pi * belt_hz * t)
+            if harmonic:
+                data[:, 0] += harmonic * ring * np.sin(2.0 * np.pi * (2.0 * belt_hz) * t)
+            for hz, amp, axis in bg:
+                data[:, axis] += amp * ring * np.sin(2.0 * np.pi * hz * t)
+        return np.column_stack((t, data))
+
+    monkeypatch.setattr(belts_mod, 'STATE', str(tmp_path / ('belts_%s.json' % case)))
+    _, _, run = pluck_session(monkeypatch)
+    monkeypatch.setattr(belts_mod, 'pluck_tones', real_pluck_tones)
+    monkeypatch.setattr(belts_mod, 'machine_axes', lambda hw, kl: rot)
+    streams = iter((0.0, pluck_window(seed, freq))
+                   for seed, freq in enumerate((None, 107.0, 107.0, 115.0, 115.0)))
+    monkeypatch.setattr(collect_mod, 'capture_stream', lambda *a, **kw: next(streams))
+
+    assert run() == 0
+    state = load_state()
+    out = capsys.readouterr().out
+    if case == 'y_disputed_moderate' and state is None:
+        assert 'Ambiguous' in out
+    else:
+        assert state is not None
+        assert [state['A'], state['B']] == pytest.approx([107.0, 115.0], abs=0.25)
+
+    # Equal belts with genuine second harmonics must still resolve cleanly.
+    monkeypatch.setattr(belts_mod, 'STATE', str(tmp_path / ('belts_eq_%s.json' % case)))
+    eq_streams = iter((0.0, pluck_window(seed + 20, freq, bg=(), harmonic=0.45))
+                      for seed, freq in enumerate((None, 110.0, 110.0, 110.0, 110.0)))
+    monkeypatch.setattr(collect_mod, 'capture_stream', lambda *a, **kw: next(eq_streams))
+    assert run() == 0
+    eq_state = load_state()
+    assert eq_state is not None
+    assert [eq_state['A'], eq_state['B']] == pytest.approx([110.0, 110.0], abs=0.25)

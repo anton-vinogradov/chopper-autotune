@@ -13,13 +13,15 @@ from datetime import datetime
 from pathlib import Path
 
 from . import __version__
-from .collect import (OVERHEAD_CSV_SEC, OVERHEAD_STREAM_SEC, ForceMove, GantryUnhomed, RegistersStuck,
-                      PrinterBusy, RunStopped, Screen, _SigtermHold, check_motor_settings,
+from .collect import (DriverTooHot, OVERHEAD_CSV_SEC, OVERHEAD_STREAM_SEC, ForceMove,
+                      GantryUnhomed, RegistersStuck, PrinterBusy, RunStopped, Screen, _SigtermHold, check_motor_settings,
                       confirm_home_registers, confirmed, coupled_xy, default_dataset_root,
                       detect_hardware, exit_spreadcycle, fit_row, live_chopper,
-                      live_stealth, measure_baseline, now, refuse_if_printing, refuse_multi_motor,
-                      release_gantry, report_motor_settings, resume_after_park, run_restore)
-from .dataset import Dataset, load_json, save_json, scan_id, valid_move
+                      live_stealth, measure_baseline, motion_started, now, refuse_if_printing,
+                      refuse_multi_motor, release_gantry, release_gantry_if_idle,
+                      report_motor_settings, resume_after_park, run_restore)
+from .dataset import (Dataset, format_disk_write_error, is_disk_write_error,
+                      load_json, save_json, scan_id, valid_move)
 from .find_speed import (build_curve, build_speed_plan, find_peaks, find_valleys, planned_ids,
                          refuse_a_failed_scan, run_sweep, write_report)
 from .klippy import Klippy, KlippyError, find_socket
@@ -175,18 +177,16 @@ def read_map_settings(kl, hw, previous):
 def prepare_map(motion: ForceMove, previous: dict | None):
     kl, hw = motion.kl, motion.hw
     motion.preflight()
-    park_started = False
     try:
         refuse_if_printing(kl)
         # Thermal preflight enables the motors. This also lets us read the settings
         # klipper_tmc_autotune applies when a driver wakes up.
         read_map_settings(kl, hw, previous)
-        park_started = True
         motion.park()
     except PrinterBusy:
         raise  # A print that started during the temperature poll owns the motors.
     except BaseException:
-        run_restore((lambda: release_gantry(kl)) if park_started else motion.undo_preflight)
+        run_restore((lambda: release_gantry_if_idle(kl)) if motion_started(kl) else motion.undo_preflight)
         raise
 
 
@@ -230,6 +230,7 @@ def resonance_map(kl: Klippy, args) -> int:
         'mode': 'resonance-map',
         'klippy_socket': kl.path,
         'capture': args.source,
+        'raw': bool(args.raw),
         'axis': args.axis,
         'stepper': hw.stepper,
         'driver': hw.driver.name,
@@ -243,86 +244,129 @@ def resonance_map(kl: Klippy, args) -> int:
         'iterations': args.iterations,
         'speeds': [speed for speed, _ in plan],
     }
-    ds = Dataset.create(root, manifest)
-    stored = ds.manifest()
-    check_motor_settings(stored, settings)
-    # A stock-register speed scan uses the same move IDs, as does the other motor.
-    for key in ('mode', 'axis', 'stepper', 'driver', 'registers', 'accel_chip', 'kinematics',
-                'accel', 'measure_time', 'trim', 'capture', 'iterations', 'speeds'):
-        if (key == 'mode' or key in stored) and stored.get(key) != manifest[key]:
-            raise SystemExit('start a new dataset (no DATASET=): different %s for this map' % key)
-    for row in ds.records():
-        if row.get('kind') == 'speed' and row.get('status') == 'ok' and not valid_move(row):
-            raise SystemExit('start a new dataset without DATASET=. Invalid map reading for '
-                             + row['id'])
-    done = ds.done_ids()
-    planned = planned_ids(plan, args.iterations)
-    resume = bool(done & planned)
-    if stored.get('cleanup_complete') is False:
-        raise SystemExit('Start a new dataset without DATASET=. The previous map could not '
-                         'confirm the driver settings. Check DUMP_TMC before moving.')
-    if resume:
-        if not stored.get('scan_registers'):
-            raise SystemExit('start a new dataset without DATASET=: this map did not record '
-                             'the live registers')
-        print('Resuming %s: %d measurements already present' % (root, len(done)))
-
-    started = time.time()
-    screen = Screen(kl, hw.display)
-    clear_state(hw.motor)
-    prepare_map(motion, stored['scan_registers'] if resume else None)
-    live = hw.baseline
-    started_sweep = False
-    hold = _SigtermHold()
     try:
-        measure_baseline(hw, ds, args, done)         # the noise floor: motors still off
-        hw.settled = True
-        if hw.stealth:
-            print('stealthChop is active: forcing spreadCycle for the test')
+        ds = Dataset.create(root, manifest)
+        stored = ds.manifest()
+        check_motor_settings(stored, settings)
+        # A stock-register speed scan uses the same move IDs, as does the other motor.
+        for key in ('mode', 'axis', 'stepper', 'driver', 'registers', 'accel_chip', 'kinematics',
+                    'accel', 'measure_time', 'trim', 'capture', 'iterations', 'speeds'):
+            if (key == 'mode' or key in stored) and stored.get(key) != manifest[key]:
+                raise SystemExit('start a new dataset (no DATASET=): different %s for this map' % key)
+        for row in ds.records():
+            if row.get('kind') == 'speed' and row.get('status') == 'ok' and not valid_move(row):
+                raise SystemExit('start a new dataset without DATASET=. Invalid map reading for '
+                                 + row['id'])
+        done = ds.done_ids()
+        planned = planned_ids(plan, args.iterations)
+        resume = bool(done & planned)
+        if stored.get('cleanup_complete') is False:
+            raise SystemExit('Start a new dataset without DATASET=. The previous map could not '
+                             'confirm the driver settings. Check DUMP_TMC before moving.')
+        if resume:
+            if not stored.get('scan_registers'):
+                raise SystemExit('start a new dataset without DATASET=: this map did not record '
+                                 'the live registers')
+            print('Resuming %s: %d measurements already present' % (root, len(done)))
+
+        started = time.time()
+        screen = Screen(kl, hw.display)
+        clear_state(hw.motor)
+        prepare_map(motion, stored['scan_registers'] if resume else None)
+        live = hw.baseline
+        started_sweep = False
+        hold = _SigtermHold()
         try:
-            resume_after_park(kl, hw)
-        except (KlippyError, OSError, ValueError) as failure:
-            raise GantryUnhomed('Cannot confirm the map settings (%s). Check DUMP_TMC.'
-                                % failure) from failure
-        ds.update_manifest(scan_registers=live, cleanup_complete=False)
-        started_sweep = True
-        print('Map registers: %s' % live)
-        failed = run_sweep(hw, ds, args, plan, accel, screen, motion, done)
-        hold.hold()
-    except RegistersStuck as failure:
-        # Map has no candidate to undo. A later successful read cannot prove
-        # which registers were active during the sweep.
-        raise GantryUnhomed(str(failure)) from failure
-    finally:
-        unsafe = isinstance(sys.exc_info()[1], GantryUnhomed)
-        checks = [lambda: exit_spreadcycle(kl, hw)]
-        if hw.settled:
-            checks.append(lambda: confirm_home_registers(kl, hw))
-        restored = run_restore(*checks, home=kl, after=(ds.flush_raw,),
-                               banner='Checking driver settings before homing', hold=hold)
-        if started_sweep and restored and not unsafe:
-            ds.update_manifest(cleanup_complete=True)
+            measure_baseline(hw, ds, args, done)         # the noise floor: motors still off
+            if hasattr(kl, 'is_printing'):
+                refuse_if_printing(kl)
+            hw.settled = True
+            if hw.stealth:
+                print('stealthChop is active: forcing spreadCycle for the test')
+            try:
+                resume_after_park(kl, hw)
+            except (KlippyError, OSError, ValueError) as failure:
+                raise GantryUnhomed('Cannot confirm the map settings (%s). Check DUMP_TMC.'
+                                    % failure) from failure
+            ds.update_manifest(scan_registers=live, cleanup_complete=False)
+            started_sweep = True
+            print('Map registers: %s' % live)
+            failed = run_sweep(hw, ds, args, plan, accel, screen, motion, done)
+            hold.hold()
+        except RegistersStuck as failure:
+            hold.hold()
+            # Map has no candidate to undo. A later successful read cannot prove
+            # which registers were active during the sweep.
+            raise GantryUnhomed(str(failure)) from failure
+        except BaseException:
+            hold.hold()
+            raise
+        finally:
+            hold.hold()
+            orig_flying = sys.exc_info()[1]
+            flying = orig_flying
+            detected_hot = None
+            check_thermal = getattr(motion.guard, 'check_thermal', None)
+            if not isinstance(flying, DriverTooHot) and check_thermal is not None:
+                try:
+                    check_thermal()
+                except DriverTooHot as hot_now:
+                    detected_hot = hot_now
+                    flying = hot_now
+                except BaseException:
+                    pass
+            pre_home = (lambda _kl: check_thermal()) if check_thermal is not None else None
+            unsafe = isinstance(flying, GantryUnhomed)
+            checks = []
+            if hw.settled or not isinstance(orig_flying, PrinterBusy):
+                checks.append(lambda: exit_spreadcycle(kl, hw))
+            if hw.settled:
+                checks.append(lambda: confirm_home_registers(kl, hw))
+            restored = run_restore(*checks, home=kl, after=(ds.flush_raw,),
+                                   before_home=pre_home,
+                                   banner='Checking driver settings before homing', hold=hold,
+                                   flying_override=detected_hot,
+                                   orig_busy=isinstance(orig_flying, PrinterBusy))
+            if detected_hot is not None:
+                raise detected_hot from orig_flying
+            if started_sweep and restored and not unsafe:
+                if flying is None:
+                    ds.update_manifest(cleanup_complete=True)
+                else:
+                    try:
+                        ds.update_manifest(cleanup_complete=True)
+                    except OSError:
+                        pass
 
-    refuse_a_failed_scan(ds, hw.motor, planned)
-    curve = build_curve(ds)
-    if not curve:
-        raise SystemExit('no successful measurements')
+        ds.finalize_raw_state(warn=True)
+        refuse_a_failed_scan(ds, hw.motor, planned)
+        curve = build_curve(ds)
+        if not curve:
+            raise SystemExit('no successful measurements')
 
-    path = str(root / 'report.html')
-    title = 'resonance map: motor %s (%s), current registers %s' % (hw.motor, hw.stepper, live)
-    if not complete_map(ds, planned) or failed:
-        write_report(curve, [], 'incomplete ' + title, path, incomplete=True)
-        print('Report for incomplete map: %s' % path)
-        screen.final('Motor %s: incomplete resonance map. Check the log and repeat the map.'
-                     % hw.motor, '%s map failed' % hw.motor)
-        return 2
+        path = str(root / 'report.html')
+        title = 'resonance map: motor %s (%s), current registers %s' % (hw.motor, hw.stepper, live)
+        if not complete_map(ds, planned) or failed:
+            write_report(curve, [], 'incomplete ' + title, path, incomplete=True)
+            print('Report for incomplete map: %s' % path)
+            screen.final('Motor %s: incomplete resonance map. Check the log and repeat the map.'
+                         % hw.motor, '%s map failed' % hw.motor)
+            return 2
 
-    # Three-point smoothing can invert alternating high and low speeds. Use the
-    # same per-speed medians for the markers, the bars and the alternatives.
-    magnitudes = [magnitude for _, magnitude in curve]
-    peaks = find_peaks(magnitudes)
-    valleys = find_valleys(magnitudes)
-    write_report(curve, peaks, title, path)
+        # Three-point smoothing can invert alternating high and low speeds. Use the
+        # same per-speed medians for the markers, the bars and the alternatives.
+        magnitudes = [magnitude for _, magnitude in curve]
+        peaks = find_peaks(magnitudes)
+        valleys = find_valleys(magnitudes)
+        write_report(curve, peaks, title, path)
+    except OSError as error:
+        if not is_disk_write_error(error):
+            raise
+        try:
+            clear_state(hw.motor)
+        except BaseException:
+            pass
+        raise RunStopped(format_disk_write_error(error, raw_hint=bool(args.raw))) from None
 
     print('\n=== Resonance map: motor %s @ current registers ===' % hw.motor)
     print('\n'.join(render_map(curve, peaks, valleys)))

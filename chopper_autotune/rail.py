@@ -7,17 +7,23 @@ first homing to the last. MAP and CURRENT drive one motor: they refuse such an a
 from __future__ import annotations
 
 import math
+import sys
 
-from . import tmc
-from .collect import (ForceMove, GantryUnhomed, Hardware, PrinterBusy, RegistersStuck, RunStopped,
-                      ThermalGuard, autotune_goal, check_force_move_xy,
-                      confirm_home_registers, driver_of, exit_spreadcycle, gear_factor, home_xy, motor_label,
-                      rail_steppers, rail_twins, refuse_after_shutdown, refuse_blind_z_hop, refuse_if_printing,
-                      release_gantry, restore_chopper, restore_drivers, run_restore,
-                      set_rail_fields, travel_for, xy_driver_sections)
+from . import review, tmc
+from .collect import (DriverTooHot, ForceMove, GantryUnhomed, Hardware, PrinterBusy,
+                      RegistersStuck, RunStopped, Screen, ThermalGuard, _SigtermHold,
+                      _is_stop, _log_restore, _motors_free_to_touch, autotune_goal,
+                      check_force_move_xy, confirm_home_registers, driver_of, exit_spreadcycle,
+                      expected_trial_chopper, finalize_thermal_stop, gear_factor, home_xy,
+                      live_chopper, live_stealth, motion_started, motor_label, rail_steppers,
+                      rail_twins, refuse_after_shutdown, refuse_blind_z_hop,
+                      refuse_if_printing, release_gantry, release_gantry_if_idle,
+                      restore_chopper, restore_drivers, run_restore, set_rail_fields,
+                      travel_for, untouched_autotune, xy_driver_sections)
 from .current import (accel_along, axis_limits, belt_cap, config_limits, free_strokes, live_limits,
-                      motion_restores, stress_vector, velocity_caps, velocity_needs)
-from .klippy import Klippy, KlippyError
+                      motion_restores, shaper_freqs, stress_vector, untouched_limits_taken,
+                      velocity_caps, velocity_needs)
+from .klippy import Klippy, KlippyDisconnected, KlippyError
 
 KINEMATICS = ('cartesian', 'limited_cartesian', 'corexy', 'limited_corexy')
 EDGE_MM = 25.0              # kept between a move and each bed edge, or EDGE_SHARE of the axis
@@ -209,6 +215,13 @@ class RailMove:
         self.stumbled = False
         self.failures = 0
         self.restores, self.reloads, self.freed = [], [], []
+        self._applied = {}
+        self._expected_xy = None
+        self._prepared_xy = None
+        self._prepared_script = None
+        self._in_flight_xy = None
+        self._reply_lost = False
+        self._lost_reason = ''
 
     @property
     def drives(self) -> 'list[Hardware]':
@@ -419,9 +432,13 @@ class RailMove:
                   'current can move a motor' % ', '.join(held))
 
     def manifest_fields(self) -> dict:
-        return {'motion': 'rail', 'steppers': [drive.stepper for drive in self.hw.rail],
-                'vector': list(self.vec), 'head_accel': round(self.asked / self.k, 3),
-                'edges': self.edges, 'noise_floor': 'motors holding'}
+        fields = {'motion': 'rail', 'steppers': [drive.stepper for drive in self.hw.rail],
+                  'vector': list(self.vec), 'head_accel': round(self.asked / self.k, 3),
+                  'edges': self.edges, 'noise_floor': 'motors holding'}
+        if self.hw.driver.has_tpfd:
+            fields['rail_tpfd'] = {drive.stepper: (drive.baseline or {}).get('tpfd', self.hw.driver.default.tpfd)
+                                   for drive in self.hw.rail}
+        return fields
 
     def prepare(self):
         """Home XY and go to the center, then free the moves of what would cut them
@@ -434,22 +451,44 @@ class RailMove:
         self.guard = ThermalGuard(kl, settings)
         refuse_blind_z_hop(kl, settings)        # before any motion or motor enable
         self.guard.preflight()
-        homing_started = False
         try:
             self.limits = limits = live_limits(kl)
-            self.restores.extend(motion_restores(kl, limits))
+            if hasattr(kl, 'is_printing'):
+                refuse_if_printing(kl)
             self.clear_mesh()
-            homing_started = True
+            self.restores.extend(motion_restores(kl, limits))
             self.home()
             freed = len(self.restores)
-            free_strokes(kl, settings, limits, self.restores)
+            free_strokes(kl, settings, limits, self.restores, self._applied)
             self.freed = self.restores[freed:]
-        except PrinterBusy:
+        except PrinterBusy as busy:
+            self._restore_on_busy(busy)
             raise
-        except BaseException:
-            cleanup = (lambda: release_gantry(kl)) if homing_started else self.guard.undo_preflight
-            run_restore(*self.restores, *self.reloads, cleanup)
+        except BaseException as exc:
+            if self._reply_lost:
+                self._warn_unconfirmed_position(exc)
+            printing = False
+            if hasattr(kl, 'is_printing'):
+                try:
+                    printing = bool(kl.is_printing())
+                except BaseException:
+                    printing = False
+            if printing:
+                self._restore_on_busy(PrinterBusy('printer is busy printing or paused'))
+                raise
+            if motion_started(kl):
+                run_restore(*self.restores, *self.reloads, lambda: release_gantry_if_idle(kl))
+            else:
+                reloads = self.reloads if _motors_free_to_touch(kl) else ()
+                run_restore(*reloads, self.undo_preflight)
             raise
+
+    def undo_preflight(self):
+        undo = getattr(self.guard, 'undo_preflight', None)
+        if undo is not None:
+            undo()
+        else:
+            release_gantry_if_idle(self.kl)
 
     def clear_mesh(self):
         """A loaded mesh moves Z under every G1: with Z unhomed each move fails, and the Z
@@ -458,15 +497,98 @@ class RailMove:
         kl = self.kl
         mesh = kl.request('objects/query', {'objects': {'bed_mesh': ['profile_name', 'profiles']}})[
             'status'].get('bed_mesh') or {}
+        if hasattr(kl, 'is_printing'):
+            refuse_if_printing(kl)
         name = mesh.get('profile_name')
         if not name:
             return
-        if name in (mesh.get('profiles') or {}):
-            self.reloads.append(lambda: kl.gcode('BED_MESH_PROFILE LOAD="%s"' % name))
+        saved = name in (mesh.get('profiles') or {})
+        if saved:
+            reload_mesh = lambda: kl.gcode('BED_MESH_PROFILE LOAD="%s"' % name)
+            reload_mesh._applied_key = 'bed_mesh'
+            self.reloads.append(reload_mesh)
         else:
+            reload_mesh = None
             print('note: the bed mesh %s is no saved profile: cleared for the run, not loaded back'
                   % name)
+        self._applied['bed_mesh'] = {
+            'changed': True,
+            'summary': 'bed_mesh %r cleared' % name,
+            'check': 'BED_MESH_PROFILE LOAD=%s' % name if saved
+                     else 're-calibrate bed_mesh (%s had no saved profile)' % name,
+            'ours': lambda state: (state['mesh'] or '') == '',
+            'prior': lambda state: (state['mesh'] or '') == name,
+            'restore': reload_mesh,
+            'taken': lambda state: 'bed_mesh (%s)' % state['mesh'],
+        }
         kl.gcode('BED_MESH_CLEAR')
+
+    @staticmethod
+    def _is_lost_reply(exc: BaseException) -> bool:
+        return (isinstance(exc, (KlippyDisconnected, TimeoutError, OSError))
+                or (isinstance(exc, KlippyError) and 'timed out' in str(exc).lower()))
+
+    def _clear_prepared_move(self):
+        self._prepared_xy = None
+        self._prepared_script = None
+        if getattr(self.kl, '_prepared_rail_move', None) is self:
+            self.kl._prepared_rail_move = None
+
+    def begin_move(self, target_xy: 'tuple[float, float]'):
+        self._in_flight_xy = target_xy
+        self._reply_lost = False
+        self._lost_reason = ''
+
+    def confirm_move(self, target_xy: 'tuple[float, float]'):
+        self._expected_xy = target_xy
+        self._in_flight_xy = None
+        if self._prepared_xy == target_xy:
+            self._clear_prepared_move()
+
+    def abort_move(self, exc: BaseException):
+        self._clear_prepared_move()
+        if self._is_lost_reply(exc):
+            self._reply_lost = True
+            self._lost_reason = ' '.join(str(exc).split())
+        elif not _is_stop(exc):
+            self._in_flight_xy = None
+
+    def begin_prepared_move(self):
+        if self._prepared_xy is not None:
+            self.begin_move(self._prepared_xy)
+
+    def confirm_prepared_move(self):
+        if self._in_flight_xy is not None:
+            self.confirm_move(self._in_flight_xy)
+        self._clear_prepared_move()
+
+    def abort_prepared_move(self, exc: BaseException):
+        self.abort_move(exc)
+
+    def _record_home_changes(self):
+        target_accel = float('%.3f' % (self.asked / self.k))
+        prior_accel = float(self.limits['max_accel'])
+        prior_abs = bool(self.limits.get('absolute_coordinates', True))
+        self._applied['absolute_coordinates'] = {
+            'changed': not prior_abs,
+            'summary': 'coordinate mode G90 (was G91)',
+            'check': 'coordinate mode (G90/G91)',
+            'ours': lambda state: bool(state['limits']['absolute_coordinates']) is True,
+            'prior': lambda state: bool(state['limits']['absolute_coordinates']) is prior_abs,
+            'restore': (lambda: self.kl.gcode('G91')) if not prior_abs else None,
+            'taken': lambda state: 'coordinate mode (G91)',
+        }
+        self._applied['max_accel'] = {
+            'changed': not math.isclose(target_accel, prior_accel, rel_tol=0.0, abs_tol=1e-3),
+            'summary': 'M204 acceleration %g (was %g)' % (target_accel, prior_accel),
+            'check': 'M204 acceleration',
+            'ours': lambda state: math.isclose(float(state['limits']['max_accel']), target_accel,
+                                               rel_tol=0.0, abs_tol=1e-2),
+            'prior': lambda state: math.isclose(float(state['limits']['max_accel']), prior_accel,
+                                                rel_tol=0.0, abs_tol=1e-2),
+            'restore': lambda: self.kl.gcode('M204 S%s' % self.limits['max_accel']),
+            'taken': lambda state: 'M204 acceleration (%g)' % state['limits']['max_accel'],
+        }
 
     def home(self):
         """G28 on the accel the run found, as the closing one: a homing takes the
@@ -475,9 +597,23 @@ class RailMove:
         rehome): a sensorless homing with the input shaper off stopped early on the
         second touch (#164)."""
         center = [at - origin for at, origin in zip(self.hw.center, self.origin)]
-        home_xy(self.kl, 'M204 S%s\nG28 X Y\nG90\nM204 S%.3f\nG1 X%.3f Y%.3f F%d\nM400'
-                % (self.limits['max_accel'], self.asked / self.k, center[0], center[1],
-                   APPROACH_FEED))
+        target_xy = (round(center[0], 3), round(center[1], 3))
+        refuse_blind_z_hop(self.kl, self.settings)
+        if hasattr(self.kl, 'is_printing'):
+            refuse_if_printing(self.kl)
+        self._clear_prepared_move()
+        self._record_home_changes()
+        self.begin_move(target_xy)
+        try:
+            home_xy(self.kl, 'M204 S%s\nG28 X Y\nG90\nM204 S%.3f\nG1 X%.3f Y%.3f F%d\nM400'
+                    % (self.limits['max_accel'], self.asked / self.k, center[0], center[1],
+                       APPROACH_FEED))
+        except BaseException as exc:
+            self.abort_move(exc)
+            raise
+        self.confirm_move(target_xy)
+        if hasattr(self.kl, 'is_printing'):
+            refuse_if_printing(self.kl)
 
     def __call__(self, direction: int, travel: float):
         """Before each attempt: the guard, the G-code offset in force (a SET_GCODE_OFFSET
@@ -490,13 +626,27 @@ class RailMove:
         self.origin = self.offset()
         if self.stumbled:
             self.rehome()
+        if hasattr(self.kl, 'is_printing'):
+            refuse_if_printing(self.kl)
         start, _ = self.ends(travel, direction)
-        self.kl.gcode('M204 S%.3f\nG1 X%.3f Y%.3f F%d\nM400'
-                      % (self.asked / self.k, start[0], start[1], APPROACH_FEED))
+        target_xy = (round(start[0], 3), round(start[1], 3))
+        self._clear_prepared_move()
+        self.begin_move(target_xy)
+        try:
+            self.kl.gcode('M204 S%.3f\nG1 X%.3f Y%.3f F%d\nM400'
+                          % (self.asked / self.k, start[0], start[1], APPROACH_FEED))
+        except BaseException as exc:
+            self.abort_move(exc)
+            raise
+        self.confirm_move(target_xy)
 
     def script(self, distance: float, speed: float, accel: float) -> str:
         _, end = self.ends(abs(distance), 1 if distance > 0 else -1)
-        return 'G1 X%.3f Y%.3f F%.3f' % (end[0], end[1], speed / self.k * 60)
+        cmd = 'G1 X%.3f Y%.3f F%.3f' % (end[0], end[1], speed / self.k * 60)
+        self._prepared_xy = (round(end[0], 3), round(end[1], 3))
+        self._prepared_script = cmd
+        self.kl._prepared_rail_move = self
+        return cmd
 
     def failed(self, error: Exception):
         """After a failed attempt the next move starts from a fresh homing, up to
@@ -505,6 +655,11 @@ class RailMove:
         run at once, as a shutdown does: X or Y lost (M84, a failed G28), or Z (a mesh or
         [z_thermal_adjust] lifts it under the moves)."""
         why = ' '.join(str(error).split())
+        if self._reply_lost:
+            raise RunStopped('last move completion unconfirmed (%s); stopping without re-homing'
+                             % (self._lost_reason or why)) from error
+        if hasattr(self.kl, 'is_printing'):
+            refuse_if_printing(self.kl)
         # the display shows 'FAIL ' and the first characters of these (failure_display)
         if not set('xy') <= set(self.kl.homed_axes()):
             raise GantryUnhomed('home X and Y again: they lost their homing mid-run (%s), so the run '
@@ -532,17 +687,30 @@ class RailMove:
                 exit_spreadcycle(kl, drive)
             for drive in self.drives:
                 confirm_home_registers(kl, drive)
+                drive._active_chopper = tmc.baseline_chopper(
+                    drive.baseline, default=drive.driver.default).fields()
+                drive._dirty = False
             for step in self.freed:
                 step()
+            for key in ('minimum_cruise_ratio', 'speed_factor', 'input_shaper'):
+                self._applied.pop(key, None)
         except KlippyError as failure:
             self.stuck(failure)
         self.home()
         try:
-            free_strokes(kl, self.settings, self.limits, [])
+            for drive in self.drives:
+                if drive.settled:
+                    confirm_home_registers(kl, drive)
+            new_freed = []
+            free_strokes(kl, self.settings, self.limits, new_freed, self._applied)
+            base_count = len(self.restores) - len(self.freed)
+            self.restores[base_count:] = new_freed
+            self.freed = self.restores[base_count:]
             for drive in self.drives:
                 if drive.stealth:
                     field, force, _ = drive.stealth
                     kl.gcode(tmc.set_fields_script(drive.stepper, {field: force}))
+                    drive._dirty = True
             for rail in self.rails:
                 if rail.candidate:
                     set_rail_fields(kl, rail, rail.candidate)
@@ -557,8 +725,502 @@ class RailMove:
         raise RegistersStuck('check the X/Y drivers (DUMP_TMC): a register write around a re-home '
                              'failed (%s), so the run stopped' % ' '.join(str(failure).split()))
 
+    def _query_live_state(self) -> dict:
+        kl = self.kl
+        limits = live_limits(kl)
+        objects = {'gcode_move': ['gcode_position']}
+        if 'bed_mesh' in self.settings or 'bed_mesh' in self._applied:
+            objects['bed_mesh'] = ['profile_name']
+        queried = kl.request('objects/query', {'objects': objects})['status']
+        pos = (queried.get('gcode_move') or {}).get('gcode_position')
+        gcode_xy = tuple(float(v) for v in pos[:2]) if pos and len(pos) >= 2 else None
+        mesh_name = (queried.get('bed_mesh') or {}).get('profile_name') or ''
+        shaper = shaper_freqs(kl) if 'input_shaper' in self._applied else {}
+        return {'limits': limits, 'gcode_xy': gcode_xy, 'mesh': mesh_name, 'shaper': shaper}
+
+    def _warn_unconfirmed_busy(self, busy: BaseException, left: 'list[str]', checks: 'list[str]',
+                               note: str = '', *, raise_exc: bool = True) -> str:
+        inv_warn = review.try_invalidate()
+        if inv_warn:
+            note = ('%s; %s' % (note, inv_warn)) if note else inv_warn
+        checks_text = ', '.join(dict.fromkeys(checks)) or 'active print settings'
+        left_text = ', '.join(dict.fromkeys(left)) or 'temporary tuning settings'
+        detail = ' (%s)' % note if note else ''
+        warning = ('check %s: print is active%s; left changed by Chopper: %s. '
+                   'This run cannot be saved' % (checks_text, detail, left_text))
+        if not raise_exc:
+            return warning
+        _log_restore(warning)
+        try:
+            Screen(self.kl, False).tell(warning)
+        except Exception:
+            pass
+        cause = ' '.join(str(busy).split())
+        if cause and cause not in warning:
+            warning = '%s (after: %s)' % (warning, cause)
+        exc_cls = PrinterBusy if isinstance(busy, PrinterBusy) else RunStopped
+        raise exc_cls(warning) from busy
+
+    def _warn_unconfirmed_position(self, cause: BaseException | None, after=(),
+                                   *, raise_exc: bool = True) -> str:
+        for fn in after:
+            try:
+                fn()
+            except BaseException:
+                pass
+        inv_warn = review.try_invalidate()
+        dirty_drives = [drive for drive in self.drives if getattr(drive, '_dirty', False)]
+        changed_items = [item for item in self._applied.values() if item['changed']]
+        left = [item['summary'] for item in changed_items]
+        checks = [item['check'] for item in changed_items]
+        if dirty_drives:
+            names = ', '.join(drive.stepper for drive in dirty_drives)
+            left.append('TMC registers/mode on ' + names)
+            checks.append('DUMP_TMC on ' + names)
+        checks_text = ', '.join(dict.fromkeys(checks)) or 'printer settings and position'
+        left_text = ', '.join(dict.fromkeys(left)) or 'temporary tuning settings'
+        reason = self._lost_reason or (' '.join(str(cause).split()) if cause else 'reply not received')
+        warning = ('check %s: last move completion unconfirmed (%s); '
+                   'left changed by Chopper: %s. This run cannot be saved'
+                   % (checks_text, reason, left_text))
+        if inv_warn:
+            warning = '%s (%s)' % (warning, inv_warn)
+        if not raise_exc:
+            return warning
+        _log_restore(warning)
+        try:
+            Screen(self.kl, False).tell(warning)
+        except Exception:
+            pass
+        raise RunStopped(warning) from cause
+
+    def _classify_dirty_drive_on_busy(self, drive: Hardware) -> 'tuple[str, str]':
+        if untouched_autotune(drive):
+            drive._dirty = False
+            return 'clean', ''
+        baseline_fields = tmc.baseline_chopper(
+            drive.baseline, default=drive.driver.default).fields()
+        trial_fields = expected_trial_chopper(drive)
+        live = live_chopper(self.kl, drive.stepper, drive.driver)
+        if live is None:
+            return 'uncertain', 'could not confirm live CHOPCONF on %s' % drive.stepper
+        st = (live_stealth(self.kl, drive.stepper, drive.driver)
+              if drive.driver.spreadcycle_switch else False)
+        if drive.driver.spreadcycle_switch and st is None and drive.stealth:
+            return 'uncertain', 'could not confirm live driver mode on %s' % drive.stepper
+        if live == baseline_fields:
+            if drive.stealth:
+                if st is True:
+                    drive._dirty = False
+                    return 'clean', ''
+                if st is False:
+                    return 'ours_mode_only', ''
+                return 'uncertain', 'could not confirm live driver mode on %s' % drive.stepper
+            if st is True:
+                return 'taken', 'TMC mode on %s' % drive.stepper
+            drive._dirty = False
+            return 'clean', ''
+        if live != trial_fields:
+            return 'taken', 'TMC registers on %s' % drive.stepper
+        if st is True:
+            return 'taken', 'TMC mode on %s' % drive.stepper
+        return 'ours', ''
+
+    def _restore_on_busy(self, busy: BaseException, after=(), *,
+                         raise_on_unconfirmed: bool = True) -> str:
+        if self._reply_lost or self._in_flight_xy is not None:
+            return self._warn_unconfirmed_position(
+                busy, after=after, raise_exc=raise_on_unconfirmed)
+        for fn in after:
+            try:
+                fn()
+            except BaseException:
+                pass
+        inv_warn = review.try_invalidate()
+        if inv_warn:
+            _log_restore('WARNING: ' + inv_warn)
+            try:
+                Screen(self.kl, False).tell('WARNING: ' + inv_warn)
+            except Exception:
+                pass
+        dirty_drives = [drive for drive in self.drives if getattr(drive, '_dirty', False)]
+        changed_items = [item for item in self._applied.values()
+                         if item['changed'] and not item.get('restored_in_close')]
+        if not self._applied and not dirty_drives:
+            return inv_warn if not raise_on_unconfirmed else ''
+        try:
+            state = self._query_live_state()
+        except (KlippyError, OSError, TimeoutError, KeyError, TypeError) as failure:
+            left = [item['summary'] for item in changed_items]
+            checks = [item['check'] for item in changed_items]
+            if dirty_drives:
+                names = ', '.join(drive.stepper for drive in dirty_drives)
+                left.append('TMC registers/mode on ' + names)
+                checks.append('DUMP_TMC on ' + names)
+            return self._warn_unconfirmed_busy(
+                busy, left, checks, 'could not read live state: %s' % failure,
+                raise_exc=raise_on_unconfirmed)
+
+        taken_by_print = []
+        live_xy = state.get('gcode_xy')
+        if (self._expected_xy is not None and live_xy is not None
+                and any(abs(a - b) > 1e-2 for a, b in zip(live_xy, self._expected_xy))):
+            taken_by_print.append('toolhead position X%.1f Y%.1f' % live_xy)
+        if 'bed_mesh' not in self._applied and 'bed_mesh' in self.settings and state['mesh']:
+            taken_by_print.append('bed_mesh (%s)' % state['mesh'])
+        taken_by_print.extend(untouched_limits_taken(self.limits, state['limits'], self._applied))
+        still_chopper = []
+        for item in self._applied.values():
+            if item.get('restored_in_close'):
+                if not item['prior'](state):
+                    taken_by_print.append(item['taken'](state))
+                continue
+            if item['ours'](state):
+                if item['changed']:
+                    still_chopper.append(item)
+            else:
+                taken_by_print.append(item['taken'](state))
+
+        if taken_by_print:
+            if not still_chopper and not dirty_drives:
+                return ''
+            left = [item['summary'] for item in still_chopper]
+            checks = [item['check'] for item in still_chopper]
+            if dirty_drives:
+                names = ', '.join(drive.stepper for drive in dirty_drives)
+                left.append('TMC registers/mode on ' + names)
+                checks.append('DUMP_TMC on ' + names)
+            return self._warn_unconfirmed_busy(
+                busy, left, checks,
+                'print already set ' + ', '.join(dict.fromkeys(taken_by_print)),
+                raise_exc=raise_on_unconfirmed)
+
+        drives_to_restore: 'list[tuple[Hardware, str]]' = []
+        unconfirmed_drives: 'list[Hardware]' = []
+        drive_notes: 'list[str]' = []
+        for idx, drive in enumerate(dirty_drives):
+            kind, reason = self._classify_dirty_drive_on_busy(drive)
+            if kind in ('ours', 'ours_mode_only'):
+                drives_to_restore.append((drive, kind))
+            elif kind == 'taken':
+                taken_by_print.append(reason)
+                if drive.stealth and reason.startswith('TMC registers'):
+                    unconfirmed_drives.append(drive)
+                unconfirmed_drives.extend(dirty_drives[idx + 1:])
+                break
+            elif kind == 'uncertain':
+                unconfirmed_drives.append(drive)
+                if reason:
+                    drive_notes.append(reason)
+
+        if taken_by_print or unconfirmed_drives:
+            seen_ids = {id(x) for x, _ in drives_to_restore}
+            pending_drives = [d for d, _ in drives_to_restore] + [
+                d for d in unconfirmed_drives if id(d) not in seen_ids
+            ]
+            if not still_chopper and not pending_drives:
+                return ''
+            left = [item['summary'] for item in still_chopper]
+            checks = [item['check'] for item in still_chopper]
+            if pending_drives:
+                names = ', '.join(drive.stepper for drive in pending_drives)
+                left.append('TMC registers/mode on ' + names)
+                checks.append('DUMP_TMC on ' + names)
+            notes = []
+            if taken_by_print:
+                notes.append('print already set ' + ', '.join(dict.fromkeys(taken_by_print)))
+            notes.extend(dict.fromkeys(drive_notes))
+            return self._warn_unconfirmed_busy(
+                busy, left, checks, '; '.join(notes),
+                raise_exc=raise_on_unconfirmed)
+
+        errors = []
+        left = []
+        checks = []
+        for idx, (drive, kind) in enumerate(drives_to_restore):
+            if len(dirty_drives) > 1 or idx > 0:
+                now_kind, now_reason = self._classify_dirty_drive_on_busy(drive)
+                if now_kind == 'clean':
+                    continue
+                if now_kind not in ('ours', 'ours_mode_only'):
+                    rem_drives = ([drive] if now_kind == 'uncertain' else []) + [
+                        d for d, _ in drives_to_restore[idx + 1:]
+                    ]
+                    if rem_drives:
+                        names = ', '.join(d.stepper for d in rem_drives)
+                        left.append('TMC registers/mode on ' + names)
+                        checks.append('DUMP_TMC on ' + names)
+                    for rem in still_chopper:
+                        left.append(rem['summary'])
+                        checks.append(rem['check'])
+                    note = (('print already set ' + now_reason)
+                            if now_kind == 'taken' else now_reason)
+                    if errors:
+                        note = '; '.join([*errors, note])
+                    if left or errors:
+                        return self._warn_unconfirmed_busy(
+                            busy, left, checks, note, raise_exc=raise_on_unconfirmed)
+                    return ''
+                kind = now_kind
+            try:
+                if kind == 'ours':
+                    restore_chopper(self.kl, drive)
+                    drive._active_chopper = tmc.baseline_chopper(
+                        drive.baseline, default=drive.driver.default).fields()
+                exit_spreadcycle(self.kl, drive)
+                if drive.settled and kind == 'ours':
+                    confirm_home_registers(self.kl, drive)
+                drive._dirty = False
+            except BaseException as failure:
+                errors.append(str(failure))
+                left.append('TMC registers/mode on ' + drive.stepper)
+                checks.append('DUMP_TMC on ' + drive.stepper)
+
+        restored_items = []
+        prior_steps_ran = bool(drives_to_restore)
+        for idx, item in enumerate(still_chopper):
+            if item['restore'] is None:
+                left.append(item['summary'])
+                checks.append(item['check'])
+                continue
+            if prior_steps_ran or idx > 0:
+                try:
+                    latest = self._query_live_state()
+                except (KlippyError, OSError, TimeoutError, KeyError, TypeError) as failure:
+                    errors.append(str(failure))
+                    for rem in still_chopper[idx:]:
+                        left.append(rem['summary'])
+                        checks.append(rem['check'])
+                    break
+                if not item['ours'](latest):
+                    taken_now = item['taken'](latest)
+                    for rem in still_chopper[idx:]:
+                        if rem is not item:
+                            left.append(rem['summary'])
+                            checks.append(rem['check'])
+                    if left or errors:
+                        return self._warn_unconfirmed_busy(
+                            busy, left, checks, 'print already set ' + taken_now,
+                            raise_exc=raise_on_unconfirmed)
+                    break
+            try:
+                item['restore']()
+                restored_items.append(item)
+            except BaseException as failure:
+                errors.append(str(failure))
+                left.append(item['summary'])
+                checks.append(item['check'])
+
+        if restored_items:
+            try:
+                after_state = self._query_live_state()
+            except (KlippyError, OSError, TimeoutError, KeyError, TypeError) as failure:
+                errors.append(str(failure))
+                for item in restored_items:
+                    left.append(item['summary'])
+                    checks.append(item['check'])
+            else:
+                for item in restored_items:
+                    if not item['prior'](after_state):
+                        left.append(item['summary'])
+                        checks.append(item['check'])
+
+        if left or errors:
+            return self._warn_unconfirmed_busy(
+                busy, left, checks, '; '.join(errors), raise_exc=raise_on_unconfirmed)
+        self._applied.clear()
+        self.restores.clear()
+        self.reloads.clear()
+        self.freed.clear()
+        return inv_warn if not raise_on_unconfirmed else ''
+
     def restore(self, *after, banner: 'str | None' = None, hold=None):
-        # Restore the motion limits before homing and reload the bed mesh afterwards.
-        restore_drivers(self.kl, self.drives, *self.restores,
-                        after=(*self.reloads, *after), resync=self.resync,
-                        banner=banner, hold=hold)
+        orig_flying = sys.exc_info()[1]
+        flying = orig_flying
+        detected_hot = None
+        if not self._reply_lost and not isinstance(flying, DriverTooHot):
+            check_thermal = getattr(self.guard, 'check_thermal', None)
+            if check_thermal is not None:
+                try:
+                    check_thermal()
+                except DriverTooHot as hot_now:
+                    detected_hot = hot_now
+                    flying = hot_now
+                except BaseException:
+                    pass
+        if isinstance(flying, DriverTooHot):
+            printing = isinstance(orig_flying, PrinterBusy)
+            busy_err = ''
+            if not printing and hasattr(self.kl, 'is_printing'):
+                try:
+                    printing = self.kl.is_printing() is not False
+                except BaseException as exc:
+                    if _is_stop(exc):
+                        raise
+                    printing = True
+                    busy_err = ' '.join(str(exc).split())
+            if printing:
+                if hold is None:
+                    hold = _SigtermHold()
+                hold.hold()
+                normal_return = False
+                try:
+                    extra = self._restore_on_busy(
+                        flying, after=after, raise_on_unconfirmed=False)
+                    updated = finalize_thermal_stop(
+                        self.kl, flying, busy=not busy_err, busy_error=busy_err,
+                        extra_notes=(extra,) if extra else ())
+                    if updated is not flying or detected_hot is not None:
+                        raise updated from (orig_flying if detected_hot is not None else flying)
+                    normal_return = True
+                    return False
+                finally:
+                    hold.release(normal_return, flying)
+        if self._reply_lost:
+            if hold is None:
+                hold = _SigtermHold()
+            hold.hold()
+            normal_return = False
+            try:
+                self._warn_unconfirmed_position(flying, after=after)
+                normal_return = True
+                return False
+            finally:
+                hold.release(normal_return, flying)
+        busy = flying if isinstance(flying, PrinterBusy) else None
+        detected_here = False
+        if busy is None and hasattr(self.kl, 'is_printing'):
+            try:
+                if self.kl.is_printing():
+                    busy = PrinterBusy('final homing skipped; leaving the motors to the print')
+                    detected_here = True
+            except BaseException:
+                pass
+        if busy is not None:
+            if hold is None:
+                hold = _SigtermHold()
+            hold.hold()
+            normal_return = False
+            try:
+                self._restore_on_busy(busy, after=after)
+                normal_return = True
+                if detected_here and flying is None:
+                    raise busy
+                return False
+            finally:
+                hold.release(normal_return, flying)
+        # Restore the motion limits before homing and reload the bed mesh afterwards,
+        # checking before every printer-modifying step whether a print job took over.
+        if hold is None:
+            hold = _SigtermHold()
+        hold.hold()
+        normal_return = False
+        mid_busy: 'list[PrinterBusy | None]' = [None]
+
+        def guard_print() -> bool:
+            if mid_busy[0] is not None:
+                return False
+            if hasattr(self.kl, 'is_printing'):
+                try:
+                    refuse_if_printing(
+                        self.kl, 'final homing skipped; leaving the motors to the print')
+                except PrinterBusy as exc:
+                    mid_busy[0] = exc
+                    return False
+            return True
+
+        driver_steps = []
+        for drive in self.drives:
+            def restore_drive_chopper(drive=drive):
+                if not guard_print():
+                    return
+                restore_chopper(self.kl, drive)
+                drive._active_chopper = tmc.baseline_chopper(
+                    drive.baseline, default=drive.driver.default).fields()
+            driver_steps.append(restore_drive_chopper)
+        for drive in self.drives:
+            driver_steps.append(
+                lambda drive=drive: exit_spreadcycle(self.kl, drive) if guard_print() else None)
+        for drive in self.drives:
+            def confirm_drive(drive=drive):
+                if not guard_print():
+                    return
+                if drive.settled:
+                    confirm_home_registers(self.kl, drive)
+                drive._dirty = False
+            driver_steps.append(confirm_drive)
+
+        limit_steps = []
+        for fn in self.restores:
+            key = getattr(fn, '_applied_key', None)
+
+            def run_limit(fn=fn, key=key):
+                if not guard_print():
+                    return
+                fn()
+                if key and key in self._applied:
+                    self._applied[key]['restored_in_close'] = True
+            limit_steps.append(run_limit)
+
+        reload_steps = []
+        for fn in self.reloads:
+            key = getattr(fn, '_applied_key', None)
+
+            def run_reload(fn=fn, key=key):
+                if not guard_print():
+                    return
+                fn()
+                if key and key in self._applied:
+                    self._applied[key]['restored_in_close'] = True
+            reload_steps.append(run_reload)
+
+        pre_home_thermal = getattr(self.guard, 'check_thermal', None)
+        pre_home = (lambda _kl: pre_home_thermal()) if pre_home_thermal is not None else None
+        try:
+            try:
+                result = run_restore(*driver_steps, *limit_steps, home=self.kl,
+                                     after=(*reload_steps, *after), resync=self.resync,
+                                     before_home=pre_home, banner=banner, hold=hold,
+                                     finalize_hot=lambda: mid_busy[0] is None,
+                                     flying_override=detected_hot)
+            except DriverTooHot as hot_from_restore:
+                flying = flying if isinstance(flying, DriverTooHot) else hot_from_restore
+                if mid_busy[0] is not None:
+                    extra = self._restore_on_busy(
+                        mid_busy[0], after=after, raise_on_unconfirmed=False)
+                    updated = finalize_thermal_stop(
+                        self.kl, flying, busy=True, extra_notes=(extra,) if extra else ())
+                    if updated is not flying or detected_hot is not None or flying is hot_from_restore:
+                        raise updated from (orig_flying if not isinstance(orig_flying, DriverTooHot) else flying)
+                    normal_return = True
+                    return False
+                raise
+            except PrinterBusy as late_busy:
+                chosen_busy = mid_busy[0] or late_busy
+                self._restore_on_busy(chosen_busy, after=())
+                if flying is None:
+                    raise chosen_busy
+                normal_return = True
+                return False
+            if mid_busy[0] is not None or not result:
+                if mid_busy[0] is not None:
+                    if isinstance(flying, DriverTooHot):
+                        extra = self._restore_on_busy(
+                            mid_busy[0], after=after, raise_on_unconfirmed=False)
+                        updated = finalize_thermal_stop(
+                            self.kl, flying, busy=True, extra_notes=(extra,) if extra else ())
+                        if updated is not flying or detected_hot is not None:
+                            raise updated from (orig_flying if detected_hot is not None else flying)
+                        normal_return = True
+                        return False
+                    self._restore_on_busy(mid_busy[0], after=())
+                    if flying is None:
+                        raise mid_busy[0]
+                    normal_return = True
+                    return False
+            if detected_hot is not None:
+                raise detected_hot from orig_flying
+            normal_return = True
+            return result
+        finally:
+            hold.release(normal_return, flying)

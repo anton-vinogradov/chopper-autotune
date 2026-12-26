@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 import time
 from types import SimpleNamespace
 
@@ -277,7 +278,10 @@ def _measure(hw, plan, motion, original, candidate, screen):
     hold = collect._SigtermHold()
     try:
         collect.measure_baseline(hw, records, args, set())
+        if hasattr(kl, 'is_printing'):
+            collect.refuse_if_printing(kl)
         if records[0]['score'].get('overflows'):
+            hold.hold()
             return records
         collect.enter_spreadcycle(kl, hw)
         # Reverse speeds on alternate rounds. Each set goes first twice,
@@ -288,25 +292,38 @@ def _measure(hw, plan, motion, original, candidate, screen):
             for speed in collect.round_order(plan['speeds'], i):
                 travel = collect.travel_for(speed, accel, args.measure_time)
                 for combo in order:
+                    if hasattr(kl, 'is_printing'):
+                        collect.refuse_if_printing(kl)
                     collect.set_rail_fields(kl, hw, combo.fields())
                     _check_driver(hw, plan, combo, False)
                     for direction in (1, -1):
                         row = collect.run_measurement(hw, records, args, combo, speed, i, direction,
                                                       travel, accel, motion, attempts=1)
                         if not dataset.valid_move(row):
+                            hold.hold()
                             return records
                     screen.update('Verify %s at %d mm/s, round %d/%d'
                                   % (hw.motor, speed, i + 1, plan['rounds']),
                                   short='Verify %s %d/%d' % (hw.motor, i + 1, plan['rounds']))
         hold.hold()
+    except BaseException:
+        hold.hold()
+        raise
     finally:
+        hold.hold()
         # A failed readback must stop the final home as well as the verdict.
-        restored = collect.restore_drivers(
-            kl, hw.rail, lambda: _check_driver(hw, plan, original, stealth),
-            lambda: _check_setup(hw, plan), hold=hold)
-        if not restored:
-            screen.final('Verify: restore unconfirmed. Check DUMP_TMC and verify.log before moving.',
-                         'Check DUMP_TMC')
+        flying = sys.exc_info()[1]
+        dirty = any(getattr(drive, '_dirty', False) for drive in hw.rail)
+        checks = ((lambda: _check_driver(hw, plan, original, stealth),
+                   lambda: _check_setup(hw, plan))
+                  if dirty or not isinstance(flying, collect.PrinterBusy) else ())
+        restored = False
+        try:
+            restored = collect.restore_drivers(kl, hw.rail, *checks, hold=hold, guard=motion.guard)
+        finally:
+            if not restored and (dirty or not isinstance(flying, collect.PrinterBusy)):
+                screen.final('Verify: restore unconfirmed. Check DUMP_TMC and verify.log before moving.',
+                             'Check DUMP_TMC')
     _check_driver(hw, plan, original, stealth)
     _check_setup(hw, plan)
     return records
@@ -348,19 +365,17 @@ def run_verify(args):
         report = dataset.RESULTS_HOME / 'verification.json'
         screen = collect.Screen(kl, hw.display)
         _preflight(hw, plan, original, motion)
-        park_started = False
         try:
             collect.refuse_if_printing(kl)
             # Even a stop during the first G28 must block Save.
             previous = verify_save.begin(plan, args.review)
             report.unlink(missing_ok=True)
-            park_started = True
             motion.park()
         except collect.PrinterBusy:
             raise  # A print that started during the temperature poll owns the motors.
         except BaseException:
-            collect.run_restore((lambda: collect.release_gantry(kl))
-                                if park_started else motion.undo_preflight)
+            collect.run_restore((lambda: collect.release_gantry_if_idle(kl))
+                                if collect.motion_started(kl) else motion.undo_preflight)
             raise
         records = _measure(hw, plan, motion, original, candidate, screen)
         result = verification_report.summarize(records, plan['speeds'], original, candidate)

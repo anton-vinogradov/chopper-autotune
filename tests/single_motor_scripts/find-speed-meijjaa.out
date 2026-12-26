@@ -19,6 +19,7 @@ Resonance peaks: 60 mm/s (magnitude 733)
   "created": "<time>",
   "mode": "find-speed",
   "capture": "stream",
+  "raw": false,
   "axis": "x",
   "stepper": "stepper_x",
   "driver": "5160",
@@ -65,6 +66,9 @@ Resonance peaks: 60 mm/s (magnitude 733)
     60,
     70
   ],
+  "rail_tpfd": {
+    "stepper_x": 4
+  },
   "klippy_socket": "<front>"
 }
 === measurements.jsonl ===

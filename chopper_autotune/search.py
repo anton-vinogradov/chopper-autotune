@@ -122,9 +122,20 @@ class Measurements:
 def dataset_history(ds: Dataset, driver: 'tmc.Driver | None' = None,
                     *, max_iterations: 'int | None' = None) -> 'dict[tmc.Chopper, Measurements]':
     """With a driver, include only combinations its config can hold."""
+    from .dataset import active_iteration_slots, retired_iteration_set
     history = defaultdict(Measurements)
+    manifest = ds.manifest() if hasattr(ds, 'manifest') else {}
+    retired = retired_iteration_set(manifest)
+    allowed = (set(active_iteration_slots(max_iterations, retired))
+               if max_iterations is not None else None)
     for record in ds.ranking_moves():
-        if max_iterations is not None and (record.get('iteration') or 0) >= max_iterations:
+        iteration = record.get('iteration')
+        if type(iteration) is int:
+            if iteration in retired:
+                continue
+            if allowed is not None and iteration not in allowed:
+                continue
+        elif max_iterations is not None and (iteration or 0) >= max_iterations:
             continue
         combo = move_combo(record)
         if driver is not None and tmc.validate(combo, driver) is not None:
@@ -179,14 +190,18 @@ def _grid_history(ds: Dataset, driver: tmc.Driver, speeds: set[int],
                   iterations: int) -> dict[tmc.Chopper, Measurements]:
     """Compare combinations over the same initial moves. Rechecks and final rounds
     are available for only a few combinations and cannot replace a missing move."""
+    from .dataset import active_iteration_slots, retired_iteration_set
+    manifest = ds.manifest() if hasattr(ds, 'manifest') else {}
+    retired = retired_iteration_set(manifest)
+    allowed_slots = set(active_iteration_slots(iterations, retired))
     history = defaultdict(Measurements)
     for move in ds.ranking_moves():
-        if move.get('speed') not in speeds or move['iteration'] >= iterations:
+        if move.get('speed') not in speeds or move.get('iteration') not in allowed_slots:
             continue
         combo = move_combo(move)
         if not tmc.validate(combo, driver):
             history[combo].add(move['score'])
-    required = len(speeds) * iterations * 2
+    required = len(speeds) * len(allowed_slots) * 2
     return {c: data for c, data in history.items() if len(data.magnitudes) == required}
 
 
