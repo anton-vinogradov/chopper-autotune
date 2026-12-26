@@ -23,9 +23,11 @@ from typing import Optional
 
 import numpy as np
 
-from . import __version__, parameters, tmc
-from .dataset import (NON_TUNING_MODES, Dataset, RESULTS_HOME, measured_steppers, measurement_id,
-                      recorded_motor_settings, save_json, valid_move, valid_score, validation_incomplete)
+from . import __version__, jobs, parameters, tmc
+from .dataset import (NON_TUNING_MODES, Dataset, RESULTS_HOME, format_disk_write_error,
+                      is_disk_write_error, measured_steppers, measurement_id,
+                      recorded_motor_settings, save_json, valid_move, valid_score,
+                      validation_incomplete)
 from .klippy import ACCEL_SECTIONS, ConsoleFenceLost, Klippy, KlippyDisconnected, KlippyError, find_socket
 from .metrics import parse_accel_csv, transients, vibration_score, window
 from .parameters import MIN_MEASURE_TIME, MIN_STEADY_SAMPLES, motor_label, travel_for
@@ -167,11 +169,11 @@ def live_stealth(kl: Klippy, stepper: str, driver: tmc.Driver) -> 'bool | None':
     try:
         lines = kl.gcode_output('DUMP_TMC STEPPER=%s REGISTER=GCONF' % stepper)
     except KlippyError as why:
-        print('could not read the %s driver mode (%s)' % (stepper, why))
+        _log_restore('could not read the %s driver mode (%s)' % (stepper, why))
         return None
     value = tmc.parse_dump_field(lines, 'GCONF', field)
     if value is None:
-        print('could not read the %s driver mode: DUMP_TMC printed no GCONF line' % stepper)
+        _log_restore('could not read the %s driver mode: DUMP_TMC printed no GCONF line' % stepper)
     return None if value is None else value == stealth_value
 
 
@@ -238,6 +240,20 @@ def refuse_live_changes(kl: Klippy, hw: Hardware):
         protect_toff(kl, kl.settings())
 
 
+def _read_managed_tpfd_before_motion(kl: Klippy, hw: Hardware, space: tmc.Space):
+    """When TPFD is fixed on a TPFD-capable driver under klipper_tmc_autotune, candidate
+    writes leave CHOPCONF.tpfd as-is. Read each managed driver's live TPFD before motion or
+    manifest updates so resume checks compare the real value on every driver of the rail."""
+    if not hw.driver.has_tpfd or space.tpfd is not None:
+        return
+    for drive in hw.rail:
+        if drive.autotune is None:
+            continue
+        config = tmc.baseline_chopper(drive.baseline, default=drive.driver.default)
+        live = require_chopper_before_motion(kl, drive.stepper, config)
+        drive.baseline = dict(drive.baseline, tpfd=live['tpfd'])
+
+
 def live_chopper(kl: Klippy, stepper: str, driver: tmc.Driver) -> 'dict | None':
     """The chopper registers the driver runs RIGHT NOW, from CHOPCONF: on a motor
     klipper_tmc_autotune manages they are its values, not the config's driver_* lines.
@@ -246,12 +262,12 @@ def live_chopper(kl: Klippy, stepper: str, driver: tmc.Driver) -> 'dict | None':
     try:
         lines = kl.gcode_output('DUMP_TMC STEPPER=%s REGISTER=CHOPCONF' % stepper)
     except KlippyError as why:
-        print('could not read the %s chopper registers (%s)' % (stepper, why))
+        _log_restore('could not read the %s chopper registers (%s)' % (stepper, why))
         return None
     fields = ('tbl', 'toff', 'hstrt', 'hend') + (('tpfd',) if driver.has_tpfd else ())
     values = {field: tmc.parse_dump_field(lines, 'CHOPCONF', field) for field in fields}
     if None in values.values() or not values['toff']:
-        print('could not read the %s chopper registers: no usable CHOPCONF line' % stepper)
+        _log_restore('could not read the %s chopper registers: no usable CHOPCONF line' % stepper)
         return None
     return values
 
@@ -485,8 +501,17 @@ def motors_off_but_z(kl: Klippy, cycle: bool = False) -> str:
     driver Klipper counts as off, and a plain ENABLE=0 is skipped for it."""
     settings = kl.settings()
     gantry = {'stepper_x', 'stepper_y'} | {twin for axis in 'xy' for twin in rail_twins(settings, axis)}
+    try:
+        names = list(kl.stepper_states())
+    except BaseException as exc:
+        if _is_stop(exc):
+            raise
+        names = [name.split(' ', 1)[1] if name.startswith('extruder_stepper ') else name
+                 for name in settings
+                 if name in gantry or name == 'extruder'
+                 or name.startswith('extruder_stepper ') or name == 'dual_carriage']
     lines = []
-    for name in kl.stepper_states():
+    for name in names:
         if name in gantry or name.startswith('extruder') or name == 'dual_carriage':
             for state in (1, 0) if cycle and name in gantry else (0,):
                 lines.append('SET_STEPPER_ENABLE STEPPER="%s" ENABLE=%d' % (name, state))
@@ -562,7 +587,40 @@ def release_gantry(kl: Klippy, cycle: bool = False):
     lines = [motors_off_but_z(kl, cycle)]
     if set(kl.homed_axes()) & set('xy'):
         lines.append('SET_KINEMATIC_POSITION SET_HOMED= CLEAR_HOMED=XY')
+    if hasattr(kl, 'is_printing'):
+        refuse_if_printing(kl, 'leaving the motors to the print')
     kl.gcode('\n'.join(lines))
+
+
+def motion_started(kl: Klippy) -> bool:
+    return bool(getattr(kl, '_motion_started', False))
+
+
+def _motors_free_to_touch(kl: Klippy) -> bool:
+    if not hasattr(kl, 'is_printing'):
+        return True
+    try:
+        return kl.is_printing() is False
+    except BaseException as failure:
+        if _is_stop(failure):
+            return True
+        raise RunStopped('Cannot confirm whether Klipper is printing (%s); leaving motors '
+                         'untouched. Check print status before moving or disabling motors.'
+                         % ' '.join(str(failure).split())) from failure
+
+
+def release_gantry_if_idle(kl: Klippy, cycle: bool = False):
+    if _motors_free_to_touch(kl):
+        try:
+            if cycle:
+                release_gantry(kl, cycle=True)
+            else:
+                release_gantry(kl)
+        except PrinterBusy as exc:
+            if 'cannot check print state' in str(exc):
+                raise RunStopped('Cannot confirm whether Klipper is printing (%s); leaving motors '
+                                 'untouched. Check print status before moving or disabling motors.'
+                                 % ' '.join(str(exc).split())) from exc
 
 
 class RunStopped(SystemExit):
@@ -620,8 +678,8 @@ def refuse_blind_z_hop(kl: Klippy, settings: dict):
     nozzle onto whatever stands on the bed. Checked at every job start, before motion."""
     override = settings.get('homing_override') or {}
     if override.get('set_position_z') is not None:
-        print('note: [homing_override] set_position_z resets Z on every X/Y homing and may move '
-              'it; home all axes (G28) after the run and watch the Z travel')
+        _log_restore('note: [homing_override] set_position_z resets Z on every X/Y homing and may move '
+                     'it; home all axes (G28) after the run and watch the Z travel')
     hop = homing_z_hop(settings)
     if hop and 'z' not in kl.homed_axes():
         # the display shows 'FAIL ' and the first characters of this (failure_display)
@@ -635,12 +693,137 @@ def home_xy(kl: Klippy, script: str):
     again climbed the gantry into the frame (M18 had unhomed Z; a failed G28 does too:
     Klipper then switches every motor off)."""
     refuse_blind_z_hop(kl, kl.settings())
+    if hasattr(kl, 'is_printing'):
+        refuse_if_printing(kl)
+    kl._motion_started = True
     kl.gcode(script)
 
 
 class DriverTooHot(RunStopped):
     """A driver warned of over-temperature: the run stops before the driver shuts itself
     down (GSTAT drv_err shuts Klipper down with it, #133)."""
+
+    def __init__(self, message: str, *, section: str = '', why: str = '', hint: str = ''):
+        super().__init__(message)
+        self.section = section
+        self.why = why
+        self.hint = hint
+
+    def with_outcome(self, detail: str) -> 'DriverTooHot':
+        if self.section and self.why:
+            text = '%s overheating (%s): %s%s (#133)' % (self.section, self.why, detail, self.hint)
+        else:
+            base = re.sub(r':\s*motors off,\s*let it cool', '', str(self.code))
+            text = '%s (%s)' % (base, detail)
+        return DriverTooHot(text, section=self.section, why=self.why, hint=self.hint)
+
+
+def _query_xy_motors_state(kl) -> 'tuple[bool, list[str], str]':
+    if type(kl).__module__.endswith('.klippy'):
+        try:
+            states = kl.stepper_states()
+        except BaseException as exc:
+            if _is_stop(exc):
+                raise
+            return False, [], ' '.join(str(exc).split())
+        if not isinstance(states, dict):
+            return False, [], 'stepper_enable status missing'
+        on = [name for name, active in states.items()
+              if active and name.startswith(('stepper_x', 'stepper_y'))]
+        return True, on, ''
+    if hasattr(kl, 'request'):
+        try:
+            res = kl.request('objects/query', {'objects': {'stepper_enable': ['steppers']}})
+        except BaseException as exc:
+            if _is_stop(exc):
+                raise
+            return False, [], ' '.join(str(exc).split())
+        enable = ((res or {}).get('status') or {}).get('stepper_enable')
+        if isinstance(enable, dict) and isinstance(enable.get('steppers'), dict):
+            on = [name for name, active in enable['steppers'].items()
+                  if active and name.startswith(('stepper_x', 'stepper_y'))]
+            return True, on, ''
+    return True, [], ''
+
+
+def finalize_thermal_stop(kl, hot: DriverTooHot, *, busy: bool = False,
+                          busy_error: str = '', release_error: str = '',
+                          extra_notes: 'list[str] | tuple[str, ...]' = ()) -> DriverTooHot:
+    known, on, state_err = _query_xy_motors_state(kl)
+    if not busy and not busy_error and not release_error and known and not on and not extra_notes:
+        return hot
+    if busy and not busy_error:
+        if known and on:
+            detail = ('print is active, X/Y motors remain enabled (%s); '
+                      'pause or stop the print and cool the driver' % ', '.join(on))
+        elif known:
+            detail = 'print is active, X/Y motor disable skipped; cool the driver'
+        else:
+            detail = ('print is active and motor state not confirmed (%s); '
+                      'check stepper power and cool the driver' % state_err)
+    else:
+        reasons = [r for r in (
+            busy_error,
+            release_error,
+            state_err,
+            ('still enabled: ' + ', '.join(on)) if (known and on) else '',
+        ) if r]
+        why_unconfirmed = '; '.join(reasons) or 'restore incomplete'
+        detail = ('motor disable not confirmed (%s); check stepper power and cool the driver'
+                  % why_unconfirmed)
+    if extra_notes:
+        detail = '%s; %s' % (detail, '; '.join(extra_notes))
+    updated = hot.with_outcome(detail)
+    line = 'WARNING: ' + str(updated.code)
+    _log_restore(line)
+    if hasattr(kl, 'gcode'):
+        try:
+            Screen(kl, False).tell(line)
+        except Exception:
+            pass
+    return updated
+
+
+def release_on_thermal_stop(kl, hot: DriverTooHot, *, cycle: bool = False,
+                            hold: '_SigtermHold | None' = None,
+                            release_fn=None):
+    if hold is None:
+        hold = _SigtermHold()
+    hold.hold()
+    normal_return = False
+    try:
+        busy = False
+        busy_err = ''
+        if hasattr(kl, 'is_printing'):
+            try:
+                busy = kl.is_printing() is not False
+            except BaseException as exc:
+                if _is_stop(exc):
+                    raise
+                busy = True
+                busy_err = ' '.join(str(exc).split())
+        release_err = ''
+        if not busy:
+            try:
+                if release_fn is not None:
+                    release_fn()
+                else:
+                    release_gantry(kl, cycle=cycle)
+            except PrinterBusy as busy_exc:
+                busy = True
+                if 'cannot check print state' in str(busy_exc):
+                    busy_err = ' '.join(str(busy_exc).split())
+            except BaseException as exc:
+                if _is_stop(exc):
+                    raise
+                release_err = ' '.join(str(exc).split())
+        updated = finalize_thermal_stop(kl, hot, busy=busy and not busy_err,
+                                        busy_error=busy_err, release_error=release_err)
+        normal_return = True
+        if updated is not hot:
+            raise updated from hot
+    finally:
+        hold.release(normal_return, hot)
 
 
 class KlipperShutdown(RunStopped):
@@ -704,7 +887,7 @@ class ThermalGuard:
         self.sync = '; then SYNC_MOTORS by hand' if 'motors_sync' in settings \
             and any(rail_twins(settings, axis) for axis in 'xy') else ''
 
-    def check(self):
+    def check_thermal(self):
         if not self.sections:
             return
         if not self.subscribed:
@@ -720,25 +903,26 @@ class ThermalGuard:
             if temperature is not None and not PLAUSIBLE_DIE_C[0] <= temperature <= PLAUSIBLE_DIE_C[1]:
                 if section not in self.unreadable:
                     self.unreadable.add(section)
-                    print('WARNING: %s reports a die temperature of %.0f C, which it cannot have: '
-                          'the guard watches its flags only' % (section, temperature))
+                    _log_restore('WARNING: %s reports a die temperature of %.0f C, which it cannot '
+                                 'have: the guard watches its flags only' % (section, temperature))
                 temperature = None
             if flags or (temperature is not None and temperature >= THERMAL_LIMIT_C):
                 why = flags[0] if flags else '%.0f C' % temperature
                 hint = ('; set driver_SLOPE_CONTROL: 3' if section in self.slow else '') + self.sync
                 # the display shows 'FAIL ' and the first characters of this (failure_display)
                 raise DriverTooHot('%s overheating (%s): motors off, let it cool%s (#133)'
-                                   % (section, why, hint))
+                                   % (section, why, hint),
+                                   section=section, why=why, hint=hint)
+
+    def check(self):
+        self.check_thermal()
+        if hasattr(self.kl, 'is_printing'):
+            refuse_if_printing(self.kl)
 
     def undo_preflight(self):
         turned_on, self.turned_on = self.turned_on, []
-        if not turned_on:
+        if not turned_on or not _motors_free_to_touch(self.kl):
             return
-        try:
-            if hasattr(self.kl, 'is_printing') and self.kl.is_printing():
-                return
-        except BaseException:
-            pass
         self.kl.gcode('\n'.join('SET_STEPPER_ENABLE STEPPER="%s" ENABLE=0' % name
                                 for name in turned_on))
 
@@ -746,26 +930,27 @@ class ThermalGuard:
         """A driver still hot from an earlier stop must not get a fresh run. Off motors
         publish no status, so enable them (no motion), let Klipper poll, then check. Too
         hot: the gantry goes off again and Z keeps holding (release_gantry)."""
+        self.kl._motion_started = False
         if not self.sections:
             return
         if hasattr(self.kl, 'is_printing'):
             refuse_if_printing(self.kl)
         steppers = [name.split(' ', 1)[1] for name in self.sections]
         before = self.kl.stepper_states() if hasattr(self.kl, 'stepper_states') else {}
+        if hasattr(self.kl, 'is_printing'):
+            refuse_if_printing(self.kl)
         self.turned_on = [stepper for stepper in steppers if not before.get(stepper, False)]
-        self.kl.gcode('\n'.join('SET_STEPPER_ENABLE STEPPER=%s ENABLE=1' % stepper
-                                for stepper in steppers))
         try:
+            self.kl.gcode('\n'.join('SET_STEPPER_ENABLE STEPPER=%s ENABLE=1' % stepper
+                                    for stepper in steppers))
             time.sleep(PREFLIGHT_SEC)
-            if hasattr(self.kl, 'is_printing'):
-                refuse_if_printing(self.kl)
             self.check()
         except PrinterBusy:
             self.turned_on = []
             raise
-        except DriverTooHot:
+        except DriverTooHot as hot:
             self.turned_on = []
-            run_restore(lambda: release_gantry(self.kl))
+            release_on_thermal_stop(self.kl, hot)
             raise
         except BaseException:
             run_restore(self.undo_preflight)
@@ -779,8 +964,9 @@ def rehome_unless_hot(kl: Klippy):
     keeps holding and its homing. The on-off cycle: a register restore may have
     re-energized a driver Klipper counts as off. With Z unhomed by then (a failed
     homing), the gantry is released instead of lifting Z."""
-    if isinstance(sys.exc_info()[1], DriverTooHot):
-        release_gantry(kl, cycle=True)
+    flying = sys.exc_info()[1]
+    if isinstance(flying, DriverTooHot):
+        release_on_thermal_stop(kl, flying, cycle=True)
         return
     try:
         home_xy(kl, 'G28 X Y')
@@ -908,12 +1094,28 @@ def check_motor_settings(stored: dict, settings: dict):
                                  % (stepper, key, previous, value))
 
 
+def expected_trial_chopper(drive: Hardware) -> dict:
+    active = getattr(drive, '_active_chopper', None)
+    if isinstance(active, dict):
+        return dict(active)
+    base = tmc.baseline_chopper(drive.baseline, default=drive.driver.default).fields()
+    if drive.candidate:
+        base.update({k: v for k, v in drive.candidate.items() if v is not None})
+    return base
+
+
 def set_rail_fields(kl: Klippy, hw: Hardware, fields: dict):
     """The same registers into every driver of the rail, in one script: SET_TMC_FIELD
     writes at the toolhead's last move time, so all of them switch at one instant. A
     rail's re-home puts them back after (rail.RailMove)."""
     kl.gcode('\n'.join(tmc.set_fields_script(drive.stepper, fields) for drive in hw.rail))
     hw.candidate = dict(fields)
+    for drive in hw.rail:
+        drive.candidate = dict(fields)
+        expected = tmc.baseline_chopper(drive.baseline, default=drive.driver.default).fields()
+        expected.update({k: v for k, v in fields.items() if v is not None})
+        drive._active_chopper = expected
+        drive._dirty = True
 
 
 def build_plan(driver: tmc.Driver, space: tmc.Space, speeds: 'list[int]',
@@ -1120,20 +1322,26 @@ def park(kl: Klippy, hw: Hardware, release: bool = True):
     absolute = kl.absolute_coordinates()
     restore_mode = 'G90' if absolute else 'G91'
     center = tuple(round(value, 1) for value in hw.center)
+    homed = False
     try:
         home_xy(kl, 'G28 X Y')
+        homed = True
         # A print can take over the queue between the two scripts.
         refuse_if_printing(kl, busy)
         check_force_move_xy(kl)
-        kl.gcode('G90\nG0 X%.1f Y%.1f F6000\nM400' % center
-                 + ('\n' + motors_off_but_z(kl) if release else ''))
+        park_script = ('G90\nG0 X%.1f Y%.1f F6000\nM400' % center
+                       + ('\n' + motors_off_but_z(kl) if release else ''))
+        refuse_if_printing(kl, busy)
+        kl.gcode(park_script)
         refuse_if_printing(kl, busy)
         if kl.absolute_coordinates() != absolute:
+            refuse_if_printing(kl, busy)
             kl.gcode(restore_mode)
     except (PrinterBusy, ZNotHomed):
         raise
     except BaseException:
-        run_restore(lambda: kl.gcode(restore_mode))
+        if homed or motion_started(kl):
+            run_restore(lambda: kl.gcode(restore_mode) if _motors_free_to_touch(kl) else None)
         raise
     check_force_move_xy(kl, center)
 
@@ -1188,35 +1396,48 @@ class _SigtermHold:
             return
 
         def record(signum, frame):
+            jobs.mark_stopped()
             self.received = signum, frame
+        record._is_sigterm_hold = True
 
+        self.previous = previous
+        self.active = True
         try:
             signal.signal(signal.SIGTERM, record)
         except ValueError:
-            return
-        self.previous = previous
-        self.active = True
+            self.previous = None
+            self.active = False
 
     def release(self, normal_return: bool, flying):
         if not self.active:
             return
-        previous, received = self.previous, self.received
-        self.previous = self.received = None
+        previous = self.previous
+        self.previous = None
         self.active = False
         signal.signal(signal.SIGTERM, previous)
-        if normal_return and received is not None and (flying is None or refused(flying)):
-            if callable(previous):
+        received = self.received
+        self.received = None
+        if getattr(previous, '_is_sigterm_hold', False):
+            if received is not None:
+                previous(*received)
+            return
+        if normal_return and (received is not None or jobs.stop_requested()) and (
+                flying is None or refused(flying)):
+            if callable(previous) and received is not None:
                 previous(*received)
             else:
                 sys.exit(143)
 
 
 def run_restore(*steps, home: 'Klippy | None' = None, after=(), resync: str = '',
-                before_home=None, banner: 'str | None' = None, hold: '_SigtermHold | None' = None):
+                before_home=None, banner: 'str | None' = None,
+                hold: '_SigtermHold | None' = None, finalize_hot=True,
+                flying_override: 'BaseException | None' = None,
+                orig_busy: bool = False):
     """Finish independent cleanup even on a second Stop. A failed driver or motion
     restore rules out homing on the test settings. Only a successful cleanup may
     lead to another motor, a result or a save."""
-    flying = sys.exc_info()[1]
+    flying = flying_override if flying_override is not None else sys.exc_info()[1]
     if hold is None:
         hold = _SigtermHold()
     hold.hold()
@@ -1224,14 +1445,18 @@ def run_restore(*steps, home: 'Klippy | None' = None, after=(), resync: str = ''
     try:
         if banner is not None:
             _log_restore(banner)
-        result = _run_restore(steps, home, after, resync, before_home, flying)
+        result = _run_restore(steps, home, after, resync, before_home, flying,
+                              finalize_hot=finalize_hot, orig_busy=orig_busy)
         normal_return = True
         return result
     finally:
         hold.release(normal_return, flying)
 
 
-def _run_restore(steps, home, after, resync, before_home, flying):
+def _run_restore(steps, home, after, resync, before_home, flying, *,
+                 finalize_hot=True, orig_busy: bool = False):
+    orig_flying = flying
+    detected_in_restore = None
     failures = []
 
     def attempt(step):
@@ -1241,62 +1466,141 @@ def _run_restore(steps, home, after, resync, before_home, flying):
             failures.append(failure)
             _log_restore('restore step failed: %s' % failure)
 
-    if home is not None and isinstance(flying, PrinterBusy):
-        # A periodic re-home already put the original registers back. Only finish file writes.
-        for step in after:
-            attempt(step)
-        return False
-
     for step in steps:
         attempt(step)
 
+    had_step_failure = bool(failures)
+    step_failures = [failure for failure in failures if not _is_stop(failure)]
     error = None
+    busy = False
+    busy_err = ''
+    thermal_release_err = ''
     if home is not None:
         # A concurrent print rules out both homing and disabling its motors.
         if before_home is not None:
-            before_home(home)
-        if failures:
-            step_failures = [failure for failure in failures if not _is_stop(failure)]
-            if step_failures:
-                error = RegistersStuck('check the X/Y drivers (DUMP_TMC) and motion limits before '
-                                       'you home by hand: restore failed (%s)%s' % (step_failures[0], resync))
-                _log_restore('Not homing: a driver could not be put back or a motion setting failed. %s'
-                             % error)
-        elif not isinstance(flying, GantryUnhomed):
+            try:
+                before_home(home)
+            except DriverTooHot as late_hot:
+                if not isinstance(flying, DriverTooHot):
+                    flying = late_hot
+                    detected_in_restore = late_hot
+        emergency_hot = isinstance(flying, DriverTooHot)
+        busy = orig_busy or isinstance(flying, PrinterBusy)
+        if not busy and hasattr(home, 'is_printing'):
+            try:
+                if home.is_printing() is not False:
+                    busy = True
+                    if not emergency_hot:
+                        refuse_if_printing(home, 'final homing skipped; leaving the motors to the print')
+            except PrinterBusy as busy_failure:
+                failures.append(busy_failure)
+                _log_restore('restore step failed: %s' % busy_failure)
+                busy = True
+            except BaseException as exc:
+                if _is_stop(exc):
+                    raise
+                busy = True
+                busy_err = ' '.join(str(exc).split())
+                if not emergency_hot:
+                    busy_failure = PrinterBusy(
+                        'cannot check print state — final homing skipped (%s)' % busy_err)
+                    failures.append(busy_failure)
+                    _log_restore('restore step failed: %s' % busy_failure)
+        should_finalize_hot = finalize_hot() if callable(finalize_hot) else bool(finalize_hot)
+        if emergency_hot:
+            if not busy and should_finalize_hot:
+                try:
+                    release_gantry(home, cycle=True)
+                except PrinterBusy as busy_exc:
+                    busy = True
+                    if 'cannot check print state' in str(busy_exc):
+                        busy_err = ' '.join(str(busy_exc).split())
+                except BaseException as exc:
+                    if _is_stop(exc):
+                        raise
+                    thermal_release_err = ' '.join(str(exc).split())
+        elif step_failures:
+            error = RegistersStuck('check the X/Y drivers (DUMP_TMC) and motion limits before '
+                                   'you home by hand: restore failed (%s)%s' % (step_failures[0], resync))
+            _log_restore('Not homing: a driver could not be put back or a motion setting failed. %s'
+                         % error)
+        elif not had_step_failure and not busy and not isinstance(flying, GantryUnhomed):
             attempt(lambda: rehome_unless_hot(home))
             home_failures = [failure for failure in failures if not _is_stop(failure)]
-            if home_failures and not isinstance(home_failures[0], ZNotHomed):
+            if any(isinstance(failure, PrinterBusy) for failure in home_failures):
+                busy = True
+            elif home_failures and not isinstance(home_failures[0], ZNotHomed):
                 error = GantryUnhomed('home X and Y again: the final homing failed (%s)%s'
                                       % (' '.join(str(home_failures[0]).split()), resync))
-        if failures or error or isinstance(flying, GantryUnhomed):
-            attempt(lambda: release_gantry(home, cycle=True))
+        if not emergency_hot and not busy and (failures or error or isinstance(flying, GantryUnhomed)):
+            attempt(lambda: release_gantry_if_idle(home, cycle=True))
     for step in after:
         attempt(step)
 
+    if home is not None and isinstance(flying, DriverTooHot):
+        should_finalize_hot = finalize_hot() if callable(finalize_hot) else bool(finalize_hot)
+        if not should_finalize_hot:
+            if detected_in_restore is not None:
+                raise detected_in_restore from orig_flying
+            return False
+        extra = (['restore step failed (%s), check DUMP_TMC'
+                  % ' '.join(str(step_failures[0]).split())] if step_failures else ())
+        updated = finalize_thermal_stop(home, flying, busy=busy and not busy_err,
+                                        busy_error=busy_err, release_error=thermal_release_err,
+                                        extra_notes=extra)
+        if updated is not flying or detected_in_restore is not None:
+            raise updated from (orig_flying if detected_in_restore is not None else flying)
+        return False
+
     if not failures:
-        return True
+        return not busy
     real = [failure for failure in failures if not _is_stop(failure)]
     if not real:
         if flying is not None and not refused(flying) and not _is_stop(flying):
             return False
         raise failures[0]
-    # Keep an already-flying run error (other than Stop or a per-motor refusal),
-    # unless a hotend shutdown remained unconfirmed.
-    if (flying is not None and not refused(flying) and not _is_stop(flying)
-            and not any(isinstance(failure, HeaterStuck) for failure in real)):
-        return False
+    restore_exc = None
     for failure in real:
         if isinstance(failure, HeaterStuck):
-            raise failure
-    if isinstance(real[0], ZNotHomed):
-        raise real[0]
-    refuse_after_shutdown(real[0])
-    if error is not None:
-        raise error
-    if isinstance(real[0], RunStopped):
-        raise real[0]
-    raise RunStopped('restore failed: %s. Check the log and printer settings before continuing'
-                     % real[0])
+            restore_exc = failure
+            break
+    if restore_exc is None:
+        if isinstance(flying, KlipperShutdown):
+            return False
+        if isinstance(flying, (GantryUnhomed, RegistersStuck, ZNotHomed, HeaterStuck)):
+            return False
+        if isinstance(flying, DriverTooHot) and all(isinstance(failure, DriverTooHot) for failure in real):
+            return False
+        if isinstance(flying, PrinterBusy) and all(isinstance(failure, PrinterBusy) for failure in real):
+            return False
+        if isinstance(real[0], ZNotHomed):
+            restore_exc = real[0]
+        else:
+            for failure in real:
+                refuse_after_shutdown(failure)
+            if error is not None:
+                restore_exc = error
+            else:
+                stop_failure = next((f for f in real if isinstance(f, RunStopped)
+                                     and not isinstance(f, PrinterBusy)), None)
+                if stop_failure is not None:
+                    detail = '; '.join(dict.fromkeys(
+                        ' '.join(str(f).split()) for f in real
+                        if f is not stop_failure and not isinstance(f, PrinterBusy)))
+                    restore_exc = (type(stop_failure)('%s (%s)' % (stop_failure, detail))
+                                   if detail and detail not in str(stop_failure) else stop_failure)
+                elif isinstance(real[0], RunStopped):
+                    restore_exc = real[0]
+                else:
+                    restore_exc = RunStopped(
+                        'restore failed: %s. Check the log and printer settings before continuing'
+                        % real[0])
+    if flying is not None and not refused(flying) and not _is_stop(flying):
+        cause = ' '.join(str(flying).split())
+        if cause and cause not in str(restore_exc):
+            restore_exc = type(restore_exc)('%s (after: %s)' % (restore_exc, cause))
+        raise restore_exc from flying
+    raise restore_exc
 
 
 def confirm_home_registers(kl: Klippy, hw: Hardware):
@@ -1307,12 +1611,79 @@ def confirm_home_registers(kl: Klippy, hw: Hardware):
 
 
 def restore_drivers(kl: Klippy, drives, *limits, after=(), resync: str = '',
-                    banner: 'str | None' = None, hold: '_SigtermHold | None' = None):
-    return run_restore(*[lambda drive=drive: restore_chopper(kl, drive) for drive in drives],
-                       *[lambda drive=drive: exit_spreadcycle(kl, drive) for drive in drives],
-                       *[lambda drive=drive: confirm_home_registers(kl, drive)
-                         for drive in drives if drive.settled],
-                       *limits, home=kl, after=after, resync=resync, banner=banner, hold=hold)
+                    banner: 'str | None' = None, hold: '_SigtermHold | None' = None,
+                    flying_override: 'BaseException | None' = None,
+                    before_home=None, guard=None):
+    orig_flying = sys.exc_info()[1]
+    detected_hot = None
+    check_thermal = getattr(guard, 'check_thermal', None)
+    if flying_override is None and not isinstance(orig_flying, DriverTooHot) and check_thermal is not None:
+        try:
+            check_thermal()
+        except DriverTooHot as hot_now:
+            detected_hot = hot_now
+            flying_override = hot_now
+        except BaseException:
+            pass
+    if before_home is None and check_thermal is not None:
+        before_home = lambda _kl: check_thermal()
+    flying = flying_override if flying_override is not None else orig_flying
+    is_busy = isinstance(orig_flying, PrinterBusy) or isinstance(flying, PrinterBusy)
+    if not is_busy and hasattr(kl, 'is_printing'):
+        try:
+            is_busy = kl.is_printing() is not False
+        except BaseException:
+            is_busy = True
+    if is_busy:
+        active = [drive for drive in drives if getattr(drive, '_dirty', False)]
+    else:
+        active = list(drives)
+    if is_busy and active and type(kl).__module__.endswith('.klippy'):
+        from . import review
+        allowed = []
+        skipped_notes = []
+        for drive in active:
+            if untouched_autotune(drive):
+                drive._dirty = False
+                continue
+            baseline_fields = tmc.baseline_chopper(
+                drive.baseline, default=drive.driver.default).fields()
+            trial_fields = expected_trial_chopper(drive)
+            live = live_chopper(kl, drive.stepper, drive.driver)
+            if live is None:
+                skipped_notes.append('%s (could not read live CHOPCONF)' % drive.stepper)
+            elif live == trial_fields:
+                allowed.append(drive)
+            elif live == baseline_fields and not drive.stealth:
+                drive._dirty = False
+            elif live == baseline_fields and drive.stealth:
+                allowed.append(drive)
+            else:
+                skipped_notes.append('%s (print already changed TMC registers)' % drive.stepper)
+        if skipped_notes:
+            inv_warn = review.try_invalidate()
+            warn = ('check DUMP_TMC on %s: print is active; did not overwrite TMC registers (%s)'
+                    % (', '.join(d.stepper for d in active), '; '.join(skipped_notes)))
+            if inv_warn:
+                warn = '%s; %s' % (warn, inv_warn)
+            _log_restore(warn)
+            try:
+                Screen(kl, False).tell(warn)
+            except Exception:
+                pass
+        active = allowed
+    steps = (*[lambda drive=drive: restore_chopper(kl, drive) for drive in active],
+             *[lambda drive=drive: exit_spreadcycle(kl, drive) for drive in active],
+             *[lambda drive=drive: confirm_home_registers(kl, drive)
+               for drive in active if drive.settled],
+             *limits)
+    result = run_restore(*steps, home=kl, after=after, resync=resync,
+                         before_home=before_home, banner=banner, hold=hold,
+                         flying_override=flying_override,
+                         orig_busy=isinstance(orig_flying, PrinterBusy))
+    if detected_hot is not None:
+        raise detected_hot from orig_flying
+    return result
 
 
 def accepted_commands(kl: Klippy) -> 'set[str] | None':
@@ -1401,7 +1772,7 @@ def tell_next(kl: Klippy, lines: 'list[str]'):
     log, and to the console under the verdict the display keeps."""
     if not lines:
         return
-    print('\n' + '\n'.join(lines))
+    _log_restore('\n' + '\n'.join(lines))
     screen = Screen(kl, False)
     for line in lines:
         screen.tell(line)
@@ -1465,6 +1836,8 @@ def enter_spreadcycle(kl: Klippy, hw: Hardware, restores: bool = True):
     resolve_stealth(kl, hw)
     live = resolve_autotune_baseline(kl, hw, restores)
     hw.settled = True
+    hw._active_chopper = tmc.baseline_chopper(hw.baseline, default=hw.driver.default).fields()
+    hw._dirty = True
     if hw.stealth:
         field, force, _ = hw.stealth
         print('stealthChop is active: forcing spreadCycle for the test')
@@ -1498,6 +1871,17 @@ def exit_spreadcycle(kl: Klippy, hw: Hardware):
                             % hw.stepper)
 
 
+class ShortStreamError(ValueError):
+    """M400 finished, but too few accelerometer samples remained in the capture window."""
+
+
+def _prepared_rail_move(kl: Klippy, script: str):
+    motion = getattr(kl, '_prepared_rail_move', None)
+    if motion is not None and getattr(motion, '_prepared_script', None) == script:
+        return motion
+    return None
+
+
 def capture_stream(hw: Hardware, script: str, duration: float,
                    check=None) -> 'tuple[float, np.ndarray]':
     """Run script and return the samples of its last `duration` seconds. Call check()
@@ -1512,12 +1896,26 @@ def capture_stream(hw: Hardware, script: str, duration: float,
         left = int(dwell.group(1))
         while left > 0:
             check()
+            if hasattr(hw.kl, 'is_printing'):
+                refuse_if_printing(hw.kl)
             hw.kl.gcode('G4 P%d\nM400' % min(1000, left))
             left -= 1000
     else:
         if check is not None:
             check()
-        hw.kl.gcode(script + '\nM400')
+        if hasattr(hw.kl, 'is_printing'):
+            refuse_if_printing(hw.kl)
+        motion = _prepared_rail_move(hw.kl, script)
+        if motion is not None:
+            motion.begin_prepared_move()
+        try:
+            hw.kl.gcode(script + '\nM400')
+        except BaseException as exc:
+            if motion is not None:
+                motion.abort_prepared_move(exc)
+            raise
+        if motion is not None:
+            motion.confirm_prepared_move()
     t_end = hw.kl.print_time()
     try:
         hw.kl.wait_for_sample(t_end)
@@ -1532,26 +1930,48 @@ def capture_stream(hw: Hardware, script: str, duration: float,
         raise
     samples = hw.kl.samples_between(t_end - duration, t_end)
     if len(samples) < MIN_STEADY_SAMPLES:
-        raise ValueError('only %d samples streamed for a %.2fs window' % (len(samples), duration))
+        raise ShortStreamError('only %d samples streamed for a %.2fs window' % (len(samples), duration))
     return t_end, np.array(samples, dtype=float)
 
 
-def capture_csv(hw: Hardware, name: str, script: str, min_span_sec: float = 0.0) -> np.ndarray:
-    drop_stale_csv(name)
+def capture_csv(hw: Hardware, name: str, script: str, min_span_sec: float = 0.0,
+                check=None) -> np.ndarray:
     measure = 'ACCELEROMETER_MEASURE CHIP=%s NAME=%s' % (hw.measure_chip, name)
+    if hasattr(hw.kl, 'is_printing'):
+        hw.kl.gcode('M400')
+        if check is not None:
+            check()
+        refuse_if_printing(hw.kl)
+        steps = [measure, script, 'M400', measure]
+    else:
+        if check is not None:
+            check()
+        steps = ['M400', measure, script, 'M400', measure]
+    drop_stale_csv(name)
     started = time.time() - CAPTURE_MTIME_SLACK_SEC
+    motion = _prepared_rail_move(hw.kl, script)
+    if motion is not None:
+        motion.begin_prepared_move()
     try:
-        lines = hw.kl.gcode_output('\n'.join(['M400', measure, script, 'M400', measure]))
+        lines = hw.kl.gcode_output('\n'.join(steps))
     except ConsoleFenceLost:
         lines = []          # the script ran to its end: the chip stopped and wrote the file
-    except KlippyError:
-        # Klipper toggles measurement per chip, not per name: a mid-script failure can
-        # leave the chip capturing and silently corrupt every following csv
-        try:
-            hw.kl.gcode(measure)
-        except KlippyError:
-            pass
+        if motion is not None:
+            motion.confirm_prepared_move()
+    except BaseException as exc:
+        if motion is not None:
+            motion.abort_prepared_move(exc)
+        if isinstance(exc, KlippyError):
+            # Klipper toggles measurement per chip, not per name: a mid-script failure can
+            # leave the chip capturing and silently corrupt every following csv
+            try:
+                hw.kl.gcode(measure)
+            except KlippyError:
+                pass
         raise
+    else:
+        if motion is not None:
+            motion.confirm_prepared_move()
     csv_path = wait_for_csv(name, min_span_sec, written=written_files(lines), newer_than=started)
     with open(csv_path) as f:
         data = parse_accel_csv(f)
@@ -1568,7 +1988,7 @@ def measure_baseline(hw: Hardware, ds: Dataset, args, done: set, *check):
     dwell = 'G4 P%d' % int(args.measure_time * 1000)
     lost = 0
     if args.csv:
-        data = capture_csv(hw, 'baseline', dwell, args.measure_time)
+        data = capture_csv(hw, 'baseline', dwell, args.measure_time, *check)
     else:
         before = hw.kl.overflows
         _, data = capture_stream(hw, dwell, args.measure_time, *check)
@@ -1577,7 +1997,9 @@ def measure_baseline(hw: Hardware, ds: Dataset, args, done: set, *check):
     if lost:
         record['score']['overflows'] = lost
     if args.raw:
-        record['raw'] = ds.store_raw_samples('baseline', data)
+        raw_ref = ds.store_raw_samples('baseline', data)
+        if raw_ref is not None:
+            record['raw'] = raw_ref
     record['status'] = 'ok'
     ds.append(record)
     if lost:
@@ -1602,6 +2024,29 @@ def refuse_after_shutdown(error: Exception):
 MAX_CONSECUTIVE_OVERFLOWS = 4
 
 
+def _rail_motion_confirmed(hw: Hardware, motion: 'ForceMove',
+                           travel: float, direction: int) -> bool:
+    """After M400 on a multi-motor rail, confirm X and Y remain homed at the planned end."""
+    kl = getattr(hw, 'kl', None) if hw is not None else None
+    if kl is None or not hasattr(motion, 'drives'):
+        return True
+    if hasattr(kl, 'homed_axes') and not set('xy') <= set(kl.homed_axes()):
+        return False
+    if hasattr(motion, 'ends') and hasattr(kl, 'request'):
+        try:
+            status = kl.request('objects/query',
+                                {'objects': {'gcode_move': ['gcode_position']}})['status']
+            gpos = status['gcode_move']['gcode_position']
+            _, end = motion.ends(travel, 1 if direction > 0 else -1)
+            if (not isinstance(gpos, (list, tuple)) or len(gpos) < 2
+                    or not all(type(v) in (int, float) and math.isfinite(v) for v in gpos[:2])
+                    or abs(gpos[0] - end[0]) > 0.05 or abs(gpos[1] - end[1]) > 0.05):
+                return False
+        except (KlippyError, OSError, KeyError, TypeError, ValueError, OverflowError):
+            return False
+    return True
+
+
 def measure_move(hw: Hardware, ds: Dataset, args, record: dict, speed: float, cruise: float,
                  travel: float, direction: int, accel: float, motion: 'ForceMove',
                  attempts: int = 2) -> dict:
@@ -1613,8 +2058,16 @@ def measure_move(hw: Hardware, ds: Dataset, args, record: dict, speed: float, cr
     """
     duration = travel / speed + speed / accel
     retried_overflows = 0
+    retried_short = False
+    move_overflowed = False
+    move_short = False
     for attempt in range(1, attempts + 1):
         try:
+            check = getattr(getattr(motion, 'guard', None), 'check', None)
+            if check is not None:
+                check()
+            if hw is not None and hasattr(hw.kl, 'is_printing'):
+                refuse_if_printing(hw.kl)
             motion(direction, travel)
             move = motion.script(travel * direction, speed, accel)
             if args.csv:
@@ -1622,21 +2075,56 @@ def measure_move(hw: Hardware, ds: Dataset, args, record: dict, speed: float, cr
                 record['score'] = vibration_score(data, args.trim)
             else:
                 overflows = hw.kl.overflows
-                t_end, data = capture_stream(hw, move, duration)
+                short_err = None
+                try:
+                    t_end, data = capture_stream(hw, move, duration)
+                except ShortStreamError as err:
+                    short_err = err
                 lost = hw.kl.overflows - overflows
-                steady = steady_window(t_end, speed, accel, cruise, args.trim)
-                sliced = window(data, *steady)
-                if len(sliced) < MIN_STEADY_SAMPLES:
-                    raise ValueError('only %d samples in the steady window' % len(sliced))
-                if (lost and hw is not None and getattr(hw, 'kl', None) is not None
-                        and hasattr(hw.kl, 'homed_axes') and hasattr(motion, 'drives')
-                        and not set('xy') <= set(hw.kl.homed_axes())):
-                    motion.failed(ValueError('%d accelerometer overflow(s)' % lost))
-                if lost and attempt < attempts:
-                    retried_overflows += lost
-                    print('  %s: %d accelerometer overflow(s) on attempt %d/%d, retrying'
-                          % (record.get('id', 'move'), lost, attempt, attempts))
-                    continue
+                if short_err is None:
+                    steady = steady_window(t_end, speed, accel, cruise, args.trim)
+                    sliced = window(data, *steady)
+                    if len(sliced) < MIN_STEADY_SAMPLES:
+                        short_err = ShortStreamError(
+                            'only %d samples in the steady window' % len(sliced))
+                if (lost or short_err is not None) and not _rail_motion_confirmed(
+                        hw, motion, travel, direction):
+                    raise (short_err or ValueError(
+                        '%d accelerometer overflow(s) with unconfirmed X/Y position' % lost))
+                if lost:
+                    move_overflowed = True
+                    if attempt < attempts:
+                        retried_overflows += lost
+                        detail = ' (%s)' % short_err if short_err is not None else ''
+                        print('  %s: %d accelerometer overflow(s) on attempt %d/%d%s, retrying'
+                              % (record.get('id', 'move'), lost, attempt, attempts, detail))
+                        continue
+                    if short_err is not None:
+                        retried_overflows += lost
+                        if attempt > 1:
+                            record['attempts'] = attempt
+                        record['retried_overflows'] = retried_overflows
+                        record['retry_reason'] = 'overflow'
+                        record['status'] = 'failed'
+                        record['error'] = '%d accelerometer overflow(s): %s' % (lost, short_err)
+                        print('  %s failed: %s' % (record['id'], record['error']))
+                        break
+                elif short_err is not None:
+                    move_short = True
+                    if attempt < attempts:
+                        retried_short = True
+                        print('  %s: short capture (%s) on attempt %d/%d, retrying'
+                              % (record.get('id', 'move'), short_err, attempt, attempts))
+                        continue
+                    if attempt > 1:
+                        record['attempts'] = attempt
+                    record['retry_reason'] = 'overflow' if retried_overflows else 'short_capture'
+                    if retried_overflows:
+                        record['retried_overflows'] = retried_overflows
+                    record['status'] = 'failed'
+                    record['error'] = str(short_err)
+                    print('  %s failed: %s' % (record['id'], record['error']))
+                    break
                 record['steady'] = [round(steady[0], 6), round(steady[1], 6)]
                 record['score'] = vibration_score(sliced, 0.0)
                 if lost:
@@ -1644,11 +2132,16 @@ def measure_move(hw: Hardware, ds: Dataset, args, record: dict, speed: float, cr
             # transients over the full capture: reversal clicks live outside the steady slice
             record['score'].update(transients(data))
             if args.raw:
-                record['raw'] = ds.store_raw_samples(record['id'], data)
+                raw_ref = ds.store_raw_samples(record['id'], data)
+                if raw_ref is not None:
+                    record['raw'] = raw_ref
             if attempt > 1:
                 record['attempts'] = attempt
             if retried_overflows:
                 record['retried_overflows'] = retried_overflows
+                record['retry_reason'] = 'overflow'
+            elif retried_short:
+                record['retry_reason'] = 'short_capture'
             record['status'] = 'ok'
             break
         except (KlippyError, TimeoutError, ValueError, OSError) as e:
@@ -1659,19 +2152,35 @@ def measure_move(hw: Hardware, ds: Dataset, args, record: dict, speed: float, cr
                     record['attempts'] = attempt
                 if retried_overflows:
                     record['retried_overflows'] = retried_overflows
+                    record['retry_reason'] = 'overflow'
+                elif retried_short:
+                    record['retry_reason'] = 'short_capture'
                 record['status'] = 'failed'
                 record['error'] = str(e)
                 print('  %s failed: %s' % (record['id'], e))
-    ds.append(record)
+    check_thermal = getattr(getattr(motion, 'guard', None), 'check_thermal', None)
+    try:
+        ds.append(record)
+    except BaseException:
+        if check_thermal is not None:
+            check_thermal()
+        raise
     if attempts > 1 and hasattr(ds, '_consecutive_overflows'):
-        if record.get('status') == 'ok' and record.get('score', {}).get('overflows'):
+        unrecovered = ((record.get('status') == 'ok' and record.get('score', {}).get('overflows'))
+                       or (record.get('status') == 'failed' and (move_overflowed or move_short)))
+        if unrecovered:
             ds._consecutive_overflows += 1
             if ds._consecutive_overflows >= MAX_CONSECUTIVE_OVERFLOWS:
-                raise RunStopped('Accelerometer overflowed on %d consecutive moves (last %s). '
+                if check_thermal is not None:
+                    check_thermal()
+                problem = 'overflowed' if move_overflowed else 'returned short captures'
+                raise RunStopped('Accelerometer %s on %d consecutive moves (last %s). '
                                  'Check the sensor connection and bus load before retrying.'
-                                 % (ds._consecutive_overflows, record.get('id', 'move')))
+                                 % (problem, ds._consecutive_overflows, record.get('id', 'move')))
         elif record.get('status') == 'ok':
             ds._consecutive_overflows = 0
+    if check_thermal is not None:
+        check_thermal()
     return record
 
 
@@ -1699,6 +2208,8 @@ def resume_after_park(kl: Klippy, hw: Hardware):
     if live_chopper(kl, hw.stepper, hw.driver) != expected or (
             hw.driver.spreadcycle_switch and live_stealth(kl, hw.stepper, hw.driver) is not False):
         raise RegistersStuck('Cannot confirm the test registers after homing. Check DUMP_TMC.')
+    hw._active_chopper = dict(expected)
+    hw._dirty = True
 
 
 def repark(kl: Klippy, hw: Hardware):
@@ -1708,6 +2219,7 @@ def repark(kl: Klippy, hw: Hardware):
             restore_chopper(kl, hw)
         exit_spreadcycle(kl, hw)
         confirm_home_registers(kl, hw)
+        hw._dirty = False
         try:
             park(kl, hw)
         except (KlippyError, ValueError, TimeoutError, OSError) as failure:
@@ -1768,6 +2280,9 @@ class ForceMove:
         """A rail says here what it will do; one motor's plan line is the run's own."""
 
     def manifest_fields(self) -> dict:
+        if self.hw.driver.has_tpfd:
+            return {'rail_tpfd': {drive.stepper: (drive.baseline or {}).get('tpfd', self.hw.driver.default.tpfd)
+                                  for drive in self.hw.rail}}
         return {}
 
     def script(self, distance: float, speed: float, accel: float) -> str:
@@ -1781,7 +2296,9 @@ class ForceMove:
         except PrinterBusy:
             raise
         except BaseException:
-            run_restore(lambda: release_gantry(self.kl))
+            cleanup = ((lambda: release_gantry_if_idle(self.kl))
+                       if motion_started(self.kl) else self.undo_preflight)
+            run_restore(cleanup)
             raise
 
     def preflight(self):
@@ -1794,10 +2311,11 @@ class ForceMove:
         self.guard.preflight()
 
     def undo_preflight(self):
-        if self.guard is not None:
-            self.guard.undo_preflight()
+        undo = getattr(self.guard, 'undo_preflight', None)
+        if undo is not None:
+            undo()
         else:
-            release_gantry(self.kl)
+            release_gantry_if_idle(self.kl)
 
     def park(self):
         print('Preparing: home XY, park at center, switch the gantry and head motors off')
@@ -1811,20 +2329,31 @@ class ForceMove:
         """The retry runs the same move again."""
 
     def restore(self, *after, banner: 'str | None' = None, hold: '_SigtermHold | None' = None):
-        restore_drivers(self.kl, self.hw.rail, after=after, banner=banner, hold=hold)
+        return restore_drivers(self.kl, self.hw.rail, after=after, banner=banner,
+                               hold=hold, guard=self.guard)
 
 
 def measure_combo(hw: Hardware, ds: Dataset, args, combo: tmc.Chopper, speeds: 'list[int]',
                   iterations: int, first_iteration: int, travel: float, accel: float,
-                  done: set, motion: ForceMove, pending: 'dict | None' = None
+                  done: set, motion: ForceMove, pending: 'dict | None' = None,
+                  *, iteration_slots: 'list[int] | None' = None,
+                  phase: str = 'search',
+                  recheck_slots: 'set[int] | None' = None
                   ) -> 'tuple[int, int, list[float], int]':
     """Count individual new moves, but score only complete forward/return pairs.
     A resumed search can finish a pair whose first good move is in pending."""
+    check = getattr(getattr(motion, 'guard', None), 'check', None)
+    if check is not None:
+        check()
+    if hw is not None and hasattr(hw.kl, 'is_printing'):
+        refuse_if_printing(hw.kl)
     set_rail_fields(hw.kl, hw, combo.fields())
     ok = failed = clicks = 0
     magnitudes = []
+    slots = (iteration_slots if iteration_slots is not None
+             else range(first_iteration, first_iteration + iterations))
     for speed in speeds:
-        for iteration in range(first_iteration, first_iteration + iterations):
+        for iteration in slots:
             pair = []
             for direction in (1, -1):
                 mid = measurement_id(combo, speed, iteration, direction)
@@ -1832,8 +2361,14 @@ def measure_combo(hw: Hardware, ds: Dataset, args, combo: tmc.Chopper, speeds: '
                     if pending and mid in pending:
                         pair.append(pending[mid]['score'])
                     continue
-                record = run_measurement(hw, ds, args, combo, speed, iteration, direction,
-                                         travel, accel, motion)
+                prev_phase = getattr(ds, '_move_phase', None)
+                ds._move_phase = ('recheck' if (recheck_slots and iteration in recheck_slots)
+                                  else phase)
+                try:
+                    record = run_measurement(hw, ds, args, combo, speed, iteration, direction,
+                                             travel, accel, motion)
+                finally:
+                    ds._move_phase = prev_phase
                 if record['status'] != 'ok':
                     failed += 1
                 elif not valid_score(record.get('score')):
@@ -1912,20 +2447,25 @@ def back_to_back(hw: Hardware, ds: Dataset, args, combos: 'list[tmc.Chopper]',
     the mean magnitude, the clicks and the score with the audible and the click penalties
     but without the ranking's tie-breaker (tmc.edge_penalty), or nothing when a move
     failed; and the counts."""
+    from .dataset import active_iteration_slots, retired_iteration_set
     from .search import heard_score
     hearing = tmc.Hearing.of(args)
-    taken = [record.get('iteration', 0) for record in ds.records()
-             if record.get('kind') == 'move' and tmc.Chopper(
-                 record['tbl'], record['toff'], record['hstrt'], record['hend'],
-                 record.get('tpfd')) in combos]
-    first = max([args.iterations + VALIDATE_EXTRA_ITERATIONS] + [i + 1 for i in taken])
+    manifest = ds.manifest() if hasattr(ds, 'manifest') else {}
+    raw_floor = manifest.get('validation_final_floor')
+    floor = raw_floor if type(raw_floor) is int else 0
+    retired = retired_iteration_set(manifest)
+    active_slots = active_iteration_slots(args.iterations + VALIDATE_EXTRA_ITERATIONS, retired)
+    active_floor = (max(active_slots) + 1) if active_slots else 0
+    taken = [record['iteration'] for record in ds.records()
+             if record.get('kind') == 'move' and type(record.get('iteration')) is int]
+    first = max([active_floor, floor] + [i + 1 for i in taken])
     ok = failed = 0
     for index in range(BACK_TO_BACK_ROUNDS):
         for speed in speeds:
             for combo in round_order(combos, index):
                 combo_ok, combo_failed, _, _ = measure_combo(
                     hw, ds, args, combo, [speed], 1, first + index, travel, accel, done,
-                    motion)
+                    motion, phase='final')
                 ok += combo_ok
                 failed += combo_failed
     measured = {record['id']: record for record in ds.records() if record.get('kind') == 'move'}
@@ -2106,15 +2646,19 @@ def report_winner(hw: Hardware, ds: Dataset, args, screen: Screen, top: int,
 
 def run_grid(kl: Klippy, hw: Hardware, ds: Dataset, args, plan, travel: float, accel: float,
              done: set, motion: ForceMove, screen: Screen) -> 'tuple[int, int]':
+    from .dataset import active_iteration_slots, retired_iteration_set
     ok = failed = 0
     pending = ds.pending_moves() if done else {}
+    retired = retired_iteration_set(ds.manifest()) if hasattr(ds, 'manifest') else set()
+    search_slots = active_iteration_slots(args.iterations, retired)
     started = time.monotonic()
     for index, (combo, speed) in enumerate(plan, 1):
         if all(measurement_id(combo, speed, i, d) in done
-               for i in range(args.iterations) for d in (1, -1)):
+               for i in search_slots for d in (1, -1)):
             continue
         combo_ok, combo_failed, magnitudes, clicks = measure_combo(
-            hw, ds, args, combo, [speed], args.iterations, 0, travel, accel, done, motion, pending)
+            hw, ds, args, combo, [speed], args.iterations, 0, travel, accel, done, motion,
+            pending, **({'iteration_slots': search_slots} if retired else {}))
         ok += combo_ok
         failed += combo_failed
         if magnitudes:
@@ -2148,9 +2692,13 @@ def validate_top(hw: Hardware, ds: Dataset, args, speeds: 'list[int]', travel: f
     only from the validated set.
     """
     from .analyze import aggregate, rank
+    from .dataset import active_iteration_slots, retired_iteration_set
     space = tmc.Space.of(args, hw.driver)
     hearing = tmc.Hearing.of(args)
     val_limit = args.iterations + VALIDATE_EXTRA_ITERATIONS
+    retired = retired_iteration_set(ds.manifest()) if hasattr(ds, 'manifest') else set()
+    all_val_slots = active_iteration_slots(val_limit, retired)
+    extra_val_slots = all_val_slots[args.iterations:]
     max_validated = MAX_VALIDATE_ROUNDS * max(args.validate, 0)
     ok = failed = 0
     # Include the search moves just taken, so only missing moves are repeated.
@@ -2159,11 +2707,12 @@ def validate_top(hw: Hardware, ds: Dataset, args, speeds: 'list[int]', travel: f
 
     def combo_complete(combo: tmc.Chopper) -> bool:
         return all(measurement_id(combo, speed, i, d) in done
-                   for speed in speeds for i in range(args.iterations, val_limit) for d in (1, -1))
+                   for speed in speeds for i in extra_val_slots for d in (1, -1))
 
     raw_rounds = ds.manifest().get('validation_rounds') if hasattr(ds, 'manifest') else None
+    has_saved_rounds = isinstance(raw_rounds, list)
     stored_rounds = []
-    if isinstance(raw_rounds, list):
+    if has_saved_rounds:
         for entry in raw_rounds:
             if isinstance(entry, list):
                 parsed = []
@@ -2173,13 +2722,35 @@ def validate_top(hw: Hardware, ds: Dataset, args, speeds: 'list[int]', travel: f
                             combo = tmc.Chopper(**fields)
                         except TypeError:
                             continue
-                        if not space.outside(combo) and not hearing.skips(combo, hw.driver):
+                        if (tmc.validate(combo, hw.driver) is None
+                                and not space.outside(combo)
+                                and not hearing.skips(combo, hw.driver)):
                             parsed.append(combo)
                 if parsed:
                     stored_rounds.append(parsed)
 
-    ranked = rank(aggregate(ds, False, args.trim), hw.driver, hearing, space)
-    validated = {entry['chopper'] for entry in ranked if combo_complete(entry['chopper'])}
+    ranked = rank(aggregate(ds, False, args.trim, max_iterations=val_limit),
+                  hw.driver, hearing, space)
+    if has_saved_rounds:
+        validated = {combo for r in stored_rounds for combo in r if combo_complete(combo)}
+    else:
+        validated = {entry['chopper'] for entry in ranked if combo_complete(entry['chopper'])}
+
+    raw_finalist = ds.manifest().get('validation_finalist') if hasattr(ds, 'manifest') else None
+    saved_finalist = None
+    if isinstance(raw_finalist, dict):
+        try:
+            candidate = tmc.Chopper(**raw_finalist)
+        except TypeError:
+            candidate = None
+        if (candidate is not None
+                and all(type(v) is int for v in candidate.fields().values())
+                and (space.tpfd is None) == (candidate.tpfd is None)
+                and tmc.validate(candidate, hw.driver) is None
+                and not space.outside(candidate)
+                and not hearing.skips(candidate, hw.driver)
+                and combo_complete(candidate)):
+            saved_finalist = candidate
 
     def measure_round(round_combos: 'list[tmc.Chopper]') -> bool:
         nonlocal ok, failed
@@ -2195,14 +2766,16 @@ def validate_top(hw: Hardware, ds: Dataset, args, speeds: 'list[int]', travel: f
                 break
             combo_ok, combo_failed, _, _ = measure_combo(
                 hw, ds, args, combo, speeds, val_limit, 0,
-                travel, accel, done, motion, pending_moves)
+                travel, accel, done, motion, pending_moves,
+                recheck_slots=set(extra_val_slots),
+                **({'iteration_slots': all_val_slots} if retired else {}))
             ok += combo_ok
             failed += combo_failed
             if combo_failed:
                 print('Could not finish the repeat measurements for %s' % combo.label())
                 return False
             for speed in speeds:
-                for i in range(args.iterations, val_limit):
+                for i in extra_val_slots:
                     for d in (1, -1):
                         done.add(measurement_id(combo, speed, i, d))
             validated.add(combo)
@@ -2212,28 +2785,33 @@ def validate_top(hw: Hardware, ds: Dataset, args, speeds: 'list[int]', travel: f
         if not measure_round(round_combos):
             return ok, failed, None, {}
 
-    if stored_rounds:
-        rounds_used = min(len(stored_rounds), MAX_VALIDATE_ROUNDS)
-    elif validated and args.validate > 0:
-        rounds_used = min(MAX_VALIDATE_ROUNDS, math.ceil(len(validated) / args.validate))
+    if saved_finalist is not None and saved_finalist in validated:
+        winner = saved_finalist
     else:
-        rounds_used = 0
+        if has_saved_rounds or stored_rounds:
+            rounds_used = min(len(stored_rounds), MAX_VALIDATE_ROUNDS)
+        elif validated and args.validate > 0:
+            rounds_used = min(MAX_VALIDATE_ROUNDS, math.ceil(len(validated) / args.validate))
+        else:
+            rounds_used = 0
 
-    while rounds_used < MAX_VALIDATE_ROUNDS:
-        ranked = rank(aggregate(ds, False, args.trim), hw.driver, hearing, space)
-        budget = max(0, max_validated - len(validated))
-        pending = [entry['chopper'] for entry in ranked[:args.validate]
-                   if entry['chopper'] not in validated][:budget]
-        if not pending:
-            break
-        stored_rounds.append(pending)
-        if hasattr(ds, 'update_manifest'):
-            ds.update_manifest(validation_rounds=[[c.fields() for c in r] for r in stored_rounds])
-        rounds_used += 1
-        if not measure_round(pending):
-            return ok, failed, None, {}
-    ranked = rank(aggregate(ds, False, args.trim), hw.driver, hearing, space)
-    winner = next((entry['chopper'] for entry in ranked if entry['chopper'] in validated), None)
+        while rounds_used < MAX_VALIDATE_ROUNDS:
+            ranked = rank(aggregate(ds, False, args.trim, max_iterations=val_limit),
+                          hw.driver, hearing, space)
+            budget = max(0, max_validated - len(validated))
+            pending = [entry['chopper'] for entry in ranked[:args.validate]
+                       if entry['chopper'] not in validated][:budget]
+            if not pending:
+                break
+            stored_rounds.append(pending)
+            if hasattr(ds, 'update_manifest'):
+                ds.update_manifest(validation_rounds=[[c.fields() for c in r] for r in stored_rounds])
+            rounds_used += 1
+            if not measure_round(pending):
+                return ok, failed, None, {}
+        ranked = rank(aggregate(ds, False, args.trim, max_iterations=val_limit),
+                      hw.driver, hearing, space)
+        winner = next((entry['chopper'] for entry in ranked if entry['chopper'] in validated), None)
     rounds = {}
     if winner is not None:
         rivals, left_out = block_rivals(hw, args)
@@ -2244,6 +2822,8 @@ def validate_top(hw: Hardware, ds: Dataset, args, speeds: 'list[int]', travel: f
                   'checked against them' % (' ' + current.label() if current else '', left_out))
         combos = list(dict.fromkeys([winner] + rivals))
         if len(combos) > 1:
+            if hasattr(ds, 'update_manifest'):
+                ds.update_manifest(validation_finalist=winner.fields())
             print('Measuring %s back to back, %d rounds: the gain is counted on these moves'
                   % (' / '.join(combo.label() for combo in combos), BACK_TO_BACK_ROUNDS))
             rounds, block_ok, block_failed = back_to_back(hw, ds, args, combos, speeds, travel,
@@ -2301,17 +2881,20 @@ def run_descent(hw: Hardware, ds: Dataset, args, space: tmc.Space,
                 speeds: 'list[int]', travel: float, accel: float, done: set,
                 motion: ForceMove, screen: Screen, estimate: 'int | None' = None,
                 saved_start: 'tmc.Chopper | None' = None) -> 'tuple[int, int]':
+    from .dataset import active_iteration_slots, retired_iteration_set
     from .search import dataset_history, multi_start_descent, seed_start
 
     stats = {'ok': 0, 'failed': 0, 'candidates': 0}
     hearing = tmc.Hearing.of(args)
     stock = tmc.stock_chopper(hw.driver, space.tpfd is not None)
+    retired = retired_iteration_set(ds.manifest()) if hasattr(ds, 'manifest') else set()
+    search_slots = active_iteration_slots(args.iterations, retired)
     history = dataset_history(ds, hw.driver, max_iterations=args.iterations)
     pending = ds.pending_moves() if done else {}
 
     cache = {combo: measured.score(combo, hw.driver, hearing) for combo, measured in history.items()
              if all(measurement_id(combo, speed, i, d) in done for speed in speeds
-                    for i in range(args.iterations) for d in (1, -1))}
+                    for i in search_slots for d in (1, -1))}
     if cache:
         print('Resuming: %d candidates already measured' % len(cache))
 
@@ -2322,7 +2905,8 @@ def run_descent(hw: Hardware, ds: Dataset, args, space: tmc.Space,
             cache[combo] = float('inf')
             return cache[combo]
         combo_ok, combo_failed, magnitudes, combo_clicks = measure_combo(
-            hw, ds, args, combo, speeds, args.iterations, 0, travel, accel, done, motion, pending)
+            hw, ds, args, combo, speeds, args.iterations, 0, travel, accel, done, motion,
+            pending, **({'iteration_slots': search_slots} if retired else {}))
         stats['ok'] += combo_ok
         stats['failed'] += combo_failed
         measured = history[combo]
@@ -2389,8 +2973,288 @@ def refuse_other_motion(stored: dict, run: dict):
                          % (stored['driver'], run['driver']))
 
 
+def _check_tpfd_resume(stored: dict, run: dict, *, has_moves: bool = False):
+    driver_name = run.get('driver') or stored.get('driver')
+    driver = tmc.DRIVERS.get(driver_name) if isinstance(driver_name, str) else None
+    if driver is None or not driver.has_tpfd:
+        return
+    stored_ranges = stored.get('ranges')
+    run_ranges = run.get('ranges')
+    if isinstance(stored_ranges, dict) and isinstance(run_ranges, dict):
+        old_swept = stored_ranges.get('tpfd') is not None
+        new_swept = run_ranges.get('tpfd') is not None
+        if old_swept != new_swept:
+            raise SystemExit('refusing to resume: dataset %s TPFD, this run %s TPFD; '
+                             'start a new dataset without DATASET='
+                             % ('swept' if old_swept else 'kept fixed',
+                                'sweeps' if new_swept else 'keeps fixed'))
+        if new_swept:
+            return
+    confirmed = stored.get('confirmed_rail_tpfd')
+    if has_moves:
+        steppers = measured_steppers(stored)
+        if (not isinstance(confirmed, dict)
+                or set(confirmed) != set(steppers)
+                or any(type(v) is not int for v in confirmed.values())):
+            raise SystemExit('refusing to resume: dataset does not confirm post-homing '
+                             'fixed TPFD for %s; start a new dataset without DATASET='
+                             % ', '.join(steppers))
+    if len(measured_steppers(run)) > 1 or len(measured_steppers(stored)) > 1:
+        if not (isinstance(stored.get('rail_tpfd'), dict) and isinstance(run.get('rail_tpfd'), dict)):
+            raise SystemExit('refusing to resume: dataset does not record fixed TPFD for every '
+                             'driver on the axis; start a new dataset without DATASET=')
+    if (stored.get('autotune') or run.get('autotune')) and not isinstance(stored.get('rail_tpfd'), dict):
+        raise SystemExit('refusing to resume: dataset does not record live fixed TPFD under '
+                         'klipper_tmc_autotune; start a new dataset without DATASET=')
+    recorded = confirmed if isinstance(confirmed, dict) else stored.get('rail_tpfd')
+    if isinstance(recorded, dict) and isinstance(run.get('rail_tpfd'), dict):
+        if recorded != run['rail_tpfd']:
+            raise SystemExit('refusing to resume: fixed driver TPFD changed (%s vs %s); '
+                             'start a new dataset without DATASET='
+                             % (recorded, run['rail_tpfd']))
+        return
+    old_base = stored.get('baseline_registers')
+    new_base = run.get('baseline_registers')
+    if isinstance(old_base, dict) and isinstance(new_base, dict):
+        old_tpfd = old_base.get('tpfd', driver.default.tpfd)
+        new_tpfd = new_base.get('tpfd', driver.default.tpfd)
+        if old_tpfd != new_tpfd:
+            raise SystemExit('refusing to resume: fixed driver TPFD was %s, now %s; '
+                             'start a new dataset without DATASET=' % (old_tpfd, new_tpfd))
+
+
+def check_dataset_tpfd_records(ds: Dataset, space: tmc.Space, driver: tmc.Driver):
+    if not driver.has_tpfd:
+        return
+    want_tpfd = space.tpfd is not None
+    for row in ds.moves():
+        if (row.get('tpfd') is not None) != want_tpfd:
+            raise SystemExit('refusing to resume: dataset records do not match current TPFD mode; '
+                             'start a new dataset without DATASET=')
+
+
+def resolve_resumed_validation_rounds(ds: Dataset, previous: dict, driver: tmc.Driver,
+                                      space: tmc.Space, hearing: tmc.Hearing, speeds: 'list[int]',
+                                      args, done: set) -> 'list[list[dict]] | None':
+    from collections import defaultdict
+    import statistics as _stats
+    from .analyze import rank
+    from .dataset import active_iteration_slots, move_combo, retired_iteration_set
+
+    val_limit = args.iterations + VALIDATE_EXTRA_ITERATIONS
+    retired = retired_iteration_set(previous)
+    all_val_slots = active_iteration_slots(val_limit, retired)
+    search_set = set(all_val_slots[:args.iterations])
+    extra_set = set(all_val_slots[args.iterations:])
+
+    def combo_complete(combo: tmc.Chopper) -> bool:
+        return all(measurement_id(combo, speed, i, d) in done
+                   for speed in speeds for i in extra_set for d in (1, -1))
+
+    ranking_rows = [r for r in ds.ranking_moves() if r.get('iteration') not in retired]
+    search_combos = {move_combo(r) for r in ranking_rows if r['iteration'] in search_set}
+
+    if 'validation_rounds' in previous:
+        raw_rounds = previous.get('validation_rounds')
+        round_cap = max(args.validate, previous.get('validate') or 0)
+        if (not isinstance(raw_rounds, list) or not 0 <= len(raw_rounds) <= MAX_VALIDATE_ROUNDS
+                or round_cap <= 0):
+            raise SystemExit('Invalid saved validation_rounds in %s. '
+                             'Start a new dataset without DATASET=.' % ds.manifest_path)
+        if not raw_rounds:
+            return []
+        seen = set()
+        validated_rounds = []
+        for entry in raw_rounds:
+            if not isinstance(entry, list) or not 1 <= len(entry) <= round_cap:
+                raise SystemExit('Invalid saved validation_rounds in %s. '
+                                 'Start a new dataset without DATASET=.' % ds.manifest_path)
+            parsed = []
+            for fields in entry:
+                if not isinstance(fields, dict) or not set(fields) <= {'tbl', 'toff', 'hstrt', 'hend', 'tpfd'}:
+                    raise SystemExit('Invalid saved validation_rounds in %s. '
+                                     'Start a new dataset without DATASET=.' % ds.manifest_path)
+                try:
+                    combo = tmc.Chopper(**fields)
+                except TypeError:
+                    raise SystemExit('Invalid saved validation_rounds in %s. '
+                                     'Start a new dataset without DATASET=.' % ds.manifest_path) from None
+                if (any(type(v) is not int for v in combo.fields().values())
+                        or (space.tpfd is None) != (combo.tpfd is None)
+                        or tmc.validate(combo, driver) is not None
+                        or space.outside(combo) is not None
+                        or hearing.skips(combo, driver)
+                        or combo not in search_combos
+                        or combo in seen):
+                    raise SystemExit('Invalid saved validation_rounds in %s. '
+                                     'Start a new dataset without DATASET=.' % ds.manifest_path)
+                seen.add(combo)
+                parsed.append(combo.fields())
+            validated_rounds.append(parsed)
+        return validated_rounds
+
+    usable, _ = ds._usable_records()
+    val_rows = [r for r in usable if r.get('kind') == 'move'
+                and r.get('iteration', -1) in extra_set]
+    if not val_rows:
+        return None
+
+    extra_combos = {move_combo(r) for r in val_rows}
+    val_n = previous.get('validate') if type(previous.get('validate')) is int else args.validate
+    if not val_n or val_n <= 0:
+        raise SystemExit('Cannot reproduce the interrupted validation round in %s. '
+                         'Start a new dataset without DATASET=.' % ds.root)
+    max_val = MAX_VALIDATE_ROUNDS * val_n
+    sim_validated = set()
+    reconstructed = []
+    allowed_set = search_set | extra_set
+
+    def aggregate_visible() -> 'list[dict]':
+        groups = defaultdict(list)
+        clicks = defaultdict(int)
+        for row in ranking_rows:
+            if row.get('iteration') not in allowed_set:
+                continue
+            combo = move_combo(row)
+            if row['iteration'] in search_set or combo in sim_validated:
+                groups[combo].append(row['score']['median_magnitude'])
+                clicks[combo] += row['score'].get('clicks', 0)
+        return [{'chopper': combo, 'magnitude': _stats.mean(vals),
+                 'spread': max(vals) - min(vals), 'n': len(vals), 'clicks': clicks[combo]}
+                for combo, vals in groups.items()]
+
+    for _ in range(MAX_VALIDATE_ROUNDS):
+        ranked_k = rank(aggregate_visible(), driver, hearing, space)
+        budget = max(0, max_val - len(sim_validated))
+        pending_k = [e['chopper'] for e in ranked_k[:val_n] if e['chopper'] not in sim_validated][:budget]
+        if not pending_k:
+            break
+        reconstructed.append(pending_k)
+        if all(combo_complete(c) for c in pending_k):
+            sim_validated.update(pending_k)
+        else:
+            break
+
+    covered = {c for r in reconstructed for c in r}
+    ok = bool(reconstructed) and extra_combos <= covered
+    if ok and not all(combo_complete(c) for c in reconstructed[-1]):
+        last_round = reconstructed[-1]
+        first_inc = next(idx for idx, c in enumerate(last_round) if not combo_complete(c))
+        if set(last_round[first_inc + 1:]) & extra_combos:
+            ok = False
+    if not ok:
+        raise SystemExit('Cannot reproduce the interrupted validation round in %s. '
+                         'Start a new dataset without DATASET=.' % ds.root)
+    return [[c.fields() for c in r] for r in reconstructed]
+
+
+def _verify_post_wake_fixed_tpfd(kl: Klippy, hw: Hardware) -> 'dict[str, int]':
+    rail_tpfd = {}
+    for drive in hw.rail:
+        configured = (drive.baseline or {}).get('tpfd', drive.driver.default.tpfd)
+        if drive.autotune is None and drive.settled:
+            live = live_chopper(kl, drive.stepper, drive.driver)
+            if live is None:
+                raise RunStopped('Check DUMP_TMC on %s. Cannot confirm fixed TPFD after '
+                                 'enabling the motor.' % drive.stepper)
+            if live['tpfd'] != configured:
+                raise RunStopped('Check motor %s (%s): homing or motor enable changed TPFD '
+                                 'to %d (configured TPFD=%d). Update driver_TPFD in your '
+                                 'config or pass TPFD= to sweep it.'
+                                 % (hw.motor, drive.stepper, live['tpfd'], configured))
+        rail_tpfd[drive.stepper] = configured
+    return rail_tpfd
+
+
+def resolve_resumed_validation_finalist(ds: Dataset, previous: dict, hw: Hardware,
+                                        space: tmc.Space, hearing: tmc.Hearing,
+                                        speeds: 'list[int]', args, done: set,
+                                        resumed_rounds: 'list[list[dict]] | None') -> 'dict | None':
+    from .analyze import aggregate, rank
+    from .dataset import (_valid_coordinates, active_iteration_slots, move_combo,
+                          retired_iteration_set)
+
+    driver = hw.driver
+    val_limit = args.iterations + VALIDATE_EXTRA_ITERATIONS
+    retired = retired_iteration_set(previous)
+    pre_final_slots = active_iteration_slots(val_limit, retired)
+    pre_final_set = set(pre_final_slots)
+    active_floor = (max(pre_final_slots) + 1) if pre_final_slots else val_limit
+
+    def combo_complete(combo: tmc.Chopper) -> bool:
+        return all(measurement_id(combo, speed, i, d) in done
+                   for speed in speeds for i in pre_final_slots for d in (1, -1))
+
+    if 'validation_finalist' not in previous:
+        if previous.get('validation_rounds') == []:
+            return None
+        raw_floor = previous.get('validation_final_floor')
+        floor = max(active_floor, raw_floor) if type(raw_floor) is int else active_floor
+        records = ds.records()
+        last_pre_final = -1
+        for idx, row in enumerate(records):
+            if (row.get('kind') == 'move' and type(row.get('iteration')) is int
+                    and row['iteration'] in pre_final_set):
+                last_pre_final = idx
+        final_records = [r for r in records[last_pre_final + 1:]
+                         if r.get('kind') == 'move'
+                         and type(r.get('iteration')) is int
+                         and r['iteration'] >= floor]
+        if not final_records:
+            return None
+        validated_set = ({tmc.Chopper(**fields) for r in resumed_rounds for fields in r}
+                         if resumed_rounds else set())
+        if (not validated_set
+                or not all(combo_complete(c) for c in validated_set)
+                or not all(_valid_coordinates(r, previous)
+                           and all(type(v) is int for v in move_combo(r).fields().values())
+                           for r in final_records)):
+            raise SystemExit('Cannot reproduce the interrupted final comparison in %s. '
+                             'Start a new dataset without DATASET=.' % ds.root)
+        pre_final = aggregate(ds, False, args.trim, max_iterations=val_limit)
+        ranked_pre = rank(pre_final, driver, hearing, space)
+        winner = next((e['chopper'] for e in ranked_pre if e['chopper'] in validated_set), None)
+        rivals, _ = block_rivals(hw, args)
+        combos = list(dict.fromkeys([winner] + rivals)) if winner is not None else []
+        managed_unknown = (any(d.autotune is not None for d in hw.rail)
+                           and not isinstance(previous.get('descent_managed'), dict))
+        allowed = set(combos)
+        observed = {move_combo(r) for r in final_records}
+        extra_ok = managed_unknown and len(observed - allowed) <= 1
+        if (winner is None or len(combos) <= 1
+                or move_combo(final_records[0]) != winner
+                or not (observed <= allowed or extra_ok)):
+            raise SystemExit('Cannot reproduce the interrupted final comparison in %s. '
+                             'Start a new dataset without DATASET=.' % ds.root)
+        return winner.fields()
+
+    raw = previous.get('validation_finalist')
+    if not isinstance(raw, dict) or not set(raw) <= {'tbl', 'toff', 'hstrt', 'hend', 'tpfd'}:
+        raise SystemExit('Invalid saved validation_finalist in %s. '
+                         'Start a new dataset without DATASET=.' % ds.manifest_path)
+    try:
+        combo = tmc.Chopper(**raw)
+    except TypeError:
+        raise SystemExit('Invalid saved validation_finalist in %s. '
+                         'Start a new dataset without DATASET=.' % ds.manifest_path) from None
+    complete = combo_complete(combo)
+    in_rounds = (not resumed_rounds
+                 or combo in {tmc.Chopper(**fields) for r in resumed_rounds for fields in r})
+    if (any(type(v) is not int for v in combo.fields().values())
+            or (space.tpfd is None) != (combo.tpfd is None)
+            or tmc.validate(combo, driver) is not None
+            or space.outside(combo) is not None
+            or hearing.skips(combo, driver)
+            or not complete
+            or not in_rounds):
+        raise SystemExit('Invalid saved validation_finalist in %s. '
+                         'Start a new dataset without DATASET=.' % ds.manifest_path)
+    return combo.fields()
+
+
 def check_resume(manifest: dict, speeds: 'list[int]', accel: float, measure_time: float,
-                 autotune: 'str | None' = None, run: 'dict | None' = None):
+                 autotune: 'str | None' = None, run: 'dict | None' = None, *,
+                 has_moves: bool = False):
     """A resumed run must measure under the same physical conditions as the recorded one,
     or the aggregate would silently mix incomparable magnitudes under one combo key: the
     same drivers moved the same way (refuse_other_motion), and klipper_tmc_autotune's
@@ -2401,6 +3265,7 @@ def check_resume(manifest: dict, speeds: 'list[int]', accel: float, measure_time
                          'Please start a new dataset without DATASET=')
     if run is not None:
         refuse_other_motion(manifest, run)
+        _check_tpfd_resume(manifest, run, has_moves=has_moves)
     mismatched = [
         '%s: dataset %s vs current %s' % (key, stored, current)
         for key, stored, current in (('speeds', manifest.get('speeds'), speeds),
@@ -2475,14 +3340,14 @@ def worth_saving(settings: dict, manifests: 'list[dict]', mk) -> 'list[dict]':
     Klipper may run them from an old copy it read, and then a save still has to write them.
     Files Moonraker does not give leave the config Klipper loaded to judge by: the run is
     over, and its result is in the dataset."""
-    from .analyze import configured, stays
+    from .analyze import AmbiguousConfig, ConfigParseError, configured, stays
     from .moonraker import MoonrakerError
 
     def stay(manifest: dict) -> bool:
         steppers = measured_steppers(manifest)
         try:
             return stays(mk, settings, manifest['driver'], steppers, manifest['winner'])
-        except MoonrakerError as failure:
+        except (MoonrakerError, AmbiguousConfig, ConfigParseError) as failure:
             print('%s. The tool checks what is left to save against the config Klipper loaded, '
                   'not against the config files Klipper reads at its next start' % failure)
             return all(configured(settings, manifest['driver'], stepper, manifest['winner'])
@@ -2515,13 +3380,18 @@ def planned_moves(hw: Hardware, args, candidates: int, speeds: 'list[int]') -> i
     return iterations * len(speeds) * 2
 
 
-def extra_moves_on_resume(ds: Dataset, args, plan, done: set, space: tmc.Space) -> int:
+def extra_moves_on_resume(ds: Dataset, args, plan, done: set, space: tmc.Space,
+                          retired: 'set[int] | None' = None) -> int:
     """STATUS counts every move in the dataset, including those outside the new plan."""
+    from .dataset import active_iteration_slots, retired_iteration_set
     old = (r for r in ds.records() if r.get('kind') == 'move')
     if args.search == 'grid' and not args.validate:
+        retired_set = (retired if retired is not None
+                       else (retired_iteration_set(ds.manifest()) if hasattr(ds, 'manifest') else set()))
+        search_slots = active_iteration_slots(args.iterations, retired_set)
         # A fixed grid only reuses exact IDs. SKIP_AUDIBLE and ITERATIONS can change.
         reused = sum(measurement_id(combo, speed, i, d) in done
-                     for combo, speed in plan for i in range(args.iterations) for d in (1, -1))
+                     for combo, speed in plan for i in search_slots for d in (1, -1))
         return sum(1 for _ in old) - reused
     return sum(1 for r in old if not valid_move(r) or space.outside(
         tmc.Chopper(r['tbl'], r['toff'], r['hstrt'], r['hend'], r.get('tpfd'))))
@@ -2585,6 +3455,7 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
 
     refuse_if_printing(kl)
     refuse_live_changes(kl, hw)
+    _read_managed_tpfd_before_motion(kl, hw, space)
     if not args.csv:
         kl.subscribe_accel(hw.accel_chip)
 
@@ -2597,6 +3468,7 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
         'klippy_socket': kl.path,
         'klipper_version': kl.info().get('software_version'),
         'capture': args.source,
+        'raw': bool(args.raw),
         'axis': args.axis,
         'stepper': hw.stepper,
         'driver': hw.driver.name,
@@ -2623,82 +3495,254 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
     if hasattr(args, 'tune_scan') and not hw.twins and hw.autotune is None:
         from .verify import tune_context
         manifest['verification'] = tune_context(kl, kl.settings(), args.axis, args.tune_scan)
-    ds = Dataset.create(root, manifest)
-    done = set()
-    saved_start = None
-    if resuming:
-        previous = ds.manifest()
-        check_resume(previous, speeds, accel, args.measure_time,
-                     autotune_tag(hw.driver.name, hw.autotune), manifest)
-        check_motor_settings(previous, settings)
-        saved_start = resume_descent(ds, previous, manifest, hw.driver)
-        if 'autotune' not in previous:
-            # a dataset from before the tool recorded it: the rest is measured now
-            ds.update_manifest(autotune=autotune_tag(hw.driver.name, hw.autotune))
-        if previous.get('validate') and validation_incomplete(previous) and not args.validate:
-            raise SystemExit('resume with VALIDATE above 0 to finish the incomplete validation, '
-                             'or start a new dataset')
-        done = ds.done_ids()
-        n_moves += extra_moves_on_resume(ds, args, plan, done, space)
-        same_validation_basis = (
-            validation_incomplete(previous)
-            and all(previous.get(k) == manifest.get(k)
-                    for k in ('ranges', 'max_hysteresis', 'audible_khz', 'audible_weight',
-                              'skip_audible', 'trim', 'iterations')))
-        if not same_validation_basis:
-            ds.drop_manifest('validation_rounds')
-        # A stopped resume must not leave the previous winner available for saving.
-        ds.update_manifest(total_moves=n_moves, winner=None, kept=False, tune_comparison=None,
-                           final_rounds=None, descent_start=saved_start.fields() if saved_start else None,
-                           improvement=None, validate=args.validate,
-                           iterations=args.iterations, search=args.search,
-                           **hearing.manifest_fields(), **space.manifest_fields())
-    if done:
-        print('Resuming %s: %d measurements already present' % (root, len(done)))
-
-    # Screen asks Klipper first: a Stop there must not land between a rail's prepare and
-    # the way back
-    screen = Screen(kl, hw.display, popup)
-    # Even a grid without validation can be saved later. A killed run must
-    # remain ineligible if the printer never acknowledged the restore.
-    ds.update_manifest(cleanup_complete=False)
-    save_json(RESULTS_HOME / 'state.json', {args.axis: {}}, merge=True)
-    motion.prepare()
-    hold = _SigtermHold()
     try:
-        started = time.time()
-        # the noise floor: one motor's are off, a rail's hold (motion.standstill)
-        measure_baseline(hw, ds, args, done, *motion.standstill)
-        for drive in hw.rail:
-            enter_spreadcycle(kl, drive)
-        ds.update_manifest(forced_spreadcycle=any(drive.stealth for drive in hw.rail))
-        if args.search == 'descent':
-            ok, failed = run_descent(hw, ds, args, space, speeds, travel, accel, done,
-                                     motion, screen, estimate=None if resuming else candidates,
-                                     saved_start=saved_start)
-        else:
-            ok, failed = run_grid(kl, hw, ds, args, plan, travel, accel, done, motion, screen)
-        winner, rounds = None, {}
-        if args.validate and not failed:
-            extra_ok, extra_failed, winner, rounds = validate_top(
-                hw, ds, args, speeds, travel, accel, done, motion)
-            ok += extra_ok
-            failed += extra_failed
-        hold.hold()
-    finally:
-        motion.restore(ds.flush_raw, banner='Restoring baseline registers, homing', hold=hold)
+        ds = Dataset.create(root, manifest)
+        done = set()
+        had_moves = False
+        saved_start = None
+        if resuming:
+            previous = ds.manifest()
+            had_moves = bool(ds.moves())
+            check_resume(previous, speeds, accel, args.measure_time,
+                         autotune_tag(hw.driver.name, hw.autotune), manifest,
+                         has_moves=had_moves)
+            check_motor_settings(previous, settings)
+            check_dataset_tpfd_records(ds, space, hw.driver)
+            saved_start = resume_descent(ds, previous, manifest, hw.driver)
+            if previous.get('validate') and validation_incomplete(previous) and not args.validate:
+                raise SystemExit('resume with VALIDATE above 0 to finish the incomplete validation, '
+                                 'or start a new dataset')
+            done = ds.done_ids()
+            same_validation_basis = (
+                validation_incomplete(previous)
+                and all(previous.get(k) == manifest.get(k)
+                        for k in ('ranges', 'max_hysteresis', 'audible_khz', 'audible_weight',
+                                  'skip_audible', 'trim', 'iterations')))
+            resumed_rounds = None
+            resumed_finalist = None
+            if same_validation_basis and args.validate:
+                resumed_rounds = resolve_resumed_validation_rounds(
+                    ds, previous, hw.driver, space, hearing, speeds, args, done)
+                resumed_finalist = resolve_resumed_validation_finalist(
+                    ds, previous, hw, space, hearing, speeds, args, done, resumed_rounds)
+            from .dataset import active_iteration_slots, move_combo, retired_iteration_set
+            already_retired = set(retired_iteration_set(previous))
+            retired_iters = set(already_retired)
+            prior_rows = [r for r in ds.records()
+                          if r.get('kind') == 'move' and type(r.get('iteration')) is int
+                          and r['iteration'] >= 0]
+            prior_iters = [r['iteration'] for r in prior_rows]
+            if prior_iters:
+                unphased_rows = [r for r in prior_rows
+                                 if r.get('phase') not in ('search', 'recheck', 'final')]
+                all_phased = not unphased_rows
+                recomputing_basis = (not same_validation_basis or (args.validate and resumed_rounds is None))
+                prev_search_slots: 'set[int]' = set()
+                prev_extra_slots: 'set[int]' = set()
+                prev_ceiling = -1
+                prev_iter_count = previous.get('iterations')
+                if type(prev_iter_count) is int and prev_iter_count > 0:
+                    prev_extra = VALIDATE_EXTRA_ITERATIONS if previous.get('validate') else 0
+                    prev_slots = active_iteration_slots(prev_iter_count + prev_extra, already_retired)
+                    prev_search_slots = set(prev_slots[:prev_iter_count])
+                    prev_extra_slots = set(prev_slots[prev_iter_count:])
+                    prev_ceiling = max(prev_slots) if prev_slots else -1
 
-    if not failed and (winner is not None or (not args.validate and args.search == 'descent')):
-        report_winner(hw, ds, args, screen, max(10, args.validate), winner, rounds)
-    if not failed and (not args.validate or winner is not None):
-        ds.drop_manifest('validation_rounds')
-    ds.update_manifest(cleanup_complete=True)
-    print('Done in %dm: %d ok, %d failed -> %s' % ((time.time() - started) // 60, ok, failed, root))
-    if validation_incomplete(ds.manifest()):
-        reason = ('Motor %s validation incomplete. No registers recommended. '
-                  'Check the measurements and repeat the run.' % hw.motor)
-        print(reason)
-        if popup:
-            screen.final(reason, '%s incomplete' % hw.motor)
-        return 2, str(root)
-    return (0 if failed == 0 else 2), str(root)
+                newly_retired: 'set[int]' = set()
+                if recomputing_basis:
+                    marked_boundary = all_phased
+                    newly_retired |= {r['iteration'] for r in prior_rows if r.get('phase') == 'final'}
+                    prev_final = previous.get('final_rounds')
+                    if isinstance(prev_final, dict) and type(prev_final.get('first')) is int:
+                        newly_retired |= {i for i in prior_iters if i >= prev_final['first']}
+                        marked_boundary = True
+                    if type(previous.get('validation_final_floor')) is int:
+                        newly_retired |= {i for i in prior_iters if i >= previous['validation_final_floor']}
+                        marked_boundary = True
+                    if type(prev_iter_count) is int and prev_iter_count > 0:
+                        if not all_phased:
+                            newly_retired |= {i for i in prior_iters if i > prev_ceiling}
+                        marked_boundary = True
+                    if not marked_boundary and max(prior_iters) >= 1:
+                        raise SystemExit('Cannot separate earlier final-comparison moves from search '
+                                         'repeats in %s. Start a new dataset without DATASET=.'
+                                         % ds.root)
+                    retired_iters |= newly_retired
+
+                if unphased_rows and 'retired_iterations' not in previous:
+                    unphased_iters = [r['iteration'] for r in unphased_rows]
+                    final_boundary_slots = set(newly_retired)
+                    if not recomputing_basis:
+                        prev_final = previous.get('final_rounds')
+                        if isinstance(prev_final, dict) and type(prev_final.get('first')) is int:
+                            final_boundary_slots |= {i for i in unphased_iters if i >= prev_final['first']}
+                        if type(previous.get('validation_final_floor')) is int:
+                            final_boundary_slots |= {
+                                i for i in unphased_iters if i >= previous['validation_final_floor']}
+                        if prev_ceiling >= 0:
+                            final_boundary_slots |= {i for i in unphased_iters if i > prev_ceiling}
+                    seen_newly_retired = False
+                    seen_extra_slot = False
+                    seen_combo_iters: 'set[tuple]' = set()
+                    max_iter_by_key: 'dict[tuple, int]' = {}
+                    max_search_iter_by_key: 'dict[tuple, int]' = {}
+                    closed_search_keys: 'set[tuple]' = set()
+                    active_search_key = None
+                    search_ceiling = max(prev_search_slots) if prev_search_slots else -1
+                    ambiguous_history = False
+                    for r in unphased_rows:
+                        it = r['iteration']
+                        if it in final_boundary_slots:
+                            seen_newly_retired = True
+                            continue
+                        if it in already_retired:
+                            continue
+                        if seen_newly_retired:
+                            ambiguous_history = True
+                            break
+                        key = (move_combo(r), r.get('speed'))
+                        combo_iter = (*key, it)
+                        first_time = combo_iter not in seen_combo_iters
+                        if first_time:
+                            seen_combo_iters.add(combo_iter)
+                            if seen_extra_slot and it in prev_search_slots:
+                                ambiguous_history = True
+                                break
+                            prev_max = max_iter_by_key.get(key, -1)
+                            if it < prev_max:
+                                ambiguous_history = True
+                                break
+                            max_iter_by_key[key] = it
+                            if it in prev_search_slots:
+                                if key in closed_search_keys:
+                                    ambiguous_history = True
+                                    break
+                                if active_search_key is not None and active_search_key != key:
+                                    if max_search_iter_by_key.get(active_search_key, -1) < search_ceiling:
+                                        closed_search_keys.add(active_search_key)
+                                active_search_key = key
+                                if it > max_search_iter_by_key.get(key, -1):
+                                    max_search_iter_by_key[key] = it
+                        if it in prev_extra_slots:
+                            if (active_search_key is not None
+                                    and max_search_iter_by_key.get(active_search_key, -1) < search_ceiling):
+                                closed_search_keys.add(active_search_key)
+                            seen_extra_slot = True
+                    if ambiguous_history:
+                        raise SystemExit('Cannot separate earlier final-comparison moves from search '
+                                         'repeats in %s. Start a new dataset without DATASET=.'
+                                         % ds.root)
+            if 'autotune' not in previous:
+                # a dataset from before the tool recorded it: the rest is measured now
+                ds.update_manifest(autotune=autotune_tag(hw.driver.name, hw.autotune))
+            n_moves += extra_moves_on_resume(ds, args, plan, done, space, retired_iters)
+            if not args.validate:
+                ds.drop_manifest('validation_rounds', 'validation_finalist', 'validation_final_floor')
+            elif not same_validation_basis or resumed_rounds is None:
+                active_slots = active_iteration_slots(
+                    args.iterations + VALIDATE_EXTRA_ITERATIONS, retired_iters)
+                active_floor = (max(active_slots) + 1) if active_slots else (
+                    args.iterations + VALIDATE_EXTRA_ITERATIONS)
+                final_floor = max([active_floor] + [i + 1 for i in prior_iters])
+                ds.drop_manifest('validation_finalist')
+                ds.update_manifest(validation_rounds=[], validation_final_floor=final_floor)
+            else:
+                if 'validation_rounds' not in previous:
+                    ds.update_manifest(validation_rounds=resumed_rounds)
+                if resumed_finalist is None:
+                    ds.drop_manifest('validation_finalist')
+                elif 'validation_finalist' not in previous:
+                    ds.update_manifest(validation_finalist=resumed_finalist)
+            if space.tpfd is not None:
+                ds.drop_manifest('confirmed_rail_tpfd')
+            retired_update = (
+                {'retired_iterations': sorted(retired_iters)}
+                if (retired_iters or 'retired_iterations' in previous
+                    or (prior_iters and not all_phased))
+                else {}
+            )
+            raw_update = ({'raw': True}
+                          if args.raw and previous.get('raw') is not True else {})
+            # A stopped resume must not leave the previous winner available for saving.
+            ds.update_manifest(total_moves=n_moves, winner=None, kept=False, tune_comparison=None,
+                               final_rounds=None, descent_start=saved_start.fields() if saved_start else None,
+                               improvement=None, validate=args.validate,
+                               iterations=args.iterations, search=args.search,
+                               **raw_update, **retired_update,
+                               **hearing.manifest_fields(), **space.manifest_fields())
+        if done:
+            print('Resuming %s: %d measurements already present' % (root, len(done)))
+
+        # Screen asks Klipper first: a Stop there must not land between a rail's prepare and
+        # the way back
+        screen = Screen(kl, hw.display, popup)
+        # Even a grid without validation can be saved later. A killed run must
+        # remain ineligible if the printer never acknowledged the restore.
+        ds.update_manifest(cleanup_complete=False)
+        save_json(RESULTS_HOME / 'state.json', {args.axis: {}}, merge=True)
+        motion.prepare()
+        hold = _SigtermHold()
+        restored = False
+        try:
+            started = time.time()
+            # the noise floor: one motor's are off, a rail's hold (motion.standstill)
+            measure_baseline(hw, ds, args, done, *motion.standstill)
+            if hasattr(kl, 'is_printing'):
+                refuse_if_printing(kl)
+            for drive in hw.rail:
+                enter_spreadcycle(kl, drive)
+            if hw.driver.has_tpfd and space.tpfd is None:
+                live_rail_tpfd = _verify_post_wake_fixed_tpfd(kl, hw)
+                if resuming:
+                    _check_tpfd_resume(previous, dict(manifest, baseline_registers=hw.baseline,
+                                                      rail_tpfd=live_rail_tpfd),
+                                       has_moves=had_moves)
+                ds.update_manifest(baseline_registers=hw.baseline, rail_tpfd=live_rail_tpfd,
+                                   confirmed_rail_tpfd=live_rail_tpfd)
+            ds.update_manifest(forced_spreadcycle=any(drive.stealth for drive in hw.rail))
+            if args.search == 'descent':
+                ok, failed = run_descent(hw, ds, args, space, speeds, travel, accel, done,
+                                         motion, screen, estimate=None if resuming else candidates,
+                                         saved_start=saved_start)
+            else:
+                ok, failed = run_grid(kl, hw, ds, args, plan, travel, accel, done, motion, screen)
+            winner, rounds = None, {}
+            if args.validate and not failed:
+                extra_ok, extra_failed, winner, rounds = validate_top(
+                    hw, ds, args, speeds, travel, accel, done, motion)
+                ok += extra_ok
+                failed += extra_failed
+            hold.hold()
+        except BaseException:
+            hold.hold()
+            raise
+        finally:
+            hold.hold()
+            restored = motion.restore(ds.flush_raw, banner='Restoring baseline registers, homing', hold=hold)
+
+        if restored:
+            ds.finalize_raw_state(warn=True)
+        if restored and not failed and (winner is not None or (not args.validate and args.search == 'descent')):
+            report_winner(hw, ds, args, screen, max(10, args.validate), winner, rounds)
+        if restored and not failed and (not args.validate or winner is not None):
+            ds.drop_manifest('validation_rounds', 'validation_finalist', 'validation_final_floor')
+        if restored:
+            ds.update_manifest(cleanup_complete=True)
+        print('Done in %dm: %d ok, %d failed -> %s' % ((time.time() - started) // 60, ok, failed, root))
+        if validation_incomplete(ds.manifest()):
+            reason = ('Motor %s validation incomplete. No registers recommended. '
+                      'Check the measurements and repeat the run.' % hw.motor)
+            print(reason)
+            if popup:
+                screen.final(reason, '%s incomplete' % hw.motor)
+            return 2, str(root)
+        return (0 if failed == 0 else 2), str(root)
+    except OSError as error:
+        if not is_disk_write_error(error):
+            raise
+        from . import review
+        inv_warn = review.try_invalidate()
+        msg = format_disk_write_error(error, raw_hint=bool(args.raw))
+        if inv_warn:
+            msg = '%s (%s)' % (msg, inv_warn)
+        raise RunStopped(msg) from None

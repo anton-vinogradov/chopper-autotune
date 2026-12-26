@@ -163,7 +163,27 @@ def path() -> Path:
 def invalidate():
     # A new attempt can fail before it creates a dataset. The previous Save
     # button must not survive it, even when it is still the newest dataset.
-    path().unlink(missing_ok=True)
+    target = path()
+    try:
+        target.unlink(missing_ok=True)
+    except OSError as exc:
+        raise SystemExit(
+            'Cannot clear the previous Save confirmation (%s: %s). '
+            'Free disk space or remove %s before starting a new command.'
+            % (target, exc.strerror or exc, target)
+        ) from exc
+
+
+def try_invalidate() -> str:
+    """Best-effort invalidation during emergency rollback; returns a warning when unlink fails."""
+    target = path()
+    try:
+        target.unlink(missing_ok=True)
+        return ''
+    except OSError as exc:
+        return ('could not remove previous Save confirmation %s (%s); '
+                'do not run an older CHOPPER_SAVE REVIEW=... command'
+                % (target, exc.strerror or exc))
 
 
 def _code(parts: list) -> str:
@@ -228,11 +248,12 @@ def motor_value(key: str, value):
 def check_config(manifest: dict, settings: dict):
     """Check both the loaded settings and the files Klipper will read at restart.
     The latter contain strings and omit default options."""
-    from .analyze import configured, save_refusal
+    from .analyze import configured, fixed_tpfd_refusal, save_refusal
     from .collect import driver_config, driver_of
     driver = manifest['driver']
     steppers = dataset.measured_steppers(manifest)
-    reason = save_refusal(settings, driver, *steppers, fields=manifest['winner'])
+    reason = (save_refusal(settings, driver, *steppers, fields=manifest['winner'])
+              or fixed_tpfd_refusal(manifest, manifest.get('winner'), settings))
     if reason:
         raise SystemExit(reason)
     recorded = dataset.recorded_motor_settings(manifest)
@@ -292,6 +313,12 @@ def consume_record(record: dict, stale: str, file: Path | None = None):
         file.unlink()
     except FileNotFoundError:
         raise SystemExit(stale) from None
+    except OSError as exc:
+        raise SystemExit(
+            'Cannot clear the confirmation (%s: %s). '
+            'Free disk space or remove %s before continuing.'
+            % (file, exc.strerror or exc, file)
+        ) from exc
 
 
 def confirm(token: str | None, motors: str, items: list) -> ReviewedSave:

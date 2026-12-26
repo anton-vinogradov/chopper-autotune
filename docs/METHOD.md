@@ -37,7 +37,7 @@ By default `CHOPPER_COLLECT` measures a full grid. `CHOPPER_TUNE` uses multi-sta
 
 ### What simulation checks
 
-Run `chopper-autotune simulate <dataset>` offline. `Grid coverage` counts the combinations with complete measurements in the allowed grid. `Descent evaluated` counts the ones the search visited. With a recorded plan, each combination needs both directions at every planned speed and iteration. Rechecks and final rounds cannot fill gaps. Clicks count per move. An old score without `clicks` counts as zero clicks.
+Run `chopper-autotune simulate <dataset>` offline. `Grid coverage` counts the combinations with complete measurements in the allowed grid. `Descent evaluated` counts the ones the search visited. With a recorded plan, each combination needs both directions at every planned speed and active search iteration slot, skipping retired iteration slots from earlier narrow-grid final rounds. Rechecks and final rounds cannot fill gaps. Clicks count per move. An old score without `clicks` counts as zero clicks.
 
 Only a complete grid gets a gap to its global minimum. With 5 of 9 combinations recorded, visiting all five establishes only the best recorded score. If ranges, speeds or iteration counts are missing, coverage is unknown. A zero gap on a full grid still says nothing about untested speeds or the outcome of fresh final rounds.
 

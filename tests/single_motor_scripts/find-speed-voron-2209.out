@@ -21,6 +21,7 @@ Resonance peaks: 60 mm/s (magnitude 799)
   "created": "<time>",
   "mode": "find-speed",
   "capture": "stream",
+  "raw": false,
   "axis": "x",
   "stepper": "stepper_x",
   "driver": "2209",

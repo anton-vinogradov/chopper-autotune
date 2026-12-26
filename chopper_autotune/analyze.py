@@ -8,23 +8,25 @@ import configparser
 import copy
 import fnmatch
 import functools
+import glob
 import hashlib
 import json
+import math
 import os
 import posixpath
 import re
 import statistics
 import time
 import zlib
-from collections import defaultdict
+from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 
 from . import parameters, review, tmc, verify_save
-from .dataset import (NON_TUNING_MODES, Dataset, RESULTS_HOME, load_json, measured_steppers,
-                      move_combo, save_json, valid_magnitude, valid_move, validation_incomplete,
-                      write_json, written)
-from .moonraker import Moonraker, MoonrakerError, UploadNotSent
+from .dataset import (NON_TUNING_MODES, Dataset, RESULTS_HOME, dataset_name_key, load_json,
+                      measured_steppers, move_combo, save_json, valid_magnitude, valid_move,
+                      validation_incomplete, write_json, written)
+from .moonraker import Moonraker, MoonrakerError, UploadNotSent, check_upload_name
 
 DEMO_ADVICE = ('DEMO measurements are for inspection only. Use CHOPPER_TUNE '
                'to select registers before applying or saving them.')
@@ -45,7 +47,7 @@ def dataset_dirs(bases=None) -> 'list[Path]':
             continue
         for path in base.iterdir():
             if (path / 'manifest.json').is_file() or (path / 'measurements.jsonl').is_file():
-                candidates.append((path.is_symlink(), base_index, path.name, path))
+                candidates.append((path.is_symlink(), base_index, dataset_name_key(path.name), path))
     seen = set()
     found = []
     for _, _, _, path in sorted(candidates):
@@ -53,7 +55,7 @@ def dataset_dirs(bases=None) -> 'list[Path]':
         if resolved not in seen:
             seen.add(resolved)
             found.append(path)
-    return sorted(found, key=lambda path: (written(path), path.name))
+    return sorted(found, key=lambda path: (written(path), dataset_name_key(path.name)))
 
 
 def validation_advice(path: Path, manifest: dict) -> str:
@@ -137,7 +139,19 @@ def _recomputed_score(ds: Dataset, record: dict, manifest: dict, trim_fraction: 
     from .collect import MIN_STEADY_SAMPLES
     from .metrics import parse_accel_csv, transients, trim, vibration_score, window
     if 'raw' not in record:
-        raise SystemExit('--recompute needs raw csv, dataset was collected with --no-raw')
+        raw_expected, stored, total = (ds.raw_completeness(manifest)
+                                       if hasattr(ds, 'raw_completeness') else (False, 0, 0))
+        if raw_expected:
+            raise SystemExit(
+                'Cannot recompute %s: raw capture was not stored '
+                '(%d of %d raw captures stored in %s). '
+                'Run CHOPPER_ANALYZE without RECOMPUTE=1 to use the recorded scores.'
+                % (record.get('id', 'move'), stored, total, ds.root)
+            )
+        raise SystemExit(
+            'RECOMPUTE=1 needs raw captures; dataset was collected with NO_RAW=1 (--no-raw). '
+            'Run CHOPPER_ANALYZE without RECOMPUTE=1 to use the recorded scores.'
+        )
     try:
         with ds.open_raw(record) as f:
             data = parse_accel_csv(f)
@@ -183,11 +197,22 @@ def _recomputed_score(ds: Dataset, record: dict, manifest: dict, trim_fraction: 
                          % (record.get('id', record['raw']), error)) from None
 
 
-def aggregate(ds: Dataset, recompute: bool, trim_fraction: float | None) -> 'list[dict]':
+def aggregate(ds: Dataset, recompute: bool, trim_fraction: float | None,
+              *, max_iterations: 'int | None' = None) -> 'list[dict]':
+    from .dataset import active_iteration_slots, retired_iteration_set
     groups = defaultdict(list)
     clicks = defaultdict(int)
-    manifest = ds.manifest() if recompute else {}
+    manifest = ds.manifest() if hasattr(ds, 'manifest') else {}
+    retired = retired_iteration_set(manifest)
+    allowed = (set(active_iteration_slots(max_iterations, retired))
+               if max_iterations is not None else None)
     for record in ds.ranking_moves(recompute=recompute):
+        iteration = record.get('iteration')
+        if type(iteration) is int:
+            if iteration in retired:
+                continue
+            if allowed is not None and iteration not in allowed:
+                continue
         score = (_recomputed_score(ds, record, manifest, trim_fraction) if recompute
                  else record['score'])
         key = (record['tbl'], record['toff'], record['hstrt'], record['hend'], record.get('tpfd'))
@@ -516,10 +541,52 @@ def replaced_options(text: str, section: str, lines: 'dict[str, list[str]]') -> 
         indents = [_ANY_OPTION_RE.match(blk[0]).group(1)
                    for name, blk in entries if name]
     option_indent = indents[0] if indents else ''
-    body = [raw for name, blk in entries
-            if not (name and name.lower() in drop) for raw in blk]
-    old = option_lines(text, section, lines)
     comment = re.compile(r'^[ \t]*;.*|[ \t]*#.*|[ \t]+;.*')
+    old = option_lines(text, section, lines)
+    spilled_budget = Counter()
+    for option, values in lines.items():
+        target_notes = Counter(
+            m[0].strip() for item in values
+            for m in (comment.search(item.rstrip('\r\n')),) if m
+        )
+        # updated_options always writes one fresh line per option, so its first
+        # inline comment stayed inline; only extra comments from duplicate lines
+        # could have spilled onto standalone lines at the top of the section.
+        max_spilled = max(0, sum(target_notes.values()) - (1 if values else 0))
+        if not max_spilled:
+            continue
+        current_notes = Counter(
+            m[0].strip() for item in old[option]
+            for m in (comment.search(item.rstrip('\r\n')),) if m
+        )
+        missing_notes = target_notes - current_notes
+        remaining = max_spilled
+        for note, count in missing_notes.items():
+            if remaining <= 0:
+                break
+            take = min(count, remaining)
+            if take > 0:
+                spilled_budget[note] += take
+                remaining -= take
+    first_untouched = next(
+        (idx for idx, (name, _) in enumerate(entries) if name and name.lower() not in drop),
+        len(entries),
+    )
+    spilled_indices = set()
+    for idx in range(first_untouched):
+        if not spilled_budget:
+            break
+        name, blk = entries[idx]
+        if name is None and len(blk) == 1:
+            note = blk[0].strip()
+            if note and note[0] in '#;' and spilled_budget[note] > 0:
+                spilled_indices.add(idx)
+                spilled_budget[note] -= 1
+                if spilled_budget[note] == 0:
+                    del spilled_budget[note]
+    body = [raw for idx, (name, blk) in enumerate(entries)
+            if idx not in spilled_indices and not (name and name.lower() in drop)
+            for raw in blk]
     inserted = []
     for option, values in lines.items():
         pending = [line.rstrip('\r\n') for line in values]
@@ -584,26 +651,41 @@ def is_backup(name: str) -> bool:
     return name.startswith(BACKUPS) and name.endswith('.bak')
 
 
-def glob_takes(pattern: str, path: str) -> bool:
-    """Whether glob, as Klipper and Kalico call it on an [include] pattern, takes the file
-    at path; both are relative to the config folder. A wildcard stays inside one folder
-    and skips names that start with a dot unless it starts with one too. A ** of its own
-    takes any number of folders, as in Kalico; Klipper reads it as *, which takes less."""
+class AmbiguousConfig(SystemExit):
+    """An [include] path cannot be resolved uniquely through Moonraker's file API."""
+
+
+class ConfigParseError(SystemExit):
+    """A config file cannot be parsed by configparser."""
+
+
+def require_valid_target_names(*names: str):
+    for name in names:
+        try:
+            check_upload_name(name)
+        except MoonrakerError as error:
+            raise SystemExit(str(error)) from None
+
+
+def glob_takes(pattern: str, path: str, recursive: bool = True) -> bool:
+    """Whether glob, as Klipper (recursive=False) or Kalico (recursive=True) calls it on an
+    [include] pattern, takes the file at path; both are relative to the config folder."""
     def takes(parts, names):
         if not parts:
             return not names
-        if parts[0] == '**':
+        if parts[0] == '**' and recursive:
             return takes(parts[1:], names) or (bool(names) and not names[0].startswith('.')
                                                and takes(parts, names[1:]))
-        return bool(names) and fnmatch.fnmatchcase(names[0], parts[0]) \
-            and (parts[0].startswith('.') or not names[0].startswith('.')) \
+        part = '*' if parts[0] == '**' else parts[0]
+        return bool(names) and fnmatch.fnmatchcase(names[0], part) \
+            and (part.startswith('.') or not names[0].startswith('.')) \
             and takes(parts[1:], names[1:])
     return takes(pattern.split('/'), path.split('/'))
 
 
 def config_chunks(listing: 'list[str]', read, name: str = 'printer.cfg',
-                  stack: tuple = ()) -> 'list[tuple[str, str]]':
-    """The config as Klipper reads it (configfile.py): (file, text) in its order. Each
+                  stack: tuple = (), *, recursive: bool = True) -> 'list[tuple[str, str]]':
+    """The config as Klipper/Kalico reads it (configfile.py): (file, text) in its order. Each
     [include] line ends a piece of its file, the files its pattern takes follow in
     sorted order, then the rest of the file. read: the text of a file of the listing."""
     if name not in listing or name in stack:
@@ -615,17 +697,46 @@ def config_chunks(listing: 'list[str]', read, name: str = 'printer.cfg',
             chunks.append((name, '\n'.join(text)))
             text = []
             spec = header.group('header')[8:].strip()
-            joined = posixpath.join(posixpath.dirname(name), spec.replace('\\', '/'))
+            if spec.startswith('/') or os.path.isabs(spec):
+                raise AmbiguousConfig(
+                    'Cannot resolve absolute [include %s] in %s safely through Moonraker. '
+                    'Use a config-relative [include] path before saving or restoring.'
+                    % (spec, name))
+            joined = posixpath.join(posixpath.dirname(name), spec)
             if '..' in joined.split('/'):
-                raise SystemExit('Cannot resolve [include %s] in %s safely through Moonraker '
-                                 '(".." can cross a symlink). Use a direct include path before '
-                                 'saving or restoring.' % (spec, name))
-            pattern = posixpath.normpath(joined)
-            for taken in sorted(path for path in listing if glob_takes(pattern, path)):
-                chunks += config_chunks(listing, read, taken, stack + (name,))
+                raise AmbiguousConfig(
+                    'Cannot resolve [include %s] in %s safely through Moonraker '
+                    '(".." can cross a symlink). Use a direct include path before '
+                    'saving or restoring.' % (spec, name))
+            if joined.split('/')[-1] not in ('', '.'):
+                pattern = posixpath.normpath(joined)
+                for taken in sorted(path for path in listing
+                                    if glob_takes(pattern, path, recursive=recursive)):
+                    chunks += config_chunks(listing, read, taken, stack + (name,), recursive=recursive)
         else:
             text.append(line)
     return chunks + [(name, '\n'.join(text))]
+
+
+def _chunks_settings(chunks: 'list[tuple[str, str]]') -> dict:
+    return {section.lower(): {option: value for option, (value, _) in options.items()}
+            for section, (_, options) in klipper_reads(chunks).items()}
+
+
+def resolve_config_chunks(listing: 'list[str]', read, mk=None) -> 'list[tuple[str, str]]':
+    del mk
+    klipper_chunks = config_chunks(listing, read, recursive=False)
+    kalico_chunks = config_chunks(listing, read, recursive=True)
+    if [n for n, _ in klipper_chunks] == [n for n, _ in kalico_chunks]:
+        return klipper_chunks
+    extra_files = {n for n, _ in kalico_chunks} - {n for n, _ in klipper_chunks}
+    if not any(configparser.RawConfigParser.SECTCRE.search(
+            '\n'.join(line.split('#', 1)[0] for line in read(n).splitlines()))
+            for n in extra_files):
+        return klipper_chunks
+    raise AmbiguousConfig(
+        'Cannot determine which files "**" includes in this firmware (Klipper and Kalico '
+        'resolve "**" differently). Use explicit [include] paths before saving or restoring.')
 
 
 def klipper_reads(chunks: 'list[tuple[str, str]]') -> 'dict[str, tuple[str, dict]]':
@@ -638,8 +749,8 @@ def klipper_reads(chunks: 'list[tuple[str, str]]') -> 'dict[str, tuple[str, dict
         try:
             parser.read_string('\n'.join(line.split('#', 1)[0] for line in text.split('\n')), name)
         except configparser.Error as error:
-            raise SystemExit('Cannot parse %s (%s). Check the section headers and includes.'
-                             % (name, type(error).__name__)) from None
+            raise ConfigParseError('Cannot parse %s (%s). Check the section headers and includes.'
+                                   % (name, type(error).__name__)) from None
         for section in parser.sections():
             reads.setdefault(section, (name, {}))[1].update(
                 (option, (value, name)) for option, value in parser.items(section))
@@ -653,22 +764,24 @@ def active_config_files(mk, omit=()) -> 'dict[str, str]':
     include takes them."""
     read = functools.lru_cache(maxsize=None)(mk.download_config)
     listing = [name for name in mk.list_config_files() if name not in omit]
-    return {name: read(name) for name, _ in config_chunks(listing, read)}
+    return {name: read(name) for name, _ in resolve_config_chunks(listing, read, mk)}
 
 
-def old_copies(mk, dry_run: bool = False) -> 'tuple[dict[str, tuple[str, str]], list[str], dict]':
+def old_copies(mk, dry_run: bool = False,
+               *, only: 'set[str] | None' = None) -> 'tuple[dict[str, tuple[str, str]], list[str], dict]':
     """The copies older versions left beside their files, each with its place in BACKUPS
     and its text; the console line about them; and how Klipper reads its sections once
     they are gone: {section: None when it goes, else {option: the value then, None for
     none}}, for the sections that change. dry_run: the line says the copies would move."""
     listing = mk.list_config_files()
-    old = [name for name in listing if name.endswith(OLD_BACKUP_SUFFIX)]
+    old = [name for name in listing
+           if name.endswith(OLD_BACKUP_SUFFIX) and (only is None or name in only)]
     if not old:
         return {}, [], {}
     read = functools.lru_cache(maxsize=None)(mk.download_config)
-    chunks = config_chunks(listing, read)
+    chunks = resolve_config_chunks(listing, read, mk)
     now = klipper_reads(chunks)
-    without = klipper_reads(config_chunks([name for name in listing if name not in old], read))
+    without = klipper_reads(resolve_config_chunks([name for name in listing if name not in old], read, mk))
     stale, sources = {}, set()
     for section, (first, options) in now.items():
         if section not in without:
@@ -725,9 +838,9 @@ def restart_settings(mk) -> dict:
     """file_settings of Klipper's next start, the old copies gone (move_old_copies). Klipper
     runs what it read at its last start: old copies it read then, copies moved since, or a
     file edited since set the two apart."""
-    return file_settings([name for name in mk.list_config_files()
-                          if not name.endswith(OLD_BACKUP_SUFFIX)],
-                         functools.lru_cache(maxsize=None)(mk.download_config))
+    read = functools.lru_cache(maxsize=None)(mk.download_config)
+    listing = [name for name in mk.list_config_files() if not name.endswith(OLD_BACKUP_SUFFIX)]
+    return _chunks_settings(resolve_config_chunks(listing, read, mk))
 
 
 def has_section(text: str, section: str) -> bool:
@@ -801,23 +914,636 @@ def matching_record(mk, copies: dict) -> dict | None:
                          'before editing the config or restarting Klipper.' % LAST_SAVE) from None
 
 
-def checked_copies(mk, moves: dict) -> tuple[dict | None, dict]:
-    # Older records used the original names. Verify them before moving any copy.
+def _recorded_sections(record: dict) -> 'set[str]':
+    secs = {s.lower() for s in (record.get('sections') or {})}
+    for step in (record.get('history') or ()):
+        if isinstance(step, dict):
+            secs |= {s.lower() for s in (step.get('sections') or {})}
+    return secs
+
+
+def _raw_section_names(text: str) -> 'set[str]':
+    found = set()
+    for line in text.replace('\r\n', '\n').split('\n'):
+        header = configparser.RawConfigParser.SECTCRE.match(line.split('#', 1)[0])
+        if header and not header.group('header').startswith('include '):
+            found.add(header.group('header').strip().lower())
+    return found
+
+
+def _old_copy_sections(mk, old_name: str) -> 'set[str]':
+    read_raw = functools.lru_cache(maxsize=None)(mk.download_config)
+    listing = mk.list_config_files()
+    found = set()
+    if old_name in listing:
+        found |= _raw_section_names(read_raw(old_name))
+    paired_cfg = old_name[:-len(OLD_BACKUP_SUFFIX)] + '.cfg'
+    if paired_cfg in listing:
+        found |= _raw_section_names(read_raw(paired_cfg))
+    try:
+        before_chunks = resolve_config_chunks(listing, read_raw, mk)
+        if any(n == old_name for n, _ in before_chunks):
+            without_one = {n for n, _ in resolve_config_chunks(
+                [n for n in listing if n != old_name], read_raw, mk)}
+            only_via_old = [(n, t) for n, t in before_chunks
+                            if n == old_name or n not in without_one]
+            found |= {sec.lower() for sec in klipper_reads(only_via_old)}
+            _, _, stale_one = old_copies(mk, only={old_name})
+            found |= {sec.lower() for sec in stale_one}
+    except SystemExit:
+        pass
+    return found
+
+
+def resolve_record_and_copies(mk, moves: dict) -> 'tuple[dict | None, dict, dict]':
+    """Validate LAST_SAVE against BACKUPS or legacy beside-the-files copies, keeping
+    independent left-behind legacy copies separate from the journal."""
     copies = backup_copies(mk)
     old = {name: text for name, (_, text) in moves.items()}
+    raw = mk.download_config(LAST_SAVE, missing_ok=True)
+    if raw is None:
+        merged = dict(copies)
+        for name, (new, text) in moves.items():
+            if new in merged and merged[new] != text:
+                raise SystemExit('Conflicting copies. Compare %s and %s before restoring.'
+                                 % (name, new))
+            merged[new] = text
+        return None, merged, dict(moves)
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        parsed = None
+    want = parsed.get('copies') if isinstance(parsed, dict) else None
+    if copies and isinstance(want, str) and want == copies_digest(copies):
+        record = matching_record(mk, copies)
+        if moves:
+            rec_secs = _recorded_sections(record)
+            has_layout = isinstance(record.get('layout'), dict)
+            try:
+                active_now = set(active_config_files(mk))
+            except SystemExit:
+                active_now = set()
+            for old_name, (new, _text) in moves.items():
+                if (new in copies
+                        or (_old_copy_sections(mk, old_name) & rec_secs)
+                        or (has_layout and old_name in active_now
+                            and old_name not in record['layout'])):
+                    matching_record(mk, {**copies, **old})
+        return record, copies, {}
     record = matching_record(mk, {**copies, **old})
+    merged = dict(copies)
     for name, (new, text) in moves.items():
-        if new in copies and copies[new] != text:
-            raise SystemExit('Conflicting copies. Compare %s and %s before restoring.' % (name, new))
-        copies[new] = text
+        if new in merged and merged[new] != text:
+            raise SystemExit('Conflicting copies. Compare %s and %s before restoring.'
+                             % (name, new))
+        merged[new] = text
+    return record, merged, dict(moves)
+
+
+def checked_copies(mk, moves: dict) -> tuple[dict | None, dict]:
+    # Older records used the original names. Verify them before moving any copy.
+    record, copies, _ = resolve_record_and_copies(mk, moves)
     return record, copies
 
 
-def migrate_copies(mk, moves: dict, lines: list, record: dict | None):
+def _parse_positive_amps(raw) -> 'float | None':
+    try:
+        amps = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return amps if math.isfinite(amps) and amps > 0 else None
+
+
+def _parse_nonneg_float(raw) -> 'float | None':
+    try:
+        val = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) and val >= 0 else None
+
+
+def _parse_klipper_bool(raw) -> 'bool | None':
+    if raw is None:
+        return None
+    return configparser.ConfigParser.BOOLEAN_STATES.get(str(raw).strip().lower())
+
+
+def _parse_int_opt(raw) -> 'int | None':
+    try:
+        text = str(raw).strip()
+        if not text:
+            return None
+        return int(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def _format_migration_origin(source_file: str, moves: dict, without_moves_files: set,
+                             moved_names: str) -> str:
+    if source_file in moves or source_file in without_moves_files:
+        return source_file
+    return '%s (included via %s)' % (source_file, moved_names)
+
+
+def _migration_target_label(section: str) -> str:
+    if TMC_SECTION_RE.fullmatch('[%s]' % section):
+        return 'motor %s ([%s])' % (section_motor(section), section)
+    return '[%s]' % section
+
+
+def _detect_firmware_flavor(mk, loaded_cfg: dict) -> 'str | None':
+    if isinstance(loaded_cfg, dict) and loaded_cfg:
+        if 'danger_options' in loaded_cfg:
+            return 'kalico'
+        for sec, opts in loaded_cfg.items():
+            if not (isinstance(sec, str) and sec.lower().startswith('tmc') and ' ' in sec
+                    and isinstance(opts, dict) and 'run_current' in opts):
+                continue
+            if 'home_current' in opts or 'current_change_dwell_time' in opts:
+                return 'kalico'
+            model = sec.split()[0].lower()[3:]
+            if model in ('2130', '2208', '2209', '2240', '5160'):
+                return 'klipper'
+    if type(mk).__module__.endswith('.moonraker') and hasattr(mk, '_request'):
+        try:
+            info = mk._request('GET', '/printer/info')
+        except Exception:
+            info = None
+        if isinstance(info, dict):
+            text = '%s %s' % (info.get('app', ''), info.get('software_version', ''))
+            if 'kalico' in text.lower():
+                return 'kalico'
+            if 'klipper' in str(info.get('app', '')).lower():
+                return 'klipper'
+    return None
+
+
+def require_migration_safe(mk, moves: dict, overrides: 'dict[str, str] | None' = None,
+                           *, intended: 'dict[str, dict] | None' = None,
+                           whole_files: bool = False,
+                           allowed_tuning_motors: 'set[str] | None' = None,
+                           defaults_only: bool = False):
+    """Ensure legacy backup migration will not violate upload path rules, break a direct
+    [include], drop a section or required option (including via transitive includes), or
+    expose an invalid or unintentionally changed effective option."""
+    overrides = overrides or {}
+    if not moves and not (whole_files and overrides):
+        return set()
+    allowed_motors = set(allowed_tuning_motors or ())
+    for old_name, (new_name, _) in moves.items():
+        require_valid_target_names(old_name, new_name)
+    read_before = functools.lru_cache(maxsize=None)(mk.download_config)
+    read_after = lambda name: overrides[name] if name in overrides else read_before(name)
+    before_listing = mk.list_config_files()
+    before_set = set(before_listing)
+    before_chunks = resolve_config_chunks(before_listing, read_before, mk)
+    before_dangling = set()
+    if whole_files:
+        for b_name in dict.fromkeys(n for n, _ in before_chunks):
+            for b_line in read_before(b_name).replace('\r\n', '\n').split('\n'):
+                b_hdr = configparser.RawConfigParser.SECTCRE.match(b_line.split('#', 1)[0])
+                if not (b_hdr and b_hdr.group('header').startswith('include ')):
+                    continue
+                b_spec = b_hdr.group('header')[8:].strip()
+                if b_spec.startswith('/') or os.path.isabs(b_spec):
+                    continue
+                b_joined = posixpath.join(posixpath.dirname(b_name), b_spec)
+                if glob.has_magic(b_joined) or b_joined.split('/')[-1] in ('', '.'):
+                    continue
+                b_target = posixpath.normpath(b_joined)
+                if b_target not in before_set:
+                    before_dangling.add(b_target)
+    loaded_for_inc = mk.settings() if (whole_files and hasattr(mk, 'settings')) else {}
+    has_live_settings = isinstance(loaded_for_inc, dict) and bool(loaded_for_inc)
+    after_listing = sorted((before_set - set(moves)) | set(overrides))
+    after_chunks = resolve_config_chunks(after_listing, read_after, mk)
+    active_files = list(dict.fromkeys(name for name, _ in after_chunks))
+    after_set = set(after_listing)
+    for source_name in active_files:
+        for line in read_after(source_name).replace('\r\n', '\n').split('\n'):
+            header = configparser.RawConfigParser.SECTCRE.match(line.split('#', 1)[0])
+            if not (header and header.group('header').startswith('include ')):
+                continue
+            spec = header.group('header')[8:].strip()
+            if spec.startswith('/') or os.path.isabs(spec):
+                raise AmbiguousConfig(
+                    'Cannot resolve absolute [include %s] in %s safely through Moonraker. '
+                    'Use a config-relative [include] path before saving or restoring.'
+                    % (spec, source_name))
+            joined = posixpath.join(posixpath.dirname(source_name), spec)
+            if glob.has_magic(joined) or joined.split('/')[-1] in ('', '.'):
+                continue
+            target = posixpath.normpath(joined)
+            if target not in after_set:
+                if target in moves:
+                    raise SystemExit(
+                        'Cannot move %s into %s because %s has a direct [include %s] '
+                        'that would fail on restart. Remove or update that [include] '
+                        'line first.' % (target, BACKUPS[:-1], source_name, spec))
+                if whole_files and (has_live_settings or target not in before_dangling):
+                    raise SystemExit(
+                        'Cannot replace %s from backup because %s has a direct [include %s] '
+                        'targeting missing file %s, which would fail on restart. Restore %s '
+                        'or update the backup copy first.'
+                        % (source_name, source_name, spec, target, target))
+    before_active_snapshot = {name for name, _ in before_chunks}
+    without_moves_files = (
+        {
+            name for name, _ in resolve_config_chunks(
+                [n for n in before_listing if n not in moves], read_before, mk)
+        }
+        if moves else set(before_active_snapshot)
+    )
+    dropped_paths = (before_active_snapshot - without_moves_files) | set(moves)
+    active_moves = [name for name in dict.fromkeys(n for n, _ in before_chunks) if name in moves]
+    if active_moves or (whole_files and overrides):
+        before_reads = klipper_reads(before_chunks)
+        after_reads = klipper_reads(after_chunks)
+        intended_pairs = {
+            (sec.lower(), opt.lower())
+            for sec, opts in (intended or {}).items()
+            for opt in opts
+        }
+        optional_tuning = {'driver_tbl', 'driver_toff', 'driver_hstrt', 'driver_hend', 'driver_tpfd'}
+        pos_float_tmc = {'run_current', 'hold_current', 'sense_resistor', 'rref'}
+        nonneg_float_tmc = {'stealthchop_threshold', 'coolstep_threshold', 'high_velocity_threshold'}
+        int_tmc = {'microsteps', 'current_range', *optional_tuning}
+        moved_names = ', '.join(active_moves)
+        for section, (first_file, options) in before_reads.items():
+            if section not in after_reads:
+                if (whole_files and first_file in without_moves_files and first_file in overrides
+                        and all(src in without_moves_files and src in overrides
+                                for _, src in options.values())):
+                    continue
+                if not active_moves:
+                    raise SystemExit(
+                        'Cannot replace %s from backup because section [%s] would be '
+                        'missing on restart. Update the backup copy or restore manually.'
+                        % (first_file, section))
+                source_file = (
+                    first_file if first_file not in without_moves_files
+                    else next((src for _, src in options.values() if src not in without_moves_files),
+                              active_moves[0]))
+                where = ('there' if source_file == moved_names
+                         else 'in %s' % _format_migration_origin(
+                             source_file, moves, without_moves_files, moved_names))
+                raise SystemExit(
+                    'Cannot move %s into %s because section [%s] is only defined %s and '
+                    'would be missing on restart. Move [%s] into your active config file first.'
+                    % (moved_names, BACKUPS[:-1], section, where, section))
+
+            after_opts = after_reads[section][1]
+            target = _migration_target_label(section)
+            is_tmc = section.lower().startswith('tmc') and ' ' in section
+            tmc_model = section.split()[0].lower()[3:] if is_tmc else ''
+            tmc_driver = tmc.DRIVERS.get(tmc_model) if is_tmc else None
+            sec_motor = (section_motor(section)
+                         if TMC_SECTION_RE.fullmatch('[%s]' % section) else None)
+
+            if is_tmc:
+                for opt in [*pos_float_tmc, *nonneg_float_tmc, 'interpolate', *int_tmc]:
+                    if opt not in after_opts:
+                        continue
+                    a_val, a_src = after_opts[opt]
+                    valid = (
+                        _parse_positive_amps(a_val) is not None if opt in pos_float_tmc
+                        else _parse_nonneg_float(a_val) is not None if opt in nonneg_float_tmc
+                        else _parse_klipper_bool(a_val) is not None if opt == 'interpolate'
+                        else _parse_int_opt(a_val) is not None
+                    )
+                    if not valid:
+                        before_note = ''
+                        if opt in options:
+                            b_val, b_src = options[opt]
+                            b_origin = (b_src if not active_moves
+                                        else _format_migration_origin(
+                                            b_src, moves, without_moves_files, moved_names))
+                            before_note = ' (was %s in %s)' % (b_val.strip(), b_origin)
+                        if whole_files and (not active_moves or a_src in overrides):
+                            raise SystemExit(
+                                'Cannot replace %s from backup for %s: backup sets invalid %s '
+                                '%r%s, which Klipper cannot parse on restart. Fix %s in the '
+                                'backup copy or restore manually.'
+                                % (a_src, target, opt, a_val.strip(), before_note, opt))
+                        raise SystemExit(
+                            'Cannot move %s into %s for %s: %s sets invalid %s %r%s, '
+                            'which Klipper cannot parse on restart. Fix %s in %s first.'
+                            % (moved_names, BACKUPS[:-1], target, a_src, opt,
+                               a_val.strip(), before_note, opt, a_src))
+
+            all_opts = list(dict.fromkeys([*options.keys(), *after_opts.keys()]))
+            for option in all_opts:
+                if (section.lower(), option.lower()) in intended_pairs:
+                    continue
+
+                if is_tmc and option in optional_tuning and tmc_driver is not None:
+                    field = option.split('_', 1)[1]
+                    default_reg = getattr(tmc_driver.default, field, None)
+                    b_reg = (_parse_int_opt(options[option][0])
+                             if option in options else default_reg)
+                    a_reg = (_parse_int_opt(after_opts[option][0])
+                             if option in after_opts else default_reg)
+                    if b_reg == a_reg:
+                        continue
+                    if whole_files and (option not in options or options[option][1] in overrides):
+                        continue
+                    if (sec_motor in allowed_motors
+                            and (not defaults_only or a_reg == default_reg)):
+                        continue
+                    b_desc = ('%s (in %s)' % (
+                        options[option][0].strip(),
+                        _format_migration_origin(options[option][1], moves,
+                                                 without_moves_files, moved_names))
+                              if option in options else '%s (Klipper default)' % default_reg)
+                    a_desc = ('%s (in %s)' % (after_opts[option][0].strip(),
+                                              after_opts[option][1])
+                              if option in after_opts else '%s (Klipper default)' % default_reg)
+                    fix_file = (after_opts[option][1] if option in after_opts
+                                else after_reads[section][0])
+                    raise SystemExit(
+                        'Cannot move %s into %s for %s: %s would change from %s to %s '
+                        'on restart. Set the intended %s in %s first.'
+                        % (moved_names, BACKUPS[:-1], target, option, b_desc, a_desc,
+                           option, fix_file))
+
+                if is_tmc and option == 'interpolate':
+                    b_bool = (_parse_klipper_bool(options['interpolate'][0])
+                              if 'interpolate' in options else True)
+                    a_bool = (_parse_klipper_bool(after_opts['interpolate'][0])
+                              if 'interpolate' in after_opts else True)
+                    if b_bool is not None and a_bool is not None:
+                        if b_bool == a_bool:
+                            continue
+                        if whole_files and (
+                                'interpolate' not in options
+                                or options['interpolate'][1] in overrides):
+                            continue
+                        b_desc = ('%s (in %s)' % (
+                            options['interpolate'][0].strip(),
+                            _format_migration_origin(options['interpolate'][1], moves,
+                                                     without_moves_files, moved_names))
+                                  if 'interpolate' in options else 'True (Klipper default)')
+                        a_desc = ('%s (in %s)' % (after_opts['interpolate'][0].strip(),
+                                                  after_opts['interpolate'][1])
+                                  if 'interpolate' in after_opts else 'True (Klipper default)')
+                        fix_file = (after_opts['interpolate'][1]
+                                    if 'interpolate' in after_opts else after_reads[section][0])
+                        raise SystemExit(
+                            'Cannot move %s into %s for %s: interpolate would change from '
+                            '%s to %s on restart. Set the intended interpolate in %s first.'
+                            % (moved_names, BACKUPS[:-1], target, b_desc, a_desc, fix_file))
+
+                if is_tmc and option == 'hold_current':
+                    b_run = (_parse_positive_amps(options['run_current'][0])
+                             if 'run_current' in options else None)
+                    a_run = (_parse_positive_amps(after_opts['run_current'][0])
+                             if 'run_current' in after_opts else None)
+                    b_hold = (_parse_positive_amps(options['hold_current'][0])
+                              if 'hold_current' in options else b_run)
+                    a_hold = (_parse_positive_amps(after_opts['hold_current'][0])
+                              if 'hold_current' in after_opts else a_run)
+                    if (b_hold is not None and a_hold is not None
+                            and math.isclose(b_hold, a_hold, rel_tol=0.0, abs_tol=1e-9)):
+                        continue
+                    if whole_files and (
+                            'hold_current' not in options
+                            or options['hold_current'][1] in overrides):
+                        continue
+                    b_desc = ('%s (in %s)' % (
+                        options['hold_current'][0].strip(),
+                        _format_migration_origin(options['hold_current'][1], moves,
+                                                 without_moves_files, moved_names))
+                              if 'hold_current' in options else '%s (run_current)' % b_run)
+                    a_desc = ('%s (in %s)' % (after_opts['hold_current'][0].strip(),
+                                              after_opts['hold_current'][1])
+                              if 'hold_current' in after_opts else '%s (run_current)' % a_run)
+                    fix_file = (after_opts['hold_current'][1]
+                                if 'hold_current' in after_opts else after_reads[section][0])
+                    raise SystemExit(
+                        'Cannot move %s into %s for %s: hold_current would change from '
+                        '%s to %s on restart. Set the intended hold_current in %s first.'
+                        % (moved_names, BACKUPS[:-1], target, b_desc, a_desc, fix_file))
+
+                if option in options and option not in after_opts:
+                    before_val, source_file = options[option]
+                    if is_tmc and option in nonneg_float_tmc:
+                        b_nonneg = _parse_nonneg_float(before_val)
+                        if b_nonneg is not None and math.isclose(b_nonneg, 0.0, abs_tol=1e-9):
+                            continue
+                    if (whole_files and source_file in without_moves_files
+                            and source_file in overrides):
+                        sec_low = section.lower()
+                        opt_low = option.lower()
+                        if sec_low.startswith('stepper_') and opt_low == 'position_min':
+                            b_pmin = _parse_nonneg_float(before_val)
+                            if b_pmin is not None and math.isclose(b_pmin, 0.0, abs_tol=1e-9):
+                                continue
+                        if is_tmc and (
+                            (tmc_model in ('2130', '2208', '2209', '5160')
+                             and opt_low == 'sense_resistor')
+                            or (tmc_model == '2240' and opt_low == 'rref')
+                        ):
+                            # Validated against the running Klipper/Kalico flavor below.
+                            continue
+                        raise SystemExit(
+                            'Cannot replace %s from backup for %s: [%s] %s (%s in %s) is '
+                            'missing from the backup copy and would be missing on restart. '
+                            'Update the backup copy or restore manually.'
+                            % (source_file, target, section, option,
+                               before_val.strip(), source_file))
+                    if source_file in without_moves_files and source_file in overrides:
+                        raise SystemExit(
+                            'Cannot replace %s from backup for %s: [%s] %s (%s in %s) is '
+                            'missing from the backup copy and would be missing on restart. '
+                            'Update the backup copy or restore manually.'
+                            % (source_file, target, section, option,
+                               before_val.strip(), source_file))
+                    origin = _format_migration_origin(
+                        source_file, moves, without_moves_files, moved_names)
+                    raise SystemExit(
+                        'Cannot move %s into %s for %s: [%s] %s (%s) is only defined in %s and '
+                        'would be missing on restart. Set %s in your active config file first.'
+                        % (moved_names, BACKUPS[:-1], target, section, option,
+                           before_val.strip(), origin, option))
+
+                if option in options and option in after_opts:
+                    before_val, before_src = options[option]
+                    after_val, after_src = after_opts[option]
+                    if whole_files and (before_src in overrides or after_src in overrides):
+                        continue
+                    if is_tmc and option in pos_float_tmc:
+                        b_num = _parse_positive_amps(before_val)
+                        a_num = _parse_positive_amps(after_val)
+                        same_val = (b_num is not None and a_num is not None
+                                    and math.isclose(b_num, a_num, rel_tol=0.0, abs_tol=1e-9))
+                    elif is_tmc and option in nonneg_float_tmc:
+                        b_num = _parse_nonneg_float(before_val)
+                        a_num = _parse_nonneg_float(after_val)
+                        same_val = (b_num is not None and a_num is not None
+                                    and math.isclose(b_num, a_num, rel_tol=0.0, abs_tol=1e-9))
+                    elif is_tmc and option in int_tmc:
+                        b_int = _parse_int_opt(before_val)
+                        a_int = _parse_int_opt(after_val)
+                        same_val = (b_int is not None and a_int is not None and b_int == a_int)
+                    else:
+                        same_val = before_val.strip() == after_val.strip()
+                    if not same_val:
+                        origin = _format_migration_origin(
+                            before_src, moves, without_moves_files, moved_names)
+                        raise SystemExit(
+                            'Cannot move %s into %s for %s: %s would change from %s '
+                            '(in %s) to %s (in %s) on restart. Set the intended %s '
+                            'in %s first.'
+                            % (moved_names, BACKUPS[:-1], target, option, before_val.strip(),
+                               origin, after_val.strip(), after_src, option, after_src))
+                elif not whole_files and option not in options and option in after_opts:
+                    after_val, after_src = after_opts[option]
+                    if is_tmc and option in nonneg_float_tmc:
+                        a_nonneg = _parse_nonneg_float(after_val)
+                        if a_nonneg is not None and math.isclose(a_nonneg, 0.0, abs_tol=1e-9):
+                            continue
+                    raise SystemExit(
+                        'Cannot move %s into %s for %s: %s would be added as %s (in %s) '
+                        'on restart. Check %s first.'
+                        % (moved_names, BACKUPS[:-1], target, option,
+                           after_val.strip(), after_src, after_src))
+
+        if whole_files:
+            loaded_cfg = mk.settings() if hasattr(mk, 'settings') else {}
+            if not isinstance(loaded_cfg, dict):
+                loaded_cfg = {}
+            flavor = _detect_firmware_flavor(mk, loaded_cfg)
+            has_printer_root = (
+                'printer' in after_reads or 'printer' in before_reads or 'printer' in loaded_cfg
+            )
+            has_full_tmc = has_printer_root or any(
+                'run_current' in opts
+                for sec_name, (_, opts) in [*before_reads.items(), *after_reads.items()]
+                if sec_name.lower().startswith('tmc') and ' ' in sec_name
+            ) or any(
+                isinstance(opts, dict) and 'run_current' in opts
+                for sec_name, opts in loaded_cfg.items()
+                if isinstance(sec_name, str) and sec_name.lower().startswith('tmc')
+            )
+            for a_sec, (a_first, a_opts) in after_reads.items():
+                if not (a_sec.lower().startswith('tmc') and ' ' in a_sec):
+                    continue
+                a_model = a_sec.split()[0].lower()[3:]
+                if a_model not in tmc.DRIVERS:
+                    continue
+                a_target = _migration_target_label(a_sec)
+                b_opts = (before_reads.get(a_sec) or (None, {}))[1]
+                for opt in [*pos_float_tmc, *nonneg_float_tmc, 'interpolate', *int_tmc]:
+                    if opt not in a_opts:
+                        continue
+                    a_val, a_src = a_opts[opt]
+                    if opt in pos_float_tmc:
+                        num = _parse_positive_amps(a_val)
+                        valid = (num is not None
+                                 and (opt != 'rref' or a_model != '2240'
+                                      or 12000.0 <= num <= 60000.0))
+                    elif opt in nonneg_float_tmc:
+                        valid = _parse_nonneg_float(a_val) is not None
+                    elif opt == 'interpolate':
+                        valid = _parse_klipper_bool(a_val) is not None
+                    else:
+                        valid = _parse_int_opt(a_val) is not None
+                    if not valid:
+                        before_note = ''
+                        if opt in b_opts:
+                            b_val, b_src = b_opts[opt]
+                            b_origin = (b_src if not active_moves
+                                        else _format_migration_origin(
+                                            b_src, moves, without_moves_files, moved_names))
+                            before_note = ' (was %s in %s)' % (b_val.strip(), b_origin)
+                        raise SystemExit(
+                            'Cannot replace %s from backup for %s: backup sets invalid %s '
+                            '%r%s, which Klipper cannot parse on restart. Fix %s in the '
+                            'backup copy or restore manually.'
+                            % (a_src, a_target, opt, a_val.strip(), before_note, opt))
+                has_spi_chain = 'chain_length' in a_opts or 'chain_position' in a_opts
+                if 'chain_length' in a_opts and 'chain_position' not in a_opts:
+                    raise SystemExit(
+                        'Cannot replace %s from backup for %s: [%s] chain_position is missing '
+                        'from the backup copy while chain_length is set and would fail on '
+                        'restart. Update the backup copy or restore manually.'
+                        % (a_first, a_target, a_sec))
+                if 'chain_position' in a_opts and 'chain_length' not in a_opts:
+                    raise SystemExit(
+                        'Cannot replace %s from backup for %s: [%s] chain_length is missing '
+                        'from the backup copy while chain_position is set and would fail on '
+                        'restart. Update the backup copy or restore manually.'
+                        % (a_first, a_target, a_sec))
+                if a_model == '2240' and 'uart_pin' in a_opts and has_spi_chain:
+                    raise SystemExit(
+                        'Cannot replace %s from backup for %s: [%s] mixes uart_pin with SPI '
+                        'chain options and would fail on restart. Update the backup copy or '
+                        'restore manually.' % (a_first, a_target, a_sec))
+                if not has_full_tmc and not has_spi_chain:
+                    continue
+                if a_model in ('2130', '2660', '5160') and 'cs_pin' not in a_opts:
+                    raise SystemExit(
+                        'Cannot replace %s from backup for %s: [%s] cs_pin is missing from '
+                        'the backup copy and would fail on restart. Update the backup copy '
+                        'or restore manually.' % (a_first, a_target, a_sec))
+                if a_model == '2240' and 'uart_pin' not in a_opts and 'cs_pin' not in a_opts:
+                    missing_pin = 'cs_pin' if has_spi_chain else 'cs_pin or uart_pin'
+                    raise SystemExit(
+                        'Cannot replace %s from backup for %s: [%s] %s is missing from '
+                        'the backup copy and would fail on restart. Update the backup copy '
+                        'or restore manually.' % (a_first, a_target, a_sec, missing_pin))
+                if not has_full_tmc:
+                    continue
+                if a_model in ('2208', '2209') and 'uart_pin' not in a_opts:
+                    raise SystemExit(
+                        'Cannot replace %s from backup for %s: [%s] uart_pin is missing from '
+                        'the backup copy and would fail on restart. Update the backup copy '
+                        'or restore manually.' % (a_first, a_target, a_sec))
+                if 'run_current' not in a_opts:
+                    raise SystemExit(
+                        'Cannot replace %s from backup for %s: [%s] run_current is missing '
+                        'from the backup copy and would fail on restart. Update the backup '
+                        'copy or restore manually.' % (a_first, a_target, a_sec))
+                if a_model == '2660' and 'sense_resistor' not in a_opts:
+                    raise SystemExit(
+                        'Cannot replace %s from backup for %s: [%s] sense_resistor is missing '
+                        'from the backup copy and would fail on restart. Update the backup '
+                        'copy or restore manually.' % (a_first, a_target, a_sec))
+                divergent_opt = ('rref' if a_model == '2240'
+                                 else 'sense_resistor' if a_model in ('2130', '2208', '2209', '5160')
+                                 else None)
+                if divergent_opt and divergent_opt not in a_opts:
+                    if flavor == 'kalico':
+                        raise SystemExit(
+                            'Cannot replace %s from backup for %s: [%s] %s is missing from '
+                            'the backup copy and Kalico requires it on restart. Update the '
+                            'backup copy or restore manually.'
+                            % (a_first, a_target, a_sec, divergent_opt))
+                    if flavor is None and has_printer_root:
+                        raise SystemExit(
+                            'Cannot replace %s from backup for %s: [%s] omits %s, which '
+                            'Klipper defaults and Kalico requires on restart, and the '
+                            'running firmware flavor could not be confirmed. Add %s to the '
+                            'backup copy or restore manually.'
+                            % (a_first, a_target, a_sec, divergent_opt, divergent_opt))
+    return dropped_paths
+
+
+def migrate_copies(mk, moves: dict, lines: list, record: dict | None,
+                   overrides: 'dict[str, str] | None' = None,
+                   *, intended: 'dict[str, dict] | None' = None,
+                   whole_files: bool = False,
+                   allowed_tuning_motors: 'set[str] | None' = None,
+                   defaults_only: bool = False):
     """Keep a matching record usable under the new backup names."""
     if not moves:
         return
     from .collect import refuse_if_printing
+    dropped_paths = require_migration_safe(
+        mk, moves, overrides, intended=intended, whole_files=whole_files,
+        allowed_tuning_motors=allowed_tuning_motors, defaults_only=defaults_only)
+    if record:
+        require_valid_target_names(LAST_SAVE)
     refuse_if_printing(mk, 'not touching the config')
     tell(mk, lines)
     for name, (new, text) in moves.items():
@@ -825,20 +1551,31 @@ def migrate_copies(mk, moves: dict, lines: list, record: dict | None):
         mk.upload_config(new, text)
         mk.delete_config(name)
     if record:
+        for entry in [record, *(record.get('history') or ())]:
+            if isinstance(entry, dict) and isinstance(entry.get('layout'), dict):
+                for old_name in dropped_paths:
+                    entry['layout'].pop(old_name, None)
         record['copies'] = copies_digest(backup_copies(mk))
+        if 'checksum' in record:
+            from . import history
+            record['checksum'] = history.checksum(record)
         mk.upload_config(LAST_SAVE, json.dumps(record, indent=1))
 
 
-def move_old_copies(mk, dry_run: bool = False) -> dict:
+def move_old_copies(mk, dry_run: bool = False,
+                    *, allowed_tuning_motors: 'set[str] | None' = None,
+                    defaults_only: bool = False,
+                    only: 'set[str] | None' = None) -> dict:
     """Move the copies older versions left beside their files into BACKUPS, after the
     console line about them (old_copies); dry_run: the line alone. Returns the sections
     Klipper reads otherwise once the copies are gone (old_copies)."""
-    moves, line, stale = old_copies(mk, dry_run)
+    moves, line, stale = old_copies(mk, dry_run, only=only)
     if dry_run or not moves:
         tell(mk, line)
         return stale
     record, _ = checked_copies(mk, moves)
-    migrate_copies(mk, moves, line, record)
+    migrate_copies(mk, moves, line, record, allowed_tuning_motors=allowed_tuning_motors,
+                   defaults_only=defaults_only)
     return stale
 
 
@@ -935,9 +1672,103 @@ def verify_edited_settings(before_files: 'dict[str, str]', after_files: 'dict[st
                                  % (sec, opt))
 
 
+def _select_migration_copies(mk, writes) -> 'tuple[dict, list[str]]':
+    all_moves, all_migration, _ = old_copies(mk)
+    if not all_moves:
+        return {}, []
+    record, _, record_moves = resolve_record_and_copies(mk, all_moves)
+    if record is not None and record_moves:
+        return all_moves, all_migration
+    open_layout = (record.get('layout')
+                   if record is not None and record.get('status') != 'closed'
+                   and isinstance(record.get('layout'), dict) else {})
+    read_raw = functools.lru_cache(maxsize=None)(mk.download_config)
+    listing = mk.list_config_files()
+    before_chunks = resolve_config_chunks(listing, read_raw, mk)
+    without_all = active_config_files(mk, all_moves)
+    written_sections = {section.lower() for section, _ in writes}
+    target_files = {
+        section_file(without_all, section)
+        for section, _ in writes
+        if without_all
+    } - {None}
+    selected = set()
+    for old_name, entry in all_moves.items():
+        paired_cfg = old_name[:-len(OLD_BACKUP_SUFFIX)] + '.cfg'
+        without_one = set(n for n, _ in resolve_config_chunks(
+            [n for n in listing if n != old_name], read_raw, mk))
+        only_via_old = [(n, t) for n, t in before_chunks if n == old_name or n not in without_one]
+        defined_by_old = {sec.lower() for sec in klipper_reads(only_via_old)}
+        _, _, stale_one = old_copies(mk, only={old_name})
+        touched = defined_by_old | {sec.lower() for sec in stale_one}
+        if paired_cfg in target_files or (touched & written_sections):
+            selected.add(old_name)
+            continue
+        if old_name in open_layout:
+            continue
+        try:
+            require_migration_safe(mk, {old_name: entry})
+        except SystemExit:
+            continue
+        selected.add(old_name)
+    if selected == set(all_moves):
+        return all_moves, all_migration
+    if not selected:
+        return {}, []
+    moves, migration, _ = old_copies(mk, only=selected)
+    return moves, migration
+
+
+def _select_empty_save_migration_copies(mk, motors: str) -> 'set[str]':
+    all_moves, _, _ = old_copies(mk)
+    if not all_moves:
+        return set()
+    allowed = set(motors)
+    record, _, record_moves = resolve_record_and_copies(mk, all_moves)
+    if record is not None and record_moves:
+        if allowed == {'A', 'B', 'E'}:
+            require_migration_safe(mk, all_moves, allowed_tuning_motors=allowed)
+            return set(all_moves)
+        try:
+            require_migration_safe(mk, all_moves, allowed_tuning_motors=allowed)
+        except SystemExit:
+            return set()
+        return set(all_moves)
+    open_layout = (record.get('layout')
+                   if record is not None and record.get('status') != 'closed'
+                   and isinstance(record.get('layout'), dict) else {})
+    selected = set()
+    for old_name, entry in all_moves.items():
+        touched_motors = {
+            section_motor(s) for s in _old_copy_sections(mk, old_name)
+            if TMC_SECTION_RE.fullmatch('[%s]' % s)
+        }
+        if old_name in open_layout and not (touched_motors & allowed):
+            continue
+        try:
+            require_migration_safe(mk, {old_name: entry}, allowed_tuning_motors=allowed)
+        except SystemExit:
+            if touched_motors & allowed:
+                if not (touched_motors - allowed):
+                    raise
+                require_migration_safe(mk, {old_name: entry},
+                                       allowed_tuning_motors={'A', 'B', 'E'})
+            continue
+        selected.add(old_name)
+    if selected:
+        sub_moves, _, _ = old_copies(mk, only=selected)
+        try:
+            require_migration_safe(mk, sub_moves, allowed_tuning_motors=allowed)
+        except SystemExit:
+            if allowed == {'A', 'B', 'E'}:
+                raise
+            return set()
+    return selected
+
+
 def plan_edits(mk, writes, checked):
     """Use the same files, parser and section checks for preview and Save."""
-    moves, migration, _ = old_copies(mk)
+    moves, migration = _select_migration_copies(mk, writes)
     files = active_config_files(mk, moves) if moves else active_config_files(mk)
     if not files:
         raise SystemExit('could not read printer.cfg via Moonraker')
@@ -947,7 +1778,9 @@ def plan_edits(mk, writes, checked):
     originals = dict(files)
     edited, record, expected = [], {}, {}
     for section, options in writes:
-        name = section_file(files, section)
+        edit_targets = ({k: v for k, v in files.items() if not k.endswith(OLD_BACKUP_SUFFIX)}
+                        if moves != old_copies(mk)[0] else files)
+        name = section_file(edit_targets, section)
         if name is None:
             raise SystemExit('section [%s] not found in any config file' % section)
         before = option_lines(originals[name], section, options)
@@ -958,20 +1791,27 @@ def plan_edits(mk, writes, checked):
         if name not in edited:
             edited.append(name)
 
+    for name in edited:
+        require_valid_target_names(name, backup_name(name),
+                                   'chopper-autotune/originals/' + name + '.bak')
+    require_migration_safe(mk, moves, files, intended=expected)
+    require_valid_target_names(LAST_SAVE)
     verify_edited_settings(originals, files, expected)
     return originals, {name: files[name] for name in edited}, record, moves, migration
 
 
-def preview_edits(mk, writes, checked):
+def preview_edits(mk, writes, checked) -> dict:
     from . import history
     _, _, _, moves, _ = plan_edits(mk, writes, checked)
     record, _ = checked_copies(mk, moves)
     history.ensure_finished(record)
+    return moves
 
 
 def _persist(mk, writes: 'list[tuple[str, dict[str, str]]]', what: str, lines: 'list[str]' = (),
              checked: review.ReviewedSave | review.MeasurementSave | review.ExtruderSave | None = None,
-             *, restored: 'list[str] | tuple[str, ...]' = ()):
+             *, restored: 'list[str] | tuple[str, ...]' = (),
+             log_line: 'str | None' = None):
     """Write options (driver_*, run_current) into config sections through the Moonraker
     files API. Plan edits in memory before moving old copies. Back up every file and
     write LAST_SAVE before uploading the edits and restarting Klipper. A failure mid-upload
@@ -981,20 +1821,28 @@ def _persist(mk, writes: 'list[tuple[str, dict[str, str]]]', what: str, lines: '
     from . import history, jobs
     from .collect import refuse_if_printing
     jobs.finish_measurement()
+    jobs.raise_if_stopped()
     refuse_if_printing(mk, 'not touching the config')
-    if checked is None:
-        review.invalidate()
     originals, edits, record, moves, migration = plan_edits(mk, writes, checked)
+    previous = None
     if moves:
         previous, _ = checked_copies(mk, moves)
         history.ensure_finished(previous)
+    if checked is None:
+        review.invalidate()
+    if moves:
         if checked:
             checked.consume()
             checked = None  # Migration itself can change the printer's files.
-        migrate_copies(mk, moves, migration, previous)
+        intended = {}
+        for section, options in writes:
+            intended.setdefault(section, {}).update(options)
+        migrate_copies(mk, moves, migration, previous, edits, intended=intended)
     journal, backups, copies = history.prepare_save(mk, originals, record, edits)
     refuse_if_printing(mk, 'not touching the config')
     history.preview_path().unlink(missing_ok=True)
+    if log_line:
+        print(log_line)
     tell(mk, lines)
     save_backups_and_journal(mk, originals, backups, journal, copies, checked)
     upload_edits(mk, originals, edits)
@@ -1055,6 +1903,127 @@ def save_refusal(settings: dict, driver_name: str, *steppers: str, fields: 'dict
         return autotune_refusal(driver_name, *managed, settings=settings)
     if autotune:
         return measured_under_autotune(driver_name, *steppers)
+    return None
+
+
+def fixed_tpfd_refusal(manifest: dict, fields: 'dict | None' = None,
+                       *views: dict, ds: 'Dataset | None' = None) -> 'str | None':
+    """Refuse saving a TPFD-capable driver dataset when run mode, move records, or
+    selected registers disagree on fixed vs swept TPFD, or when post-homing fixed
+    TPFD was not confirmed or differs from the config."""
+    from . import collect
+    driver_name = manifest.get('driver')
+    driver = tmc.DRIVERS.get(driver_name) if isinstance(driver_name, str) else None
+    if driver is None or not driver.has_tpfd:
+        return None
+    chosen = fields if fields is not None else manifest.get('winner')
+    saved_winner = manifest.get('winner')
+    ranges = manifest.get('ranges')
+    if not isinstance(chosen, dict) and not isinstance(ranges, dict) and ds is None:
+        return None
+    steppers = measured_steppers(manifest)
+    raw_axis = manifest.get('axis')
+    axis = (raw_axis if isinstance(raw_axis, str) and raw_axis
+            else steppers[0].rsplit('_', 1)[-1].rstrip('0123456789') or steppers[0])
+    if isinstance(ranges, dict):
+        tpfd_range = ranges.get('tpfd')
+        if tpfd_range is None:
+            for cand in (saved_winner, chosen):
+                if isinstance(cand, dict) and cand.get('tpfd') is not None:
+                    return ('tune motor %s again: dataset mixes fixed-TPFD range with swept '
+                            'TPFD=%s result on %s; inspect measurements with CHOPPER_ANALYZE'
+                            % (collect.motor_label(axis), cand.get('tpfd'), ', '.join(steppers)))
+        else:
+            if (not isinstance(tpfd_range, list) or len(tpfd_range) != 2
+                    or any(type(v) is not int for v in tpfd_range)
+                    or not (0 <= tpfd_range[0] <= tpfd_range[1] <= 15)):
+                return ('tune motor %s again: dataset has invalid TPFD range %r on %s; '
+                        'inspect measurements with CHOPPER_ANALYZE'
+                        % (collect.motor_label(axis), tpfd_range, ', '.join(steppers)))
+            for cand in (saved_winner, chosen):
+                if not isinstance(cand, dict):
+                    continue
+                c_tpfd = cand.get('tpfd')
+                if type(c_tpfd) is not int or not (tpfd_range[0] <= c_tpfd <= tpfd_range[1]):
+                    shown = 'fixed TPFD' if c_tpfd is None else 'TPFD=%r' % (c_tpfd,)
+                    return ('tune motor %s again: dataset swept TPFD=%d:%d, but result uses '
+                            '%s on %s; inspect measurements with CHOPPER_ANALYZE'
+                            % (collect.motor_label(axis), tpfd_range[0], tpfd_range[1],
+                               shown, ', '.join(steppers)))
+        if ds is not None:
+            try:
+                space = tmc.Space.recorded(manifest)
+            except (KeyError, TypeError, ValueError):
+                return ('tune motor %s again: dataset has invalid search ranges on %s; '
+                        'inspect measurements with CHOPPER_ANALYZE'
+                        % (collect.motor_label(axis), ', '.join(steppers)))
+            if space is not None:
+                try:
+                    collect.check_dataset_tpfd_records(ds, space, driver)
+                except SystemExit:
+                    return ('tune motor %s again: dataset records mix fixed and swept TPFD '
+                            'modes on %s; inspect measurements with CHOPPER_ANALYZE'
+                            % (collect.motor_label(axis), ', '.join(steppers)))
+        if tpfd_range is not None:
+            return None
+    else:
+        move_modes: 'set[bool]' = set()
+        if ds is not None:
+            for row in ds.moves():
+                r_tpfd = row.get('tpfd')
+                if r_tpfd is not None and (type(r_tpfd) is not int or not (0 <= r_tpfd <= 15)):
+                    return ('tune motor %s again: dataset has invalid TPFD=%r in move records '
+                            'on %s; inspect measurements with CHOPPER_ANALYZE'
+                            % (collect.motor_label(axis), r_tpfd, ', '.join(steppers)))
+                move_modes.add(r_tpfd is not None)
+            if len(move_modes) > 1:
+                return ('tune motor %s again: dataset records mix fixed and swept TPFD '
+                        'modes on %s; inspect measurements with CHOPPER_ANALYZE'
+                        % (collect.motor_label(axis), ', '.join(steppers)))
+        cand_modes: 'set[bool]' = set()
+        for cand in (saved_winner, chosen):
+            if isinstance(cand, dict):
+                c_tpfd = cand.get('tpfd')
+                if c_tpfd is not None and (type(c_tpfd) is not int or not (0 <= c_tpfd <= 15)):
+                    return ('tune motor %s again: dataset has invalid TPFD=%r result on %s; '
+                            'inspect measurements with CHOPPER_ANALYZE'
+                            % (collect.motor_label(axis), c_tpfd, ', '.join(steppers)))
+                cand_modes.add(c_tpfd is not None)
+        combined_modes = cand_modes | move_modes
+        if not combined_modes:
+            return None
+        if len(combined_modes) > 1:
+            return ('tune motor %s again: dataset records mix fixed and swept TPFD '
+                    'modes on %s; inspect measurements with CHOPPER_ANALYZE'
+                    % (collect.motor_label(axis), ', '.join(steppers)))
+        if True in combined_modes:
+            return None
+    confirmed = manifest.get('confirmed_rail_tpfd')
+    if (not isinstance(confirmed, dict)
+            or set(confirmed) != set(steppers)
+            or any(type(v) is not int or not (0 <= v <= 15) for v in confirmed.values())):
+        return ('tune motor %s again: run does not confirm post-homing fixed TPFD for %s; '
+                'inspect measurements with CHOPPER_ANALYZE'
+                % (collect.motor_label(axis), ', '.join(steppers)))
+    expected = {s: confirmed[s] for s in steppers}
+    for view in views:
+        if not isinstance(view, dict):
+            continue
+        for stepper in steppers:
+            section = view.get('tmc%s %s' % (driver_name, stepper))
+            if not isinstance(section, dict):
+                continue
+            raw = section.get('driver_tpfd')
+            try:
+                actual = driver.default.tpfd if raw is None else int(str(raw).strip())
+            except (TypeError, ValueError):
+                actual = None
+            if actual != expected[stepper]:
+                shown = 'invalid (%r)' % raw if actual is None else 'TPFD=%d' % actual
+                return ('tune motor %s again or set driver_TPFD: %d on %s: run measured '
+                        'fixed TPFD=%d, config has %s'
+                        % (collect.motor_label(axis), expected[stepper], stepper,
+                           expected[stepper], shown))
     return None
 
 
@@ -1178,7 +2147,8 @@ def register_writes(items, extruder_state):
 
 
 def run_save(mk, items: 'list[tuple[dict, tmc.Chopper]]', extruder_state: 'dict | None' = None,
-             lines: 'list[str]' = (), checked: review.ReviewedSave | None = None):
+             lines: 'list[str]' = (), checked: review.ReviewedSave | None = None,
+             *, datasets: 'dict[int, Dataset] | None' = None):
     """Persist chopper winners into the Klipper config, each into every section of the
     rail its dataset measured, one restart for the batch; the extruder's stored winner
     (see extruder.save_winner_state) rides along. lines: what the console gets before the
@@ -1186,9 +2156,17 @@ def run_save(mk, items: 'list[tuple[dict, tmc.Chopper]]', extruder_state: 'dict 
     settings = mk.settings()
     if checked:
         checked.check(settings)
+    disk = None
     for manifest, combo in items:
         why = save_refusal(settings, manifest['driver'], *measured_steppers(manifest),
                            fields=combo.fields(), autotune=manifest.get('autotune'))
+        if not why and tmc.DRIVERS[manifest['driver']].has_tpfd:
+            ds = (datasets or {}).get(id(manifest))
+            why = fixed_tpfd_refusal(manifest, combo.fields(), settings, ds=ds)
+            if not why and combo.tpfd is None and 'confirmed_rail_tpfd' in manifest:
+                if disk is None:
+                    disk = restart_settings(mk)
+                why = fixed_tpfd_refusal(manifest, combo.fields(), disk, ds=ds)
         if why:
             raise SystemExit(why)
     if extruder_state:
@@ -1329,7 +2307,7 @@ def restore_last_save(mk, record: dict, moves: dict, migration: list, token: str
         if not back:
             continue
         expected.setdefault(section, {}).update({
-            option: ('\n'.join(vals) if vals else None)
+            option: (vals[-1] if vals else None)
             for option, before in back.items()
             for vals in (option_values(before),)
         })
@@ -1345,7 +2323,11 @@ def restore_last_save(mk, record: dict, moves: dict, migration: list, token: str
                     'Confirm to restore %s' % (section, option, saved,
                                                ', '.join(now[option]) or 'no such line',
                                                ', '.join(option_values(before)) or "Klipper's default"))
+    require_migration_safe(mk, moves, files, intended=expected)
     if edited:
+        for name in edited:
+            require_valid_target_names(name)
+        require_valid_target_names(LAST_SAVE)
         verify_edited_settings(originals, files, expected)
     code = None
     if conflicts:
@@ -1358,7 +2340,7 @@ def restore_last_save(mk, record: dict, moves: dict, migration: list, token: str
         raise SystemExit('This preview is out of date. Run CHOPPER_RESTORE BACKUP=1 again.')
     history.preview_path().unlink(missing_ok=True)
     review.invalidate()
-    migrate_copies(mk, moves, migration, record)
+    migrate_copies(mk, moves, migration, record, files, intended=expected)
     # a section a hand already put back counts too: a run of its motor from before the
     # rollback would write the save's registers again
     rolled = [section for section in record['sections'] if section not in gone]
@@ -1445,7 +2427,7 @@ def restore_backup(mk, confirmation: str | None, token: str | None) -> int:
     from . import history
     from .collect import refuse_if_printing
     moves, lines, _ = old_copies(mk)
-    record, copies = checked_copies(mk, moves)
+    record, copies, record_moves = resolve_record_and_copies(mk, moves)
     if record:
         if confirmation is not None:
             raise SystemExit('WHOLE_FILES requires a missing record. Check the last save '
@@ -1453,19 +2435,24 @@ def restore_backup(mk, confirmation: str | None, token: str | None) -> int:
         history.ensure_finished(record)
         if history.already_restored(mk, record):
             return 0
-        return restore_last_save(mk, record, moves, lines, token)
+        rec_lines = old_copies(mk, only=set(record_moves))[1] if record_moves else []
+        return restore_last_save(mk, record, record_moves, rec_lines, token)
 
     if token is not None:
         raise SystemExit('REVIEW requires a recorded save. Run CHOPPER_RESTORE BACKUP=1 again.')
     if not copies:
         raise SystemExit('no copies in %s: this tool has not saved anything yet, or someone '
                          'deleted the copies' % BACKUPS[:-1])
+    for copy in copies:
+        require_valid_target_names(copy, backed_up(copy))
+    restored_files = {backed_up(copy): text for copy, text in copies.items()}
+    require_migration_safe(mk, moves, restored_files, whole_files=True)
     warnings = rails_apart(mk, copies)
     originals = confirm_replacement(mk, copies, moves, confirmation, warnings)
     refuse_if_printing(mk, 'not touching the config')
     history.preview_path().unlink(missing_ok=True)
     review.invalidate()
-    migrate_copies(mk, moves, lines, None)
+    migrate_copies(mk, moves, lines, None, restored_files, whole_files=True)
     tell(mk, ['Replacing whole files: '
               + ', '.join('%s from %s' % (backed_up(copy), copy) for copy in copies),
               'This also undoes anything written to these files after the tool copied them, such '
@@ -1494,23 +2481,117 @@ def run_restore_config(args) -> int:
         return restore_backup(mk, args.whole_files, token)
     if undo_all:
         return history.restore_all(mk, token)
-    review.invalidate()
-    move_old_copies(mk)
+    moves, _, _ = old_copies(mk)
     motors = args.motor or 'ABE'
-    files = active_config_files(mk)
+    files = active_config_files(mk, moves) if moves else active_config_files(mk)
     sections = [section for section in tuned_tmc_sections(files) if section_motor(section) in motors]
     if not sections:
+        allowed = set(motors)
+        registers_changed_on_disk = False
+        moved_any = False
+        if moves:
+            record, _, record_moves = resolve_record_and_copies(mk, moves)
+            if record is not None and record_moves:
+                require_migration_safe(mk, moves, allowed_tuning_motors=allowed,
+                                       defaults_only=True)
+                candidate_names = set(moves)
+            else:
+                open_layout = (record.get('layout')
+                               if record is not None and record.get('status') != 'closed'
+                               and isinstance(record.get('layout'), dict) else {})
+                candidate_names = set()
+                for old_name, entry in moves.items():
+                    touched_motors = {
+                        section_motor(s) for s in _old_copy_sections(mk, old_name)
+                        if TMC_SECTION_RE.fullmatch('[%s]' % s)
+                    }
+                    if old_name in open_layout and not (touched_motors & allowed):
+                        continue
+                    try:
+                        require_migration_safe(mk, {old_name: entry},
+                                               allowed_tuning_motors=allowed,
+                                               defaults_only=True)
+                    except SystemExit:
+                        if touched_motors & allowed:
+                            raise
+                        continue
+                    candidate_names.add(old_name)
+            if candidate_names:
+                sub_moves, _, _ = old_copies(mk, only=candidate_names)
+                try:
+                    require_migration_safe(mk, sub_moves, allowed_tuning_motors=allowed,
+                                           defaults_only=True)
+                except SystemExit:
+                    touched_all = {
+                        section_motor(s)
+                        for n in candidate_names
+                        for s in _old_copy_sections(mk, n)
+                        if TMC_SECTION_RE.fullmatch('[%s]' % s)
+                    }
+                    if touched_all & allowed:
+                        raise
+                else:
+                    read_fn = functools.lru_cache(maxsize=None)(mk.download_config)
+                    listing_now = mk.list_config_files()
+                    reads_before = klipper_reads(resolve_config_chunks(listing_now, read_fn, mk))
+                    reads_after = klipper_reads(resolve_config_chunks(
+                        [n for n in listing_now if n not in candidate_names], read_fn, mk))
+                    for sec, (_, opts_b) in reads_before.items():
+                        if not (sec.lower().startswith('tmc') and ' ' in sec):
+                            continue
+                        drv = tmc.DRIVERS.get(sec.split()[0].lower()[3:])
+                        if drv is None:
+                            continue
+                        opts_a = (reads_after.get(sec) or (None, {}))[1]
+                        for field, default_val in drv.default.fields().items():
+                            key = 'driver_' + field
+                            vb = _parse_int_opt(opts_b[key][0]) if key in opts_b else default_val
+                            va = _parse_int_opt(opts_a[key][0]) if key in opts_a else default_val
+                            if vb != va:
+                                registers_changed_on_disk = True
+                                break
+                    review.invalidate()
+                    move_old_copies(mk, allowed_tuning_motors=allowed,
+                                    defaults_only=True, only=candidate_names)
+                    moved_any = True
+        loaded_non_default = False
+        try:
+            loaded_now = mk.settings()
+        except Exception:
+            loaded_now = {}
+        if isinstance(loaded_now, dict):
+            for sec, opts in loaded_now.items():
+                if not (isinstance(sec, str) and TMC_SECTION_RE.fullmatch('[%s]' % sec)
+                        and section_motor(sec) in allowed and isinstance(opts, dict)):
+                    continue
+                drv = tmc.DRIVERS.get(sec.split()[0].lower()[3:])
+                if drv is None:
+                    continue
+                stepper = sec.split()[1]
+                if not configured(loaded_now, drv.name, stepper, drv.default.fields()):
+                    loaded_non_default = True
+                    break
+        if moved_any and (registers_changed_on_disk or loaded_non_default):
+            raise SystemExit(
+                'no tuned TMC sections found for %s in active config files: moved old backup '
+                'copies into %s; restart Klipper (RESTART) for Klipper\'s default registers '
+                'to take effect' % (parameters.motors_text(motors), BACKUPS[:-1]))
+        if loaded_non_default:
+            raise SystemExit(
+                'no tuned TMC sections found for %s in config files, but Klipper still runs '
+                'earlier registers: restart Klipper (RESTART) for Klipper\'s default registers '
+                'to take effect' % parameters.motors_text(motors))
         raise SystemExit('no tuned TMC sections found for %s: %s Klipper\'s default registers'
                          % (parameters.motors_text(motors), 'it already runs' if len(motors) == 1
                             else 'they already run'))
     # stock registers are a property of the driver: a 2240 restored to the 2209 values
     # would sit in a third state that is neither stock nor tuned
     defaults = {section: tmc.driver_default(section.split()[0]) for section in sections}
-    print('Writing Klipper default registers into: %s (run_current untouched)'
-          % ', '.join('%s (%s)' % (s, d.label()) for s, d in defaults.items()))
+    log_line = ('Writing Klipper default registers into: %s (run_current untouched)'
+                % ', '.join('%s (%s)' % (s, d.label()) for s, d in defaults.items()))
     _persist(mk, [(section, register_options(default.fields()))
                   for section, default in defaults.items()], 'the Klipper default registers',
-             restored=sections)
+             restored=sections, log_line=log_line)
     return 0
 
 
@@ -1564,6 +2645,14 @@ def axis_choice(args, axis: str, settings: dict, since: float, runs: 'list[Path]
                     'Keep your settings or repeat CHOPPER_TUNE.' % (motor, path.name)), None, True
         driver_name, steppers = manifest.get('driver', 'XXXX'), measured_steppers(manifest)
         why = save_refusal(settings, driver_name, *steppers, autotune=manifest.get('autotune'))
+        disk = None
+        ds = None
+        if not why and driver_name in tmc.DRIVERS and tmc.DRIVERS[driver_name].has_tpfd:
+            ds = Dataset.open(path)
+            why = fixed_tpfd_refusal(manifest, winner, loaded, settings, ds=ds)
+            if not why and 'confirmed_rail_tpfd' in manifest:
+                disk = restart_settings(mk)
+                why = fixed_tpfd_refusal(manifest, winner, disk, ds=ds)
         if why:
             return '%s: %s' % (motor, why), None, True
         if not winner:
@@ -1580,6 +2669,11 @@ def axis_choice(args, axis: str, settings: dict, since: float, runs: 'list[Path]
             manifest, combo = winner_of(str(path), args)
         except SystemExit as reason:
             return '%s: %s' % (motor, reason), None, True
+        if driver_name in tmc.DRIVERS and tmc.DRIVERS[driver_name].has_tpfd:
+            why = fixed_tpfd_refusal(manifest, combo.fields(), loaded, settings,
+                                     *([disk] if disk is not None else []), ds=ds)
+            if why:
+                return '%s: %s' % (motor, why), None, True
         if stays(mk, loaded, driver_name, steppers, combo.fields()):
             return ('%s: the config already has %s, the result of run %s%s, so there is nothing '
                     'to write' % (motor, combo.label(), path.name,
@@ -1710,6 +2804,15 @@ def run_save_latest(args, motors: 'str | None' = None, runs: 'list[Path] | None'
         lines.append(line)
         if refused:
             refusals.append(line)
+    if from_tune and refusals:
+        if token is not None:
+            record = load_json(review.path())
+            if (not isinstance(record, dict) or not token
+                    or (token != record.get('id') and token != review.warning_id(record))
+                    or motors != record.get('motors')):
+                raise SystemExit(review.STALE)
+        tell(mk, [line for line in lines if line != refusals[0]])
+        raise SystemExit(refusals[0])
     checked = review.confirm(token, motors, items) if from_tune else None
     # Tune read these datasets before deciding to save. A changed winner or a missing
     # motor must cancel the whole write, just as it would with a manual REVIEW code.
@@ -1718,18 +2821,23 @@ def run_save_latest(args, motors: 'str | None' = None, runs: 'list[Path] | None'
     if checked and items:
         checked.check(loaded)
         checked.check(restart_settings(mk))
-    if not from_tune and (args.dry_run or (not items and not extruder_state)):
-        move_old_copies(mk, args.dry_run)
     if not items and not extruder_state and refusals:
         # the refusal is the failure: the display shows what to change, and the console
         # gets it once, as the failure (M118 from a detached run, stderr from a dry run)
         tell(mk, [line for line in lines if line != refusals[0]])
         raise SystemExit(refusals[0])
     if not items and not extruder_state:
+        if not from_tune:
+            empty_selected = _select_empty_save_migration_copies(mk, motors)
+            if empty_selected:
+                move_old_copies(mk, args.dry_run, allowed_tuning_motors=set(motors),
+                                only=empty_selected)
         tell(mk, lines + ['Nothing to save, Klipper keeps running'])
     elif args.dry_run:
         check = review.ExtruderSave(extruder_state) if extruder_state else checked
-        preview_edits(mk, register_writes(items, extruder_state), check)
+        preview_moves = preview_edits(mk, register_writes(items, extruder_state), check)
+        if not from_tune and preview_moves:
+            tell(mk, old_copies(mk, True, only=set(preview_moves))[1])
         warnings = verify_save.warnings_for(items, checked, preview=True, mk=mk)
         tell(mk, warnings + lines + ['DRY_RUN=1: nothing written, Klipper keeps running'])
     elif checked:
@@ -1908,6 +3016,12 @@ def run_analyze(args) -> int:
                          'motor that has them' % Path(dataset).name)
     if not aggregates:
         raise SystemExit('no successful measurements in %s' % dataset)
+    if not args.recompute:
+        raw_expected, raw_stored, raw_total = ds.raw_completeness(manifest)
+        if raw_expected and raw_stored < raw_total:
+            print('Warning: raw captures are incomplete (%d of %d stored); '
+                  'using recorded scores (RECOMPUTE=1 unavailable).'
+                  % (raw_stored, raw_total))
     if incomplete and (args.apply or args.save):
         raise SystemExit(validation_advice(ds.root, manifest))
     hearing = tmc.Hearing.of(args, manifest)
@@ -1969,8 +3083,12 @@ def run_analyze(args) -> int:
     if not args.no_html:
         path = args.html or str(Path(dataset) / 'report.html')
         summary = ('Measurements only', [advice]) if advice else _report_summary(manifest, best, ranked)
-        write_report(ranked, driver, hearing, title, path, summary=summary,
-                     selected=None if advice else best)
+        try:
+            write_report(ranked, driver, hearing, title, path, summary=summary,
+                         selected=None if advice else best)
+        except OSError as error:
+            raise SystemExit('Cannot write %s (%s). Free disk space or run CHOPPER_ANALYZE NO_HTML=1.'
+                             % (path, error.strerror or error)) from None
         print('\nReport: %s' % path)
     if advice:
         print('\n' + advice)
@@ -2000,5 +3118,6 @@ def run_analyze(args) -> int:
         run_save(Moonraker(args.url), [(manifest, best['chopper'])], lines=[save_line(
             'motor ' + motor_label(axis), best['chopper'], 'run ' + Path(dataset).name, False,
             command_line('tune', axis=axis),
-            tmc_sections(driver.name, *steppers) if len(steppers) > 1 else '')])
+            tmc_sections(driver.name, *steppers) if len(steppers) > 1 else '')],
+            datasets={id(manifest): ds})
     return 0

@@ -24,6 +24,7 @@ Report: <tmp>/dataset/report.html (done in 0m)
   "mode": "resonance-map",
   "klippy_socket": "<front>",
   "capture": "stream",
+  "raw": false,
   "axis": "x",
   "stepper": "stepper_x",
   "driver": "2209",

@@ -14,7 +14,8 @@ from .collect import (OVERHEAD_CSV_SEC, OVERHEAD_STREAM_SEC, ForceMove, RunStopp
                       motor_label, now, rail_of, refuse_if_printing, refuse_live_changes,
                       refuse_multi_motor, refuse_other_motion, report_motor_settings,
                       set_rail_fields, tell_next, travel_for)
-from .dataset import Dataset, scan_id, valid_move
+from .dataset import (Dataset, format_disk_write_error, is_disk_write_error,
+                      scan_id, valid_move)
 from .klippy import Klippy, find_socket
 from .peaks import find_peaks, find_valleys, recommend, smooth
 from .rail import motion_for
@@ -286,6 +287,7 @@ def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | 
         'created': now(),
         'mode': 'find-speed',
         'capture': args.source,
+        'raw': bool(args.raw),
         'axis': args.axis,
         'stepper': hw.stepper,
         'driver': hw.driver.name,
@@ -339,73 +341,91 @@ def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | 
         '%s_speed_%s' % (datetime.now().strftime('%Y%m%d_%H%M%S'), args.axis))
     if not args.dataset and (root / 'manifest.json').exists():
         raise SystemExit('a scan already exists here. Retry in a new dataset')
-    ds = Dataset.create(root, dict(manifest, klippy_socket=kl.path))
-    done = ds.done_ids()
-    if done:
-        print('Resuming %s: %d measurements already present' % (root, len(done)))
-
-    # Screen asks Klipper first: a Stop there must not land between a rail's prepare and
-    # the way back
-    screen = Screen(kl, hw.display, popup)
-    planned = planned_ids(plan, args.iterations)
-    motion.prepare()
-    hold = _SigtermHold()
     try:
-        started = time.time()
-        # the noise floor: one motor's are off, a rail's hold (motion.standstill)
-        measure_baseline(hw, ds, args, done, *motion.standstill)
-        for drive in hw.rail:
-            enter_spreadcycle(kl, drive)
-        # scan with the stock chopper: a well-tuned config suppresses the very resonance
-        # peaks the scan is looking for (measured: 897 vs 2676 at the same speed)
-        set_rail_fields(kl, hw, hw.driver.default.fields())
-        print('Scanning with Klipper default registers %s — the current tuning would mask the peaks'
-              % hw.driver.default.label())
-        failed = run_sweep(hw, ds, args, plan, accel, screen, motion, done)
-        curve = build_curve(ds)
-        peaks = find_peaks(smooth([magnitude for _, magnitude in curve])) if curve else []
-        # a curve still rising at the range edge means the peak is clipped, not absent
-        # (measured: after a belt re-tension the resonance moved past the default 120) —
-        # extend the scan upward as far as the axis allows instead of aborting the tune
-        while not failed:
-            if not _scan_complete(ds):
-                failed = 1
-                break
-            if peaks or last >= ceiling or not rising_at_edge(curve, last, args.step):
-                break
-            new_max = min(ceiling, last + args.step * max(4, 40 // args.step))
-            print('The curve is still rising at %d mm/s — extending the scan to %d'
-                  % (last, new_max))
-            extension = [(v, cruise_for(v, accel, limit, args.measure_time))
-                         for v in range(last + args.step, new_max + 1, args.step)]
-            planned |= planned_ids(extension, args.iterations)
-            plan.extend(extension)
-            ds.update_manifest(initial_speeds=initial_speeds, scan_step=args.step, travel_limit=limit,
-                               speeds=[v for v, _ in plan])
-            last = new_max
-            failed += run_sweep(hw, ds, args, extension, accel, screen, motion, done)
+        ds = Dataset.create(root, dict(manifest, klippy_socket=kl.path))
+        done = ds.done_ids()
+        if done:
+            print('Resuming %s: %d measurements already present' % (root, len(done)))
+
+        # Screen asks Klipper first: a Stop there must not land between a rail's prepare and
+        # the way back
+        screen = Screen(kl, hw.display, popup)
+        planned = planned_ids(plan, args.iterations)
+        motion.prepare()
+        hold = _SigtermHold()
+        restored = False
+        try:
+            started = time.time()
+            # the noise floor: one motor's are off, a rail's hold (motion.standstill)
+            measure_baseline(hw, ds, args, done, *motion.standstill)
+            if hasattr(kl, 'is_printing'):
+                refuse_if_printing(kl)
+            for drive in hw.rail:
+                enter_spreadcycle(kl, drive)
+            # scan with the stock chopper: a well-tuned config suppresses the very resonance
+            # peaks the scan is looking for (measured: 897 vs 2676 at the same speed)
+            if hasattr(kl, 'is_printing'):
+                refuse_if_printing(kl)
+            set_rail_fields(kl, hw, hw.driver.default.fields())
+            print('Scanning with Klipper default registers %s — the current tuning would mask the peaks'
+                  % hw.driver.default.label())
+            failed = run_sweep(hw, ds, args, plan, accel, screen, motion, done)
             curve = build_curve(ds)
-            peaks = find_peaks(smooth([magnitude for _, magnitude in curve]))
-        hold.hold()
-    finally:
-        motion.restore(ds.flush_raw, banner='Restoring registers, homing', hold=hold)
+            peaks = find_peaks(smooth([magnitude for _, magnitude in curve])) if curve else []
+            # a curve still rising at the range edge means the peak is clipped, not absent
+            # (measured: after a belt re-tension the resonance moved past the default 120) —
+            # extend the scan upward as far as the axis allows instead of aborting the tune
+            while not failed:
+                if not _scan_complete(ds):
+                    failed = 1
+                    break
+                if peaks or last >= ceiling or not rising_at_edge(curve, last, args.step):
+                    break
+                new_max = min(ceiling, last + args.step * max(4, 40 // args.step))
+                print('The curve is still rising at %d mm/s — extending the scan to %d'
+                      % (last, new_max))
+                extension = [(v, cruise_for(v, accel, limit, args.measure_time))
+                             for v in range(last + args.step, new_max + 1, args.step)]
+                planned |= planned_ids(extension, args.iterations)
+                plan.extend(extension)
+                ds.update_manifest(initial_speeds=initial_speeds, scan_step=args.step, travel_limit=limit,
+                                   speeds=[v for v, _ in plan])
+                last = new_max
+                failed += run_sweep(hw, ds, args, extension, accel, screen, motion, done)
+                curve = build_curve(ds)
+                peaks = find_peaks(smooth([magnitude for _, magnitude in curve]))
+            hold.hold()
+        except BaseException:
+            hold.hold()
+            raise
+        finally:
+            hold.hold()
+            restored = motion.restore(ds.flush_raw, banner='Restoring registers, homing', hold=hold)
 
-    refuse_a_failed_scan(ds, hw.motor, planned)
-    if not curve:
-        raise SystemExit('no successful measurements')
+        if not restored:
+            return 2, None, None
+        ds.finalize_raw_state(warn=True)
+        refuse_a_failed_scan(ds, hw.motor, planned)
+        if not curve:
+            raise SystemExit('no successful measurements')
 
-    path = str(root / 'report.html')
-    title = 'resonance scan: motor %s (%s), %s' % (hw.motor, hw.stepper, args.source)
-    context = None
-    recommended = None
-    if not failed:
-        from .verify import scan_context
-        args.completed_scan = root
-        recommended = recommend(curve, peaks)
-        context = scan_context(args.axis, args, recommended)
-    write_report(curve, peaks, ('incomplete ' if failed else '') + title, path,
-                 incomplete=failed, scan=context, primary=recommended)
-    print('Done in %dm: report %s' % ((time.time() - started) // 60, path))
+        path = str(root / 'report.html')
+        title = 'resonance scan: motor %s (%s), %s' % (hw.motor, hw.stepper, args.source)
+        context = None
+        recommended = None
+        if not failed:
+            from .verify import scan_context
+            args.completed_scan = root
+            recommended = recommend(curve, peaks)
+            context = scan_context(args.axis, args, recommended)
+        write_report(curve, peaks, ('incomplete ' if failed else '') + title, path,
+                     incomplete=failed, scan=context, primary=recommended)
+        print('Done in %dm: report %s' % ((time.time() - started) // 60, path))
+    except OSError as error:
+        if not is_disk_write_error(error):
+            raise
+        args.completed_scan = None
+        raise RunStopped(format_disk_write_error(error, raw_hint=bool(args.raw))) from None
     if failed:
         # TUNE and DEMO announce their own failure when this scan was a stage.
         if popup:

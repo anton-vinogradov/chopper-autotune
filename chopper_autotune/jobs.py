@@ -9,11 +9,33 @@ import select
 import signal
 import stat
 from contextlib import contextmanager
-from threading import Thread
+import sys
+from threading import Event, Thread
 
 MOTION = ('tune', 'collect', 'find-speed', 'map', 'belts', 'demo', 'verify', 'repeatability',
           'current', 'envelope', 'extruder')
 _listener = None
+_stop_gate = None
+_stopped = Event()
+_tracking_stop = False
+
+
+def mark_stopped():
+    if _tracking_stop:
+        _stopped.set()
+
+
+def clear_stop():
+    _stopped.clear()
+
+
+def stop_requested() -> bool:
+    return _stopped.is_set()
+
+
+def raise_if_stopped():
+    if _stopped.is_set():
+        sys.exit(143)
 
 
 def request_stop(home: Path):
@@ -23,11 +45,24 @@ def request_stop(home: Path):
         try:
             if not stat.S_ISFIFO(os.fstat(fd).st_mode):
                 raise SystemExit('Invalid Stop pipe. Check the chopper-autotune folder.')
-            os.write(fd, b'S')
+            gate_fd = os.open(home / '.running', os.O_RDONLY | os.O_NOFOLLOW)
+            try:
+                if not stat.S_ISREG(os.fstat(gate_fd).st_mode):
+                    raise SystemExit('Invalid Stop gate. Check the chopper-autotune folder.')
+                fcntl.flock(gate_fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                try:
+                    os.write(fd, b'S')
+                except BlockingIOError:
+                    pass
+                finally:
+                    fcntl.flock(gate_fd, fcntl.LOCK_UN)
+            finally:
+                os.close(gate_fd)
         finally:
             os.close(fd)
     except OSError as error:
-        if error.errno not in (errno.ENOENT, errno.ENXIO, errno.EPIPE):
+        if error.errno not in (errno.ENOENT, errno.ENXIO, errno.EPIPE,
+                               errno.EAGAIN, errno.EWOULDBLOCK):
             raise
         print('chopper-autotune: no active measurement to stop. Check progress before moving.')
     else:
@@ -38,15 +73,18 @@ def _listen(fd):
     # One request only. A second Stop must not interrupt driver or heater cleanup.
     select.select([fd], [], [])
     if os.read(fd, 1) == b'S':
+        mark_stopped()
         os.kill(os.getpid(), signal.SIGTERM)
 
 
 def finish_measurement():
     """End Stop handling before an autosave can start uploading files."""
-    global _listener
+    global _listener, _stop_gate
     if _listener is not None:
         thread, fd, path = _listener
+        gate_fd = _stop_gate
         _listener = None
+        _stop_gate = None
         try:
             # A full pipe already has a Stop pending.
             try:
@@ -54,29 +92,54 @@ def finish_measurement():
             except BlockingIOError:
                 pass
             thread.join()
+            if gate_fd is not None:
+                fcntl.flock(gate_fd, fcntl.LOCK_EX)
+            while True:
+                try:
+                    queued = os.read(fd, 64)
+                except BlockingIOError:
+                    break
+                if not queued:
+                    break
+                if b'S' in queued:
+                    mark_stopped()
         finally:
-            os.close(fd)
-            path.unlink(missing_ok=True)
+            try:
+                os.close(fd)
+                path.unlink(missing_ok=True)
+            finally:
+                if gate_fd is not None:
+                    os.close(gate_fd)
 
 
 def _accept_stop(path):
-    global _listener
-    os.mkfifo(path, 0o600)
-    fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+    global _listener, _stop_gate
+    _stopped.clear()
+    gate_fd = os.open(path.parent / '.running', os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     try:
-        if not stat.S_ISFIFO(os.fstat(fd).st_mode):
-            raise SystemExit('Cannot open the Stop pipe.')
-        thread = Thread(target=_listen, args=(fd,), daemon=True)
-        thread.start()
+        if not stat.S_ISREG(os.fstat(gate_fd).st_mode):
+            raise SystemExit('Cannot open the Stop gate.')
+        os.mkfifo(path, 0o600)
+        fd = os.open(path, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+                raise SystemExit('Cannot open the Stop pipe.')
+            thread = Thread(target=_listen, args=(fd,), daemon=True)
+            thread.start()
+        except BaseException:
+            os.close(fd)
+            path.unlink(missing_ok=True)
+            raise
     except BaseException:
-        os.close(fd)
-        path.unlink(missing_ok=True)
+        os.close(gate_fd)
         raise
+    _stop_gate = gate_fd
     _listener = thread, fd, path
 
 
 @contextmanager
 def printer_lock(args):
+    global _tracking_stop
     from .dataset import RESULTS_HOME
     offline = (args.command == 'analyze' and not (args.apply or args.save)
                and (args.no_html or not RESULTS_HOME.is_dir()))
@@ -100,6 +163,8 @@ def printer_lock(args):
             raise SystemExit('Another chopper command is running%s. Wait for it to finish.' % name) from None
         active.unlink(missing_ok=True)
         stop.unlink(missing_ok=True)
+        _stopped.clear()
+        _tracking_stop = True
         try:
             with active.open('x') as out:
                 out.write(args.command)
@@ -109,6 +174,8 @@ def printer_lock(args):
             yield
         finally:
             finish_measurement()
+            _tracking_stop = False
+            _stopped.clear()
             active.unlink(missing_ok=True)
     finally:
         os.close(fd)

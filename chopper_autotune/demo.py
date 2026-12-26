@@ -18,15 +18,15 @@ from . import __version__, tmc
 from .collect import (MOVE_MARGIN, DriverTooHot, Hardware, PrinterBusy, RunStopped, Screen,
                       ThermalGuard, _SigtermHold, capture_stream, chopper_before_motion, coupled_xy,
                       current_registers, default_dataset_root, detect_hardware,
-                      enter_spreadcycle, fit_measure_time, home_xy,
-                      measure_baseline, motor_label, now, rail_of, rail_twins, refuse_after_shutdown,
-                      refuse_blind_z_hop, refuse_if_printing, refuse_multi_motor, refused,
-                      release_gantry, report_motor_settings, restore_drivers, round_order,
-                      run_measurement, run_restore, set_rail_fields, tell_next, travel_for,
-                      untouched_autotune)
+                      enter_spreadcycle, fit_measure_time, home_xy, measure_baseline,
+                      motion_started, motor_label, now, rail_of, rail_twins,
+                      refuse_after_shutdown, refuse_blind_z_hop, refuse_if_printing,
+                      refuse_multi_motor, refused, release_gantry, release_gantry_if_idle,
+                      report_motor_settings, restore_drivers, round_order, run_measurement,
+                      run_restore, set_rail_fields, tell_next, travel_for, untouched_autotune)
 from .current import (accel_along, axis_limits, check_xy_path, free_strokes, live_limits,
                       motion_restores, velocity_caps)
-from .dataset import Dataset, valid_move
+from .dataset import Dataset, format_disk_write_error, is_disk_write_error, valid_move
 from .klippy import Klippy, KlippyError, find_socket
 from .metrics import vibration_score
 from .rail import RailMove, motion_for, rails_first, refuse_cut, refuse_rail_run
@@ -369,18 +369,30 @@ def showcase_together(kl, args) -> int:
     except (DriverTooHot, PrinterBusy):
         raise
     except BaseException:
-        run_restore(getattr(guard, 'undo_preflight', lambda: release_gantry(kl)))
+        run_restore(getattr(guard, 'undo_preflight', lambda: release_gantry_if_idle(kl)))
         raise
+    homed = False
     hold = _SigtermHold()
     try:
         # home and hold at center with the motors ENABLED (park disables them) for G1 moves
         home_xy(kl, 'G28 X Y\nG90\nM204 S%.0f\nG1 X%.1f Y%.1f F6000\nM400' % (accel, *board.center))
+        homed = True
+        if hasattr(kl, 'is_printing'):
+            refuse_if_printing(kl)
         free_strokes(kl, settings, limits, restores)
         results = _play(kl, hw, args, tuned, default, screen,
                         lambda: _sweep(board, speed, actual, span, args, guard.check))
         hold.hold()
+    except BaseException:
+        hold.hold()
+        raise
     finally:
-        restore_drivers(kl, [hw[axis] for axis in MOTORS], *restores, hold=hold)
+        hold.hold()
+        if not (homed or motion_started(kl)):
+            run_restore(getattr(guard, 'undo_preflight', lambda: release_gantry_if_idle(kl)),
+                        hold=hold)
+        else:
+            restore_drivers(kl, [hw[axis] for axis in MOTORS], *restores, hold=hold, guard=guard)
     return _verdict(kl, args, results, screen, tuned, default)
 
 
@@ -421,7 +433,11 @@ def _show_rails(kl, hw, args, speed, tuned, default, same_rounds: 'list[str]') -
         results = _play(kl, hw, args, tuned, default, screen,
                         lambda: _rail_sweep(board, motion, feed, accel, stroke, args))
         hold.hold()
+    except BaseException:
+        hold.hold()
+        raise
     finally:
+        hold.hold()
         motion.restore(hold=hold)
     return _verdict(kl, args, results, screen, tuned, default)
 
@@ -429,6 +445,8 @@ def _show_rails(kl, hw, args, speed, tuned, default, same_rounds: 'list[str]') -
 def _play(kl, hw, args, tuned, default, screen, sweep) -> dict:
     """Every driver in spreadCycle, then each round the defaults and the tuned registers on
     both motors, a sweep on each, in round_order: the vibration each set played."""
+    if hasattr(kl, 'is_printing'):
+        refuse_if_printing(kl)
     for axis in MOTORS:
         for drive in hw[axis].rail:
             enter_spreadcycle(kl, drive)
@@ -443,6 +461,8 @@ def _play(kl, hw, args, tuned, default, screen, sweep) -> dict:
     for r in range(1, args.rounds + 1):
         samples = {}
         for name, regs in round_order(configs, r - 1):
+            if hasattr(kl, 'is_printing'):
+                refuse_if_printing(kl)
             for axis in MOTORS:
                 set_rail_fields(kl, hw[axis], regs[axis].fields())
             screen.update('%d/%d  %s' % (r, args.rounds, playing[name]), force=True,
@@ -518,6 +538,7 @@ def _sweep(board, speed, accel, span, args, check=lambda: None):
             except (KlippyError, ValueError, TimeoutError, OSError) as failure:
                 refuse_after_shutdown(failure)
                 print('  sweep failed: %s' % failure)
+    check()
     return mags
 
 
@@ -526,6 +547,7 @@ def _rail_sweep(board, motion, feed, accel, stroke, args):
     failed one (the motors off, M84) reaches motion.failed, which stops the show and hands
     the gantry over, where the closing G28 would home motors that may sit apart."""
     mags = []
+    check_thermal = getattr(motion.guard, 'check_thermal', None)
     for _ in range(args.repeats):
         for direction in (1, -1):
             try:
@@ -536,6 +558,8 @@ def _rail_sweep(board, motion, feed, accel, stroke, args):
                 refuse_after_shutdown(failure)
                 motion.failed(failure)
                 print('  sweep failed: %s' % failure)
+            if check_thermal is not None:
+                check_thermal()
     return mags
 
 
@@ -606,51 +630,69 @@ def demo(kl: Klippy, args) -> int:
     refuse_if_printing(kl)
     kl.subscribe_accel(hw.accel_chip)
     root = default_dataset_root('%s_demo_%s' % (datetime.now().strftime('%Y%m%d_%H%M%S'), args.axis))
-    ds = Dataset.create(root, {'version': __version__, 'created': now(), 'mode': 'demo',
-                               'axis': args.axis, 'stepper': hw.stepper, 'driver': hw.driver.name,
-                               'motor_settings': settings,
-                               'speed': speed, 'default': default.label(), 'tuned': tuned_label,
-                               'report': args.report, 'rounds': rounds, 'repeats': repeats,
-                               **motion.manifest_fields()})
-    # Screen asks Klipper first: a Stop there must not land between a rail's prepare and
-    # the way back
-    screen = Screen(kl, hw.display)
-    motion.prepare()
     try:
-        # the noise floor: one motor's are off, a rail's hold (motion.standstill)
-        measure_baseline(hw, ds, args, set(), *motion.standstill)
-        for drive in hw.rail:
-            enter_spreadcycle(kl, drive)
-        # as in showcase_together: on autotune's motor, what it runs, read live
-        if hw.autotune is not None:
-            tuned = rail_registers(hw)
-            ds.update_manifest(tuned=tuned.label())
-        if tuned == default:
-            raise SystemExit('klipper_tmc_autotune runs the driver defaults on motor %s — nothing '
-                             'to demo' % hw.motor)
-        configs = [('default', default), ('tuned', tuned)]
-        if live:
-            results = _showcase(kl, hw, args, ds, configs, speed, travel, accel,
-                                motion, screen)
-        else:
-            results = {name: [] for name, _ in configs}
-            for iteration in range(rounds):
-                for name, combo in round_order(configs, iteration):
-                    set_rail_fields(kl, hw, combo.fields())
-                    for direction in (1, -1):
-                        record = run_measurement(hw, ds, args, combo, speed, iteration, direction,
-                                                 travel, accel, motion)
-                        if valid_move(record):
-                            results[name].append(record['score']['median_magnitude'])
-                    screen.update('Chopper demo %s %d/%d' % (name, iteration + 1, args.iterations),
-                                  short='%s %s %d/%d' % (hw.motor, name, iteration + 1,
-                                                         args.iterations))
-    finally:
-        motion.restore(ds.flush_raw)
+        ds = Dataset.create(root, {'version': __version__, 'created': now(), 'mode': 'demo',
+                                   'axis': args.axis, 'stepper': hw.stepper, 'driver': hw.driver.name,
+                                   'motor_settings': settings,
+                                   'speed': speed, 'default': default.label(), 'tuned': tuned_label,
+                                   'report': args.report, 'rounds': rounds, 'repeats': repeats,
+                                   **motion.manifest_fields()})
+        # Screen asks Klipper first: a Stop there must not land between a rail's prepare and
+        # the way back
+        screen = Screen(kl, hw.display)
+        motion.prepare()
+        hold = _SigtermHold()
+        try:
+            # the noise floor: one motor's are off, a rail's hold (motion.standstill)
+            measure_baseline(hw, ds, args, set(), *motion.standstill)
+            if hasattr(kl, 'is_printing'):
+                refuse_if_printing(kl)
+            for drive in hw.rail:
+                enter_spreadcycle(kl, drive)
+            # as in showcase_together: on autotune's motor, what it runs, read live
+            if hw.autotune is not None:
+                tuned = rail_registers(hw)
+                ds.update_manifest(tuned=tuned.label())
+            if tuned == default:
+                raise SystemExit('klipper_tmc_autotune runs the driver defaults on motor %s — nothing '
+                                 'to demo' % hw.motor)
+            configs = [('default', default), ('tuned', tuned)]
+            if live:
+                results = _showcase(kl, hw, args, ds, configs, speed, travel, accel,
+                                    motion, screen)
+            else:
+                results = {name: [] for name, _ in configs}
+                for iteration in range(rounds):
+                    for name, combo in round_order(configs, iteration):
+                        check = getattr(getattr(motion, 'guard', None), 'check', None)
+                        if check is not None:
+                            check()
+                        if hasattr(kl, 'is_printing'):
+                            refuse_if_printing(kl)
+                        set_rail_fields(kl, hw, combo.fields())
+                        for direction in (1, -1):
+                            record = run_measurement(hw, ds, args, combo, speed, iteration, direction,
+                                                     travel, accel, motion)
+                            if valid_move(record):
+                                results[name].append(record['score']['median_magnitude'])
+                        screen.update('Chopper demo %s %d/%d' % (name, iteration + 1, args.iterations),
+                                      short='%s %s %d/%d' % (hw.motor, name, iteration + 1,
+                                                             args.iterations))
+            hold.hold()
+        except BaseException:
+            hold.hold()
+            raise
+        finally:
+            hold.hold()
+            motion.restore(ds.flush_raw, hold=hold)
 
-    d, t = _overall(results, 2 * rounds * repeats, args.axis, tuned)
-    records = ds.records()
-    noise = records[0]['score']['median_magnitude'] if records and valid_move(records[0]) else 0.0
+        d, t = _overall(results, 2 * rounds * repeats, args.axis, tuned)
+        records = ds.records()
+        noise = records[0]['score']['median_magnitude'] if records and valid_move(records[0]) else 0.0
+    except OSError as error:
+        if not is_disk_write_error(error):
+            raise
+        raise RunStopped(format_disk_write_error(error, raw_hint=False)) from None
     scale = max(d, t)
     print('\nmotor %s at %d mm/s (mean vibration, lower is better):\n' % (hw.motor, speed))
     print('  defaults %-10s %6.0f  %s' % (default.label(), d, bar(d, scale)))
@@ -697,6 +739,8 @@ def _showcase(kl, hw, args, ds, configs, speed, travel, accel, motion, screen):
     for r in range(1, args.rounds + 1):
         samples = {}
         for name, combo in round_order(configs, r - 1):
+            if hasattr(kl, 'is_printing'):
+                refuse_if_printing(kl)
             set_rail_fields(kl, hw, combo.fields())
             screen.update('%d/%d  %s' % (r, args.rounds, playing[name]), force=True,
                           short='%d/%d %s' % (r, args.rounds, name.upper()))

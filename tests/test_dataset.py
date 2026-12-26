@@ -306,3 +306,246 @@ def test_writing_state_does_not_overwrite_another_writers_temporary_file(tmp_pat
     pending.write_text('pending')
     save_json(tmp_path / 'review.json', {'motors': 'B'})
     assert pending.read_text() == 'pending'
+
+
+@pytest.mark.parametrize('scenario', [
+    'sqlite_full_in_queue',
+    'low_headroom_reserve',
+    'free_space_control',
+])
+def test_raw_queue_commit_failure_after_jsonl_append_preserves_score_analysis_and_refuses_recompute(
+        tmp_path, monkeypatch, capsys, scenario):
+    from collections import namedtuple
+    import shutil
+    import threading
+    from chopper_autotune import analyze, dataset as dataset_mod, tmc
+    from chopper_autotune.cli import build_parser
+    from chopper_autotune.dataset import Dataset, measurement_id
+
+    Usage = namedtuple('Usage', 'total used free')
+    headroom = getattr(dataset_mod, 'RAW_HEADROOM_BYTES', 8 * 1024 * 1024)
+    combos = [tmc.Chopper(2, 3, 5, 0), tmc.Chopper(2, 4, 5, 0), tmc.Chopper(2, 5, 5, 0)]
+    root = tmp_path / 'ds'
+    ds = Dataset.create(root, {
+        'driver': '2209', 'axis': 'x', 'stepper': 'stepper_x',
+        'search': 'grid', 'speeds': [60], 'iterations': 1, 'validate': 0,
+        'trim': 0.1, 'capture': 'stream', 'measure_time': 1.0, 'raw': True,
+        'cleanup_complete': True,
+    })
+
+    samples = [[i / 1000, (-1) ** i * 120, 0, 0] for i in range(400)]
+    real_connect = sqlite3.connect
+    gate_entered = threading.Event()
+    release_first = threading.Event()
+    connect_calls = []
+
+    class FailingCommitConn:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def execute(self, *args, **kwargs):
+            return self._inner.execute(*args, **kwargs)
+
+        def commit(self):
+            raise sqlite3.OperationalError('database or disk is full')
+
+        def close(self):
+            self._inner.close()
+
+    def hooked_connect(target, *args, **kwargs):
+        if isinstance(target, str) and 'mode=ro' in target:
+            return real_connect(target, *args, **kwargs)
+        connect_calls.append(str(target))
+        gate_entered.set()
+        assert release_first.wait(timeout=5.0)
+        return FailingCommitConn(real_connect(target, *args, **kwargs))
+
+    free_calls = {'n': 0}
+
+    def fake_usage(_path):
+        free_calls['n'] += 1
+        free = headroom * 4 if free_calls['n'] <= 2 else headroom // 4
+        return Usage(headroom * 8, headroom * 4, free)
+
+    if scenario == 'sqlite_full_in_queue':
+        monkeypatch.setattr(sqlite3, 'connect', hooked_connect)
+    elif scenario == 'low_headroom_reserve':
+        monkeypatch.setattr(shutil, 'disk_usage', fake_usage)
+
+    moves = [(combo, direction, 90 + 10 * idx)
+             for idx, combo in enumerate(combos) for direction in (1, -1)]
+    for idx, (combo, direction, mag) in enumerate(moves):
+        mid = measurement_id(combo, 60, 0, direction)
+        raw_ref = ds.store_raw_samples(mid, samples)
+        row = {
+            'id': mid, 'kind': 'move', 'status': 'ok', 'phase': 'search',
+            **combo.fields(), 'speed': 60, 'iteration': 0, 'direction': direction,
+            'steady': [0.05, 0.35], 'score': {'median_magnitude': float(mag), 'clicks': 0},
+        }
+        if raw_ref is not None:
+            row['raw'] = raw_ref
+        ds.append(row)
+        if scenario == 'sqlite_full_in_queue' and idx == 3:
+            assert gate_entered.wait(timeout=5.0)
+            release_first.set()
+            ds.flush_raw()
+
+    if scenario == 'sqlite_full_in_queue':
+        release_first.set()
+    ds.flush_raw()
+    flush_out = capsys.readouterr().out
+
+    # Reopen from disk as a fresh Dataset instance (simulating process restart).
+    reopened = Dataset.open(root)
+
+    if scenario == 'free_space_control':
+        assert 'not stored' not in flush_out
+        assert analyze.run_analyze(
+            build_parser().parse_args(['analyze', str(root), '--no-html'])) == 0
+        out = capsys.readouterr().out
+        assert 'raw captures are incomplete' not in out
+        assert analyze.run_analyze(
+            build_parser().parse_args(['analyze', str(root), '--recompute', '--no-html'])) == 0
+        if hasattr(reopened, 'raw_completeness'):
+            assert reopened.raw_completeness() == (True, 6, 6)
+        return
+
+    expected_stored = 0 if scenario == 'sqlite_full_in_queue' else 2
+    if scenario == 'sqlite_full_in_queue':
+        # 4 rows in JSONL carried 'raw', yet none committed and queued siblings stopped immediately.
+        assert sum(1 for r in reopened.records() if 'raw' in r) == 4
+        assert len(connect_calls) == 1
+        assert 'database or disk is full' in flush_out
+    else:
+        assert 'free disk space below' in flush_out
+
+    assert analyze.run_analyze(
+        build_parser().parse_args(['analyze', str(root), '--no-html'])) == 0
+    out = capsys.readouterr().out
+    assert 'raw captures are incomplete (%d of 6 stored)' % expected_stored in out
+    assert 'driver_TOFF: 3' in out
+    assert reopened.raw_completeness() == (True, expected_stored, 6)
+
+    with pytest.raises(SystemExit) as exc:
+        analyze.run_analyze(
+            build_parser().parse_args(['analyze', str(root), '--recompute', '--no-html']))
+    msg = str(exc.value)
+    assert '--no-raw' not in msg and 'NO_RAW=1' not in msg
+    assert 'incomplete' in msg or 'not stored' in msg
+
+
+@pytest.mark.parametrize('retry_mode', [
+    'queued_commit_failed',
+    'skipped_after_full',
+    'committed_retry_control',
+])
+def test_same_id_retry_after_restart_does_not_credit_earlier_attempt_raw_capture(
+        tmp_path, monkeypatch, capsys, retry_mode):
+    from collections import namedtuple
+    import shutil
+    from chopper_autotune import analyze, tmc
+    from chopper_autotune.cli import build_parser
+    from chopper_autotune.dataset import Dataset, measurement_id
+
+    Usage = namedtuple('Usage', 'total used free')
+    combo = tmc.Chopper(2, 3, 5, 0)
+    root = tmp_path / 'retry_ds'
+    ds = Dataset.create(root, {
+        'driver': '2209', 'axis': 'x', 'stepper': 'stepper_x',
+        'search': 'grid', 'speeds': [60], 'iterations': 1, 'validate': 0,
+        'trim': 0.1, 'capture': 'stream', 'measure_time': 1.0, 'raw': True,
+        'cleanup_complete': True,
+    })
+    fwd_id = measurement_id(combo, 60, 0, 1)
+    rev_id = measurement_id(combo, 60, 0, -1)
+    attempt1_samples = [[i / 1000, (-1) ** i * 500, 0, 0] for i in range(400)]
+    clean_samples = [[i / 1000, (-1) ** i * 80, 0, 0] for i in range(400)]
+
+    # Attempt 1 of fwd overflowed, but its raw capture committed to raw.sqlite3.
+    raw_attempt1 = ds.store_raw_samples(fwd_id, attempt1_samples)
+    ds.append({
+        'id': fwd_id, 'kind': 'move', 'status': 'ok', 'phase': 'search',
+        **combo.fields(), 'speed': 60, 'iteration': 0, 'direction': 1,
+        'steady': [0.05, 0.35],
+        'score': {'median_magnitude': 500.0, 'clicks': 0, 'overflows': 1},
+        'raw': raw_attempt1,
+    })
+    raw_rev = ds.store_raw_samples(rev_id, clean_samples)
+    ds.append({
+        'id': rev_id, 'kind': 'move', 'status': 'ok', 'phase': 'search',
+        **combo.fields(), 'speed': 60, 'iteration': 0, 'direction': -1,
+        'steady': [0.05, 0.35],
+        'score': {'median_magnitude': 80.0, 'clicks': 0},
+        'raw': raw_rev,
+    })
+    ds.flush_raw()
+
+    # Resume retries the same fwd_id cleanly.
+    resumed = Dataset.open(root)
+    real_connect = sqlite3.connect
+    if retry_mode == 'queued_commit_failed':
+        class FullConn:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def execute(self, *a, **kw):
+                return self._inner.execute(*a, **kw)
+
+            def commit(self):
+                raise sqlite3.OperationalError('database or disk is full')
+
+            def close(self):
+                self._inner.close()
+
+        def fail_rw_connect(target, *a, **kw):
+            if isinstance(target, str) and 'mode=ro' in target:
+                return real_connect(target, *a, **kw)
+            return FullConn(real_connect(target, *a, **kw))
+
+        monkeypatch.setattr(sqlite3, 'connect', fail_rw_connect)
+    elif retry_mode == 'skipped_after_full':
+        monkeypatch.setattr(shutil, 'disk_usage', lambda _p: Usage(10**9, 10**9, 0))
+
+    raw_attempt2 = resumed.store_raw_samples(fwd_id, clean_samples)
+    retry_row = {
+        'id': fwd_id, 'kind': 'move', 'status': 'ok', 'phase': 'search',
+        **combo.fields(), 'speed': 60, 'iteration': 0, 'direction': 1,
+        'steady': [0.05, 0.35],
+        'score': {'median_magnitude': 80.0, 'clicks': 0},
+    }
+    if raw_attempt2 is not None:
+        retry_row['raw'] = raw_attempt2
+    resumed.append(retry_row)
+    resumed.flush_raw()
+    capsys.readouterr()
+
+    after_restart = Dataset.open(root)
+    if retry_mode == 'committed_retry_control':
+        assert analyze.run_analyze(
+            build_parser().parse_args(['analyze', str(root), '--no-html'])) == 0
+        out = capsys.readouterr().out
+        assert 'raw captures are incomplete' not in out
+        assert '80.0' in out and '500.0' not in out
+        assert analyze.run_analyze(
+            build_parser().parse_args(['analyze', str(root), '--recompute', '--no-html'])) == 0
+        recomputed, = aggregate(after_restart, recompute=True, trim_fraction=None)
+        assert recomputed['magnitude'] < 150.0
+        if hasattr(after_restart, 'raw_completeness'):
+            assert after_restart.raw_completeness() == (True, 2, 2)
+        return
+
+    # Reopen from disk after restart: raw.sqlite3 has 2 rows (attempt1 + rev),
+    # yet the usable fwd attempt2 has NO confirmed raw capture!
+    assert analyze.run_analyze(
+        build_parser().parse_args(['analyze', str(root), '--no-html'])) == 0
+    out = capsys.readouterr().out
+    assert 'raw captures are incomplete (1 of 2 stored)' in out
+    assert '80.0' in out and '500.0' not in out
+    assert after_restart.raw_completeness() == (True, 1, 2)
+
+    with pytest.raises(SystemExit) as exc:
+        analyze.run_analyze(
+            build_parser().parse_args(['analyze', str(root), '--recompute', '--no-html']))
+    msg = str(exc.value)
+    assert fwd_id in msg
+    assert 'incomplete' in msg or 'not stored' in msg

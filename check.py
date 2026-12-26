@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import re
 import subprocess
 import sys
 import tempfile
@@ -14,7 +13,7 @@ if __name__ == '__main__':
 
 from chopper_autotune import (__version__, check_host, check_results, repeatability_report,
                               repeats, tmc, verification_report)
-from chopper_autotune.dataset import RESULTS_HOME, valid_move, written
+from chopper_autotune.dataset import RESULTS_HOME, standard_run_parts, valid_move, written
 
 
 def tool_version(root=Path(__file__).resolve().parent):
@@ -36,14 +35,10 @@ def latest_runs(directory):
     latest = {}
     try:
         for path in directory.iterdir():
-            match = re.fullmatch(
-                r'([0-9]{8}_[0-9]{6})_(?:(speed|map|demo)_)?([xy])(?:_([2-9]|[1-9][0-9]+))?',
-                path.name,
-            )
-            if match:
-                prefix, mode, axis, suffix = match.groups()
+            parts = standard_run_parts(path.name)
+            if parts is not None:
+                prefix, mode, axis, order = parts
                 key = (mode, axis)
-                order = int(suffix or 1)
                 try:
                     stamp = path.lstat().st_mtime if path.is_symlink() else written(path)
                 except OSError:

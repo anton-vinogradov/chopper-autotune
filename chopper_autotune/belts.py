@@ -14,11 +14,12 @@ from pathlib import Path
 import numpy as np
 
 from . import parameters
-from .collect import (CAPTURE_MTIME_SLACK_SEC, PrinterBusy, Screen, ThermalGuard, _SigtermHold,
-                      await_flushed, capture_files, capture_pattern, capture_span, confirmed,
-                      coupled_xy, detect_hardware, home_xy, motor_label, refuse_blind_z_hop,
-                      refuse_if_printing, rehome_unless_hot, release_gantry, run_restore,
-                      searched, written_files)
+from .collect import (CAPTURE_MTIME_SLACK_SEC, DriverTooHot, PrinterBusy, Screen, ThermalGuard,
+                      _SigtermHold, _motors_free_to_touch, await_flushed, capture_files,
+                      capture_pattern, capture_span, confirmed, coupled_xy, detect_hardware,
+                      home_xy, motion_started, motor_label, refuse_blind_z_hop, refuse_if_printing,
+                      rehome_unless_hot, release_gantry, release_gantry_if_idle,
+                      release_on_thermal_stop, run_restore, searched, written_files)
 from .current import live_limits, stress_vector
 from .dataset import load_json, save_json
 from .klippy import ConsoleFenceLost, Klippy, find_socket
@@ -197,9 +198,15 @@ def identify_belt(kl: Klippy, hw, motor: str, screen: Screen, cycles: int = 4):
     vec = stress_vector(hw.kinematics, motor)
     span = min(40.0, hw.axis_span / 6)
     label = motor_label(motor)
+    if hasattr(kl, 'is_printing'):
+        refuse_if_printing(kl)
     print('Jogging belt %s so you can see which one it is, then releasing the motors...' % label)
     screen.update('Belt %s — the moving one' % label, force=True, short='Belt %s moves' % label)
+    if hasattr(kl, 'is_printing'):
+        refuse_if_printing(kl)
     kl.gcode('G90\nG1 X%.1f Y%.1f F6000\nM400' % (cx, cy))
+    if hasattr(kl, 'is_printing'):
+        refuse_if_printing(kl)
     moves = []
     for _ in range(cycles):
         moves += ['G1 X%.1f Y%.1f F4800' % (cx + span * vec[0], cy + span * vec[1]),
@@ -207,6 +214,8 @@ def identify_belt(kl: Klippy, hw, motor: str, screen: Screen, cycles: int = 4):
     moves.append('G1 X%.1f Y%.1f F6000' % (cx, cy))
     # release the gantry (Z keeps holding) so the loosened belt is easy to reach and tension
     kl.gcode('\n'.join(moves) + '\nM400')
+    if hasattr(kl, 'is_printing'):
+        refuse_if_printing(kl)
     release_gantry(kl)
 
 
@@ -240,8 +249,11 @@ def belts(kl: Klippy, args) -> int:
             identify_belt(kl, hw, motor, screen)
         except PrinterBusy:
             raise
+        except DriverTooHot as hot:
+            release_on_thermal_stop(kl, hot, release_fn=lambda: release_gantry(kl))
+            raise
         except BaseException:
-            run_restore(lambda: release_gantry(kl))    # a failure or Stop: motors off too
+            run_restore(lambda: release_gantry(kl) if _motors_free_to_touch(kl) else None)
             raise
         screen.final('Motors off — belt %s is the one that moved' % motor_label(motor),
                      'Belt %s moved' % motor_label(motor))
@@ -278,10 +290,12 @@ def belts(kl: Klippy, args) -> int:
     peaks = {}
     guard = ThermalGuard(kl, settings)
     guard.preflight()                               # not on a hot driver (#133)
+    sweeping = False
     hold = _SigtermHold()
     try:
         print('Homing X/Y (TEST_RESONANCES moves to the probe point)')
         home_xy(kl, 'G28 X Y\nM400')
+        sweeping = True
         for motor in ('x', 'y'):
             guard.check()                           # each sweep holds the motors ~1.5 min
             label = motor_label(motor)
@@ -307,9 +321,16 @@ def belts(kl: Klippy, args) -> int:
                   % (label, peak, ', '.join('%.0f' % f for f in top_peaks(freqs, psd, band)), edge))
         guard.check()                               # the last sweep heats too: before the G28
         hold.hold()
+    except BaseException:
+        hold.hold()
+        raise
     finally:
+        hold.hold()
         # after a thermal stop the motors go off instead: a G28 would re-energize them
-        run_restore(lambda: rehome_unless_hot(kl), hold=hold)
+        cleanup = ((lambda: rehome_unless_hot(kl))
+                   if (sweeping or motion_started(kl))
+                   else getattr(guard, 'undo_preflight', lambda: release_gantry_if_idle(kl)))
+        run_restore(cleanup, hold=hold)
 
     prev = load_state(SWEEP_STATE)                  # the previous run, to show what changed
     save_state(peaks['A'], peaks['B'], SWEEP_STATE)
@@ -363,8 +384,9 @@ def _window_tones(acc: np.ndarray, fs: float, band: 'tuple[float, float]',
     median = float(np.median(p))
     if median <= 0:
         return []
+    floor = max(PLUCK_SNR * median, 1e-3 * float(np.max(p)))
     peaks = [(p[i], f[i], i) for i in range(2, len(p) - 2)
-             if p[i - 1] < p[i] > p[i + 1] and p[i] > PLUCK_SNR * median]
+             if p[i - 1] < p[i] > p[i + 1] and p[i] > floor]
     peaks.sort(reverse=True)
     if rot is not None:
         fx, fy = px[mask], py[mask]
@@ -412,6 +434,13 @@ def pluck_tones(samples: np.ndarray, band: 'tuple[float, float]' = PLUCK_BAND,
 
 
 FAMILY_TOLERANCE = 0.03
+IN_PLANE_SHARE = 0.5
+
+
+def _tone_plane(tone: tuple) -> 'float | None':
+    if len(tone) < 4:
+        return None
+    return min(1.0, float(tone[2] + tone[3]))
 
 
 def tone_families(tries: 'list[list[tuple]]', tol: float = FAMILY_TOLERANCE) -> 'list[dict]':
@@ -424,6 +453,7 @@ def tone_families(tries: 'list[list[tuple]]', tol: float = FAMILY_TOLERANCE) -> 
     for try_no, tones in enumerate(tries):
         for tone in tones:
             freq = tone[0]
+            plane = _tone_plane(tone)
             for fam in families:
                 if abs(freq - fam['freq']) <= tol * 0.5 * (freq + fam['freq']):
                     if try_no not in fam['try_nos']:
@@ -433,16 +463,20 @@ def tone_families(tries: 'list[list[tuple]]', tol: float = FAMILY_TOLERANCE) -> 
                         cls = polar_class(tone)
                         if cls != '?':
                             fam['classes'].append(cls)
+                        if plane is not None:
+                            fam['planes'].append(plane)
                     fam['snr'] = max(fam['snr'], tone[1])
                     break
             else:
                 cls = polar_class(tone)
                 families.append({'freq': freq, 'freqs': [freq], 'try_nos': {try_no},
-                                 'snr': tone[1], 'classes': [cls] if cls != '?' else []})
+                                 'snr': tone[1], 'classes': [cls] if cls != '?' else [],
+                                 'planes': [plane] if plane is not None else []})
     for fam in families:
         fam['tries'] = len(fam['try_nos'])
         x, y = fam['classes'].count('X'), fam['classes'].count('Y')
         fam['cls'] = 'X' if x > y else 'Y' if y > x else '?'
+        fam['plane'] = (sum(fam['planes']) / len(fam['planes'])) if fam['planes'] else None
     return [f for f in families if f['tries'] >= 2]
 
 
@@ -461,51 +495,112 @@ def _same_polarized(fa: dict, fb: dict) -> bool:
     return fa['cls'] == fb['cls'] and fa['cls'] in ('X', 'Y')
 
 
+def _family_in_plane(fam: dict) -> bool:
+    plane = fam.get('plane')
+    return plane is None or plane >= IN_PLANE_SHARE
+
+
+def _in_plane(fa: dict, fb: dict) -> bool:
+    return _family_in_plane(fa) and _family_in_plane(fb)
+
+
+def _has_octave(family: dict, families: 'list[dict]', *, in_plane_only: bool = False) -> bool:
+    return any(_is_octave(family, f) and (not in_plane_only or _family_in_plane(f))
+               for f in families)
+
+
 def competing_suboctave(fams_a: 'list[dict]', fams_b: 'list[dict]',
                         fam_a: dict, fam_b: dict) -> 'tuple[dict, dict] | None':
-    """Find an unpolarized shared sub-octave hypothesis that disputes a directed pair."""
-    if not _same_polarized(fam_a, fam_b):
-        return None
+    """Find a competing peak hypothesis that disputes the chosen pair's belt gap."""
     primary_gap = gap_pct(fam_a['freq'], fam_b['freq'])
+    same = _same_polarized(fam_a, fam_b)
+    in_plane = _in_plane(fam_a, fam_b)
+    octaves = (_has_octave(fam_a, fams_a, in_plane_only=in_plane)
+               and _has_octave(fam_b, fams_b, in_plane_only=in_plane))
     candidates = []
-    for sa in fams_a:
-        if not _is_octave(sa, fam_a):
-            continue
-        for sb in fams_b:
-            if not _is_octave(sb, fam_b) or _same_polarized(sa, sb):
+    if same or octaves:
+        for sa in fams_a:
+            if not _is_octave(sa, fam_a):
                 continue
-            ratio = max(sa['freq'], sb['freq']) / min(sa['freq'], sb['freq'])
-            if ratio <= PAIR_RATIO and abs(primary_gap - gap_pct(sa['freq'], sb['freq'])) >= 1.0:
-                candidates.append(((sa['tries'] + sb['tries'], -ratio, sa['snr'] + sb['snr']), sa, sb))
+            for sb in fams_b:
+                if not _is_octave(sb, fam_b) or (same and _same_polarized(sa, sb)):
+                    continue
+                ratio = max(sa['freq'], sb['freq']) / min(sa['freq'], sb['freq'])
+                if ratio <= PAIR_RATIO and abs(primary_gap - gap_pct(sa['freq'], sb['freq'])) >= 1.0:
+                    candidates.append(((sa['tries'] + sb['tries'], -ratio, sa['snr'] + sb['snr']), sa, sb))
+    if not same:
+        for ha in fams_a:
+            if not _is_octave(fam_a, ha):
+                continue
+            for hb in fams_b:
+                if not _is_octave(fam_b, hb):
+                    continue
+                upper_oct = _has_octave(ha, fams_a) and _has_octave(hb, fams_b)
+                if not (upper_oct or _same_polarized(ha, hb)):
+                    continue
+                ratio = max(ha['freq'], hb['freq']) / min(ha['freq'], hb['freq'])
+                if ratio <= PAIR_RATIO and abs(primary_gap - gap_pct(ha['freq'], hb['freq'])) >= 1.0:
+                    candidates.append(((ha['tries'] + hb['tries'], -ratio, ha['snr'] + hb['snr']), ha, hb))
+        primary_snr = fam_a['snr'] + fam_b['snr']
+        for da in fams_a:
+            for db in fams_b:
+                if not (_in_plane(da, db) and _same_polarized(da, db)):
+                    continue
+                ratio = max(da['freq'], db['freq']) / min(da['freq'], db['freq'])
+                if (ratio <= PAIR_RATIO
+                        and da['snr'] + db['snr'] > primary_snr
+                        and abs(primary_gap - gap_pct(da['freq'], db['freq'])) >= 1.0):
+                    candidates.append(((da['tries'] + db['tries'], -ratio, da['snr'] + db['snr']), da, db))
+    for da in fams_a:
+        if da['snr'] <= fam_a['snr']:
+            continue
+        for db in fams_b:
+            if (db['snr'] <= fam_b['snr']
+                    or (in_plane and not _in_plane(da, db))
+                    or (_is_octave(fam_a, da) and _is_octave(fam_b, db))):
+                continue
+            ratio = max(da['freq'], db['freq']) / min(da['freq'], db['freq'])
+            if ratio <= PAIR_RATIO and abs(primary_gap - gap_pct(da['freq'], db['freq'])) >= 1.0:
+                candidates.append(((da['tries'] + db['tries'], -ratio, da['snr'] + db['snr']), da, db))
     if not candidates:
         return None
-    _, sub_a, sub_b = max(candidates, key=lambda item: item[0])
-    return sub_a, sub_b
+    _, alt_a, alt_b = max(candidates, key=lambda item: item[0])
+    return alt_a, alt_b
 
 
 def resolve_pair(fams_a: 'list[dict]', fams_b: 'list[dict]') -> 'tuple[dict, dict] | None':
-    """Compare observed peaks. Prefer the lower pair when both spectra also
-    contain its octave, without letting an unpolarized shared mode suppress
-    two distinct directed belt peaks."""
-    def has_octave(family, families):
-        return any(_is_octave(family, f) for f in families)
-
+    """Compare observed peaks. Prefer in-plane gantry modes over out-of-plane frame lines,
+    and a full harmonic series over an isolated single line."""
     pairs = [(fa, fb, max(fa['freq'], fb['freq']) / min(fa['freq'], fb['freq']))
              for fa in fams_a for fb in fams_b
              if max(fa['freq'], fb['freq']) / min(fa['freq'], fb['freq']) <= PAIR_RATIO]
+    top_in_a = max((f['snr'] for f in fams_a if _family_in_plane(f)), default=0.0)
+    top_in_b = max((f['snr'] for f in fams_b if _family_in_plane(f)), default=0.0)
+    top_all_a = max((f['snr'] for f in fams_a), default=0.0)
+    top_all_b = max((f['snr'] for f in fams_b), default=0.0)
     best = None
     for fa, fb, ratio in pairs:
+        in_plane = _in_plane(fa, fb)
+        ref_a = top_in_a if in_plane and top_in_a > 0 else top_all_a
+        ref_b = top_in_b if in_plane and top_in_b > 0 else top_all_b
+        prominent = fa['snr'] >= 0.05 * ref_a and fb['snr'] >= 0.05 * ref_b
         same = _same_polarized(fa, fb)
-        octaves = has_octave(fa, fams_a) and has_octave(fb, fams_b)
+        octaves = (_has_octave(fa, fams_a, in_plane_only=in_plane)
+                   and _has_octave(fb, fams_b, in_plane_only=in_plane))
+        pair_gap = gap_pct(fa['freq'], fb['freq'])
         is_harmonic = any(
             _is_octave(sa, fa) and _is_octave(sb, fb)
+            and (not in_plane or _in_plane(sa, sb))
             and (not same or _same_polarized(sa, sb))
+            and abs(pair_gap - gap_pct(sa['freq'], sb['freq'])) < 1.0
             for sa, sb, _ in pairs
         )
-        score = (same and octaves and not is_harmonic,
+        score = (in_plane,
+                 prominent,
+                 same and octaves and not is_harmonic,
+                 octaves and not is_harmonic,
                  same and not is_harmonic,
                  same,
-                 octaves and not is_harmonic,
                  octaves,
                  fa['tries'] + fb['tries'],
                  -ratio,
@@ -541,6 +636,8 @@ def machine_axes(hw, kl) -> 'tuple | None':
         # shuttle lives at ~3 Hz — low-pass it out from under the 85+ Hz ring.
         shuttle = 'M204 S800\nG91\n' + 'G1 %s-3 F1200\nG1 %s3 F1200\n' % (letter, letter) * 3 \
                   + 'G90\nM400'
+        if hasattr(kl, 'is_printing'):
+            refuse_if_printing(kl)
         _, s = capture_stream(hw, shuttle, 1.8)
         fs = 1.0 / np.median(np.diff(s[:, 0]))
         acc = s[:, 1:4] - s[:, 1:4].mean(axis=0)
@@ -662,14 +759,23 @@ def pluck_mode(kl: Klippy, hw, args) -> int:
         for label in ('A', 'B'):
             families[label] = measure_belt(label, ambient, rot)
         sigterm_hold.hold()
+    except BaseException:
+        sigterm_hold.hold()
+        raise
     finally:
+        sigterm_hold.hold()
         # hand the gantry over on every exit — verdict, failed plucks, Stop or a hot
         # driver — the user's next move is a tensioner screw; no parting G28: the
         # release forgets the homing (hands move the head) and every next job homes first
-        if not isinstance(sys.exc_info()[1], PrinterBusy):
-            run_restore(lambda: release_gantry(kl), hold=sigterm_hold)
+        exc = sys.exc_info()[1]
+        if isinstance(exc, PrinterBusy):
+            sigterm_hold.release(False, exc)
+        elif isinstance(exc, DriverTooHot):
+            release_on_thermal_stop(kl, exc, hold=sigterm_hold,
+                                    release_fn=lambda: release_gantry(kl))
         else:
-            sigterm_hold.release(False, sys.exc_info()[1])
+            run_restore(lambda: release_gantry(kl) if _motors_free_to_touch(kl) else None,
+                        hold=sigterm_hold)
 
     pair = resolve_pair(families['A'], families['B'])
     if pair is None:
@@ -688,11 +794,13 @@ def pluck_mode(kl: Klippy, hw, args) -> int:
     gap = gap_pct(fa, fb)
     competing = competing_suboctave(families['A'], families['B'], fam_a, fam_b)
     if competing is not None:
-        sub_a, sub_b = competing
-        sub_gap = gap_pct(sub_a['freq'], sub_b['freq'])
-        message = ('Ambiguous peaks: directed A %.1f / B %.1f Hz (gap %.2f%%) vs shared peak '
+        alt_a, alt_b = competing
+        alt_gap = gap_pct(alt_a['freq'], alt_b['freq'])
+        primary_kind = 'directed' if _same_polarized(fam_a, fam_b) else 'candidate'
+        message = ('Ambiguous peaks: %s A %.1f / B %.1f Hz (gap %.2f%%) vs shared peak '
                    'A %.1f / B %.1f Hz (axis %s/%s, gap %.2f%%). Harmonic unknown.'
-                   % (fa, fb, gap, sub_a['freq'], sub_b['freq'], sub_a['cls'], sub_b['cls'], sub_gap))
+                   % (primary_kind, fa, fb, gap, alt_a['freq'], alt_b['freq'],
+                      alt_a['cls'], alt_b['cls'], alt_gap))
         print(message)
         print('Verify the peaks independently before adjusting a belt. Equal tension not recorded.')
         screen.final(message + ' Motors off.', 'Ambiguous f?')

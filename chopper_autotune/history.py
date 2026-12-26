@@ -164,7 +164,7 @@ def changes(record, copies, files):
             back[option] = before
         if back:
             expected.setdefault(section, {}).update({
-                option: ('\n'.join(vals) if vals else None)
+                option: (vals[-1] if vals else None)
                 for option, before in back.items()
                 for vals in (config.option_values(before),)
             })
@@ -174,6 +174,9 @@ def changes(record, copies, files):
         if back or config.last_restore(config.section_motor(section)) < saved_at[section]:
             rolled.append(section)
     if edits:
+        for name in edits:
+            config.require_valid_target_names(name)
+        config.require_valid_target_names(config.LAST_SAVE)
         merged = dict(files, **edits)
         config.verify_edited_settings(files, merged, expected)
     return edits, lines, rolled
@@ -183,9 +186,9 @@ def restore_all(mk, token):
     if token is None:
         preview_path().unlink(missing_ok=True)
     moves, _, _ = config.old_copies(mk)
-    if moves:
+    record, copies, record_moves = config.resolve_record_and_copies(mk, moves)
+    if record_moves:
         raise SystemExit('Old copies are still beside the config files. Check them before using Undo all.')
-    record, copies = config.checked_copies(mk, moves)
     if not record:
         raise SystemExit('No recorded saves in %s. Undo all needs the saved lines.' % config.LAST_SAVE)
     if already_restored(mk, record):

@@ -22,6 +22,11 @@ class UploadNotSent(MoonrakerError):
     """The first connection failed before Moonraker could receive the upload."""
 
 
+def check_upload_name(name: str):
+    if any(ch in name for ch in ('\r', '\n', '"', '\\')):
+        raise MoonrakerError('invalid config filename %r' % name)
+
+
 class Moonraker:
     def __init__(self, url: str = 'http://127.0.0.1:7125', timeout: float = 600.0):
         self.url = url.rstrip('/')
@@ -101,8 +106,7 @@ class Moonraker:
     def upload_config(self, name: str, content: str):
         # the folder goes in its own field: Moonraker creates a folder it names there, while
         # a folder in the file name has to exist
-        if any(ch in name for ch in ('\r', '\n', '"', '\\')):
-            raise MoonrakerError('invalid config filename %r' % name)
+        check_upload_name(name)
         folder, filename = posixpath.split(name)
         boundary = '----chopper-autotune-' + uuid.uuid4().hex
         while boundary in content or boundary in name:
