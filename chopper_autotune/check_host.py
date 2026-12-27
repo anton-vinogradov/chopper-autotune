@@ -112,12 +112,16 @@ def _motor(stepper, driver, settings, config, status):
         explicit.extend(key for key in ('interpolate', 'run_current') if key in config[section])
         explicit.extend(field for field in defaults if 'driver_' + field in config[section])
     comparable = type(interpolate) is bool or any(values[field] != UNKNOWN for field in defaults)
-    return {
+    autotune = 'autotune_tmc ' + stepper in settings
+    entry = {
         'stepper': stepper, 'driver': driver, 'settings': values, 'explicit': explicit,
-        'autotune_tmc': 'autotune_tmc ' + stepper in settings,
+        'autotune_tmc': autotune,
         'different_from_tuner_defaults': differences if comparable else UNKNOWN,
         'status_run_current': _current(_mapping(status.get(section)).get('run_current')),
     }
+    if autotune and driver != UNKNOWN:
+        entry['autotune_carry_over'] = tmc.autotune_carry_over(settings, driver[3:], stepper)
+    return entry
 
 
 def _config_sections(config):

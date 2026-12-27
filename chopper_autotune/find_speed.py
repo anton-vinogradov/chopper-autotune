@@ -14,8 +14,10 @@ from .collect import (OVERHEAD_CSV_SEC, OVERHEAD_STREAM_SEC, ForceMove, RunStopp
                       motor_label, now, rail_of, refuse_if_printing, refuse_live_changes,
                       refuse_multi_motor, refuse_other_motion, report_motor_settings,
                       set_rail_fields, tell_next, travel_for)
-from .dataset import (Dataset, format_disk_write_error, is_disk_write_error,
-                      scan_id, valid_move)
+from .dataset import (Dataset, HTML_REPORT_BYTES, STATE_RESERVE_BYTES,
+                      dataset_storage_target, default_datasets_dir, format_disk_write_error,
+                      is_disk_write_error, require_storage, scan_id, state_storage_target,
+                      valid_move)
 from .klippy import Klippy, find_socket
 from .peaks import find_peaks, find_valleys, recommend, smooth
 from .rail import motion_for
@@ -70,6 +72,20 @@ MAX_FAILED_SHARE = 0.25
 def planned_ids(plan: 'list[tuple[int, float]]', iterations: int) -> 'set[str]':
     return {scan_id(speed, iteration, direction) for speed, _ in plan
             for iteration in range(iterations) for direction in (1, -1)}
+
+
+def planned_scan_moves(args, accel: float, limit: float, speed_cap: 'int | float') -> int:
+    """Total moves (including rising-curve extension budget and baseline) for a fresh scan."""
+    speeds = [speed for speed in range(args.min_speed, args.max_speed + 1, args.step)
+              if cruise_for(speed, accel, limit, args.measure_time) >= MIN_CRUISE_SEC]
+    if not speeds:
+        return 2
+    ceiling = min(fit_max_speed(accel, limit, args.measure_time, args.step), speed_cap)
+    last = speeds[-1]
+    extra = 0
+    if len(speeds) >= 3 and last >= args.max_speed:
+        extra = max(0, int((ceiling - last) // args.step))
+    return max(1, (len(speeds) + extra) * args.iterations * 2) + 1
 
 
 def refuse_a_failed_scan(ds: Dataset, motor: str, planned: 'set[str]'):
@@ -181,6 +197,7 @@ def write_report(curve: 'list[tuple[int, float]]', peaks: 'list[int]', title: st
 
 
 def run_find_speed(args) -> int:
+    completed = False
     kl = Klippy(find_socket(args.socket)).connect()
     try:
         code, peak, loudest = scan(kl, args)
@@ -190,9 +207,15 @@ def run_find_speed(args) -> int:
                            % (motor, tune_at(args.axis, peak))])
         elif loudest is not None:
             tell_next(kl, [no_peak(motor, tune_at(args.axis, loudest))])
+        completed = code == 0
         return code
     finally:
+        from . import summary
+        kl_cfg = summary.kl_settings(kl)
         kl.close()
+        if not args.dry_run:
+            summary.refresh_safely(kl_cfg, settings_source='live',
+                                   only_if_home_exists=not completed)
 
 
 def tune_at(axis: str, speed: int, args=None) -> str:
@@ -327,13 +350,37 @@ def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | 
     if extra:
         print('A rising curve without a peak may add up to %d additional moves through %d mm/s.'
               % (extra * args.iterations * 2, ceiling))
+    target_path = Path(args.dataset) if args.dataset else default_datasets_dir()
+    reused_moves = 0
+    baseline_needed = 1
+    if args.dataset and (Path(args.dataset) / 'manifest.json').exists():
+        try:
+            done_existing = Dataset.open(args.dataset).done_ids()
+            reused_moves = len(done_existing & planned_ids(plan, args.iterations))
+            if 'baseline' in done_existing:
+                baseline_needed = 0
+        except SystemExit:
+            reused_moves = 0
+    remaining_moves = max(1, n_moves + extra * args.iterations * 2 - reused_moves) + baseline_needed
+    prior_motion = bool(getattr(args, '_prior_motion', False))
+    storage_targets = [
+        state_storage_target(),
+        dataset_storage_target(target_path, moves=remaining_moves, html_report=True,
+                               raw=bool(args.raw), raw_explicit=bool(args.raw),
+                               measure_time=args.measure_time),
+    ]
     if args.dry_run:
+        require_storage(storage_targets, dry_run=True, prior_motion=prior_motion)
         return 0, None, None
     if not confirmed(args):
         return 1, None, None
+    require_storage(storage_targets, prior_motion=prior_motion)
 
     refuse_if_printing(kl)
     refuse_live_changes(kl, hw)
+    on_ready = getattr(args, '_on_motion_ready', None)
+    if callable(on_ready):
+        on_ready()
     if not args.csv:
         kl.subscribe_accel(hw.accel_chip)
 
@@ -343,6 +390,8 @@ def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | 
         raise SystemExit('a scan already exists here. Retry in a new dataset')
     try:
         ds = Dataset.create(root, dict(manifest, klippy_socket=kl.path))
+        ds._mandatory_reserve_bytes = max(ds._mandatory_reserve_bytes,
+                                          HTML_REPORT_BYTES + STATE_RESERVE_BYTES)
         done = ds.done_ids()
         if done:
             print('Resuming %s: %d measurements already present' % (root, len(done)))

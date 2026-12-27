@@ -25,25 +25,26 @@ def test_gcode_args_flags():
     assert _gcode_args(['collect', 'DRY_RUN=off'], FLAGS) == ['collect']
 
 
-@pytest.mark.parametrize('options, scan, search', [
-    ([], False, True),
-    (['NO_RAW=0'], True, True),
-    (['NO_RAW=1'], False, False),
-    (['RAW=1'], True, True),
-    (['RAW=0'], False, False),
-    (['--raw'], True, True),
-    (['--no-raw'], False, False),
+@pytest.mark.parametrize('options, tune_raw, scan_raw, collect_raw', [
+    ([], False, False, True),
+    (['NO_RAW=0'], True, True, True),
+    (['NO_RAW=1'], False, False, False),
+    (['RAW=1'], True, True, True),
+    (['RAW=0'], False, False, False),
+    (['--raw'], True, True, True),
+    (['--no-raw'], False, False, False),
 ])
-def test_raw_samples_follow_the_same_rules_inside_and_outside_tune(options, scan, search):
+def test_raw_samples_follow_the_same_rules_inside_and_outside_tune(
+        options, tune_raw, scan_raw, collect_raw):
     from chopper_autotune import tune
     parser = build_parser()
     flags = _gcode_args(options, FLAGS)
     args = parser.parse_args(['tune', *flags])
-    assert tune.scan_args(args, 'x').raw is scan
-    assert tune.collect_args(args, 'x', 60, None).raw is search
-    assert parser.parse_args(['find-speed', *flags]).raw is scan
-    assert parser.parse_args(['map', *flags]).raw is scan
-    assert parser.parse_args(['collect', '--speed', '60', *flags]).raw is search
+    assert tune.scan_args(args, 'x').raw is tune_raw
+    assert tune.collect_args(args, 'x', 60, None).raw is tune_raw
+    assert parser.parse_args(['find-speed', *flags]).raw is scan_raw
+    assert parser.parse_args(['map', *flags]).raw is scan_raw
+    assert parser.parse_args(['collect', '--speed', '60', *flags]).raw is collect_raw
 
 
 def test_gcode_args_rejects_unknown_boolean_value():

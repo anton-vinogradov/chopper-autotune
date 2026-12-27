@@ -5,6 +5,9 @@ from pathlib import Path
 from uuid import uuid4
 
 
+from .dataset import _require_write_space
+
+
 STYLE = """
 body { margin:auto; max-width:1024px; background:#f2f5f8; color:#183448;
        font:16px/1.5 system-ui,sans-serif; padding:clamp(10px,3vw,32px); }
@@ -24,29 +27,34 @@ section p { font-size:15px; color:#466276; }
 def write_page(path, title, heading, lines, charts):
     """Keep the decision readable without JavaScript and embed Plotly once per file."""
     target = Path(path)
+    parts = [
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f'<title>{escape(title)}</title><style>{STYLE}</style></head><body>'
+        f'<header><small>Chopper Autotune · {escape(title)}</small>'
+        f'<h1>{escape(heading)}</h1>'
+    ]
+    for line in lines:
+        parts.append(f'<p>{escape(line)}</p>')
+    parts.append('</header><noscript>Enable JavaScript to see the charts.</noscript>')
+    for i, (name, note, figure) in enumerate(charts):
+        parts.append(f'<section><h2>{escape(name)}</h2><p>{escape(note)}</p>')
+        figure.update_layout(template='plotly_white', font_color='#183448',
+                             margin=dict(l=12, r=12, t=22, b=14),
+                             xaxis_automargin=True, yaxis_automargin=True)
+        parts.append(figure.to_html(full_html=False, include_plotlyjs=i == 0,
+                                    config=dict(responsive=True, displaylogo=False)))
+        parts.append('</section>')
+    parts.append('</body></html>')
+    payload = ''.join(parts).encode('utf-8')
     try:
+        _require_write_space(target, len(payload) + 4096, need_inode=True)
         target.parent.mkdir(parents=True, exist_ok=True)
         tmp = target.with_name('.%s.%s.tmp' % (target.name, uuid4().hex))
-        handle = tmp.open('x', encoding='utf-8')
+        handle = tmp.open('xb')
         try:
             with handle as out:
-                out.write('<!doctype html><html lang="en"><head><meta charset="utf-8">'
-                          '<meta name="viewport" content="width=device-width, initial-scale=1">'
-                          f'<title>{escape(title)}</title><style>{STYLE}</style></head><body>'
-                          f'<header><small>Chopper Autotune · {escape(title)}</small>'
-                          f'<h1>{escape(heading)}</h1>')
-                for line in lines:
-                    out.write(f'<p>{escape(line)}</p>')
-                out.write('</header><noscript>Enable JavaScript to see the charts.</noscript>')
-                for i, (name, note, figure) in enumerate(charts):
-                    out.write(f'<section><h2>{escape(name)}</h2><p>{escape(note)}</p>')
-                    figure.update_layout(template='plotly_white', font_color='#183448',
-                                         margin=dict(l=12, r=12, t=22, b=14),
-                                         xaxis_automargin=True, yaxis_automargin=True)
-                    out.write(figure.to_html(full_html=False, include_plotlyjs=i == 0,
-                                             config=dict(responsive=True, displaylogo=False)))
-                    out.write('</section>')
-                out.write('</body></html>')
+                out.write(payload)
                 out.flush()
                 os.fsync(out.fileno())
             os.replace(tmp, target)

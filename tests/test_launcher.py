@@ -167,7 +167,7 @@ def test_a_launcher_hands_the_tool_the_macro_parameters_as_they_are(tmp_path, sc
     command = script[:-len('.sh')].replace('_', '-')
     called = launched(tmp_path, script, ['MOTOR=A', 'DRY_RUN=1'])
     assert called[:called.index(command)] == (
-        ['--sync'] if script in ('status.sh', 'analyze.sh', 'save.sh') else [])
+        ['--sync'] if script in ('status.sh', 'analyze.sh', 'save.sh', 'clean.sh') else [])
     assert called[called.index(command):] == [command, 'MOTOR=A', 'DRY_RUN=1']
 
 

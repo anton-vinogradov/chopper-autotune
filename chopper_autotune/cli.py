@@ -6,6 +6,7 @@ import os
 import re
 import signal
 import sys
+import weakref
 
 from . import jobs, parameters, tmc
 from .jobs import printer_lock
@@ -145,12 +146,23 @@ def add_hearing(parser: argparse.ArgumentParser, recorded: bool = False):
                              '(%s)' % (default % 'off'))
 
 
-def add_raw(parser: argparse.ArgumentParser, default: 'bool | None'):
-    help_text = {None: 'keep raw samples for the register search only by default',
-                 True: 'keep raw samples for analyze --recompute (default: on)',
-                 False: 'keep raw accelerometer samples from the scan (default: off)'}
+_EXPLICIT_RAW: 'dict[int, weakref.ReferenceType[argparse.Namespace]]' = {}
+
+
+def is_raw_explicit(args: argparse.Namespace) -> bool:
+    if not getattr(args, 'raw', False):
+        return False
+    ref = _EXPLICIT_RAW.get(id(args))
+    return getattr(args, 'command', None) != 'collect' or (ref is not None and ref() is args)
+
+
+def add_raw(parser: argparse.ArgumentParser, default: bool, help_text: 'str | None' = None):
+    texts = {
+        True: 'keep raw samples for analyze --recompute (default: on)',
+        False: 'keep raw accelerometer samples from the scan (default: off)',
+    }
     parser.add_argument('--raw', action=argparse.BooleanOptionalAction, default=default,
-                        help=help_text[default])
+                        help=help_text or texts[default])
 
 
 def add_ranges(parser: argparse.ArgumentParser):
@@ -315,6 +327,15 @@ class Parser(argparse.ArgumentParser):
     """argparse's parser, its subcommands' too. An error raises BadParameter, so main can
     announce it like any other refusal."""
 
+    def parse_args(self, args=None, namespace=None):
+        seq = list(sys.argv[1:] if args is None else args)
+        parsed = super().parse_args(seq, namespace)
+        if getattr(parsed, 'raw', False) and '--raw' in seq:
+            key = id(parsed)
+            _EXPLICIT_RAW[key] = weakref.ref(
+                parsed, lambda _ref, k=key: _EXPLICIT_RAW.pop(k, None))
+        return parsed
+
     def error(self, message: str):
         try:
             super().error(message)          # the usage and the error on stderr, as argparse prints them
@@ -335,6 +356,9 @@ def build_parser() -> argparse.ArgumentParser:
     u.add_argument('--save', action='store_true',
                    help='save and restart Klipper only with a clear gain, lower vibration in both '
                         'directions in every final round and no other peaks to check')
+    u.add_argument('--allow-autotune', action='store_true',
+                   help='measure a motor managed by klipper_tmc_autotune without saving '
+                        '(for inspection only)')
     u.add_argument('--iterations', type=int, default=1)
     add_ranges(u)
     u.add_argument('--tpfd', type=_tpfd, default=tmc.SEARCH_SPACE.tpfd,
@@ -344,7 +368,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help='acceleration of the speed scan and the register search, '
                         'default printer max_accel / 10 (can be higher on a two-motor axis, '
                         'see docs/AWD.md)')
-    add_raw(u, default=None)
+    add_raw(u, default=False,
+            help_text='keep raw accelerometer samples on both stages for analyze --recompute '
+                      '(default: off; NO_RAW=0 enables)')
     u.add_argument('--csv', action='store_true')
     u.add_argument('--socket', default=None)
     u.add_argument('--url', default='http://127.0.0.1:7125')
@@ -498,10 +524,17 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument('dataset')
     add_hearing(s, recorded=True)
 
-    t = sub.add_parser('status', help='progress of the most recent (or given) dataset')
+    t = sub.add_parser('status', help='printer readiness and progress of the most recent (or given) dataset')
     t.add_argument('dataset', nargs='?', default=None)
     t.add_argument('--dataset', dest='dataset_opt', default=None,
                    help='same as the positional argument, for DATASET= macro params')
+    t.add_argument('--url', default='http://127.0.0.1:7125')
+
+    cl = sub.add_parser('clean', help='preview or delete old raw sample archives in datasets/')
+    cl.add_argument('--review', metavar='CODE', default=None,
+                    help='confirm deleting the exact raw sample files shown by the preview')
+    cl.add_argument('--dry-run', action='store_true',
+                    help='preview reclaimable raw sample archives without storing a code')
 
     m = sub.add_parser('compare', help='agreement between two datasets: winners, rank correlation, top overlap')
     m.add_argument('dataset_a')
@@ -556,10 +589,13 @@ def build_parser() -> argparse.ArgumentParser:
     rs.add_argument('--whole-files', metavar='CODE',
                     help='with --backup and no record, use the code from the preview to replace '
                          'entire files. This discards later edits, including SAVE_CONFIG')
+    rs.add_argument('--current', action='store_true',
+                    help='preview undoing the latest run_current save in the open series while '
+                         'keeping later driver_* registers')
     rs.add_argument('--all', action='store_true',
                     help='preview undoing the recorded series of saves, including run currents')
     rs.add_argument('--review', metavar='CODE',
-                    help='with --all or --backup, confirm the changes shown in the preview')
+                    help='with --all, --current or --backup, confirm the changes shown in the preview')
     rs.add_argument('--url', default='http://127.0.0.1:7125')
 
     cur = sub.add_parser('current', help='estimate run current per motor from free-air stress '
@@ -603,6 +639,9 @@ def build_parser() -> argparse.ArgumentParser:
     e.add_argument('--demo', action='store_true',
                    help='audible before/after: Klipper defaults and the saved registers in '
                         'turn, at --speed mm/s of filament, default 5 (heats the hotend)')
+    e.add_argument('--allow-autotune', action='store_true',
+                   help='measure an extruder managed by klipper_tmc_autotune without saving '
+                        '(for inspection only)')
     e.add_argument('--socket', default=None)
     e.add_argument('--url', default='http://127.0.0.1:7125')
     e.add_argument('--dry-run', action='store_true')
@@ -696,7 +735,6 @@ def main(argv=None) -> int:
 
     try:
         parameters.check_launch(args)
-        # Tune defaults to raw captures for the search after the speed scan.
         if getattr(args, 'raw', False) is not False and not args.dry_run:
             from .dataset import raw_storage
             raw_storage()
@@ -715,12 +753,13 @@ def main(argv=None) -> int:
             announce_failure(args, '%s FAILED: %s' % (args.command, failure.code))
         raise
     except OSError as failure:
-        from . import review
+        from . import review, summary
         from .dataset import format_disk_write_error, is_disk_write_error
         if is_disk_write_error(failure):
             inv_warn = ''
             if args.command in ('tune', 'collect', 'current', 'extruder', 'save', 'restore'):
                 inv_warn = review.try_invalidate()
+                summary.invalidate_safely()
             reason = format_disk_write_error(
                 failure, raw_hint=bool(getattr(args, 'raw', False)))
             if inv_warn:
@@ -786,5 +825,8 @@ def dispatch(args) -> int:
     if args.command == 'status':
         from .analyze import run_status
         return run_status(args)
+    if args.command == 'clean':
+        from .clean import run_clean
+        return run_clean(args)
     from .analyze import run_analyze
     return run_analyze(args)

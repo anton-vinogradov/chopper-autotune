@@ -14,6 +14,7 @@ from threading import Event, Thread
 
 MOTION = ('tune', 'collect', 'find-speed', 'map', 'belts', 'demo', 'verify', 'repeatability',
           'current', 'envelope', 'extruder')
+KNOWN_OWNERS = (*MOTION, 'save', 'restore', 'analyze', 'clean')
 _listener = None
 _stop_gate = None
 _stopped = Event()
@@ -137,13 +138,50 @@ def _accept_stop(path):
     _listener = thread, fd, path
 
 
+def active_job(home: 'Path | None' = None) -> 'str | None':
+    """Non-blocking probe of the real RESULTS_HOME directory lock.
+    Returns None when unlocked (even if a crash left a stale .running file), the command
+    name when a known owner holds LOCK_EX, or 'running' when locked without a valid hint."""
+    if home is None:
+        from .dataset import RESULTS_HOME
+        home = RESULTS_HOME
+    flags = os.O_RDONLY | os.O_DIRECTORY | getattr(os, 'O_NOFOLLOW', 0)
+    try:
+        fd = os.open(home, flags)
+    except OSError:
+        return None
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except OSError as error:
+            if error.errno not in (errno.EACCES, errno.EAGAIN):
+                return None
+            try:
+                hint_fd = os.open(home / '.running', os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0))
+                try:
+                    if stat.S_ISREG(os.fstat(hint_fd).st_mode):
+                        owner = os.read(hint_fd, 32).decode('utf-8', 'ignore').strip()
+                        if owner in KNOWN_OWNERS:
+                            return owner
+                finally:
+                    os.close(hint_fd)
+            except OSError:
+                pass
+            return 'running'
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        return None
+    finally:
+        os.close(fd)
+
+
 @contextmanager
 def printer_lock(args):
     global _tracking_stop
     from .dataset import RESULTS_HOME
     offline = (args.command == 'analyze' and not (args.apply or args.save)
                and (args.no_html or not RESULTS_HOME.is_dir()))
-    if args.command in ('status', 'compare', 'simulate') or getattr(args, 'dry_run', False) or offline:
+    if (args.command in ('status', 'compare', 'simulate', 'clean')
+            or getattr(args, 'dry_run', False) or offline):
         yield
         return
 
@@ -156,10 +194,10 @@ def printer_lock(args):
             fcntl.flock(fd, fcntl.LOCK_NB | fcntl.LOCK_EX)
         except BlockingIOError:
             try:
-                owner = active.read_text()
+                owner = active.read_text().strip()
             except (OSError, UnicodeError):
                 owner = ''
-            name = ' (%s)' % owner if owner in (*MOTION, 'save', 'restore', 'analyze') else ''
+            name = ' (%s)' % owner if owner in KNOWN_OWNERS else ''
             raise SystemExit('Another chopper command is running%s. Wait for it to finish.' % name) from None
         active.unlink(missing_ok=True)
         stop.unlink(missing_ok=True)

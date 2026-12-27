@@ -10,9 +10,23 @@ from datetime import datetime
 
 from . import analyze as config
 from . import dataset, review
-from .collect import refuse_if_printing
+from .cli import command_line
+from .collect import PrinterBusy, refuse_if_printing
 
 PREVIEW = 'CHOPPER_RESTORE ALL=1'
+PREVIEW_CURRENT = 'CHOPPER_RESTORE CURRENT=1'
+
+
+def _clear_stale_plans():
+    for name in ('verify-plan.json', 'repeatability-plan.json'):
+        target = dataset.RESULTS_HOME / name
+        try:
+            target.unlink(missing_ok=True)
+        except OSError as exc:
+            raise SystemExit(
+                'Cannot clear stale confirmation %s (%s). Free disk space or remove %s first.'
+                % (target, exc.strerror or exc, target)
+            ) from exc
 
 
 def preview_path():
@@ -214,20 +228,273 @@ def restore_all(mk, token):
         raise SystemExit(stale)
     refuse_if_printing(mk, 'not touching the config')
     review.consume_record(plan, stale, preview_path())
-    if sections:
-        review.invalidate()
-    if 'history' not in record:
-        record.update(history=[], layout=layout(files))
-    if edits:
-        write_record(mk, record, 'restoring')
-        config.upload_edits(mk, files, edits)
-    if sections:
-        config._record_restore(sections)
-    write_record(mk, record, 'closed')
-    print('Closed the series. Restored files: %s' % (', '.join(edits) or 'none'))
+    from . import summary
+    try:
+        if sections:
+            review.invalidate()
+            _clear_stale_plans()
+        if 'history' not in record:
+            record.update(history=[], layout=layout(files))
+        if edits:
+            write_record(mk, record, 'restoring')
+            config.upload_edits(mk, files, edits)
+        if sections:
+            config._record_restore(sections)
+        write_record(mk, record, 'closed')
+        print('Closed the series. Restored files: %s' % (', '.join(edits) or 'none'))
+        if restarting:
+            print('Restarting Klipper.')
+            mk.gcode('RESTART')
+        else:
+            notify(mk, ['Closed the series. Klipper keeps running.'], 'Series closed')
+    except BaseException:
+        summary.invalidate_safely()
+        raise
     if restarting:
-        print('Restarting Klipper.')
-        mk.gcode('RESTART')
+        summary.refresh_safely(summary.post_write_settings(dict(files, **edits)),
+                               settings_source='post_write')
     else:
-        notify(mk, ['Closed the series. Klipper keeps running.'], 'Series closed')
+        summary.refresh_safely(None, settings_source='no_restart', only_if_home_exists=True)
+    return 0
+
+
+def _retune_axes_for(files: dict, motors: str) -> str:
+    settings = config.file_settings(list(files), files.__getitem__)
+    axes = ''
+    for motor in ('A', 'B'):
+        if motor not in motors:
+            continue
+        axis = config.MOTOR_AXES[motor]
+        if ('autotune_tmc stepper_' + axis) not in settings:
+            axes += axis
+    return axes
+
+
+def current_changes(record, copies, files):
+    """Locate the latest run_current save in the open series and restore only run_current."""
+    steps = record.get('history', []) + [step(record, copies)]
+    current = layout(files)
+    all_sections = sorted({s for row in steps for s in row['sections']})
+    target = None
+    for item in steps:
+        if ('layout' in item and item['layout'] != current
+                or 'rails' in item and item['rails'] != affected_rails(current, item['sections'])):
+            raise SystemExit('Config files or motor sections changed since the save. Check %s '
+                             'before restoring. No files changed.' % ', '.join(all_sections))
+        sections = item.get('sections')
+        if not isinstance(sections, dict) or not sections:
+            raise SystemExit('%s is invalid. Check the record and the copies '
+                             'before editing the config or restarting Klipper.' % config.LAST_SAVE)
+        if any(isinstance(opts, dict) and 'run_current' in opts for opts in sections.values()):
+            target = item
+    if target is None:
+        raise SystemExit('No saved run_current change in %s. Restore current needs a saved '
+                         'CHOPPER_CURRENT run.' % config.LAST_SAVE)
+    try:
+        saved_at = float(target['time'])
+        when = datetime.fromtimestamp(saved_at).strftime('%Y-%m-%d %H:%M')
+    except (KeyError, TypeError, ValueError, OverflowError, OSError):
+        raise SystemExit('%s is invalid. Check the record and the copies '
+                         'before editing the config or restarting Klipper.'
+                         % config.LAST_SAVE) from None
+
+    current_entries = []
+    for section, options in target['sections'].items():
+        if not config.TMC_SECTION_RE.fullmatch('[%s]' % section) or not isinstance(options, dict):
+            raise SystemExit('%s is invalid. Check the record and the copies '
+                             'before editing the config or restarting Klipper.' % config.LAST_SAVE)
+        if 'run_current' not in options:
+            continue
+        entry = options['run_current']
+        before = entry.get('before') if isinstance(entry, dict) else None
+        saved = entry.get('saved') if isinstance(entry, dict) else None
+        before_vals = config.option_values(before) if isinstance(before, list) else []
+        if (not isinstance(before, list) or not all(isinstance(s, str) for s in before)
+                or not before_vals or config._parse_positive_amps(before_vals[-1]) is None
+                or not isinstance(saved, str) or config._parse_positive_amps(saved) is None):
+            raise SystemExit('%s is invalid. Check the record and the copies '
+                             'before editing the config or restarting Klipper.' % config.LAST_SAVE)
+        current_entries.append((section, entry, before, before_vals, saved))
+
+    motors = ''.join(m for m in 'ABE'
+                     if m in {config.section_motor(sec) for sec, *_ in current_entries})
+    lines = ['Restore run_current from save on %s (motor%s %s):'
+             % (when, 's' if len(motors) > 1 else '', ', '.join(motors))]
+    edits, step_sections, expected = {}, [], {}
+    for section, entry, before, before_vals, saved in current_entries:
+        name = config.section_file(files, section)
+        if name is None:
+            conflict(section, 'section')
+        now = config.option_lines(files[name], section, {'run_current': entry})
+        values = config.option_values(now['run_current'])
+        motor = config.section_motor(section)
+        step_sections.append(section)
+        if values == before_vals:
+            lines.append('%s [%s] motor %s: run_current already %s A (unchanged)'
+                         % (name, section, motor, before_vals[-1]))
+            continue
+        if values != [saved]:
+            conflict(section, 'run_current')
+        back = {'run_current': before}
+        expected.setdefault(section, {})['run_current'] = before_vals[-1]
+        edits[name] = config.replaced_options(edits.get(name, files[name]), section, back)
+        lines.append('%s [%s] motor %s: run_current %s A -> %s A'
+                     % (name, section, motor, values[-1], before_vals[-1]))
+
+    if edits:
+        for name in edits:
+            config.require_valid_target_names(name)
+        config.require_valid_target_names(config.LAST_SAVE)
+        merged = dict(files, **edits)
+        config.verify_edited_settings(files, merged, expected)
+        lines.append('Later driver_* chopper registers stay as saved.')
+        lines.append('Confirming will edit %s and run RESTART.' % ', '.join(edits))
+        lines.append('Restoring the previous run_current only puts back the old config value; '
+                     'it does not prove suitability for printing.')
+        retune_axes = _retune_axes_for(files, motors)
+        if retune_axes:
+            lines.append('After Klipper restarts, repeat Tune on the restored current '
+                         '(without SAVE=1, moves immediately): '
+                         + command_line('tune', axis=retune_axes))
+        else:
+            lines.append('After Klipper restarts, check a test print on the restored current.')
+    return edits, lines, step_sections
+
+
+def _upload_current_edits(mk, originals: dict, edits: dict) -> list[str]:
+    """Re-verify each file and check idle status immediately before every upload."""
+    written: list[str] = []
+    targets = list(edits)
+    for name, edited in edits.items():
+        try:
+            if mk.download_config(name, missing_ok=True) != originals[name]:
+                raise SystemExit('%s changed during the operation. Check the files and the journal '
+                                 'before retrying or restarting Klipper.' % name)
+            if written:
+                remaining = [n for n in targets if n not in written]
+                busy_action = (
+                    'not uploading remaining files (%s) and not restarting Klipper. '
+                    'Updated config files: %s. Wait until idle, then run %s to finish '
+                    'the remaining files and RESTART'
+                    % (', '.join(remaining), ', '.join(written), PREVIEW_CURRENT)
+                )
+            else:
+                busy_action = (
+                    'not touching the config and not restarting Klipper. '
+                    'Wait until idle, then run %s again' % PREVIEW_CURRENT
+                )
+            refuse_if_printing(mk, busy_action)
+            mk.upload_config(name, edited)
+        except PrinterBusy:
+            raise
+        except (config.MoonrakerError, SystemExit) as error:
+            raise type(error)('%s Confirmed config uploads: %s. Check %s before restarting Klipper.'
+                              % (error, ', '.join(written) or 'none', name)) from error
+        written.append(name)
+    return written
+
+
+def restore_current(mk, token):
+    if token is None:
+        try:
+            preview_path().unlink(missing_ok=True)
+        except OSError:
+            pass
+    moves, _, _ = config.old_copies(mk)
+    record, copies, record_moves = config.resolve_record_and_copies(mk, moves)
+    if record_moves:
+        raise SystemExit('Old copies are still beside the config files. Check them before '
+                         'using Restore current.')
+    if not record:
+        raise SystemExit('No recorded saves in %s. Restore current needs a saved '
+                         'CHOPPER_CURRENT run.' % config.LAST_SAVE)
+    ensure_finished(record)
+    if already_restored(mk, record):
+        return 0
+    files = config.active_config_files(mk)
+    edits, lines, step_sections = current_changes(record, copies, files)
+    stale = 'This preview is out of date. Run %s again.' % PREVIEW_CURRENT
+    if not edits:
+        if token is not None:
+            raise SystemExit(stale)
+        notify(mk, lines + ['run_current from this save is already back to its previous value '
+                            'in the config files. Check the loaded settings if the restart was '
+                            'interrupted. Run RESTART while idle if needed.'],
+               'Current already back')
+        return 0
+
+    code = review.review_id(['current', *lines], [record, config.copies_digest(files)])
+    plan = dict(mode='current', lines=lines, id=code)
+    if token is None:
+        try:
+            dataset.save_json(preview_path(), plan)
+            stored = dataset.load_json(preview_path()) == plan
+        except OSError as exc:
+            raise SystemExit(
+                'Cannot store the preview in %s (%s). No config files changed. '
+                'Free disk space and run %s again.'
+                % (dataset.RESULTS_HOME, exc.strerror or exc, PREVIEW_CURRENT)
+            ) from None
+        if not stored:
+            raise SystemExit('Cannot store the preview. Check space and permissions in %s.'
+                             % dataset.RESULTS_HOME)
+        notify(mk, lines + ['To confirm, run %s REVIEW=%s' % (PREVIEW_CURRENT, code),
+                            'Restore current ready'],
+               'Restore current ready')
+        return 0
+    if token != code:
+        raise SystemExit(stale)
+    refuse_if_printing(mk, 'not touching the config')
+    try:
+        review.consume_record(plan, stale, preview_path())
+    except OSError as exc:
+        raise SystemExit(
+            'Cannot update local rollback state in %s (%s). No config files changed and '
+            'Klipper keeps running. Free disk space and run %s again.'
+            % (dataset.RESULTS_HOME, exc.strerror or exc, PREVIEW_CURRENT)
+        ) from None
+    from . import summary
+    try:
+        try:
+            review.invalidate()
+            _clear_stale_plans()
+            config._record_restore(step_sections)
+        except OSError as exc:
+            raise SystemExit(
+                'Cannot update local rollback state in %s (%s). No config files changed and '
+                'Klipper keeps running. Free disk space and run %s again.'
+                % (dataset.RESULTS_HOME, exc.strerror or exc, PREVIEW_CURRENT)
+            ) from None
+        config.tell(mk, ['Restoring run_current from the latest current save:'] + lines)
+        written = _upload_current_edits(mk, files, edits)
+        recorded_error = None
+        try:
+            config._record_restore(step_sections)
+        except OSError as exc:
+            recorded_error = exc
+
+        refuse_if_printing(
+            mk,
+            'not restarting Klipper during a print. Updated config files: %s. '
+            'Wait until the print finishes and the printer is idle, then run RESTART '
+            '(or run %s while idle to verify)' % (', '.join(written), PREVIEW_CURRENT),
+        )
+        if recorded_error is not None:
+            raise SystemExit(
+                'Updated config files (%s), and Klipper was not restarted because local rollback '
+                'state could not be written in %s (%s). Free disk space, check the loaded settings '
+                'and run RESTART while idle (or run %s while idle to verify).'
+                % (', '.join(written), dataset.RESULTS_HOME,
+                   recorded_error.strerror or recorded_error, PREVIEW_CURRENT)
+            )
+        try:
+            print('Restored run_current in: %s. Restarting Klipper.' % ', '.join(written))
+        except OSError:
+            pass
+        mk.gcode('RESTART')
+    except BaseException:
+        summary.invalidate_safely()
+        raise
+    summary.refresh_safely(summary.post_write_settings(dict(files, **edits)),
+                           settings_source='post_write')
     return 0

@@ -6,20 +6,24 @@ a clear gain in both directions and no other peaks left to check.
 from __future__ import annotations
 
 from dataclasses import fields
+import os
 from pathlib import Path
 
 from . import jobs, parameters, review, tmc, verify
 from .cli import command_line
-from .collect import (Screen, _log_restore, autotune_advice, autotune_goal, autotune_manages,
-                      collect, detect_hardware, driver_of, motor_label, rail_of, rail_snippet,
-                      rail_steppers, rail_twins, refuse_autotune_save, refuse_if_printing,
-                      refuse_live_changes, refuse_multi_motor, refuse_nothing_to_try,
-                      run_motors, save_command, tell_next, worth_saving)
-from .dataset import Dataset, measured_steppers, validation_incomplete
-from .find_speed import no_peak, scan, tune_at
+from .collect import (BACK_TO_BACK_ROUNDS, MAX_VALIDATE_ROUNDS, VALIDATE_EXTRA_ITERATIONS,
+                      Screen, _log_restore, autotune_advice, autotune_carry_over_block,
+                      autotune_goal, autotune_manages, autotune_start_refusal, collect,
+                      detect_hardware, driver_of, motor_label, planned_moves, rail_of,
+                      rail_snippet, rail_steppers, rail_twins, refuse_autotune_save,
+                      refuse_if_printing, refuse_live_changes, refuse_multi_motor,
+                      refuse_nothing_to_try, run_motors, save_command, tell_next, worth_saving)
+from .dataset import (Dataset, dataset_storage_target, default_datasets_dir, measured_steppers,
+                      require_storage, state_storage_target, validation_incomplete)
+from .find_speed import no_peak, planned_scan_moves, scan, tune_at
 from .klippy import Klippy, find_socket
 from .moonraker import Moonraker
-from .rail import rails_first, refuse_rail_run, resync_first
+from .rail import motion_for, rails_first, refuse_rail_run, resync_first
 
 DRY_RUN_SPEED = 60
 
@@ -124,6 +128,66 @@ def autosave_review(changed: list[dict], scans: dict) -> tuple[str, list[str]]:
     return warning, previews
 
 
+def _tunable_free_axis(settings: dict, axis: str, managed: 'list[str]') -> bool:
+    if managed:
+        return False
+    drivers = [driver_of(settings, s) for s in rail_steppers(settings, axis)]
+    return bool(drivers) and all(drivers) and len(set(drivers)) == 1
+
+
+def _check_tune_storage(kl: Klippy, args, settings: dict, axes: 'list[str]'):
+    from .search import descent_budget
+    base = default_datasets_dir()
+    targets = [state_storage_target()]
+    raw_on = bool(args.raw)
+    has_printer_geometry = (
+        isinstance(settings.get('printer'), dict)
+        and 'max_accel' in settings['printer']
+        and all(isinstance(settings.get('stepper_' + ax), dict)
+                and settings['stepper_' + ax].get('position_max') is not None
+                for ax in ('x', 'y'))
+    )
+    for axis in axes:
+        name = driver_of(settings, 'stepper_' + axis)
+        hw = None
+        motion = None
+        if name in tmc.DRIVERS and has_printer_geometry:
+            hw = rail_of(detect_hardware(kl, axis, accel=False))
+            motion = motion_for(kl, hw, args)
+            driver = hw.driver
+        else:
+            driver = tmc.DRIVERS[name] if name in tmc.DRIVERS else tmc.DRIVERS['2209']
+        if args.speed is None:
+            sweep = scan_args(args, axis)
+            if motion is not None:
+                scan_accel = motion.accel(sweep.accel, sweep.max_speed, sweep.measure_time)
+                scan_moves = planned_scan_moves(sweep, scan_accel, motion.limit, motion.speed_cap)
+            else:
+                n_speeds = max(1, (sweep.max_speed - sweep.min_speed) // max(1, sweep.step) + 1)
+                scan_moves = n_speeds * sweep.iterations * 2 + 1
+            targets.append(dataset_storage_target(
+                base, moves=scan_moves, html_report=True,
+                raw=raw_on, raw_explicit=raw_on, measure_time=sweep.measure_time))
+        est_speed = args.speed or DRY_RUN_SPEED
+        search = collect_args(args, axis, est_speed, None)
+        space = tmc.Space.of(search, driver)
+        hearing = tmc.Hearing.of(search)
+        candidates = max(1, descent_budget(driver, space, hearing=hearing))
+        if hw is not None:
+            search_moves = planned_moves(hw, search, candidates, [est_speed]) + 1
+        else:
+            iterations = candidates * search.iterations
+            if search.validate:
+                iterations += (min(candidates, MAX_VALIDATE_ROUNDS * search.validate)
+                               * VALIDATE_EXTRA_ITERATIONS)
+                iterations += min(candidates, 3) * BACK_TO_BACK_ROUNDS
+            search_moves = iterations * 2 + 1
+        targets.append(dataset_storage_target(
+            base, moves=search_moves, html_report=False,
+            raw=raw_on, raw_explicit=raw_on, measure_time=search.measure_time))
+    require_storage(targets, dry_run=args.dry_run)
+
+
 def check_second_motor(kl, axis):
     # Scan and Collect check their own motor. Check the second one too before
     # the first motor homes the gantry or changes any registers.
@@ -154,50 +218,115 @@ def run_tune(args) -> int:
     if not args.dry_run:
         review.invalidate()
     axes = ['x', 'y'] if args.axis == 'xy' else [args.axis]
-    kl = Klippy(find_socket(args.socket)).connect()
-    settings = kl.settings()
-
-    refuse_multi_motor(settings, args.axis, rails=True)
-    if any(rail_twins(settings, axis) for axis in axes):
-        # say it now, not after the other motor's tune
-        refuse_rail_run(kl, args.csv, args.dry_run)
-    axes = rails_first(kl, settings, axes, 'tune')
-    for axis in axes:
-        # say it now, not after the speed scan
-        name = driver_of(settings, 'stepper_' + axis)
-        if name:
-            search, driver = collect_args(args, axis, 1, None), tmc.DRIVERS[name]
-            refuse_nothing_to_try(driver, tmc.Space.of(search, driver), tmc.Hearing.of(search))
-    if args.save:
-        # say it now, not after twenty minutes of tuning
-        for axis in axes:
-            rail = rail_steppers(settings, axis)
-            refuse_autotune_save(settings, driver_of(settings, rail[0]) or 'XXXX', *rail)
-        if not args.dry_run:
-            from .analyze import active_config_files
-            from .moonraker import MoonrakerError
-            try:
-                active_config_files(Moonraker(args.url))
-            except MoonrakerError:
-                pass
-    screen = Screen(kl, True)
+    kl = None
+    unpeaked = []
     winners, roots = [], []
     scans = {}
-    # the commands that tune the motors without a clear peak: the next motor may have one.
-    # The console gets them however the run ends, after its verdict or before its failure
-    unpeaked = []
-
-    def incomplete(axis: str, stage: str):
-        motor = motor_label(axis)
-        text = ('Tune incomplete on motor %s during %s. No motors saved. '
-                'Check tune.log and repeat the run.' % (motor, stage))
-        _log_restore(text)
-        screen.final(text, '%s incomplete' % motor)
+    settings = None
+    finished_try = False
 
     try:
+        kl = Klippy(find_socket(args.socket)).connect()
+        settings = kl.settings()
+        refuse_multi_motor(settings, args.axis, rails=True)
+        if any(rail_twins(settings, axis) for axis in axes):
+            # say it now, not after the other motor's tune
+            refuse_rail_run(kl, args.csv, args.dry_run)
+        axes = rails_first(kl, settings, axes, 'tune')
+        for axis in axes:
+            # say it now, not after the speed scan
+            name = driver_of(settings, 'stepper_' + axis)
+            if name:
+                search, driver = collect_args(args, axis, 1, None), tmc.DRIVERS[name]
+                refuse_nothing_to_try(driver, tmc.Space.of(search, driver), tmc.Hearing.of(search))
+        if args.save:
+            # say it now, not after twenty minutes of tuning
+            for axis in axes:
+                rail = rail_steppers(settings, axis)
+                refuse_autotune_save(settings, driver_of(settings, rail[0]) or 'XXXX', *rail)
+            if not args.dry_run:
+                from .analyze import active_config_files
+                from .moonraker import MoonrakerError
+                try:
+                    active_config_files(Moonraker(args.url))
+                except MoonrakerError:
+                    pass
+        elif not getattr(args, 'allow_autotune', False):
+            managed_by_axis = {
+                axis: [s for s in rail_steppers(settings, axis)
+                       if autotune_goal(settings, s) is not None]
+                for axis in axes
+            }
+            free_axes = [axis for axis in axes
+                         if _tunable_free_axis(settings, axis, managed_by_axis[axis])]
+            single_axis = free_axes[0] if len(axes) == 2 and len(free_axes) == 1 else ''
+            single_preview = (command_line('tune', args, axis=single_axis, dry_run=True)
+                              if single_axis else '')
+            single_cmd = (command_line('tune', args, axis=single_axis, dry_run=False)
+                          if single_axis else '')
+            single_label = motor_label(single_axis) if single_axis else ''
+            allow_preview = command_line('tune', args, allow_autotune=True, dry_run=True)
+            allow_cmd = command_line('tune', args, allow_autotune=True, dry_run=False)
+            motion_warn = 'Tune homes and moves immediately; clear the bed and stay with the printer'
+            for axis in axes:
+                managed = managed_by_axis[axis]
+                if not managed:
+                    continue
+                drv_name = driver_of(settings, rail_steppers(settings, axis)[0]) or 'XXXX'
+                if args.dry_run:
+                    print('Note (motor %s): %s' % (motor_label(axis),
+                                                   autotune_advice(settings, drv_name, *managed)))
+                    block = autotune_carry_over_block(settings, drv_name, *managed)
+                    if block:
+                        print(block)
+                    if single_cmd:
+                        print('Preview only motor %s: %s' % (single_label, single_preview))
+                        print('To tune only motor %s (%s): %s'
+                              % (single_label, motion_warn, single_cmd))
+                    print('Preview unsaved measurement: %s' % allow_preview)
+                    print('To measure without saving (%s): %s' % (motion_warn, allow_cmd))
+                else:
+                    raise SystemExit(autotune_start_refusal(
+                        drv_name, *managed, settings=settings,
+                        allow_preview=allow_preview, allow_command=allow_cmd,
+                        action_warning=motion_warn,
+                        single_preview=single_preview, single_motor_command=single_cmd,
+                        single_motor=single_label))
+        elif args.dry_run:
+            live_cmd = command_line('tune', args, dry_run=False)
+            print('Note: ALLOW_AUTOTUNE=1 measures without saving. Running without DRY_RUN=1 '
+                  'homes and moves immediately (clear the bed and stay with the printer): %s'
+                  % live_cmd)
+
+        screen = Screen(kl, True)
+
+        def incomplete(axis: str, stage: str):
+            motor = motor_label(axis)
+            text = ('Tune incomplete on motor %s during %s. No motors saved. '
+                    'Check tune.log and repeat the run.' % (motor, stage))
+            _log_restore(text)
+            screen.final(text, '%s incomplete' % motor)
+
         if len(axes) == 2 and not args.dry_run:
             check_second_motor(kl, axes[1])
+        _check_tune_storage(kl, args, settings, axes)
+        raw_notice = (
+            'Raw sample storage: on (NO_RAW=0) for both the speed scan and register search.'
+            if args.raw else
+            'Raw sample storage: off by default (NO_RAW=1); RECOMPUTE=1 will be unavailable '
+            'for this run. Add NO_RAW=0 to record raw.sqlite3 on both stages.'
+        )
+        print(raw_notice)
+        notice_sent = False
+
+        def announce_raw_before_motion():
+            nonlocal notice_sent
+            if not notice_sent and not args.dry_run and not os.environ.get('CHOPPER_SYNC'):
+                notice_sent = True
+                screen.tell(raw_notice)
+
         seed_root = None
+        prior_motion = False
         for axis in axes:
             jobs.raise_if_stopped()
             print('=== Motor %s ===' % motor_label(axis))
@@ -205,7 +334,11 @@ def run_tune(args) -> int:
             sweep = None
             if speed is None:
                 sweep = scan_args(args, axis)
+                sweep._prior_motion = prior_motion
+                sweep._on_motion_ready = announce_raw_before_motion
                 code, recommended, loudest = scan(kl, sweep, popup=False)
+                if not args.dry_run:
+                    prior_motion = True
                 jobs.raise_if_stopped()
                 if code:
                     incomplete(axis, 'the speed scan')
@@ -220,11 +353,15 @@ def run_tune(args) -> int:
                     continue
                 speed = recommended
             search = collect_args(args, axis, speed, seed_root)
+            search._prior_motion = prior_motion
+            search._on_motion_ready = announce_raw_before_motion
             if not args.dry_run:
                 # The scan also matters on rails, where Verify cannot move one motor alone.
                 scans[axis] = verify.scan_context(axis, sweep, speed)
                 search.tune_scan = scans[axis]
             code, root = collect(kl, search, popup=False)
+            if not args.dry_run:
+                prior_motion = True
             jobs.raise_if_stopped()
             if code:
                 incomplete(axis, 'the register search')
@@ -272,11 +409,23 @@ def run_tune(args) -> int:
             screen.final('Tune done: %s — %s' % (' · '.join(summary), tail),
                          'No motors saved' if warning else 'Done ' + run_motors(runs))
             tell_next(kl, previews)
+        finished_try = True
     finally:
-        tell_next(kl, unpeaked)
-        kl.close()
+        from . import summary as summary_report
+        if kl is not None:
+            tell_next(kl, unpeaked)
+        kl_cfg = settings if isinstance(settings, dict) else summary_report.kl_settings(kl)
+        if kl is not None:
+            kl.close()
+        if not finished_try and not args.dry_run:
+            summary_report.refresh_safely(kl_cfg,
+                                          settings_source='live' if kl_cfg else 'offline',
+                                          only_if_home_exists=True)
 
     if args.dry_run or not winners:
+        if not args.dry_run:
+            summary_report.refresh_safely(settings, settings_source='live',
+                                          only_if_home_exists=True)
         return 0
 
     from .demo import gain
@@ -299,6 +448,7 @@ def run_tune(args) -> int:
         print()
     if warning:
         print(warning)
+    summary_report.refresh_safely(settings, settings_source='live')
     if autosave and checked:
         jobs.raise_if_stopped()
         from .analyze import run_save_latest

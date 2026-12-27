@@ -240,4 +240,9 @@ def run_repeatability(args):
                      'Repeat %s %s' % (plan['motor'], state))
         return 0 if result['complete'] else 2
     finally:
+        from . import summary
+        kl_cfg = summary.kl_settings(kl)
         kl.close()
+        if not args.dry_run and args.review is not None:
+            summary.refresh_safely(kl_cfg, settings_source='live',
+                                   only_if_home_exists=True)

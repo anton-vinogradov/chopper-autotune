@@ -29,7 +29,7 @@ Beacon appears in the sensor list only when selected in `[resonance_tester]`. If
 
 For example, `toff=5*` and `toff (reference 3)` mean the configuration specifies 5 and the tuner's reference for this driver is 3. An explicit setting can match the default and still have a star. The check cannot identify who edited a file. There is no common default for `microsteps` or `run_current`.
 
-`settings` shows what Klipper loaded at startup. `explicit` lists options present in the configuration. `different_from_tuner_defaults` gives the **reference** values for registers and interpolation where these differ. `status_run_current` comes from driver status when available. It is not a meter reading. Macros and klipper_tmc_autotune can change registers after startup. The check does not read them from the chip.
+`settings` shows what Klipper loaded at startup. `explicit` lists options present in the configuration. `different_from_tuner_defaults` gives the **reference** values for registers and interpolation where these differ. `status_run_current` comes from driver status when available. It is not a meter reading. Macros and klipper_tmc_autotune can change registers after startup. The check does not read them from the chip. On a supported X/Y driver with `[autotune_tmc …]`, `autotune_carry_over` lists the `[tmc…]` lines to copy before removing `[autotune_tmc …]`. After `RESTART`, re-tune sensorless StallGuard homing before `G28`.
 
 Once you understand the settings, continue with [installation](../README.md#install) or [a dry run](../README.md#usage). The check cannot establish safe travel.
 
@@ -83,7 +83,7 @@ In [#180](https://github.com/anton-vinogradov/chopper-autotune/issues/180#issuec
 | KlipperScreen → **Results** | `Verify B. Vibration rose at 50 mm/s reverse (+32.4%). Keep your settings.` |
 | `check.py --report` | Find `"mode": "verify"` and `"motor": "B"` in the same `runs` entry. It shows `"outcome": "keep"`. Under `comparisons`, look for `"speed": 50`, `"direction": "reverse"` and `"change_pct": 32.4`. |
 
-On the panel, tap **Keep settings** to exit without saving. The [Verify](COMMANDS.md#chopper_verify) comparison leaves the configuration unchanged.
+On the panel, tap **Keep settings** to exit without saving. The [Verify](COMMANDS.md#chopper_verify) comparison leaves the configuration unchanged. Beneath the verdict and in **Results**, Verify also lists manual commands to check the second peak. Nothing starts on its own. You can run `CHOPPER_TUNE MOTOR=B SPEED=50` without `SAVE=1`; manual `SPEED=` skips the scan and replaces the current Tune review. If that run picks different registers, preview the other peaks with `CHOPPER_VERIFY MOTOR=B SPEEDS=26,98` before saving.
 
 ## Repeatability
 

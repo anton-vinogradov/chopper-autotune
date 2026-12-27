@@ -22,10 +22,11 @@ from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 
-from . import parameters, review, tmc, verify_save
-from .dataset import (NON_TUNING_MODES, Dataset, RESULTS_HOME, dataset_name_key, load_json,
-                      measured_steppers, move_combo, save_json, valid_magnitude, valid_move,
-                      validation_incomplete, write_json, written)
+from . import jobs, parameters, review, tmc, verify_save
+from .dataset import (NON_TUNING_MODES, Dataset, RESULTS_HOME, dataset_name_key,
+                      disk_free_status, load_json, measured_steppers, move_combo, save_json,
+                      valid_magnitude, valid_move, validation_incomplete, write_json, written)
+from .klippy import ACCEL_SECTIONS, accel_command_chip
 from .moonraker import Moonraker, MoonrakerError, UploadNotSent, check_upload_name
 
 DEMO_ADVICE = ('DEMO measurements are for inspection only. Use CHOPPER_TUNE '
@@ -1828,29 +1829,36 @@ def _persist(mk, writes: 'list[tuple[str, dict[str, str]]]', what: str, lines: '
     if moves:
         previous, _ = checked_copies(mk, moves)
         history.ensure_finished(previous)
-    if checked is None:
-        review.invalidate()
-    if moves:
-        if checked:
-            checked.consume()
-            checked = None  # Migration itself can change the printer's files.
-        intended = {}
-        for section, options in writes:
-            intended.setdefault(section, {}).update(options)
-        migrate_copies(mk, moves, migration, previous, edits, intended=intended)
-    journal, backups, copies = history.prepare_save(mk, originals, record, edits)
-    refuse_if_printing(mk, 'not touching the config')
-    history.preview_path().unlink(missing_ok=True)
-    if log_line:
-        print(log_line)
-    tell(mk, lines)
-    save_backups_and_journal(mk, originals, backups, journal, copies, checked)
-    upload_edits(mk, originals, edits)
-    if restored:
-        _record_restore(list(restored))
-    mk.gcode('RESTART')
+    from . import summary
+    try:
+        if checked is None:
+            review.invalidate()
+        if moves:
+            if checked:
+                checked.consume()
+                checked = None  # Migration itself can change the printer's files.
+            intended = {}
+            for section, options in writes:
+                intended.setdefault(section, {}).update(options)
+            migrate_copies(mk, moves, migration, previous, edits, intended=intended)
+        journal, backups, copies = history.prepare_save(mk, originals, record, edits)
+        refuse_if_printing(mk, 'not touching the config')
+        history.preview_path().unlink(missing_ok=True)
+        if log_line:
+            print(log_line)
+        tell(mk, lines)
+        save_backups_and_journal(mk, originals, backups, journal, copies, checked)
+        upload_edits(mk, originals, edits)
+        if restored:
+            _record_restore(list(restored))
+        mk.gcode('RESTART')
+    except BaseException:
+        summary.invalidate_safely()
+        raise
     print('\nSaved %s to %s. Copies of these files from before the save are in %s. '
           'Klipper is restarting' % (what, ', '.join(edits), BACKUPS[:-1]))
+    summary.refresh_safely(summary.post_write_settings(dict(originals, **edits)),
+                           settings_source='post_write')
 
 
 def rail_mismatch(settings: dict, steppers: 'list[str]', driver_name: str) -> 'str | None':
@@ -2338,29 +2346,36 @@ def restore_last_save(mk, record: dict, moves: dict, migration: list, token: str
                              'CHOPPER_RESTORE BACKUP=1 REVIEW=%s' % code)
     if token is not None and token != code:
         raise SystemExit('This preview is out of date. Run CHOPPER_RESTORE BACKUP=1 again.')
-    history.preview_path().unlink(missing_ok=True)
-    review.invalidate()
-    migrate_copies(mk, moves, migration, record, files, intended=expected)
-    # a section a hand already put back counts too: a run of its motor from before the
-    # rollback would write the save's registers again
-    rolled = [section for section in record['sections'] if section not in gone]
-    if not edited:
-        # the first rollback of a save restarts the plan even when a hand already put its
-        # lines back; a repeated one keeps what was measured after the first
-        if any(last_restore(section_motor(section)) < record['time'] for section in rolled):
-            _record_restore(rolled)
-        nothing = ('Nothing to put back from the last save, made %s. Klipper keeps running' if gone
-                   else 'Nothing to put back from the last save, made %s: the lines it wrote '
-                        'already have the values they had before it. Klipper keeps running')
-        tell(mk, lines + [nothing % when])
-        return 0
-    refuse_if_printing(mk, 'not touching the config')
-    tell(mk, ['Rolling back the last save, made %s:' % when] + lines
-         + ['The rest of the config stays as it is, including what SAVE_CONFIG wrote. '
-            'Klipper restarts now'])
-    upload_edits(mk, originals, {name: files[name] for name in edited})
-    _record_restore(rolled)
-    mk.gcode('RESTART')
+    from . import summary
+    try:
+        history.preview_path().unlink(missing_ok=True)
+        review.invalidate()
+        migrate_copies(mk, moves, migration, record, files, intended=expected)
+        # a section a hand already put back counts too: a run of its motor from before the
+        # rollback would write the save's registers again
+        rolled = [section for section in record['sections'] if section not in gone]
+        if not edited:
+            # the first rollback of a save restarts the plan even when a hand already put its
+            # lines back; a repeated one keeps what was measured after the first
+            if any(last_restore(section_motor(section)) < record['time'] for section in rolled):
+                _record_restore(rolled)
+            nothing = ('Nothing to put back from the last save, made %s. Klipper keeps running' if gone
+                       else 'Nothing to put back from the last save, made %s: the lines it wrote '
+                            'already have the values they had before it. Klipper keeps running')
+            tell(mk, lines + [nothing % when])
+            summary.refresh_safely(None, settings_source='no_restart', only_if_home_exists=True)
+            return 0
+        refuse_if_printing(mk, 'not touching the config')
+        tell(mk, ['Rolling back the last save, made %s:' % when] + lines
+             + ['The rest of the config stays as it is, including what SAVE_CONFIG wrote. '
+                'Klipper restarts now'])
+        upload_edits(mk, originals, {name: files[name] for name in edited})
+        _record_restore(rolled)
+        mk.gcode('RESTART')
+    except BaseException:
+        summary.invalidate_safely()
+        raise
+    summary.refresh_safely(summary.post_write_settings(files), settings_source='post_write')
     return 0
 
 
@@ -2450,28 +2465,36 @@ def restore_backup(mk, confirmation: str | None, token: str | None) -> int:
     warnings = rails_apart(mk, copies)
     originals = confirm_replacement(mk, copies, moves, confirmation, warnings)
     refuse_if_printing(mk, 'not touching the config')
-    history.preview_path().unlink(missing_ok=True)
-    review.invalidate()
-    migrate_copies(mk, moves, lines, None, restored_files, whole_files=True)
-    tell(mk, ['Replacing whole files: '
-              + ', '.join('%s from %s' % (backed_up(copy), copy) for copy in copies),
-              'This also undoes anything written to these files after the tool copied them, such '
-              'as the input shaper, bed mesh and Z offset from SAVE_CONFIG. Klipper restarts now']
-         + warnings)
-    upload_edits(mk, originals, {backed_up(copy): text for copy, text in copies.items()})
-    _record_restore([match.group(1) for text in copies.values()
-                     for match in TMC_SECTION_RE.finditer(text)])
-    mk.gcode('RESTART')
+    from . import summary
+    try:
+        history.preview_path().unlink(missing_ok=True)
+        review.invalidate()
+        migrate_copies(mk, moves, lines, None, restored_files, whole_files=True)
+        tell(mk, ['Replacing whole files: '
+                  + ', '.join('%s from %s' % (backed_up(copy), copy) for copy in copies),
+                  'This also undoes anything written to these files after the tool copied them, such '
+                  'as the input shaper, bed mesh and Z offset from SAVE_CONFIG. Klipper restarts now']
+             + warnings)
+        upload_edits(mk, originals, {backed_up(copy): text for copy, text in copies.items()})
+        _record_restore([match.group(1) for text in copies.values()
+                         for match in TMC_SECTION_RE.finditer(text)])
+        mk.gcode('RESTART')
+    except BaseException:
+        summary.invalidate_safely()
+        raise
+    summary.refresh_safely(None, settings_source='offline')
     return 0
 
 
 def run_restore_config(args) -> int:
     """The panel's undo: DEFAULTS=1 writes the stock chopper registers into every
     tuned TMC section (run_current stays);
-    BACKUP=1 undoes the last save and ALL=1 previews the entire series."""
+    BACKUP=1 undoes the last save, CURRENT=1 undoes the latest run_current save
+    and ALL=1 previews the entire series."""
     from . import history
     mk = Moonraker(args.url)
     undo_all = getattr(args, 'all', False)
+    undo_current = getattr(args, 'current', False)
     token = getattr(args, 'review', None)
     parameters.check_restore(args)
     from .collect import refuse_if_printing
@@ -2479,6 +2502,8 @@ def run_restore_config(args) -> int:
     restore_times()  # Check the previous record before changing any config file.
     if args.backup:
         return restore_backup(mk, args.whole_files, token)
+    if undo_current:
+        return history.restore_current(mk, token)
     if undo_all:
         return history.restore_all(mk, token)
     moves, _, _ = old_copies(mk)
@@ -2550,10 +2575,17 @@ def run_restore_config(args) -> int:
                             if vb != va:
                                 registers_changed_on_disk = True
                                 break
-                    review.invalidate()
-                    move_old_copies(mk, allowed_tuning_motors=allowed,
-                                    defaults_only=True, only=candidate_names)
+                    from . import summary
+                    try:
+                        review.invalidate()
+                        move_old_copies(mk, allowed_tuning_motors=allowed,
+                                        defaults_only=True, only=candidate_names)
+                    except BaseException:
+                        summary.invalidate_safely()
+                        raise
                     moved_any = True
+                    summary.refresh_safely(None, settings_source='no_restart',
+                                           only_if_home_exists=True)
         loaded_non_default = False
         try:
             loaded_now = mk.settings()
@@ -2827,12 +2859,20 @@ def run_save_latest(args, motors: 'str | None' = None, runs: 'list[Path] | None'
         tell(mk, [line for line in lines if line != refusals[0]])
         raise SystemExit(refusals[0])
     if not items and not extruder_state:
+        from . import summary
         if not from_tune:
             empty_selected = _select_empty_save_migration_copies(mk, motors)
             if empty_selected:
-                move_old_copies(mk, args.dry_run, allowed_tuning_motors=set(motors),
-                                only=empty_selected)
+                try:
+                    move_old_copies(mk, args.dry_run, allowed_tuning_motors=set(motors),
+                                    only=empty_selected)
+                except BaseException:
+                    if not args.dry_run:
+                        summary.invalidate_safely()
+                    raise
         tell(mk, lines + ['Nothing to save, Klipper keeps running'])
+        if not args.dry_run:
+            summary.refresh_safely(settings, settings_source='live', only_if_home_exists=True)
     elif args.dry_run:
         check = review.ExtruderSave(extruder_state) if extruder_state else checked
         preview_moves = preview_edits(mk, register_writes(items, extruder_state), check)
@@ -2937,18 +2977,160 @@ def run_compare(args) -> int:
     return 0
 
 
-def newest_dataset(bases=None) -> Path:
+def newest_dataset(bases=None, *, optional: bool = False) -> 'Path | None':
     """Most recently written dataset of any kind, for progress reporting."""
     candidates = [path for path in dataset_dirs(bases)
                   if (path / 'measurements.jsonl').is_file()]
     if not candidates:
+        if optional:
+            return None
         raise SystemExit('no datasets found')
     return candidates[-1]
 
 
-def run_status(args) -> int:
+def _format_free_space(free_bytes: int, free_inodes: 'int | None') -> str:
+    if free_bytes >= 1024 ** 3:
+        size = '%.2f GiB (%d MiB)' % (free_bytes / (1024 ** 3), free_bytes // (1024 ** 2))
+    else:
+        size = '%.1f MiB' % (free_bytes / (1024 ** 2))
+    if free_inodes is not None:
+        return '%s, %d free inodes' % (size, free_inodes)
+    return size
+
+
+def _settings_rail_steppers(settings: dict, axis: str) -> 'list[str]':
+    steppers = ['stepper_' + axis]
+    for index in range(1, 99):
+        name = 'stepper_%s%d' % (axis, index)
+        if not (name in settings or _settings_driver_of(settings, name) is not None
+                or tmc.autotune_goal(settings, name) is not None):
+            break
+        steppers.append(name)
+    return steppers
+
+
+def _settings_driver_of(settings: dict, stepper: str) -> 'str | None':
+    for model in tmc.DRIVERS:
+        if ('tmc%s %s' % (model, stepper)) in settings:
+            return model
+    return None
+
+
+def _status_accel_line(settings: dict, config_sections=()) -> str:
+    raw_res = settings.get('resonance_tester')
+    resonance = raw_res if isinstance(raw_res, dict) else {}
+
+    def opt(key: str) -> str:
+        val = resonance.get(key)
+        return val.strip() if isinstance(val, str) else ''
+
+    chips = [c.strip() for c in opt('accel_chips').split(',') if c.strip()]
+    chip_x, chip_y, chip = opt('accel_chip_x'), opt('accel_chip_y'), opt('accel_chip')
+    sensors = [name for name in settings
+               if isinstance(name, str) and name.split()[:1] and name.split()[0] in ACCEL_SECTIONS]
+    case_note = ''
+    if len(chips) == 1:
+        selected = [chips[0]]
+    elif len(chips) > 1:
+        if not chip_x:
+            return ('Accelerometer: ambiguous ([resonance_tester] accel_chips lists several; '
+                    'add accel_chip_x and accel_chip_y)')
+        selected = [chip_x] + ([chip_y] if chip_y and chip_y != chip_x else [])
+    else:
+        x_sec = chip_x or chip
+        y_sec = chip_y or chip_x or chip
+        if x_sec:
+            selected = [x_sec] + ([y_sec] if y_sec and y_sec != x_sec else [])
+        elif len(sensors) > 1:
+            return ('Accelerometer: ambiguous (several sensor sections; '
+                    'set [resonance_tester] accel_chip)')
+        elif len(sensors) == 1:
+            matches = [s for s in config_sections
+                       if isinstance(s, str) and s.lower() == sensors[0]]
+            if len(matches) == 1:
+                selected = [matches[0]]
+            else:
+                selected = [sensors[0]]
+                if len(sensors[0].split()) > 1:
+                    case_note = '; match CHIP= case to printer.cfg'
+        else:
+            return ('Accelerometer: not configured '
+                    '(add a sensor section and [resonance_tester] accel_chip)')
+
+    commands = []
+    for sec in selected:
+        cmd = 'ACCELEROMETER_QUERY CHIP=' + accel_command_chip(settings, sec)
+        if cmd not in commands:
+            commands.append(cmd)
+    return ('Accelerometer: %s in config (config only — run %s to verify live readings%s)'
+            % (' / '.join(selected), ' and '.join(commands), case_note))
+
+
+def _print_host_readiness(url: str):
+    try:
+        mk = Moonraker(url, timeout=1.5)
+        if hasattr(mk, 'config_and_settings'):
+            raw_config, settings = mk.config_and_settings()
+        else:
+            raw_config, settings = {}, mk.settings()
+    except (MoonrakerError, OSError, KeyError, TypeError, ValueError):
+        raw_config, settings = {}, None
+    if not isinstance(settings, dict):
+        print('Moonraker: unavailable at %s (continuing offline)' % url)
+        return
+    config_sections = list(raw_config) if isinstance(raw_config, dict) else ()
+    printer = settings.get('printer') if isinstance(settings.get('printer'), dict) else {}
+    kinematics = str(printer.get('kinematics') or 'unknown')
+    print('Kinematics: %s' % kinematics)
+    if kinematics.endswith('corexz'):
+        print('  Warning: %s is not supported for X/Y tuning (X motors move Z too).' % kinematics)
+    print(_status_accel_line(settings, config_sections))
+
+    driver_parts = []
+    autotune_notes = []
+    groups = (
+        ('A', _settings_rail_steppers(settings, 'x')),
+        ('B', _settings_rail_steppers(settings, 'y')),
+        ('E', ['extruder']),
+    )
+    for label, steppers in groups:
+        present = [s for s in steppers
+                   if s in settings or _settings_driver_of(settings, s) is not None
+                   or tmc.autotune_goal(settings, s) is not None]
+        if not present:
+            continue
+        models = [_settings_driver_of(settings, s) for s in present]
+        managed = [s for s in present if tmc.autotune_goal(settings, s) is not None]
+        unique_models = {m for m in models if m is not None}
+        drv_text = ('tmc' + next(iter(unique_models)) if len(unique_models) == 1 and None not in models
+                    else '/'.join(('tmc' + m) if m else 'no-tmc' for m in models))
+        tag = ' [autotune_tmc]' if managed else ''
+        driver_parts.append('%s %s (%s)%s' % (label, drv_text, ', '.join(present), tag))
+        if managed:
+            managed_models = {_settings_driver_of(settings, s) for s in managed}
+            if len(managed_models) == 1 and None not in managed_models:
+                drv_model = next(iter(managed_models))
+                autotune_notes.append('Motor %s (%s): %s' % (
+                    label, ', '.join(managed), tmc.autotune_advice(settings, drv_model, *managed)))
+                block = tmc.autotune_carry_over_block(settings, drv_model, *managed)
+                if block:
+                    autotune_notes.append(block)
+            else:
+                for s in managed:
+                    drv_model = _settings_driver_of(settings, s) or 'XXXX'
+                    autotune_notes.append('Motor %s (%s): %s' % (
+                        label, s, tmc.autotune_advice(settings, drv_model, s)))
+                    block = tmc.autotune_carry_over_block(settings, drv_model, s)
+                    if block:
+                        autotune_notes.append(block)
+    if driver_parts:
+        print('Drivers: ' + '; '.join(driver_parts))
+    for note in autotune_notes:
+        print(note)
+
+
+def _print_dataset_status(path: Path) -> int:
     from datetime import timezone
-    path = Path(args.dataset) if args.dataset else newest_dataset()
     ds = Dataset.open(path)
     manifest = ds.manifest()
     records = ds.records()
@@ -2987,6 +3169,24 @@ def run_status(args) -> int:
         print('Progress: %d/%d (%d%%), ETA %s'
               % (len(moves), total, 100 * len(moves) // total, eta))
     return 0
+
+
+def run_status(args) -> int:
+    if getattr(args, 'dataset', None):
+        return _print_dataset_status(Path(args.dataset))
+
+    active = jobs.active_job()
+    print('Active command: %s' % (active or 'none'))
+    space = disk_free_status(RESULTS_HOME)
+    if space is not None:
+        print('Free disk space (%s): %s' % (RESULTS_HOME, _format_free_space(*space)))
+    _print_host_readiness(getattr(args, 'url', None) or 'http://127.0.0.1:7125')
+
+    latest = newest_dataset(optional=True)
+    if latest is None:
+        print('Saved runs: none yet. Preview without moving: CHOPPER_TUNE DRY_RUN=1')
+        return 0
+    return _print_dataset_status(latest)
 
 
 def run_analyze(args) -> int:
@@ -3111,7 +3311,9 @@ def run_analyze(args) -> int:
         run_apply(mk, driver.name, steppers, best['chopper'])
         # APPLY runs detached: the console sees nothing else of it
         tell(mk, [applied_line(mk, manifest, dataset, best['chopper'], args)])
-    if args.save:
+        from . import summary
+        summary.refresh_safely(None, settings_source='offline', only_if_home_exists=True)
+    elif args.save:
         from .cli import command_line
         from .collect import motor_label, tmc_sections
         axis = manifest['stepper'].rsplit('_', 1)[-1]
@@ -3120,4 +3322,7 @@ def run_analyze(args) -> int:
             command_line('tune', axis=axis),
             tmc_sections(driver.name, *steppers) if len(steppers) > 1 else '')],
             datasets={id(manifest): ds})
+    elif not args.no_html:
+        from . import summary
+        summary.refresh_safely(None, settings_source='offline', only_if_home_exists=True)
     return 0

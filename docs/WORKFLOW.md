@@ -2,7 +2,7 @@
 
 [Quick start](../README.md) · [Check](CHECK.md) · [Command reference](COMMANDS.md) · [Русский](WORKFLOW_RU.md)
 
-[The manual way — step by step](#the-manual-way--step-by-step) · [From the touchscreen — KlipperScreen](#from-the-touchscreen--klipperscreen) · [If Mainsail is slow to start](#if-mainsail-is-slow-to-start) · [Which runs keep raw samples?](#which-runs-keep-raw-samples)
+[The manual way — step by step](#the-manual-way--step-by-step) · [Viewing results without SSH](#viewing-results-in-mainsail-or-fluidd-without-ssh) · [From the touchscreen — KlipperScreen](#from-the-touchscreen--klipperscreen) · [If Mainsail is slow to start](#if-mainsail-is-slow-to-start) · [Which runs keep raw samples?](#which-runs-keep-raw-samples)
 
 <a name="the-plan--getting-the-most-out-of-your-printer"></a><a name="the-simple-way--one-command"></a>
 
@@ -13,7 +13,7 @@ The first run in the [quick start](../README.md) leaves your config unchanged. U
 1. **Belts.** Check for binding. On CoreXY or H-bot, [compare pluck frequencies](COMMANDS.md#chopper_belts) on equal spans. Verify the harmonic before changing tension.
 2. **Tune.** Run `CHOPPER_TUNE` for both motors. The second motor starts from the first one's result. A goes first unless only B has a second motor. [Review both results](../README.md#review). To preview the change, add `DRY_RUN=1` to the suggested save command. Keep its `MOTOR` and `REVIEW` values.
 3. **Current.** Record your working `run_current` values. [CHOPPER_CURRENT](COMMANDS.md#chopper_current) estimates current during free-air moves. Printing may require more current. Review the limits and the proposed values. To use them, copy the complete `CHOPPER_SAVE` command from the result.
-4. **Tune again** if the current changed. Repeat step 2 and check a representative print. If you lose steps, check [the restore preview](COMMANDS.md#chopper_restore) for the original currents and registers. To change only the currents, put the values you recorded back in the TMC sections, restart and retune.
+4. **Tune again** if the current changed. Repeat step 2 and check a representative print. If you lose steps, run [`CHOPPER_RESTORE CURRENT=1`](COMMANDS.md#chopper_restore) to preview restoring the previous `run_current` while keeping later registers. Use `CHOPPER_RESTORE ALL=1` if you want to undo the whole series instead.
 5. **Extruder.** [CHOPPER_EXTRUDER](COMMANDS.md#chopper_extruder) heats the hotend with filament loaded and tunes the extruder motor.
 6. **Input shaper.** Use Klipper's `SHAPER_CALIBRATE` and then `SAVE_CONFIG` or the Input Shaper panel in KlipperScreen.
 
@@ -28,7 +28,7 @@ If an axis has [multiple motors](AWD.md), skip the current test for that axis. Y
 **Stopping and restoring**
 
 - **Stop** (`CHOPPER_STOP`) — stop the running job that moves the printer. See `CHOPPER_STOP` in the [command reference](COMMANDS.md#chopper_stop) for what the job undoes and switches off before it exits.
-- [**Restore**](COMMANDS.md#chopper_restore) can undo the last save, preview a whole series or reset the chopper registers to Klipper defaults.
+- [**Restore**](COMMANDS.md#chopper_restore) can undo the last save, restore the latest saved `run_current`, preview a whole series or reset the chopper registers to Klipper defaults.
 
 ## The manual way — step by step
 
@@ -40,6 +40,22 @@ The [console example](../README.md#usage) uses automatic speed selection. To sup
 4. Repeat for `MOTOR=B` using its own resonance speed.
 
 To [check other speeds before saving](COMMANDS.md#chopper_verify), preview `CHOPPER_VERIFY MOTOR=A SPEEDS=25,50` with your own speeds. Over SSH use `chopper-autotune verify --motor a --speeds 25,50`. Add `--review` with the displayed code to start.
+
+## Viewing results in Mainsail or Fluidd without SSH
+
+Completed measurements, `Save`, `Restore`, `CHOPPER_ANALYZE`, and confirmed `CHOPPER_CLEAN` write `~/printer_data/config/chopper-autotune/summary.html`. Read-only checks such as `CHOPPER_STATUS`, `DRY_RUN=1`, and unconfirmed previews leave `summary.html` unchanged.
+
+1. Open `chopper-autotune/` in the `Config` tab of Mainsail or Fluidd.
+2. Download `summary.html` to your phone or computer and open it in any browser. The file uses pure HTML, CSS, and inline SVG charts without JavaScript or network requests.
+3. Check the UTC generation time at the top and the status badge on each section:
+   - `Saved to config` — active in `printer.cfg` with recorded conditions confirmed and no `klipper_tmc_autotune` override. In `Current`, each motor has its own status, and `Saved to config` confirms only matching `run_current`.
+   - `Pending review` — candidate waiting for `CHOPPER_VERIFY` or `CHOPPER_SAVE`.
+   - `Measured` — diagnostic reading, legacy run without recorded `motor_settings`, `Current` under `klipper_tmc_autotune`, or an update that did not query running `printer.cfg`.
+   - `Stale` — superseded by `CHOPPER_RESTORE`, changed driver settings, or an incomplete run.
+
+Re-download `summary.html` after running a new command or restarting Klipper. Active `REVIEW=` and `WHOLE_FILES=` codes, custom folder names, private host paths, and local addresses are omitted from `summary.html`. Copy confirmation commands from the Klipper console or `<command>.log`, or confirm in KlipperScreen **Results**.
+
+If a config write stops before `RESTART` or disk space runs out while writing `summary.html`, the tool removes any older `summary.html` so outdated numbers never remain on disk. Driver restoration and completed `RESTART` commands still finish normally. Free space with [`CHOPPER_CLEAN`](COMMANDS.md#chopper_clean) if needed and run `CHOPPER_ANALYZE` or your next command to rebuild `summary.html`.
 
 ## From the touchscreen — KlipperScreen
 
@@ -82,6 +98,7 @@ With multiple motors on X or Y, **Current** shows ✗. If one axis has multiple 
 
 ### Other controls
 
+- **Restore → Restore current** opens a preview for the latest `run_current` save in the open series. It keeps later `driver_*` registers intact, edits the listed config files on confirmation and restarts Klipper. Repeat **Tune** afterwards and check a test print.
 - **Restore → Undo all** opens a preview. If it does not appear, tap **Restore** again or check the console. Check the date, files and values. Tap **Keep settings** to cancel or **Undo all** and confirm to restore the series. [What each restore option changes](COMMANDS.md#chopper_restore)
 - **Restore → Backup** undoes only the last save, even if you tap it twice. If a value has changed since the save, check the console. Only confirm there if you want to discard the edit. **Klipper defaults** resets the chopper registers and keeps `run_current`. Restoring A or B clears the measurements for both and the ✓ marks for Belts, Current, Envelope and Map. Restoring E clears the extruder result and leaves A and B alone.
 - **Show** (`ROUNDS=2 REPEATS=2`) plays Klipper defaults and saved settings on both motors in turn. Listen for a difference. Its vibration result covers both motors together.
@@ -89,7 +106,7 @@ With multiple motors on X or Y, **Current** shows ✗. If one axis has multiple 
 
 The idle table compares the loaded registers to Klipper defaults. For A and B a percentage appears only for an individual test against Klipper defaults at a known speed. The measured registers must match the loaded ones. A minus sign means less vibration, a plus sign more. The figure comes from the latest individual test with `CHOPPER_TUNE`, `CHOPPER_COLLECT`, a single-motor `CHOPPER_DEMO` or `CHOPPER_DEMO REPORT=1`. **Show** measures both motors together and leaves these figures unchanged. The extruder figure comes from `CHOPPER_EXTRUDER DEMO=1`.
 
-Use the console for `CHOPPER_COLLECT`, `CHOPPER_ANALYZE`, `CHOPPER_FIND_SPEED`, `CHOPPER_STATUS` and custom parameters.
+Use the console for `CHOPPER_COLLECT`, `CHOPPER_ANALYZE`, `CHOPPER_FIND_SPEED`, `CHOPPER_STATUS`, `CHOPPER_CLEAN` and custom parameters.
 
 ## SSH
 
@@ -101,10 +118,10 @@ Datasets and HTML reports land in `~/printer_data/config/chopper-autotune/datase
 
 Moonraker scans the files under `config`. Thousands of captures in older runs can slow down this scan ([#180](https://github.com/anton-vinogradov/chopper-autotune/issues/180)). New captures share one `raw.sqlite3` file per dataset. The update leaves existing `raw/*.csv.gz` files in place. `CHOPPER_ANALYZE RECOMPUTE=1` reads both formats, even if you resume an older run.
 
-For each completed run that has a `datasets/<run>/raw/` folder, move just that folder outside `config`, for example to `~/chopper-archive/<run>/raw/`. Leave the scores, reports and `chopper-autotune/backups/` in place. Reload Mainsail to check startup. Normal analysis uses the saved scores. To recompute them, return the folder to its original location first.
+For each completed run that has a `datasets/<run>/raw/` folder, move just that folder outside `config`, for example to `~/chopper-archive/<run>/raw/`. Leave the scores, reports and `chopper-autotune/backups/` in place. Reload Mainsail to check startup. Normal analysis uses the saved scores. To recompute them, return the folder to its original location first. If you no longer need `RECOMPUTE=1` for older archives, run [`CHOPPER_CLEAN`](COMMANDS.md#chopper_clean) to preview and delete old `raw/` folders and `raw.sqlite3` files in two steps.
 
 ## Which runs keep raw samples?
 
-By default, `CHOPPER_TUNE` and `CHOPPER_COLLECT` keep raw accelerometer samples for the register search so `CHOPPER_ANALYZE RECOMPUTE=1` can recalculate scores. Speed scans in `CHOPPER_TUNE`, `CHOPPER_FIND_SPEED` and `CHOPPER_MAP` use the saved scores for their plots and skip raw storage.
+By default, `CHOPPER_TUNE`, `CHOPPER_FIND_SPEED` and `CHOPPER_MAP` skip raw accelerometer storage (`NO_RAW=1`) and use the recorded scores for rankings and plots. Before moving, `CHOPPER_TUNE` prints a plan notice in the console and log that `CHOPPER_ANALYZE RECOMPUTE=1` will be unavailable without `NO_RAW=0`. `CHOPPER_COLLECT` keeps raw samples by default (`NO_RAW=0`) so `CHOPPER_ANALYZE RECOMPUTE=1` can recalculate scores.
 
-Use `NO_RAW=0` (`RAW=1` or `--raw` over SSH) to keep samples throughout the run. Use `NO_RAW=1` (`RAW=0` or `--no-raw`) to save space. When you resume a dataset, the setting applies only to new measurements. To recompute scores, you need samples for every successful move in the register search.
+Pass `NO_RAW=0` (`RAW=1` or `--raw` over SSH) to `CHOPPER_TUNE` to record `raw.sqlite3` on both the speed scan and register search. Pass `NO_RAW=1` (`RAW=0` or `--no-raw`) to `CHOPPER_COLLECT` to save space. Before motion, `Tune`, `Collect`, `Find Speed` and `Map` check free bytes and inodes and stop rather than silently disabling an explicit `NO_RAW=0`. To free space from older runs while keeping reports and `Verify` checks, use [`CHOPPER_CLEAN`](COMMANDS.md#chopper_clean). When you resume a dataset, the raw setting applies only to new measurements. To recompute scores, you need samples for every successful move in the register search.

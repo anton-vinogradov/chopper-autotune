@@ -1,6 +1,7 @@
 """TMC driver models and datasheet-derived math: register constraints, chopper frequency."""
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, replace
 from itertools import product
@@ -341,6 +342,108 @@ def cfg_snippet(driver: Driver, stepper: str, c: Chopper) -> str:
     lines = ['[tmc%s %s]' % (driver.name, stepper)]
     lines += ['driver_%s: %d' % (name.upper(), value) for name, value in c.fields().items()]
     return '\n'.join(lines)
+
+
+def _carry_int(value, default: int, lo: int, hi: int) -> int:
+    if type(value) is int:
+        return value if lo <= value <= hi else default
+    if type(value) is float and math.isfinite(value) and value.is_integer():
+        parsed = int(value)
+        return parsed if lo <= parsed <= hi else default
+    if isinstance(value, str) and re.fullmatch(r'-?[0-9]+(?:\.0+)?', value.strip()):
+        parsed = int(float(value.strip()))
+        return parsed if lo <= parsed <= hi else default
+    return default
+
+
+def autotune_goal(settings: dict, stepper: str) -> 'str | None':
+    """The tuning goal of a klipper_tmc_autotune section on this stepper, None without
+    one. Autotune writes its own tbl, toff, hstrt and hend at every Klipper start
+    (autotune_tmc.py tune_driver), over the driver_* values of the [tmc...] section."""
+    section = settings.get('autotune_tmc ' + stepper)
+    if section is None:
+        return None
+    goal = section.get('tuning_goal') if isinstance(section, dict) else None
+    return str(goal or 'auto').lower()
+
+
+def autotune_carry_over(settings: dict, driver_name: str, stepper: str) -> 'list[str]':
+    """The values klipper_tmc_autotune writes at every start that the [tmc...] section
+    needs once its section goes: the StallGuard thresholds sensorless homing stops on
+    (Klipper's own defaults, sgthrs 0 or sgt 0, home wrong or not at all) and the
+    TMC2240's fast slope. Only a starting point for the thresholds: they ran under
+    autotune's CoolStep, TCOOLTHRS and PWM settings, which go with the section. Its
+    values come from the settings, where Klipper records defaults too, and so does every
+    option the [tmc...] section can take: a line naming another one stops Klipper at
+    start (Klipper v0.13.0 has no driver_SG4_THRS)."""
+    raw_section = settings.get('autotune_tmc ' + stepper)
+    section = raw_section if isinstance(raw_section, dict) else {}
+    lines = []
+    if driver_name == '2209':
+        lines.append('driver_SGTHRS: %d' % _carry_int(section.get('sg4_thrs'), 40, 0, 255))
+    elif driver_name in ('2130', '2240', '2660', '5160'):
+        lines.append('driver_SGT: %d' % _carry_int(section.get('sgt'), 1, -64, 63))
+    if driver_name == '2240':
+        tmc_section = settings.get('tmc2240 ' + stepper)
+        if isinstance(tmc_section, dict) and 'driver_sg4_thrs' in tmc_section:
+            # 0 too: it replaces an old line, and Klipper homes on SG4 when it is not 0
+            lines.append('driver_SG4_THRS: %d' % _carry_int(section.get('sg4_thrs'), 0, 0, 255))
+        lines.append('driver_SLOPE_CONTROL: 3')
+    return lines
+
+
+def autotune_tag(driver_name: str, autotune: 'str | None') -> 'str | None':
+    """The goal a result records as 'measured under klipper_tmc_autotune': its CoolStep
+    lowered the current. A TMC2208 has no CoolStep, so nothing to record there."""
+    return None if driver_name == '2208' else autotune
+
+
+def tmc_sections(driver_name: str, *steppers: str) -> str:
+    """'[tmc2209 stepper_x]'; a rail's sections, one for each of its drivers."""
+    return ' and '.join('[tmc%s %s]' % (driver_name, stepper) for stepper in steppers)
+
+
+def autotune_advice(settings: dict, driver_name: str, *steppers: str) -> str:
+    """steppers: the motor's drivers, a rail's all of them, each section with the
+    thresholds of its own."""
+    sections = ' and '.join('[autotune_tmc %s]' % stepper for stepper in steppers)
+    if autotune_tag(driver_name, 'auto') is None:
+        # no CoolStep, no StallGuard: the result already measured stays good
+        return ('klipper_tmc_autotune (%s) writes its own tbl, toff, hstrt and hend '
+                'over driver_* at every Klipper start. Keep it, or switch it off for this motor: '
+                'remove %s, restart Klipper, then tune it again with SAVE=1, or save '
+                'a result already measured (CHOPPER_SAVE; CHOPPER_EXTRUDER SAVE_LAST=1 for the '
+                'extruder): a TMC%s has no CoolStep, so autotune did not change its current. '
+                'docs/SETUP.md: With klipper_tmc_autotune' % (sections, sections, driver_name))
+    carry = [(stepper, autotune_carry_over(settings, driver_name, stepper)) for stepper in steppers]
+    sets = ' and '.join('in [tmc%s %s] set %s' % (driver_name, stepper, ', '.join(lines))
+                        for stepper, lines in carry if lines)
+    return ('klipper_tmc_autotune (%s) writes its own tbl, toff, tpfd, hstrt and '
+            'hend over driver_* at every Klipper start. Keep it, or switch it off for this '
+            'motor: 1) %s; 2) remove %s and restart Klipper; 3) if this motor homes '
+            'sensorless, re-tune the StallGuard threshold it homes on before anything else: the '
+            'value comes from the autotune section (or its default) and ran under autotune\'s '
+            'CoolStep and PWM, which go with the section, so it is only a starting point; 4) '
+            'tune again%s. docs/SETUP.md: With klipper_tmc_autotune'
+            % (sections,
+               sets + ' (autotune sets these; replace any such line already there)' if sets
+               else 'nothing to carry over',
+               sections,
+               '' if driver_name == '2208' else ': a run under autotune measured with its '
+                                                 'CoolStep current'))
+
+
+def autotune_carry_over_block(settings: dict, driver_name: str, *steppers: str) -> str:
+    """Column-zero, one-option-per-line block ready to paste into each existing [tmc...]
+    section (replacing any of these lines already there); '' when nothing carries over."""
+    blocks = []
+    for stepper in steppers:
+        lines = autotune_carry_over(settings, driver_name, stepper)
+        if lines:
+            header = ('# In existing [tmc%s %s] (replace any of these lines already there):'
+                      % (driver_name, stepper))
+            blocks.append('\n'.join([header, *lines]))
+    return '\n'.join(blocks)
 
 
 def parse_dump_field(lines: 'list[str]', register: str, field: str) -> 'int | None':

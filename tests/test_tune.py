@@ -396,6 +396,9 @@ def test_tune_reports_the_outcome_on_screen(tmp_path, monkeypatch, capsys):
         def __init__(self, kl, display):
             pass
 
+        def tell(self, text):
+            pass
+
         def final(self, text, short=None):
             finals.append(text)
 
@@ -474,8 +477,8 @@ def test_cli_announces_failures_on_the_display(monkeypatch):
 
 
 def test_save_on_an_autotune_motor_is_refused_before_tuning(monkeypatch):
-    # klipper_tmc_autotune rewrites the chopper at every start: SAVE=1 could not work,
-    # so say it now instead of after twenty minutes of tuning
+    # klipper_tmc_autotune rewrites the chopper at every start: refuse before moving by
+    # default too, and run an unsaved inspection only with explicit ALLOW_AUTOTUNE=1
     monkeypatch.setattr(tune.Klippy, 'settings', lambda self: {
         'tmc2240 stepper_y': {}, 'autotune_tmc stepper_y': {'motor': 'ldo-42sth48-2004ac'}})
     monkeypatch.setattr(tune, 'find_socket', lambda explicit=None: '<sock>')
@@ -484,10 +487,12 @@ def test_save_on_an_autotune_motor_is_refused_before_tuning(monkeypatch):
     monkeypatch.setattr(tune, 'scan', lambda kl, args, popup: pytest.fail('nothing may run'))
     with pytest.raises(SystemExit, match=r'not saving \[tmc2240 stepper_y\]'):
         tune.run_tune(tune_args(save=True))
-    # without SAVE=1 the measurement itself is still worth running
+    with pytest.raises(SystemExit, match=r'not tuning \[tmc2240 stepper_y\].*ALLOW_AUTOTUNE=1'):
+        tune.run_tune(tune_args())
+    # with explicit ALLOW_AUTOTUNE=1 the unsaved inspection measurement runs
     monkeypatch.setattr(tune, 'scan', lambda kl, args, popup: (_ for _ in ()).throw(RuntimeError('ran')))
     with pytest.raises(RuntimeError, match='ran'):
-        tune.run_tune(tune_args())
+        tune.run_tune(tune_args(allow_autotune=True))
 
 
 def test_a_run_under_autotune_advises_instead_of_offering_to_paste(tmp_path, monkeypatch, capsys):
@@ -501,7 +506,7 @@ def test_a_run_under_autotune_advises_instead_of_offering_to_paste(tmp_path, mon
     monkeypatch.setattr(tune.Klippy, 'close', lambda self: None)
     monkeypatch.setattr(tune, 'scan', lambda kl, args, popup: (0, 58, 58))
     monkeypatch.setattr(tune, 'collect', lambda kl, args, popup: (0, str(ds.root)))
-    assert tune.run_tune(tune_args(axis='x')) == 0
+    assert tune.run_tune(tune_args(axis='x', allow_autotune=True)) == 0
     out = capsys.readouterr().out
     assert 'driver_SGTHRS: 80' in out and 'tune again' in out
     assert 'paste it manually' not in out
@@ -522,7 +527,7 @@ def test_autotune_on_one_motor_marks_only_that_one(tmp_path, monkeypatch, capsys
     monkeypatch.setattr(tune, 'collect', lambda kl, args, popup: (0, roots[args.axis]))
     finals = []
     monkeypatch.setattr(tune.Screen, 'final', lambda self, text, short=None: finals.append(text))
-    assert tune.run_tune(tune_args()) == 0
+    assert tune.run_tune(tune_args(allow_autotune=True)) == 0
     out = capsys.readouterr().out
     assert 'stepper_x: klipper_tmc_autotune' in out and 'driver_SGTHRS: 80' in out
     assert 'stepper_y: klipper_tmc_autotune' not in out
@@ -543,7 +548,7 @@ def test_a_tmc2208_under_autotune_gets_the_advice_not_a_paste(tmp_path, monkeypa
     monkeypatch.setattr(tune.Klippy, 'close', lambda self: None)
     monkeypatch.setattr(tune, 'scan', lambda kl, args, popup: (0, 58, 58))
     monkeypatch.setattr(tune, 'collect', lambda kl, args, popup: (0, str(ds.root)))
-    assert tune.run_tune(tune_args(axis='x')) == 0
+    assert tune.run_tune(tune_args(axis='x', allow_autotune=True)) == 0
     out = capsys.readouterr().out
     assert 'tune it again with SAVE=1, or save a result already measured' in out
     assert 'To save' not in out and 'driver_TOFF' not in out

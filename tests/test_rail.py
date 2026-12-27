@@ -367,7 +367,7 @@ def test_a_tune_of_both_motors_goes_on_past_the_one_without_a_peak(source, print
     first = ('Motor A then ran alone, with every X/Y motor off, so the motors of B lost their '
              'sync. Run G28 and SYNC_MOTORS first. ' if pair_off and sync else '')
     assert said[1:] == ['Chopper: %s: no clear resonance peak. %sTune where motor %s vibrates most: '
-                        'CHOPPER_TUNE MOTOR=%s SPEED=30 NO_RAW=1'
+                        'CHOPPER_TUNE MOTOR=%s SPEED=30'
                         % (other, first, other, other)]
     assert capsys.readouterr().out.splitlines()[-1] == 'To save: ' + reviewed_save(tuned)
 
@@ -1250,7 +1250,11 @@ def test_a_tune_of_a_rail_autotune_manages_names_each_section_and_its_threshold(
         '\n[autotune_tmc %s]\nmotor: ldo-42sth48-2004ac\nsg4_thrs: %d\n' % pair
         for pair in (('stepper_x', 80), ('stepper_x1', 90))))
     resonance_at(monkeypatch)
-    assert_clean(tune_through(mk, monkeypatch, ['--motor', 'a', '--no-raw']))
+    with pytest.raises(SystemExit, match=re.escape(
+            'not tuning [tmc2209 stepper_x] and [tmc2209 stepper_x1]: autotune resets')):
+        tune_through(mk, monkeypatch, ['--motor', 'a', '--no-raw'])
+    assert mk.front.scripts == [] and mk.uploads == []
+    assert_clean(tune_through(mk, monkeypatch, ['--motor', 'a', '--no-raw', '--allow-autotune']))
     out = capsys.readouterr().out
     summary = out.split('=== Summary ===')[1]
     advice = ('klipper_tmc_autotune ([autotune_tmc stepper_x] and [autotune_tmc stepper_x1]) '

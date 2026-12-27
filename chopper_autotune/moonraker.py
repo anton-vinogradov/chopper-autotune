@@ -71,6 +71,12 @@ class Moonraker:
         result = self._request('GET', '/printer/objects/query', {'configfile': 'settings'})
         return result['status']['configfile']['settings']
 
+    def config_and_settings(self) -> 'tuple[dict, dict]':
+        result = self._request('GET', '/printer/objects/query', {'configfile': 'config,settings'})
+        cf = result['status']['configfile']
+        config = cf.get('config')
+        return (config if isinstance(config, dict) else {}), cf['settings']
+
     def accepted_commands(self) -> 'set[str] | None':
         """As collect.accepted_commands, through Moonraker."""
         try:

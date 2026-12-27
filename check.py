@@ -77,6 +77,20 @@ def show_host(host):
             print('    No supported driver found for this motor.')
         if motor['autotune_tmc']:
             print('    klipper_tmc_autotune can override these settings at startup.')
+            carry = motor.get('autotune_carry_over')
+            if isinstance(carry, list):
+                if carry:
+                    print('    Before removing [autotune_tmc %(stepper)s], set in existing '
+                          '[%(driver)s %(stepper)s] (replace any of these lines already there), '
+                          'then RESTART (if homing sensorless, re-tune StallGuard before G28):'
+                          % motor)
+                    print('# In existing [%(driver)s %(stepper)s] '
+                          '(replace any of these lines already there):' % motor)
+                    for line in carry:
+                        print(line)
+                else:
+                    print('    No driver_* lines to carry over before removing [autotune_tmc %(stepper)s] '
+                          'and running RESTART.' % motor)
         print('    Current reported by driver: %s' % motor['status_run_current'])
         defaults = motor['different_from_tuner_defaults']
         if isinstance(defaults, dict) and defaults:

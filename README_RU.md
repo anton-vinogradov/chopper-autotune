@@ -104,6 +104,8 @@ Chopper: Save reviewed settings:    CHOPPER_SAVE MOTOR=AB REVIEW=97afb399df35fb1
 
 При желании команда [`CHOPPER_ANALYZE MOTOR=A`](docs/COMMANDS_RU.md#chopper_analyze) соберёт наглядный `report.html` в папке `config/chopper-autotune/datasets/`, который можно скачать прямо из Mainsail или Fluidd.
 
+Без экрана и SSH скачайте `chopper-autotune/summary.html` во вкладке `Config` в Mainsail или Fluidd. Файл открывается без интернета и JavaScript, показывает статус каждого блока, SVG-графики и пути к отчётам `report.html`. Коды подтверждения `REVIEW=` и локальные данные хоста в `summary.html` не попадают.
+
 > [!NOTE]
 > **Послушайте разницу вживую:** акселерометр видит механическую тряску головы до ~1.6 кГц, а высокий писк слышит только ухо. После сохранения выполните `G28` и нажмите **Show** (`CHOPPER_DEMO MOTOR=AB ROUNDS=2 REPEATS=2`) — принтер по очереди проедет на старых и новых настройках, чтобы вы сравнили звук. Напечатайте знакомый тестовый G-код на том же токе. Если услышите тонкий писк, повторите подбор со [`SKIP_AUDIBLE=1` или большим `AUDIBLE_KHZ`](docs/COMMANDS_RU.md#chopper_tune). Откатить сразу несколько сохранений можно через **Restore → Undo all** (`CHOPPER_RESTORE ALL=1`).
 

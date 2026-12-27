@@ -274,7 +274,8 @@ def test_autotune_managed_extruder_skips_invalid_file_registers_and_blocks_later
     monkeypatch.setattr(extruder, 'Klippy', lambda path: front)
     monkeypatch.setenv('CHOPPER_SYNC', '1')
 
-    assert cli.main(['extruder', 'SPEED=5', '--yes', 'TBL=2', 'TOFF=4', 'HSTRT=0', 'HEND=2:4']) == 0
+    assert cli.main(['extruder', 'SPEED=5', '--yes', 'ALLOW_AUTOTUNE=1',
+                     'TBL=2', 'TOFF=4', 'HSTRT=0', 'HEND=2:4']) == 0
     executed = [tmc.baseline_chopper(m['chips'][key]) for m in front.moves]
     assert executed and not [c for c in executed if tmc.validate(c, tmc.DRIVERS[driver])]
     assert tmc.baseline_chopper(front.chips[key].chopper()) == live
@@ -300,7 +301,8 @@ def test_tmc2208_refuses_saving_after_autotune_removal_when_configured_registers
                         lambda hw, speed, min_temp: (scores.get(tmc.baseline_chopper(front.chips[key].chopper()), 950.0), 0))
     monkeypatch.setenv('CHOPPER_SYNC', '1')
 
-    assert cli.main(['extruder', 'SPEED=5', '--yes', 'TBL=2', 'TOFF=4', 'HSTRT=0', 'HEND=3']) == 0
+    assert cli.main(['extruder', 'SPEED=5', '--yes', 'ALLOW_AUTOTUNE=1',
+                     'TBL=2', 'TOFF=4', 'HSTRT=0', 'HEND=3']) == 0
     assert extruder.load_winner_state()['fields'] == candidate.fields()
 
     mk = klipper_front.FrontMoonraker(SOURCES[-1], clean_cfg)
@@ -431,7 +433,8 @@ def test_autotune_managed_extruder_includes_extra_configured_set_only_on_tmc2208
     monkeypatch.setattr(extruder, 'Klippy', lambda path: front)
     monkeypatch.setenv('CHOPPER_SYNC', '1')
 
-    assert cli.main(['extruder', 'SPEED=5', '--yes', 'TBL=2', 'TOFF=4', 'HSTRT=0', 'HEND=2:4']) == 0
+    assert cli.main(['extruder', 'SPEED=5', '--yes', 'ALLOW_AUTOTUNE=1',
+                     'TBL=2', 'TOFF=4', 'HSTRT=0', 'HEND=2:4']) == 0
     out = capsys.readouterr().out
     assert expected_word in out
     assert len(extruder.load_winner_state()['comparison']) == expected_max
@@ -448,7 +451,8 @@ def test_extruder_refuses_invalid_live_registers_before_feeding_filament(monkeyp
     monkeypatch.setenv('CHOPPER_SYNC', '1')
 
     with pytest.raises(collect.RunStopped, match='toff=1 requires tbl >= 2'):
-        cli.main(['extruder', 'SPEED=5', '--yes', 'TBL=2', 'TOFF=4', 'HSTRT=0', 'HEND=2:4'])
+        cli.main(['extruder', 'SPEED=5', '--yes', 'ALLOW_AUTOTUNE=1',
+                  'TBL=2', 'TOFF=4', 'HSTRT=0', 'HEND=2:4'])
     assert front.moves == []
     assert front.printer.objects['extruder'].target_temp == 0
 
@@ -604,7 +608,7 @@ def test_extruder_and_demo_send_zero_tmc_writes_when_live_autotune_registers_are
 
     with pytest.raises(collect.RunStopped, match='toff=1 requires tbl >= 2'):
         cli.main(['extruder', 'SPEED=5', '--yes']
-                 + (['DEMO=1'] if demo else ['TBL=2', 'TOFF=4', 'HSTRT=0', 'HEND=2:4']))
+                 + (['DEMO=1'] if demo else ['ALLOW_AUTOTUNE=1', 'TBL=2', 'TOFF=4', 'HSTRT=0', 'HEND=2:4']))
     assert front.moves == [] and front.printer.objects['extruder'].target_temp == 0
     assert not [s for s in front.scripts if 'SET_TMC_FIELD' in s]
 

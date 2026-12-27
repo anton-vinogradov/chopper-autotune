@@ -5,6 +5,10 @@ import json
 import math
 
 from . import dataset, review, verification_report
+from .cli import command_line
+
+# Keep 1 fixed Tune speed plus SPEEDS= within collect.PARK_INTERVAL_MOVES (400 moves).
+MAX_VERIFY_EXTRA_SPEEDS = 400 // (4 * verification_report.ROUNDS) - 1
 
 
 def run_id(run: dict) -> str:
@@ -101,18 +105,142 @@ def begin(plan: dict, revision: str) -> dict:
     return previous
 
 
-def finish(plan: dict, result: dict, previous: dict):
+def _valid_speed(speed) -> bool:
+    return type(speed) is int and 0 < speed <= 9999
+
+
+def _plan_speeds(plan: dict, issues: list | tuple = ()) -> set[int]:
+    known: set[int] = set()
+    for raw_speed in plan.get('speeds') or ():
+        if _valid_speed(raw_speed):
+            known.add(raw_speed)
+    for point in plan.get('points') or ():
+        if isinstance(point, dict) and _valid_speed(point.get('speed')):
+            known.add(point['speed'])
+    for point in issues:
+        if isinstance(point, dict) and _valid_speed(point.get('speed')):
+            known.add(point['speed'])
+    primary = plan.get('primary')
+    if _valid_speed(primary):
+        known.add(primary)
+    return known
+
+
+def _tested_speeds_map(pending: dict) -> dict[str, list[int]]:
+    raw = pending.get('verify_tested_speeds')
+    if not isinstance(raw, dict):
+        return {}
+    cleaned: dict[str, list[int]] = {}
+    for motor in ('A', 'B'):
+        values = raw.get(motor)
+        if isinstance(values, list):
+            speeds = sorted({sp for sp in values if _valid_speed(sp)})
+            if speeds:
+                cleaned[motor] = speeds
+    return cleaned
+
+
+def next_steps_for(plan: dict, issues: list, unfinished: set,
+                   tested_speeds=()) -> list[str]:
+    """Manual follow-up steps when Verify confirms higher vibration on a tested speed."""
+    if unfinished:
+        return []
+    increases = [point for point in issues if 'change_pct' in point]
+    if not increases:
+        return []
+    motor = plan.get('motor')
+    if motor not in ('A', 'B'):
+        return []
+    axis = 'x' if motor == 'A' else 'y'
+    primary = plan.get('primary')
+    known = _plan_speeds(plan, issues) | {sp for sp in (tested_speeds or ()) if _valid_speed(sp)}
+
+    lines = [
+        'Next steps for motor %s (nothing runs automatically):' % motor,
+        '1. Safe default: keep your current settings '
+        '(tap Keep settings on KlipperScreen; printer.cfg is unchanged).',
+    ]
+    other_increases = [point for point in increases if point['speed'] != primary]
+    if not other_increases:
+        lines.append(
+            '2. If conditions changed since Tune, run a fresh scan without auto-save '
+            '(moves immediately and replaces the current Tune review): '
+            + command_line('tune', axis=axis)
+        )
+        return lines
+
+    worst = max(other_increases, key=lambda point: (point['change_pct'], -point['speed']))
+    target_speed = worst['speed']
+    lines.append(
+        '2. Optional retune at %d mm/s without auto-save '
+        '(skips the scan, moves immediately and replaces the current Tune review): %s'
+        % (target_speed, command_line('tune', axis=axis, speed=target_speed))
+    )
+    remaining = sorted(speed for speed in known if speed != target_speed)
+    if not remaining:
+        return lines
+    if len(remaining) <= MAX_VERIFY_EXTRA_SPEEDS:
+        lines.append(
+            '3. If that run picks different registers, preview the other speeds before saving: '
+            + command_line('verify', axis=axis, speeds=','.join(map(str, remaining)))
+        )
+        return lines
+
+    ordered: list[int] = []
+    if _valid_speed(primary) and primary in remaining:
+        ordered.append(primary)
+    for point in sorted(other_increases, key=lambda p: (-p['change_pct'], p['speed'])):
+        sp = point['speed']
+        if sp in remaining and sp not in ordered:
+            ordered.append(sp)
+    ordered.extend(sp for sp in remaining if sp not in ordered)
+    batches = [
+        sorted(ordered[i:i + MAX_VERIFY_EXTRA_SPEEDS])
+        for i in range(0, len(ordered), MAX_VERIFY_EXTRA_SPEEDS)
+    ]
+    lines.append(
+        '3. If that run picks different registers, check all %d other speeds in %d separate '
+        'Verify runs (up to %d extra speeds per 400-move limit). Preview and finish each '
+        'run with its REVIEW code before opening the next preview, because a new preview '
+        'replaces the previous plan. Each run judges only its own speeds; if any run '
+        'raises vibration, keep your current settings:'
+        % (len(remaining), len(batches), MAX_VERIFY_EXTRA_SPEEDS)
+    )
+    for idx, batch in enumerate(batches, 1):
+        lines.append(
+            '   3.%d. Preview check %d/%d: %s'
+            % (idx, idx, len(batches),
+               command_line('verify', axis=axis, speeds=','.join(map(str, batch))))
+        )
+    return lines
+
+
+def finish(plan: dict, result: dict, previous: dict) -> list[str]:
     # A missing capture is a reportable outcome, but it does not resolve an earlier
     # interrupted check. Use only the state from before this attempt.
     issues = _unresolved(previous.get('issues', []), result, plan['speeds'])
     unfinished = set(previous.get('unfinished', []))
-    if 'incomplete' not in result['issues']:
+    complete = 'incomplete' not in result['issues']
+    if complete:
         unfinished.difference_update(plan['speeds'])
+    motor = plan['motor']
+    pending = dataset.load_json(review.path())
+    prior_tested: set[int] = set()
+    if isinstance(pending, dict) and pending.get('id') == plan['tune']:
+        prior_tested = set(_tested_speeds_map(pending).get(motor, ()))
+    tested = prior_tested | (_plan_speeds(plan, issues) if complete else set())
+    advice = next_steps_for(plan, issues, unfinished, tested_speeds=tested)
     _store(plan, issues, unfinished, lower=result['outcome'] == 'lower',
-           spread=verification_report.panel_lines(result))
+           spread=verification_report.panel_lines(result), advice=advice,
+           tested=sorted(tested) if tested else None)
+    if advice and 'higher' not in result.get('issues', ()):
+        return ['Earlier warning still active: ' + _warning(motor, issues), *advice]
+    return advice
 
 
-def _store(plan: dict, issues: list, unfinished: set, revision: str | None = None, *, lower=False, spread=None):
+def _store(plan: dict, issues: list, unfinished: set, revision: str | None = None,
+           *, lower=False, spread=None, advice: list[str] | None = None,
+           tested: list[int] | None = None):
     motor, key = plan['motor'], plan['run']
     pending = dataset.load_json(review.path())
     if not isinstance(pending, dict) or pending.get('id') != plan['tune']:
@@ -160,6 +288,26 @@ def _store(plan: dict, issues: list, unfinished: set, revision: str | None = Non
         panel['verify_repeatability'] = lines
     else:
         panel.pop('verify_repeatability', None)
+    tested_map = _tested_speeds_map(pending)
+    if tested is not None:
+        if tested:
+            tested_map[motor] = tested
+        else:
+            tested_map.pop(motor, None)
+    if tested_map:
+        panel['verify_tested_speeds'] = tested_map
+    else:
+        panel.pop('verify_tested_speeds', None)
+    guidance = pending.get('verify_advice')
+    guidance = dict(guidance) if isinstance(guidance, dict) else {}
+    if advice:
+        guidance[motor] = advice
+    else:
+        guidance.pop(motor, None)
+    if guidance:
+        panel['verify_advice'] = guidance
+    else:
+        panel.pop('verify_advice', None)
     if revision:
         panel['verify_revision'] = revision
     if pending != panel:
