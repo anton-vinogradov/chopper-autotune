@@ -2248,7 +2248,7 @@ def test_enospc_on_mandatory_writes_and_log_output_restores_hardware_and_blocks_
 
         monkeypatch.setattr(os, 'replace', hook_replace)
 
-    argv = ['tune', 'MOTOR=A', 'SPEED=60', 'TBL=1:1', 'TOFF=4:5',
+    argv = ['tune', 'MOTOR=A', 'SPEED=60', 'NO_RAW=0', 'TBL=1:1', 'TOFF=4:5',
             'HSTRT=4:4', 'HEND=3:3', 'ITERATIONS=1']
 
     if point == 'free_space_control':

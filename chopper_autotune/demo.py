@@ -130,7 +130,12 @@ def run_demo(args) -> int:
             raise skipped[0]
         return worst
     finally:
+        from . import summary
+        kl_cfg = summary.kl_settings(kl)
         kl.close()
+        if not args.dry_run:
+            summary.refresh_safely(kl_cfg, settings_source='live',
+                                   only_if_home_exists=True)
 
 
 MOTORS = ('x', 'y')

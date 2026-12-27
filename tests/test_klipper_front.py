@@ -538,8 +538,11 @@ def test_temporary_extruder_current_stops_before_filament_moves(source, mode, ma
         front.run = change_on_enable
     else:
         front.run(change)
+    argv = ['extruder', '--speed', '5', '--yes'] + mode
+    if managed and not mode:
+        argv.append('--allow-autotune')
     with pytest.raises(collect.RunStopped, match='run_current.*extruder'):
-        run_tool(front, extruder.extruder_tune, ['extruder', '--speed', '5', '--yes'] + mode)
+        run_tool(front, extruder.extruder_tune, argv)
     assert not front.moves and not front.printer.objects['extruder'].target_temp
     assert not any('SET_TMC_FIELD' in script for script in front.scripts)
     assert any('SET_HEATER_TEMPERATURE' in s for s in front.scripts) == enabled

@@ -1,3 +1,4 @@
+Raw sample storage: off by default (NO_RAW=1); RECOMPUTE=1 will be unavailable for this run. Add NO_RAW=0 to record raw.sqlite3 on both stages.
 === Motor A ===
 Driver tmc2209 on stepper_x (motor A), accelerometer adxl345, kinematics corexy, baseline {'tbl': 1, 'toff': 4, 'hstrt': 2, 'hend': 3}
 Klipper settings for stepper_x: run_current=0.8, microsteps=16, interpolate=True

@@ -24,11 +24,14 @@ from typing import Optional
 import numpy as np
 
 from . import __version__, jobs, parameters, tmc
+from .tmc import (autotune_advice, autotune_carry_over, autotune_carry_over_block,
+                  autotune_goal, autotune_tag, tmc_sections)
 from .dataset import (NON_TUNING_MODES, Dataset, RESULTS_HOME, format_disk_write_error,
                       is_disk_write_error, measured_steppers, measurement_id,
                       recorded_motor_settings, save_json, valid_move, valid_score,
                       validation_incomplete)
-from .klippy import ACCEL_SECTIONS, ConsoleFenceLost, Klippy, KlippyDisconnected, KlippyError, find_socket
+from .klippy import (ACCEL_SECTIONS, ConsoleFenceLost, Klippy, KlippyDisconnected, KlippyError,
+                     accel_command_chip, find_socket)
 from .metrics import parse_accel_csv, transients, vibration_score, window
 from .parameters import MIN_MEASURE_TIME, MIN_STEADY_SAMPLES, motor_label, travel_for
 
@@ -125,19 +128,6 @@ def resolve_accel_chip(settings: dict, axis: str, sections=lambda: ()) -> str:
     raise SystemExit('cannot pick the accelerometer: %s — set [resonance_tester] accel_chip'
                      % ('no accelerometer section in the config' if not found
                         else 'several sections (%s)' % ', '.join(found)))
-
-
-def accel_command_chip(settings: dict, accel_chip: str) -> str:
-    """The CHIP= that ACCELEROMETER_MEASURE knows the chip by: the section's last word
-    ('hotend' for [adxl345 hotend]). Beacon registers its accelerometer by accel_name,
-    by default 'beacon' for [beacon] and 'beacon_tool' for [beacon sensor tool]."""
-    parts = accel_chip.split()
-    if parts[0] != 'beacon':
-        return parts[-1]
-    name = (settings.get(accel_chip.lower()) or {}).get('accel_name')
-    if name:
-        return name.split()[-1]
-    return 'beacon' if len(parts) == 1 else 'beacon_' + parts[-1]
 
 
 def gear_factor(ratio) -> float:
@@ -331,86 +321,44 @@ def unexpected_stealth(name: str) -> str:
             'default auto goal on Z and the extruder with a motor above 0.3 Nm)' % name)
 
 
-def autotune_goal(settings: dict, stepper: str) -> 'str | None':
-    """The tuning goal of a klipper_tmc_autotune section on this stepper, None without
-    one. Autotune writes its own tbl, toff, hstrt and hend at every Klipper start
-    (autotune_tmc.py tune_driver), over the driver_* values of the [tmc...] section."""
-    section = settings.get('autotune_tmc ' + stepper)
-    if section is None:
-        return None
-    return str(section.get('tuning_goal') or 'auto').lower()
-
-
-def autotune_carry_over(settings: dict, driver_name: str, stepper: str) -> 'list[str]':
-    """The values klipper_tmc_autotune writes at every start that the [tmc...] section
-    needs once its section goes: the StallGuard thresholds sensorless homing stops on
-    (Klipper's own defaults, sgthrs 0 or sgt 0, home wrong or not at all) and the
-    TMC2240's fast slope. Only a starting point for the thresholds: they ran under
-    autotune's CoolStep, TCOOLTHRS and PWM settings, which go with the section. Its
-    values come from the settings, where Klipper records defaults too, and so does every
-    option the [tmc...] section can take: a line naming another one stops Klipper at
-    start (Klipper v0.13.0 has no driver_SG4_THRS)."""
-    section = settings.get('autotune_tmc ' + stepper) or {}
-    lines = []
-    if driver_name == '2209':
-        lines.append('driver_SGTHRS: %s' % section.get('sg4_thrs', 40))
-    elif driver_name != '2208':                     # 2130, 2240, 2660, 5160: SGT; 2208: none
-        lines.append('driver_SGT: %s' % section.get('sgt', 1))
-    if driver_name == '2240':
-        if 'driver_sg4_thrs' in (settings.get('tmc2240 ' + stepper) or {}):
-            # 0 too: it replaces an old line, and Klipper homes on SG4 when it is not 0
-            lines.append('driver_SG4_THRS: %s' % int(section.get('sg4_thrs') or 0))
-        lines.append('driver_SLOPE_CONTROL: 3')
-    return lines
-
-
-def autotune_tag(driver_name: str, autotune: 'str | None') -> 'str | None':
-    """The goal a result records as 'measured under klipper_tmc_autotune': its CoolStep
-    lowered the current. A TMC2208 has no CoolStep, so nothing to record there."""
-    return None if driver_name == '2208' else autotune
-
-
-def tmc_sections(driver_name: str, *steppers: str) -> str:
-    """'[tmc2209 stepper_x]'; a rail's sections, one for each of its drivers."""
-    return ' and '.join('[tmc%s %s]' % (driver_name, stepper) for stepper in steppers)
-
-
-def autotune_advice(settings: dict, driver_name: str, *steppers: str) -> str:
-    """steppers: the motor's drivers, a rail's all of them, each section with the
-    thresholds of its own."""
-    sections = ' and '.join('[autotune_tmc %s]' % stepper for stepper in steppers)
-    if autotune_tag(driver_name, 'auto') is None:
-        # no CoolStep, no StallGuard: the result already measured stays good
-        return ('klipper_tmc_autotune (%s) writes its own tbl, toff, hstrt and hend '
-                'over driver_* at every Klipper start. Keep it, or switch it off for this motor: '
-                'remove %s, restart Klipper, then tune it again with SAVE=1, or save '
-                'a result already measured (CHOPPER_SAVE; CHOPPER_EXTRUDER SAVE_LAST=1 for the '
-                'extruder): a TMC%s has no CoolStep, so autotune did not change its current. '
-                'docs/SETUP.md: With klipper_tmc_autotune' % (sections, sections, driver_name))
-    carry = [(stepper, autotune_carry_over(settings, driver_name, stepper)) for stepper in steppers]
-    sets = ' and '.join('in [tmc%s %s] set %s' % (driver_name, stepper, ', '.join(lines))
-                        for stepper, lines in carry if lines)
-    return ('klipper_tmc_autotune (%s) writes its own tbl, toff, tpfd, hstrt and '
-            'hend over driver_* at every Klipper start. Keep it, or switch it off for this '
-            'motor: 1) %s; 2) remove %s and restart Klipper; 3) if this motor homes '
-            'sensorless, re-tune the StallGuard threshold it homes on before anything else: the '
-            'value comes from the autotune section (or its default) and ran under autotune\'s '
-            'CoolStep and PWM, which go with the section, so it is only a starting point; 4) '
-            'tune again%s. docs/SETUP.md: With klipper_tmc_autotune'
-            % (sections,
-               sets + ' (autotune sets these; replace any such line already there)' if sets
-               else 'nothing to carry over',
-               sections,
-               '' if driver_name == '2208' else ': a run under autotune measured with its '
-                                                 'CoolStep current'))
-
-
 def autotune_refusal(driver_name: str, *steppers: str, settings: 'dict | None' = None) -> str:
     """The display shows the first 120 characters (failure_display): they point at the
     log, since removing the section alone would drop the StallGuard threshold with it."""
     return ('not saving %s: autotune resets its chopper at start; the log says what to do. %s'
             % (tmc_sections(driver_name, *steppers),
                autotune_advice(settings or {}, driver_name, *steppers)))
+
+
+def autotune_start_refusal(driver_name: str, *steppers: str, settings: 'dict | None' = None,
+                           allow_preview: str = '', allow_command: str = '',
+                           action_warning: str = '',
+                           single_preview: str = '', single_motor_command: str = '',
+                           single_motor: str = '') -> str:
+    """Refuse Tune or Extruder before homing or heating when autotune_tmc manages a selected
+    motor without explicit ALLOW_AUTOTUNE=1. Keep 'remove' out of the first 120 characters
+    shown on the display, point to DRY_RUN=1 previews first, and place any multi-line
+    carry-over snippet at the end for the log."""
+    cfg_settings = settings or {}
+    tails = []
+    warn = (' (%s)' % action_warning) if action_warning else ''
+    if single_motor and (single_preview or single_motor_command):
+        if single_preview and single_motor_command:
+            tails.append('To tune only motor %s, preview first with %s; without DRY_RUN=1%s: %s.'
+                         % (single_motor, single_preview, warn, single_motor_command))
+        else:
+            tails.append('To tune only motor %s: %s.'
+                         % (single_motor, single_preview or single_motor_command))
+    if allow_preview and allow_command:
+        tails.append('To measure without saving, preview first with %s; without DRY_RUN=1%s: %s.'
+                     % (allow_preview, warn, allow_command))
+    elif allow_command:
+        tails.append('To measure without saving%s: %s' % (warn, allow_command))
+    tail = (' ' + ' '.join(tails)) if tails else ''
+    block = autotune_carry_over_block(cfg_settings, driver_name, *steppers)
+    snippet = ('\n' + block) if block else ''
+    return ('not tuning %s: autotune resets its chopper at start; the log says what to do. %s%s%s'
+            % (tmc_sections(driver_name, *steppers),
+               autotune_advice(cfg_settings, driver_name, *steppers), tail, snippet))
 
 
 AUTOTUNE_MEASURED = ('klipper_tmc_autotune managed the motor during the run, and its CoolStep '
@@ -1181,7 +1129,8 @@ def steady_window(t_end: float, speed: float, accel: float, measure_time: float,
 
 def default_dataset_root(stamp: str) -> Path:
     """Under printer_data when present, so Mainsail/Fluidd file manager shows the results."""
-    base = RESULTS_HOME / 'datasets' if RESULTS_HOME.parent.is_dir() else Path('datasets')
+    from .dataset import default_datasets_dir
+    base = default_datasets_dir()
     root = base / stamp
     index = 2
     while (root / 'manifest.json').exists() or (root / 'measurements.jsonl').exists():
@@ -3288,14 +3237,24 @@ def run_collect(args) -> int:
     if not args.dry_run:
         from .review import invalidate
         invalidate()
-    kl = Klippy(find_socket(args.socket)).connect()
+    completed = False
+    kl = None
     try:
+        kl = Klippy(find_socket(args.socket)).connect()
         code, root = collect(kl, args)
         if root and not code:
             what_next(kl, Dataset.open(root), Moonraker(args.url))
+        completed = bool(root) and code == 0
         return code
     finally:
-        kl.close()
+        from . import summary
+        kl_cfg = summary.kl_settings(kl)
+        if kl is not None:
+            kl.close()
+        if not args.dry_run:
+            summary.refresh_safely(kl_cfg,
+                                   settings_source='live' if kl_cfg else 'offline',
+                                   only_if_home_exists=not completed)
 
 
 def what_next(kl: Klippy, ds: Dataset, mk):
@@ -3448,14 +3407,57 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
     print('Plan: %s -> %s%d moves of %.1fmm, capture %s, ETA %dm %02ds'
           % (description, approx, n_moves, travel, args.source, seconds // 60, seconds % 60))
     print('Registers the run tries: %s' % space.text())
+    from .cli import is_raw_explicit
+    from .dataset import (RECORD_ESTIMATE_BYTES, STATE_RESERVE_BYTES,
+                          active_iteration_slots, dataset_storage_target, default_datasets_dir,
+                          require_storage, retired_iteration_set, state_storage_target)
+    target_path = Path(args.dataset) if args.dataset else default_datasets_dir()
+    reused_moves = 0
+    baseline_needed = 1
+    if args.dataset and (Path(args.dataset) / 'manifest.json').exists():
+        try:
+            existing_ds = Dataset.open(args.dataset)
+            prev_manifest = existing_ds.manifest()
+            done_existing = existing_ds.done_ids()
+            if (args.search == 'grid' and not args.validate
+                    and prev_manifest.get('mode') not in NON_TUNING_MODES
+                    and not prev_manifest.get('validate')
+                    and 'final_rounds' not in prev_manifest
+                    and 'validation_final_floor' not in prev_manifest):
+                search_slots = active_iteration_slots(
+                    args.iterations, retired_iteration_set(prev_manifest))
+                reused_moves = sum(
+                    measurement_id(combo, speed, i, d) in done_existing
+                    for combo, speed in plan for i in search_slots for d in (1, -1)
+                )
+                if 'baseline' in done_existing:
+                    baseline_needed = 0
+        except SystemExit:
+            reused_moves = 0
+            baseline_needed = 1
+    remaining_moves = max(1, n_moves - reused_moves) + baseline_needed
+    prior_motion = bool(getattr(args, '_prior_motion', False))
+    storage_targets = [
+        state_storage_target(),
+        dataset_storage_target(
+            target_path, moves=remaining_moves, html_report=False,
+            raw=bool(args.raw),
+            raw_explicit=is_raw_explicit(args),
+            measure_time=args.measure_time),
+    ]
     if args.dry_run:
+        require_storage(storage_targets, dry_run=True, prior_motion=prior_motion)
         return 0, None
     if not confirmed(args):
         return 1, None
+    require_storage(storage_targets, prior_motion=prior_motion)
 
     refuse_if_printing(kl)
     refuse_live_changes(kl, hw)
     _read_managed_tpfd_before_motion(kl, hw, space)
+    on_ready = getattr(args, '_on_motion_ready', None)
+    if callable(on_ready):
+        on_ready()
     if not args.csv:
         kl.subscribe_accel(hw.accel_chip)
 
@@ -3497,6 +3499,9 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
         manifest['verification'] = tune_context(kl, kl.settings(), args.axis, args.tune_scan)
     try:
         ds = Dataset.create(root, manifest)
+        ds._mandatory_reserve_bytes = max(
+            ds._mandatory_reserve_bytes,
+            remaining_moves * RECORD_ESTIMATE_BYTES + STATE_RESERVE_BYTES)
         done = set()
         had_moves = False
         saved_start = None

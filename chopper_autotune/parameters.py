@@ -38,6 +38,7 @@ def check_launch(args):
     elif args.command == 'current':
         check_current(args)
     elif args.command == 'extruder':
+        check_extruder_flags(args)
         if args.save_last:
             return
         extruder_speed(args)
@@ -61,6 +62,8 @@ def check_launch(args):
         check_restore(args)
     elif args.command == 'save':
         check_save(args.motor, args.review)
+    elif args.command == 'clean':
+        check_clean(args)
 
     if args.command in ('tune', 'collect', 'extruder'):
         space = tmc.Space.of(args)
@@ -82,10 +85,23 @@ def check_iterations(iterations: int):
 def check_tune(args):
     check_iterations(args.iterations)
     check_toff(args.toff)
+    if getattr(args, 'allow_autotune', False) and args.save:
+        raise SystemExit('drop SAVE=1 or ALLOW_AUTOTUNE=1: results measured under '
+                         'klipper_tmc_autotune cannot be saved')
     if args.speed is not None and args.axis == 'xy':
         from .cli import command_line
         raise SystemExit('add MOTOR=A or B: each motor has its own resonance speed. For example: %s'
                          % command_line('tune', args, axis='x'))
+
+
+def check_extruder_flags(args):
+    if getattr(args, 'allow_autotune', False):
+        if args.save or args.save_last:
+            raise SystemExit('drop SAVE=1/SAVE_LAST=1 or ALLOW_AUTOTUNE=1: results measured under '
+                             'klipper_tmc_autotune cannot be saved')
+        if args.demo:
+            raise SystemExit('drop ALLOW_AUTOTUNE=1: DEMO=1 already plays on an extruder managed '
+                             'by klipper_tmc_autotune')
 
 
 def check_collect(args):
@@ -175,14 +191,18 @@ def check_repeatability(args):
 
 def check_restore(args):
     undo_all = getattr(args, 'all', False)
+    undo_current = getattr(args, 'current', False)
     token = getattr(args, 'review', None)
-    if sum((args.defaults, args.backup, undo_all)) != 1:
-        raise SystemExit('pick one: DEFAULTS=1 (stock chopper registers), BACKUP=1 (last save) '
-                         'or ALL=1 (preview the series)')
-    if token is not None and not (undo_all or args.backup):
-        raise SystemExit('REVIEW requires ALL=1 or BACKUP=1')
+    if sum((args.defaults, args.backup, undo_all, undo_current)) != 1:
+        raise SystemExit('pick one: DEFAULTS=1 (stock chopper registers), BACKUP=1 (last save), '
+                         'CURRENT=1 (latest run_current save) or ALL=1 (preview the series)')
+    if token is not None and not (undo_all or undo_current or args.backup):
+        raise SystemExit('REVIEW requires ALL=1, CURRENT=1 or BACKUP=1')
     if undo_all and args.motor:
         raise SystemExit('leave MOTOR out: ALL=1 covers every motor in the series')
+    if undo_current and args.motor:
+        raise SystemExit('leave MOTOR out: CURRENT=1 restores every motor from the latest '
+                         'run_current save')
     if args.backup and args.motor:
         raise SystemExit('leave MOTOR out: BACKUP=1 puts back the whole last save, every motor '
                          'in it. To set only %s to Klipper\'s default registers: CHOPPER_RESTORE '
@@ -197,3 +217,11 @@ def check_restore(args):
 def check_save(motors, token):
     if token is not None and not motors:
         raise SystemExit('Copy the complete CHOPPER_SAVE command with MOTOR and REVIEW.')
+
+
+def check_clean(args):
+    token = getattr(args, 'review', None)
+    if getattr(args, 'dry_run', False) and token is not None:
+        raise SystemExit('drop DRY_RUN=1 or REVIEW=: DRY_RUN=1 previews without deleting files')
+    if token is not None and not token.strip():
+        raise SystemExit('Copy the complete CHOPPER_CLEAN REVIEW=... command from the preview.')

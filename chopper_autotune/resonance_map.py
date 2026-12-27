@@ -20,8 +20,10 @@ from .collect import (DriverTooHot, OVERHEAD_CSV_SEC, OVERHEAD_STREAM_SEC, Force
                       live_stealth, measure_baseline, motion_started, now, refuse_if_printing,
                       refuse_multi_motor, release_gantry, release_gantry_if_idle,
                       report_motor_settings, resume_after_park, run_restore)
-from .dataset import (Dataset, format_disk_write_error, is_disk_write_error,
-                      load_json, save_json, scan_id, valid_move)
+from .dataset import (Dataset, HTML_REPORT_BYTES, STATE_RESERVE_BYTES,
+                      dataset_storage_target, default_datasets_dir, format_disk_write_error,
+                      is_disk_write_error, load_json, require_storage, save_json, scan_id,
+                      state_storage_target, valid_move)
 from .find_speed import (build_curve, build_speed_plan, find_peaks, find_valleys, planned_ids,
                          refuse_a_failed_scan, run_sweep, write_report)
 from .klippy import Klippy, KlippyError, find_socket
@@ -149,11 +151,19 @@ def speed_advice(hw, curve: list, target: int) -> tuple[str, str]:
 
 
 def run_resonance_map(args) -> int:
+    completed = False
     kl = Klippy(find_socket(args.socket)).connect()
     try:
-        return resonance_map(kl, args)
+        code = resonance_map(kl, args)
+        completed = code == 0
+        return code
     finally:
+        from . import summary
+        kl_cfg = summary.kl_settings(kl)
         kl.close()
+        if not args.dry_run:
+            summary.refresh_safely(kl_cfg, settings_source='live',
+                                   only_if_home_exists=not completed)
 
 
 def read_map_settings(kl, hw, previous):
@@ -213,10 +223,30 @@ def resonance_map(kl: Klippy, args) -> int:
           'accel %.0f' % (hw.motor, accel))
     print('Plan: %d speeds (%d..%d step %d) -> %d moves, capture %s, ETA %dm %02ds'
           % (len(plan), plan[0][0], plan[-1][0], args.step, n_moves, args.source, eta // 60, eta % 60))
+    target_path = Path(args.dataset) if args.dataset else default_datasets_dir()
+    reused_moves = 0
+    baseline_needed = 1
+    if args.dataset and (Path(args.dataset) / 'manifest.json').exists():
+        try:
+            done_existing = Dataset.open(args.dataset).done_ids()
+            reused_moves = len(done_existing & planned_ids(plan, args.iterations))
+            if 'baseline' in done_existing:
+                baseline_needed = 0
+        except SystemExit:
+            reused_moves = 0
+    remaining_moves = max(1, n_moves - reused_moves) + baseline_needed
+    storage_targets = [
+        state_storage_target(),
+        dataset_storage_target(target_path, moves=remaining_moves, html_report=True,
+                               raw=bool(args.raw), raw_explicit=bool(args.raw),
+                               measure_time=args.measure_time),
+    ]
     if args.dry_run:
+        require_storage(storage_targets, dry_run=True)
         return 0
     if not confirmed(args):
         return 1
+    require_storage(storage_targets)
 
     refuse_if_printing(kl)
     if not args.csv:
@@ -246,6 +276,8 @@ def resonance_map(kl: Klippy, args) -> int:
     }
     try:
         ds = Dataset.create(root, manifest)
+        ds._mandatory_reserve_bytes = max(ds._mandatory_reserve_bytes,
+                                          HTML_REPORT_BYTES + STATE_RESERVE_BYTES)
         stored = ds.manifest()
         check_motor_settings(stored, settings)
         # A stock-register speed scan uses the same move IDs, as does the other motor.

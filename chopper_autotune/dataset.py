@@ -1,6 +1,7 @@
 """On-disk dataset shared by collect and analyze: manifest, measurements and raw captures."""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import errno
 import gzip
 import io
@@ -19,15 +20,184 @@ from .tmc import Chopper
 RESULTS_HOME = Path('~/printer_data/config/chopper-autotune').expanduser()
 RAW_DB = 'raw.sqlite3'
 RAW_HEADROOM_BYTES = 8 * 1024 * 1024
+RAW_HEADROOM_INODES = 16
+STATE_RESERVE_BYTES = 1 * 1024 * 1024
+STATE_RESERVE_INODES = 16
+DATASET_BASE_BYTES = 64 * 1024
+RECORD_ESTIMATE_BYTES = 512
+HTML_REPORT_BYTES = 6 * 1024 * 1024
+DATASET_INODES = 8
+RAW_CAPTURE_BYTES_PER_SEC = 56 * 1024
+RAW_CAPTURE_MIN_BYTES = 32 * 1024
+RAW_DB_INODES = 8
 NON_TUNING_MODES = ('find-speed', 'demo', 'resonance-map')
 
 
+@dataclass(frozen=True)
+class StorageTarget:
+    path: Path
+    bytes_needed: int
+    inodes_needed: int
+    raw_bytes: int = 0
+    raw_inodes: int = 0
+    raw_explicit: bool = False
+
+
+def _existing_target(path: Path) -> Path:
+    target = Path(path)
+    while not target.exists() and target != target.parent:
+        target = target.parent
+    return target
+
+
+def default_datasets_dir() -> Path:
+    """Standard datasets folder under printer_data when present, else ./datasets."""
+    return RESULTS_HOME / 'datasets' if RESULTS_HOME.parent.is_dir() else Path('datasets')
+
+
 def disk_free_bytes(path: Path) -> 'int | None':
-    """O(1) filesystem free-space check via statvfs; None when unavailable."""
+    """O(1) filesystem free-space check via shutil.disk_usage; None when unavailable."""
     try:
-        return shutil.disk_usage(path).free
+        return shutil.disk_usage(_existing_target(path)).free
     except OSError:
         return None
+
+
+def disk_free_status(path: Path) -> 'tuple[int, int | None] | None':
+    """O(1) free bytes and free inodes (None when the filesystem reports no fixed inode cap)
+    on `path` or its nearest existing parent directory; None when statvfs fails."""
+    target = _existing_target(path)
+    try:
+        st = os.statvfs(target)
+    except OSError:
+        return None
+    free_bytes = st.f_bavail * st.f_frsize
+    free_inodes = st.f_favail if st.f_files > 0 else None
+    return free_bytes, free_inodes
+
+
+def _filesystem_key(path: Path) -> 'tuple[int, int] | None':
+    target = _existing_target(path)
+    try:
+        dev = os.stat(target).st_dev
+        fsid = getattr(os.statvfs(target), 'f_fsid', 0)
+    except OSError:
+        return None
+    return dev, fsid
+
+
+def state_storage_target(home: 'Path | None' = None) -> StorageTarget:
+    return StorageTarget(
+        path=RESULTS_HOME if home is None else Path(home),
+        bytes_needed=STATE_RESERVE_BYTES,
+        inodes_needed=STATE_RESERVE_INODES,
+    )
+
+
+def dataset_storage_target(path: Path, *, moves: int, html_report: bool,
+                           raw: bool, raw_explicit: bool,
+                           measure_time: float = 1.0) -> StorageTarget:
+    count = max(1, int(moves))
+    mandatory_bytes = DATASET_BASE_BYTES + count * RECORD_ESTIMATE_BYTES
+    if html_report:
+        mandatory_bytes += HTML_REPORT_BYTES
+    raw_bytes = 0
+    raw_inodes = 0
+    if raw:
+        per_capture = max(RAW_CAPTURE_MIN_BYTES,
+                          int(RAW_CAPTURE_BYTES_PER_SEC * max(float(measure_time), 0.5)))
+        raw_bytes = (count + 1) * per_capture
+        raw_inodes = RAW_DB_INODES
+    return StorageTarget(
+        path=Path(path),
+        bytes_needed=mandatory_bytes,
+        inodes_needed=DATASET_INODES,
+        raw_bytes=raw_bytes,
+        raw_inodes=raw_inodes,
+        raw_explicit=bool(raw and raw_explicit),
+    )
+
+
+def _format_space_amount(num_bytes: int) -> str:
+    if num_bytes >= 1024 * 1024:
+        return '%.1f MiB' % (num_bytes / (1024 * 1024))
+    return '%d KiB' % max(1, (num_bytes + 1023) // 1024)
+
+
+def require_storage(targets: 'list[StorageTarget]', *, dry_run: bool = False,
+                    prior_motion: bool = False):
+    """Verify free bytes and free inodes per target filesystem before motion starts.
+    Other host processes can still consume disk space during a run, so mandatory and raw
+    writes re-check storage as they proceed."""
+    grouped: 'dict[tuple, list[StorageTarget]]' = {}
+    for target in targets:
+        key = _filesystem_key(target.path)
+        group_key = ('fs', key) if key is not None else ('unverified', _existing_target(target.path))
+        grouped.setdefault(group_key, []).append(target)
+
+    tail = ('Stopped before the next stage; no settings saved.'
+            if prior_motion else 'Nothing moved.')
+
+    for group_key, group in grouped.items():
+        probe_path = _existing_target(group[0].path)
+        explicit_raw = any(t.raw_explicit for t in group)
+        status = None if group_key[0] == 'unverified' else disk_free_status(probe_path)
+        if status is None:
+            raw_note = (
+                ' NO_RAW=0 was requested explicitly and requires verified free storage.'
+                if explicit_raw else ''
+            )
+            message = (
+                'Cannot verify free storage on %s.%s '
+                'Check permissions and available disk space (df -h and df -i) before running. %s'
+                % (probe_path, raw_note, tail)
+            )
+            if dry_run:
+                print('Warning: ' + message)
+                continue
+            raise SystemExit(message)
+        free_bytes, free_inodes = status
+        req_bytes = sum(t.bytes_needed for t in group)
+        req_inodes = sum(t.inodes_needed for t in group)
+        if explicit_raw:
+            req_bytes += RAW_HEADROOM_BYTES + sum(t.raw_bytes for t in group if t.raw_explicit)
+            req_inodes += RAW_HEADROOM_INODES + sum(t.raw_inodes for t in group if t.raw_explicit)
+
+        deficits = []
+        if free_bytes < req_bytes:
+            deficits.append('%s available, at least %s needed'
+                            % (_format_space_amount(free_bytes), _format_space_amount(req_bytes)))
+        if free_inodes is not None and free_inodes < req_inodes:
+            deficits.append('%d free inodes, at least %d needed' % (free_inodes, req_inodes))
+        if not deficits:
+            continue
+
+        raw_note = (
+            ' NO_RAW=0 was requested explicitly and is not disabled automatically '
+            '(omit NO_RAW=0 or pass NO_RAW=1 if raw samples are not needed).'
+            if explicit_raw else ''
+        )
+        message = (
+            'Not enough free storage on %s (%s).%s '
+            'Run CHOPPER_CLEAN to preview removing old raw sample archives, or free space '
+            'on the host (check df -h and df -i). %s'
+            % (probe_path, '; '.join(deficits), raw_note, tail)
+        )
+        if dry_run:
+            print('Warning: ' + message)
+        else:
+            raise SystemExit(message)
+
+
+def _require_write_space(path: Path, min_bytes: int, *, need_inode: bool):
+    status = disk_free_status(path)
+    if status is None:
+        return
+    free_bytes, free_inodes = status
+    if free_bytes < min_bytes or (need_inode and free_inodes is not None and free_inodes < 1):
+        err = OSError(errno.ENOSPC, 'No space left on device', str(path))
+        err._chopper_disk_write = str(path)
+        raise err
 
 
 def _is_storage_full_error(error: BaseException) -> bool:
@@ -52,7 +222,8 @@ def format_disk_write_error(error: OSError, *, raw_hint: bool = False) -> str:
     if _is_storage_full_error(error):
         hint = (' Skip optional raw captures on the next run with NO_RAW=1.'
                 if raw_hint else '')
-        return ('Disk full while writing %s (%s). Free space on %s (check df -h and df -i).%s '
+        return ('Disk full while writing %s (%s). Free space on %s (check df -h and df -i, '
+                'or run CHOPPER_CLEAN to preview removing old raw archives).%s '
                 'No settings saved.' % (target, reason, RESULTS_HOME, hint))
     return ('Cannot write %s (%s). Check disk space and permissions in %s. '
             'No settings saved.' % (target, reason, RESULTS_HOME))
@@ -120,14 +291,15 @@ def load_json(path) -> dict:
 
 def write_json(path: Path, data: dict):
     """Readers see either complete version. Keep the previous file if writing fails."""
+    payload = (json.dumps(data, indent=2) + '\n').encode('utf-8')
     try:
+        _require_write_space(path, len(payload) + 4096, need_inode=True)
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name('.%s.%s.tmp' % (path.name, uuid4().hex))
-        handle = tmp.open('x')
+        handle = tmp.open('xb')
         try:
             with handle as out:
-                json.dump(data, out, indent=2)
-                out.write('\n')
+                out.write(payload)
                 out.flush()
                 os.fsync(out.fileno())
             os.replace(tmp, path)
@@ -252,6 +424,7 @@ class Dataset:
         self._raw_abort_queued = False
         self._raw_skipped = 0
         self._raw_attempted = False
+        self._mandatory_reserve_bytes = RAW_HEADROOM_BYTES
         self._consecutive_overflows = 0
         self._move_phase = None
 
@@ -316,6 +489,8 @@ class Dataset:
             record = dict(record, phase=self._move_phase)
         payload = (json.dumps(record) + '\n').encode('utf-8')
         try:
+            _require_write_space(self.records_path, len(payload),
+                                 need_inode=not self.records_path.exists())
             with self.records_path.open('ab+') as f:
                 f.seek(0, os.SEEK_END)
                 start_pos = f.tell()
@@ -431,13 +606,23 @@ class Dataset:
             if self._raw_stopped:
                 self._raw_skipped += 1
                 return None
+            reserve = max(RAW_HEADROOM_BYTES, self._mandatory_reserve_bytes)
             free = disk_free_bytes(self.root)
-            if free is not None and free < RAW_HEADROOM_BYTES:
+            if free is not None and free < reserve:
                 self._raw_stopped = True
                 self._raw_errors.append(
                     '%s: free disk space below %d MiB (%d KiB available); '
                     'skipping remaining raw captures'
-                    % (measurement_id, RAW_HEADROOM_BYTES // (1024 * 1024), free // 1024)
+                    % (measurement_id, reserve // (1024 * 1024), free // 1024)
+                )
+                return None
+            status = disk_free_status(self.root)
+            if status is not None and status[1] is not None and status[1] < RAW_HEADROOM_INODES:
+                self._raw_stopped = True
+                self._raw_errors.append(
+                    '%s: free inodes below %d (%d available); '
+                    'skipping remaining raw captures'
+                    % (measurement_id, RAW_HEADROOM_INODES, status[1])
                 )
                 return None
             if self._raw_writer is None:

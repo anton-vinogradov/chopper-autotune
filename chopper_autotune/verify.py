@@ -387,9 +387,17 @@ def run_verify(args):
         dataset.save_json(report, dict(public, mode='verify', **result, records=records,
                                        created=collect.now(), id=args.review))
         print('Report saved to %s' % report if report.exists() else 'Could not save verification.json')
-        verify_save.finish(plan, result, previous)
+        advice = verify_save.finish(plan, result, previous)
         screen.final('Verify %s. %s' % (hw.motor, result['verdict']),
                      'Verify %s done' % hw.motor)
+        for line in advice:
+            print(line)
+            screen.tell(line)
         return 0 if 'incomplete' not in result['issues'] else 2
     finally:
+        from . import summary
+        kl_cfg = summary.kl_settings(kl)
         kl.close()
+        if not args.dry_run and args.review is not None:
+            summary.refresh_safely(kl_cfg, settings_source='live',
+                                   only_if_home_exists=True)

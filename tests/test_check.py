@@ -37,7 +37,7 @@ def test_fresh_clone_needs_no_dependencies_and_writes_nothing(tmp_path):
     assert set(tmp_path.rglob('*')) == files
 
 
-@pytest.mark.parametrize('command', [['tune'], ['collect', 'SPEED=60'], ['map', 'RAW=1'],
+@pytest.mark.parametrize('command', [['tune', 'NO_RAW=0'], ['collect', 'SPEED=60'], ['map', 'RAW=1'],
                                       ['find-speed', 'RAW=1']])
 def test_raw_storage_is_checked_before_measurements_start(monkeypatch, command):
     from chopper_autotune import cli

@@ -5,7 +5,7 @@
 - [`CHOPPER_TUNE`](#chopper_tune) · [`CHOPPER_FIND_SPEED`](#chopper_find_speed) · [`CHOPPER_COLLECT`](#chopper_collect) · [`CHOPPER_ANALYZE`](#chopper_analyze)
 - [`CHOPPER_VERIFY`](#chopper_verify) · [`CHOPPER_REPEATABILITY`](#chopper_repeatability) · [`CHOPPER_DEMO`](#chopper_demo) · [`CHOPPER_SAVE`](#chopper_save)
 - [`CHOPPER_RESTORE`](#chopper_restore) · [`CHOPPER_CURRENT`](#chopper_current) · [`CHOPPER_ENVELOPE`](#chopper_envelope) · [`CHOPPER_MAP`](#chopper_map)
-- [`CHOPPER_BELTS`](#chopper_belts) · [`CHOPPER_EXTRUDER`](#chopper_extruder) · [`CHOPPER_STOP`](#chopper_stop) · [`CHOPPER_STATUS`](#chopper_status)
+- [`CHOPPER_BELTS`](#chopper_belts) · [`CHOPPER_EXTRUDER`](#chopper_extruder) · [`CHOPPER_STOP`](#chopper_stop) · [`CHOPPER_STATUS`](#chopper_status) · [`CHOPPER_CLEAN`](#chopper_clean)
 
 At the start of a speed scan, register search, map or demo, the log shows the `run_current`, `microsteps` and `interpolate` settings Klipper loaded for each motor involved. For TMC2240 drivers it also shows the configured `slope_control` (SC). If a recorded value has changed since a run you want to resume, start a new run without `DATASET=`. For older runs without these fields, check the conditions yourself. [Check the settings in a report](CHECK.md).
 
@@ -68,6 +68,7 @@ If a motor has no clear peak, tuning skips it and continues with the next motor.
 | `MOTOR` | `AB` | `A`, `B`, or `AB` = both (A = `stepper_x`, B = `stepper_y`), the second seeded with the first one's winner; `x`/`y`/`xy` also accepted |
 | `SPEED` | auto | skip the resonance scan and tune at this speed, mm/s. Needs `MOTOR=A` or `MOTOR=B`, since each motor has its own resonance speed |
 | `SAVE` | `0` | `1` requests automatic saving. If all changes pass the checks above, Tune backs up the config, writes the changes and restarts Klipper |
+| `ALLOW_AUTOTUNE` | `0` | `1` runs an inspection measurement on a motor managed by `klipper_tmc_autotune` without saving; incompatible with `SAVE=1` |
 | `ITERATIONS` | `1` | repeats per candidate, at least 1. Increase on noisy machines |
 | `TBL` / `TOFF` / `HSTRT` / `HEND` | `1:3` / `1:8` / `0:7` / `0:15` | register ranges (`lo:hi` or a single value) |
 | `TPFD` | `0:15` | TPFD range, TMC2240/5160 only |
@@ -77,8 +78,10 @@ If a motor has no clear peak, tuning skips it and continues with the next motor.
 | `SKIP_AUDIBLE` | `0` | never try or recommend an audible combo, instead of just penalizing it |
 | `ACCEL` | `max_accel/10` | acceleration of the speed scan and the register search moves; on an axis with two motors the default can be higher ([why](AWD.md#two-motors-on-one-axis-awd)) |
 | `CSV` | `0` | `CSV=1` uses Klipper CSV capture for both stages. [Multi-motor axes](AWD.md) require streaming |
-| `NO_RAW` | register search only | set `0` to keep raw samples for both stages or `1` to disable raw storage throughout the run |
+| `NO_RAW` | `1` | raw samples are off by default (`RECOMPUTE=1` unavailable); set `0` to record `raw.sqlite3` on both the speed scan and register search |
 | `DRY_RUN` | `0` | print the plan, its ranges and the ETA, do not move anything |
+
+**Disk space and raw samples.** Before moving, Tune, Collect, Find Speed and Map check free bytes and inodes across target partitions. With `MOTOR=AB`, Tune checks the combined budget of both motors upfront. Writes repeat the check during the run because other host processes can consume free space. New `CHOPPER_TUNE` runs default to `NO_RAW=1` and warn before motion that `RECOMPUTE=1` will be unavailable. The tool never disables an explicit `NO_RAW=0` silently; if space is short, it stops before motion.
 
 ## CHOPPER_FIND_SPEED
 
@@ -152,7 +155,7 @@ If `manifest.json` specifies a positive `validate` and has no `winner`, validati
 
 If `cleanup_complete` is `false`, the run did not confirm that the printer settings were restored. Saving and applying this result are blocked even with `VALIDATE=0`. [Check the printer](SETUP.md#homing-and-driver-temperature) before resuming. If Klipper rejects a live `APPLY=1` partway through, the tool tries to put back the loaded registers. If that fails or autotune manages the driver, follow the restart instructions in the log before moving.
 
-Run `CHOPPER_ANALYZE MOTOR=A` for the latest search on A. Download `report.html` from the run folder under `config/chopper-autotune/datasets/` in Mainsail or Fluidd. Analyze and Find Speed reports open offline. The summary works without JavaScript. Enable it for the charts.
+Run `CHOPPER_ANALYZE MOTOR=A` for the latest search on A. Download `report.html` from the run folder under `config/chopper-autotune/datasets/` in Mainsail or Fluidd. Analyze and Find Speed reports open offline. The summary works without JavaScript. Enable it for the charts. When `config/chopper-autotune/` exists and `NO_HTML=1` is omitted, `CHOPPER_ANALYZE` also updates [`chopper-autotune/summary.html`](WORKFLOW.md#viewing-results-in-mainsail-or-fluidd-without-ssh) with SVG charts that work without JavaScript. Offline analysis does not read live `printer.cfg`, so unconfirmed runs appear there as `Measured`.
 
 Read the selection at the top first. Rank 1 can differ from the final choice because the ranking includes search moves and repeats within the run's ranges. The report covers that run only. Check later [Verify results](#chopper_verify) before saving.
 
@@ -183,7 +186,7 @@ At each speed Verify compares your registers with the Tune result in spreadCycle
 
 **Read the result** in the console or `verify.log`. Positive values mean more vibration. Check each direction separately. Parentheses show changes by round.
 
-- `Keep your settings` means vibration rose in all four rounds in at least one direction at one speed.
+- `Keep your settings` means vibration rose in all four rounds in at least one direction at one speed. The console, `verify.log` and **Results** then print manual next steps; nothing runs automatically. Keep your current settings as the safe default. Copy any commands you need before starting a new `Tune`, because `Tune` replaces **Results**. For a worse secondary peak, you can run `CHOPPER_TUNE MOTOR=… SPEED=…` without `SAVE=1`. Manual `SPEED=` skips the speed scan, moves right away and replaces the current Tune review. If that run picks different registers, preview the other speeds with `CHOPPER_VERIFY MOTOR=… SPEEDS=…` before saving. If more than 24 other speeds were tested, preview and finish each listed `Verify` check one by one.
 - `Inconclusive` or `Insufficient data` means the result is unclear. Check for missing moves, buffer overflows, clicks, mixed results or original readings close to the noise floor at rest.
 - `Lower vibration` means vibration fell in every round in both directions at every tested speed. Compare prints or sound separately. Other speeds remain untested.
 
@@ -302,6 +305,14 @@ If Save cannot identify a run because its `manifest.json` is missing or damaged,
 
 If a value differs from both the saved and original values, Backup stops before writing. This also covers a deleted line that existed before the save. Compare the saved, current and proposed values in the console. To keep your edits, stop here. To discard them and undo the last save, copy the displayed `CHOPPER_RESTORE BACKUP=1 REVIEW=…` command. Over SSH use `chopper-autotune restore --backup --review CODE`. A further change invalidates that code.
 
+**`CURRENT=1` previews restoring the latest `run_current` save.** Use it when you saved a lower current, then saved `Tune` registers and later lost steps. Unlike `BACKUP=1` or `ALL=1`, it restores `run_current` and keeps later `driver_*` registers intact.
+
+1. Run `CHOPPER_RESTORE CURRENT=1` while the printer is idle. Check the save date, motors, config files and `run_current` values before and after. The preview warns that confirmation edits those config files and runs `RESTART`.
+2. To apply it, copy the complete `CHOPPER_RESTORE CURRENT=1 REVIEW=…` command from the preview. Over SSH run `chopper-autotune restore --current`, then `chopper-autotune restore --current --review CODE`.
+3. Confirmation clears older `REVIEW` codes, updates the config files and restarts Klipper once. Restoring the previous value does not prove that value is suitable for printing. After the restart, repeat `CHOPPER_TUNE` on the restored current and check a test print.
+
+Restore current stops on external edits to the recorded `run_current` or changes to config files and sections. Both `BACKUP=1` and `ALL=1` remain available for the open series afterwards.
+
 **`ALL=1` previews a series of saves.** For example, if you saved a lower current and then saved new registers, Backup undoes only the registers. Undo all can also restore the original current. It leaves other options and `SAVE_CONFIG` calibrations in place.
 
 1. Run `CHOPPER_RESTORE ALL=1`. Check the first save date, files, motors and values. A return to a default removes the line the tool added. Stop here to keep your settings.
@@ -314,7 +325,7 @@ Restoring A or B clears the panel's measurements for both motors. [Touchscreen c
 
 In the config folder, `chopper-autotune/last-save.json` records the series. Independent `.chopper-backup.cfg` copies left in place for other untouched motors stay separate from the recorded backups. A later `DEFAULTS=1` or `CHOPPER_SAVE` migration of such an independent copy drops both that copy and any nested `[include]` files reachable only through it from the recorded layout, so `BACKUP=1`, `DEFAULTS=1` and `ALL=1` remain available while conflicting copies or external edits on recorded files or sections still block restore. After an upgrade, the previous version's last recorded save can be the first step. Earlier saves cannot be reconstructed. Each `chopper-autotune/backups/<file>.bak` holds the file before its latest save. Before replacing a recorded copy for the first time, the tool preserves it in `chopper-autotune/originals/` for manual recovery. Undo all never replaces a whole file with a copy.
 
-Omit `MOTOR` for `BACKUP=1` and `ALL=1`. All restore modes require an idle printer. `DEFAULTS=1` counts as a save, so `BACKUP=1` can undo it.
+Omit `MOTOR` for `BACKUP=1`, `CURRENT=1` and `ALL=1`. All restore modes require an idle printer. `DEFAULTS=1` counts as a save, so `BACKUP=1` can undo it.
 
 **If a save or restore was interrupted**, check which files changed before you retry. Keep a separate copy of the current config, the backups and `last-save.json` if present.
 
@@ -357,7 +368,7 @@ On coupled-XY both motors are written the **max** of the two recommendations, th
 
 Parameters: `MOTOR`, `MARGIN`, `MIN_CURRENT`, `RESOLUTION`, `PER_MOTOR`, `ACCEL`, `SAVE`, `DRY_RUN`.
 
-**Limits of the current test.** It moves without printing at belt speeds of 100, 150 and 200 mm/s. On CoreXY, 200 mm/s of belt speed in these diagonals is about 141 mm/s of toolhead speed. Nozzle contact with curled plastic or infill, and higher belt speeds, are outside the test. `MARGIN` multiplies the measured current threshold; it does not measure torque reserve against those loads. `MIN_CURRENT` sets the search floor before the margin is applied, not a separate floor on the recommendation. The recommendation never exceeds the configured current, even with a larger margin. Record your working `run_current` values before lowering them. After saving and re-tuning, verify with representative prints. If steps are lost, put those values back in the TMC sections, restart Klipper and re-tune. To undo a current change and subsequent register saves together, [preview the series](#chopper_restore).
+**Limits of the current test.** It moves without printing at belt speeds of 100, 150 and 200 mm/s. On CoreXY, 200 mm/s of belt speed in these diagonals is about 141 mm/s of toolhead speed. Nozzle contact with curled plastic or infill, and higher belt speeds, are outside the test. `MARGIN` multiplies the measured current threshold; it does not measure torque reserve against those loads. `MIN_CURRENT` sets the search floor before the margin is applied, not a separate floor on the recommendation. The recommendation never exceeds the configured current, even with a larger margin. Record your working `run_current` values before lowering them. After saving and re-tuning, verify with representative prints. If steps are lost, preview returning the previous current with `CHOPPER_RESTORE CURRENT=1`, restart and re-tune. To undo a current change and subsequent register saves together, [preview the series](#chopper_restore).
 
 ## CHOPPER_ENVELOPE
 
@@ -444,7 +455,7 @@ To save the displayed result without heating again, use the `CHOPPER_SAVE MOTOR=
 
 Tuning scans filament feed speeds from `MIN_SPEED=1` to `MAX_SPEED=12` mm/s. Setting `SPEED` skips the scan. Only the demo defaults to `SPEED=5`. For a demo at the speed you tuned, use the value from `Resonant filament speed`. Two rounds play the settings in opposite order. The console reports their mean vibration and the change.
 
-Parameters: `TEMP`, `SPEED`, `MIN_SPEED`, `MAX_SPEED`, `TBL`, `TOFF`, `HSTRT`, `HEND`, `MAX_HYSTERESIS`, `AUDIBLE_KHZ`, `AUDIBLE_WEIGHT`, `SKIP_AUDIBLE`, `SAVE`, `SAVE_LAST`, `DEMO`, `DRY_RUN`.
+Parameters: `TEMP`, `SPEED`, `MIN_SPEED`, `MAX_SPEED`, `TBL`, `TOFF`, `HSTRT`, `HEND`, `MAX_HYSTERESIS`, `AUDIBLE_KHZ`, `AUDIBLE_WEIGHT`, `SKIP_AUDIBLE`, `SAVE`, `SAVE_LAST`, `DEMO`, `ALLOW_AUTOTUNE`, `DRY_RUN`.
 
 ## CHOPPER_STOP
 
@@ -452,7 +463,22 @@ Request a stop before config writing starts. The reply `stop requested.` cancels
 
 ## CHOPPER_STATUS
 
-Shows successful and failed measurements and seconds per move for the latest run or the one named by `DATASET=`. Register searches with multiple starts or rechecks have an estimated move count. Once the count reaches that estimate, `CHOPPER_STATUS` stops showing time remaining. Wait for the result in the log.
+Works right after installation, even before the first measurement. Without `DATASET=`, it checks the directory lock on `~/printer_data/config/chopper-autotune` and reports free bytes and inodes. It reads loaded settings from Moonraker without sending G-code; `URL=` overrides `http://127.0.0.1:7125`. The output shows kinematics, configured TMC drivers, one-option-per-line `[autotune_tmc …]` carry-over blocks and sensor config presence. It prints the `ACCELEROMETER_QUERY CHIP=…` command for each selected sensor so you can verify live readings separately. Before any measurement exists, the command prints `Saved runs: none yet` and exits cleanly.
+
+When saved runs exist or `DATASET=` names a run folder, `CHOPPER_STATUS` shows measurement counts and pace. With `DATASET=`, the command stays offline. Register searches with multiple starts or rechecks have an estimated move count. Once the count reaches that estimate, `CHOPPER_STATUS` stops showing time remaining. Wait for the result in the log.
+
+## CHOPPER_CLEAN
+
+Previews and deletes old raw sample archives (`raw.sqlite3` and `raw/`) in `~/printer_data/config/chopper-autotune/datasets/`. The command locks the results directory without following symbolic links and verifies Chopper dataset manifests, the SQLite `captures` schema in `raw.sqlite3` without modifying database files or journals, and pre-`#181` `raw/*.csv.gz` headers and links. It keeps run folders, `manifest.json`, `measurements.jsonl`, `report.html`, config backups and `Verify` warnings intact. Because `manifest.json` never changes, pending `REVIEW` codes and adverse `Verify` save blocks remain valid.
+
+`CHOPPER_CLEAN` stops while another Chopper command holds the lock. It protects the latest save-eligible dataset of each motor (applying offline `Save` checks, including post-homing fixed-`TPFD` confirmation), the current `REVIEW` datasets and their speed scans. Protected folders and folders without raw archives are left untouched. Any unverified folder or top-level file in `datasets/`, or any unverified archive, unfamiliar file or symbolic link inside a candidate folder, stops the command before the first deletion.
+
+Without `REVIEW=`, `CHOPPER_CLEAN` deletes nothing and shows the reclaimable bytes. It warns that `CHOPPER_ANALYZE RECOMPUTE=1` is lost permanently for those runs; a later `NO_RAW=0` run will not restore them. `CHOPPER_CLEAN REVIEW=<code>` re-computes the plan under the lock and checks each file's device, inode, size, modification and status-change timestamps and content digest before unlinking. It refuses files changed after the preview, prints a per-run summary on completion and lists exact deleted files if an error stops cleanup partway. At zero free bytes or inodes before a preview exists, `CHOPPER_CLEAN` deletes nothing automatically and prints a shell-escaped manual SSH command; if free space drops to zero after a valid `REVIEW=` code was created, `CHOPPER_CLEAN REVIEW=<code>` still verifies and deletes the previewed files.
+
+| parameter | default | meaning |
+|---|---|---|
+| `REVIEW` | preview | pass the code printed by `CHOPPER_CLEAN` to delete the exact previewed raw sample files |
+| `DRY_RUN` | `0` | preview reclaimable raw sample files without storing a confirmation code |
 
 ## Command line
 

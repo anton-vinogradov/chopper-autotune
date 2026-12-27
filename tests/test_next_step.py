@@ -277,7 +277,7 @@ def test_a_register_search_under_autotune_says_what_autotune_means_instead(
 def test_a_tune_under_autotune_says_what_autotune_means_once(stub_printer, monkeypatch, capsys,
                                                              driver):
     under_autotune(stub_printer, monkeypatch, driver)
-    tune.run_tune(build_parser().parse_args(['tune', '--motor', 'a', '--no-raw']))
+    tune.run_tune(build_parser().parse_args(['tune', '--motor', 'a', '--no-raw', '--allow-autotune']))
     out = capsys.readouterr().out
     # the tune's summary says it: the register search, a stage, adds no advice of its own
     assert out.count('docs/SETUP.md: With klipper_tmc_autotune') == 1
@@ -486,6 +486,7 @@ def test_a_current_that_stays_names_no_next_step(monkeypatch, capsys):
 
 @pytest.mark.parametrize('argv', [
     ['tune'],
+    ['tune', '--raw'],
     ['tune', '--motor', 'b', '--speed', '40', '--save', '--iterations', '2', '--tbl', '0:3',
      '--hend', '4', '--max-hysteresis', '16', '--tpfd', '0:7', '--audible-khz', '31.5',
      '--audible-weight', '0', '--no-skip-audible', '--accel', '2500', '--no-raw', '--csv'],

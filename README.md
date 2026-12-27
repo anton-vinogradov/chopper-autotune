@@ -104,6 +104,8 @@ Negative percentages are good: vibration went down. Check `forward` and `reverse
 
 You can also run [`CHOPPER_ANALYZE MOTOR=A`](docs/COMMANDS.md#chopper_analyze) anytime to build an interactive `report.html` inside `config/chopper-autotune/datasets/` and download it from Mainsail or Fluidd.
 
+Without a touchscreen or SSH, download `chopper-autotune/summary.html` from the `Config` tab in Mainsail or Fluidd. The page opens offline without JavaScript and shows each block's status, SVG charts, and dataset report paths. Confirmation codes and private host details stay out of `summary.html`.
+
 > [!NOTE]
 > **Hear the difference yourself:** The accelerometer measures mechanical shake up to ~1.6 kHz, while high-pitched whine sits higher. After saving, run `G28` and tap **Show** (`CHOPPER_DEMO MOTOR=AB ROUNDS=2 REPEATS=2`) — the printer alternates between stock and tuned settings so you can compare the sound live. Print a familiar test G-code at the same current. If a motor whines, re-run with [`SKIP_AUDIBLE=1` or a higher `AUDIBLE_KHZ`](docs/COMMANDS.md#chopper_tune). Preview multi-save rollback via **Restore → Undo all** (`CHOPPER_RESTORE ALL=1`).
 

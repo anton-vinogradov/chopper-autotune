@@ -18,10 +18,11 @@ from pathlib import Path
 
 from . import collect, parameters, review, tmc
 from .collect import (HeaterStuck, RunStopped, Screen, _SigtermHold, _motors_free_to_touch,
-                      autotune_advice, autotune_goal, autotune_stealth, autotune_tag,
-                      capture_stream, confirmed, live_stealth, managed_registers,
-                      refuse_autotune_save, refuse_if_printing, refuse_nothing_to_try,
-                      round_order, run_restore, show_candidate, unexpected_stealth, wake_stepper)
+                      autotune_advice, autotune_carry_over_block, autotune_goal,
+                      autotune_start_refusal, autotune_stealth, autotune_tag, capture_stream,
+                      confirmed, live_stealth, managed_registers, refuse_autotune_save,
+                      refuse_if_printing, refuse_nothing_to_try, round_order, run_restore,
+                      show_candidate, unexpected_stealth, wake_stepper)
 from .current import check_reported_currents, expected_current
 from .dataset import load_json, save_json, valid_magnitude
 from .klippy import Klippy, KlippyError, find_socket
@@ -484,14 +485,24 @@ def run_extruder(args) -> int:
     if args.save_last:
         from .analyze import run_save_latest
         return run_save_latest(args, 'E')
+    completed = False
     kl = Klippy(find_socket(args.socket)).connect()
     try:
-        return extruder_tune(kl, args)
+        code = extruder_tune(kl, args)
+        completed = code == 0
+        return code
     finally:
+        from . import summary
+        kl_cfg = summary.kl_settings(kl)
         kl.close()
+        if not args.dry_run and not getattr(args, '_summary_persisted', False):
+            summary.refresh_safely(kl_cfg,
+                                   settings_source='live' if kl_cfg else 'offline',
+                                   only_if_home_exists=not completed)
 
 
 def extruder_tune(kl: Klippy, args) -> int:
+    parameters.check_extruder_flags(args)
     if args.save_last:                              # persist the stored winner, no re-tune
         from .analyze import run_save_latest
         return run_save_latest(args, 'E')
@@ -509,6 +520,17 @@ def extruder_tune(kl: Klippy, args) -> int:
     if temp < min_temp:
         raise SystemExit('TEMP=%g is below min_extrude_temp (%g C). '
                          'Check the temperature required for your filament.' % (temp, min_temp))
+    heat_warn = ('Extruder heats the hotend to %.0fC and moves loaded filament immediately; '
+                 'check filament suitability and stay until the heater turns off' % temp)
+    if (not args.save and not args.demo and not args.dry_run
+            and not getattr(args, 'allow_autotune', False)
+            and autotune_goal(settings, 'extruder') is not None):
+        from .cli import command_line
+        raise SystemExit(autotune_start_refusal(
+            driver_name, 'extruder', settings=settings,
+            allow_preview=command_line('extruder', args, allow_autotune=True, dry_run=True),
+            allow_command=command_line('extruder', args, allow_autotune=True, dry_run=False),
+            action_warning=heat_warn))
     if args.demo:
         # the demo heats and force-moves exactly like the tune: same guards apply
         print('Extruder demo: Klipper defaults vs the saved registers at %g mm/s of filament. '
@@ -561,6 +583,20 @@ def extruder_tune(kl: Klippy, args) -> int:
              '' if speed is None else ' (skipped, SPEED given)', budget, CRUISE_SEC + 0.6,
              compared_words.get(max_compared, str(max_compared))))
     if args.dry_run:
+        from .cli import command_line
+        if goal is not None and not getattr(args, 'allow_autotune', False):
+            print('Note: %s' % autotune_advice(settings, driver_name, 'extruder'))
+            block = autotune_carry_over_block(settings, driver_name, 'extruder')
+            if block:
+                print(block)
+            print('Preview unsaved measurement: %s'
+                  % command_line('extruder', args, allow_autotune=True, dry_run=True))
+            print('To measure without saving (%s): %s'
+                  % (heat_warn,
+                     command_line('extruder', args, allow_autotune=True, dry_run=False)))
+        elif getattr(args, 'allow_autotune', False):
+            print('Note: ALLOW_AUTOTUNE=1 measures without saving. Running without DRY_RUN=1 '
+                  '(%s): %s' % (heat_warn, command_line('extruder', args, dry_run=False)))
         return 0
     if not confirmed(args):
         return 1
@@ -673,6 +709,9 @@ def extruder_tune(kl: Klippy, args) -> int:
         mk = Moonraker(args.url)
         checked = review.ExtruderSave(state)
         checked.check(mk.settings())
+        from . import summary
+        summary.refresh_safely(settings, settings_source='live')
+        args._summary_persisted = True
         _persist(mk, [('tmc%s extruder' % driver_name, register_options(winner.fields()))],
                  'the extruder registers', (), checked)
     elif goal:

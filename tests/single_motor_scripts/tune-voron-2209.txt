@@ -6,6 +6,8 @@ ECHO CHOPPER-<token>=BEGIN
 DUMP_TMC STEPPER=stepper_x REGISTER=CHOPCONF
 ECHO CHOPPER-<token>=END
 
+RESPOND PREFIX="Chopper:" MSG="Raw sample storage: off by default (NO_RAW=1); RECOMPUTE=1 will be unavailable for this run. Add NO_RAW=0 to record raw.sqlite3 on both stages."
+
 ECHO CHOPPER-<token>=BEGIN
 DUMP_TMC STEPPER=stepper_x REGISTER=CHOPCONF
 ECHO CHOPPER-<token>=END

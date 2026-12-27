@@ -21,6 +21,21 @@ OUTPUT_MAX = 256           # between scripts the broadcast subscription keeps on
 PRINT_FIELDS = {'print_stats': 'state', 'pause_resume': 'is_paused', 'idle_timeout': 'state'}
 
 
+def accel_command_chip(settings: dict, accel_chip: str) -> str:
+    """The CHIP= that ACCELEROMETER_QUERY and ACCELEROMETER_MEASURE know the chip by:
+    the section's last word ('hotend' for [adxl345 hotend], 'adxl345' for [adxl345]).
+    Beacon registers its accelerometer by accel_name, by default 'beacon' for [beacon]
+    and 'beacon_tool' for [beacon sensor tool]."""
+    parts = accel_chip.split()
+    if parts[0].lower() != 'beacon':
+        return parts[-1]
+    section = settings.get(accel_chip.lower())
+    name = section.get('accel_name') if isinstance(section, dict) else None
+    if isinstance(name, str) and name.split():
+        return name.split()[-1]
+    return 'beacon' if len(parts) == 1 else 'beacon_' + parts[-1]
+
+
 class KlippyError(RuntimeError):
     pass
 
@@ -135,6 +150,7 @@ class Klippy:
         self._output_subscribed = False
         self._status = {}
         self._status_request = None
+        self._last_settings = None
         self._next_id = 0
         self._closed = False
 
@@ -295,7 +311,9 @@ class Klippy:
 
     def settings(self) -> dict:
         result = self.request('objects/query', {'objects': {'configfile': ['settings']}})
-        return result['status']['configfile']['settings']
+        data = result['status']['configfile']['settings']
+        self._last_settings = data
+        return data
 
     def config_sections(self) -> 'list[str]':
         """Section names as written: settings has them lower-cased, while Klipper names

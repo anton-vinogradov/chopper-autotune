@@ -1060,11 +1060,19 @@ def amps_text(amps: float) -> str:
 
 
 def run_current_tune(args) -> int:
+    completed = False
     kl = Klippy(find_socket(args.socket)).connect()
     try:
-        return current_tune(kl, args)
+        code = current_tune(kl, args)
+        completed = code == 0
+        return code
     finally:
+        from . import summary
+        kl_cfg = summary.kl_settings(kl)
         kl.close()
+        if not args.dry_run:
+            summary.refresh_safely(kl_cfg, settings_source='live',
+                                   only_if_home_exists=not completed)
 
 
 def current_tune(kl: Klippy, args) -> int:
