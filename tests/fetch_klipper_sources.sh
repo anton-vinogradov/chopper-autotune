@@ -57,6 +57,12 @@ for file in adxl345.py lis2dw.py lis3dh.py mpu9250.py icm20948.py bmi160.py bulk
     fetch "https://raw.githubusercontent.com/Klipper3d/klipper/$klipper_master/klippy/extras/$file" \
           "$dest/klipper-$klipper_master/$file"
 done
+# generic_cartesian kinematics, carriage steppers, IDEX dual-carriage modes, and mathutil
+for file in mathutil.py kinematics/generic_cartesian.py kinematics/kinematic_stepper.py \
+            kinematics/idex_modes.py; do
+    fetch "https://raw.githubusercontent.com/Klipper3d/klipper/$klipper_master/klippy/$file" \
+          "$dest/klipper-$klipper_master/$(basename "$file")"
+done
 for file in adxl345.py lis2dw.py lis3dh.py mpu9250.py icm20948.py bulk_sensor.py; do
     fetch "https://raw.githubusercontent.com/KalicoCrew/kalico/$kalico_main/klippy/extras/$file" \
           "$dest/kalico-$kalico_main/$file"

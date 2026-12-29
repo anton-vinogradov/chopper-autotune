@@ -39,9 +39,10 @@ SAMPLE_HZ = 400.0
 STANDSTILL_MG = 5.0
 TMC_SECTIONS = ('tmc2130', 'tmc2208', 'tmc2209', 'tmc2240', 'tmc2660', 'tmc5160')
 CHOPPER_FIELDS = ('tbl', 'toff', 'hstrt', 'hend', 'tpfd', 'en_spreadcycle', 'en_pwm_mode', 'chm')
-STEPPER_SECTIONS = ('stepper_', 'extruder', 'manual_stepper ', 'dual_carriage')
+STEPPER_PREFIXES = ('stepper_', 'extruder', 'manual_stepper ')
 # what a release's modules import by name: klippy/*.py, its packages, Kalico's klippy
-KLIPPY_NAMES = {'klippy', 'gcode', 'toolhead', 'mcu', 'chelper', 'stepper', 'extras', 'kinematics'}
+KLIPPY_NAMES = {'klippy', 'gcode', 'toolhead', 'mcu', 'chelper', 'stepper', 'mathutil',
+                'queuelogger', 'extras', 'kinematics'}
 # the extras built from the release's own module; any other one an object loads (homing,
 # statistics, verify_heater...) is a bare stand-in the tools never meet
 REAL_EXTRAS = {'gcode_move', 'display_status', 'stepper_enable', 'force_move', 'respond', 'heaters'}
@@ -106,17 +107,41 @@ class Config:
         return self._get(str, option, default)
 
     def getint(self, option, default=required, minval=None, maxval=None, note_valid=True):
-        return self._get(int, option, default)
+        val = self._get(int, option, default)
+        if val is not None:
+            if minval is not None and val < minval:
+                raise ConfigError("Option '%s' in section '%s' must have minimum of %s"
+                                  % (option, self.section, minval))
+            if maxval is not None and val > maxval:
+                raise ConfigError("Option '%s' in section '%s' must have maximum of %s"
+                                  % (option, self.section, maxval))
+        return val
 
     def getfloat(self, option, default=required, minval=None, maxval=None, above=None,
                  below=None, note_valid=True):
-        return self._get(float, option, default)
+        val = self._get(float, option, default)
+        if val is not None:
+            if minval is not None and val < minval:
+                raise ConfigError("Option '%s' in section '%s' must have minimum of %s"
+                                  % (option, self.section, minval))
+            if maxval is not None and val > maxval:
+                raise ConfigError("Option '%s' in section '%s' must have maximum of %s"
+                                  % (option, self.section, maxval))
+            if above is not None and val <= above:
+                raise ConfigError("Option '%s' in section '%s' must be above %s"
+                                  % (option, self.section, above))
+            if below is not None and val >= below:
+                raise ConfigError("Option '%s' in section '%s' must be below %s"
+                                  % (option, self.section, below))
+        return val
 
     def getboolean(self, option, default=required, note_valid=True):
         return self._get(boolean, option, default)
 
     def getchoice(self, option, choices, default=required, note_valid=True):
-        if isinstance(next(iter(choices)), int):
+        if not isinstance(choices, dict):
+            choices = {item: item for item in choices}
+        if choices and isinstance(next(iter(choices)), int):
             choice = self.getint(option, default)
         else:
             choice = self.get(option, default)
@@ -124,6 +149,19 @@ class Config:
             raise ConfigError("Choice '%s' for option '%s' in section '%s' is not a valid choice"
                               % (choice, option, self.section))
         return choices[choice]
+
+    def getlists(self, option, default=required, seps=(',',), count=None,
+                 parser=str, note_valid=True):
+        def lparser(value, pos):
+            parts = [p.strip() for p in value.split(seps[pos])] if value.strip() else []
+            if pos:
+                return tuple(lparser(p, pos - 1) for p in parts if p)
+            res = [parser(p) for p in parts]
+            if count is not None and len(res) != count:
+                raise ConfigError("Option '%s' in section '%s' must have %d elements"
+                                  % (option, self.section, count))
+            return tuple(res)
+        return self._get(lambda text: lparser(text, len(seps) - 1), option, default)
 
 
 def sleep(seconds: float):
@@ -229,13 +267,63 @@ class MotionQueuing:
         return mock.MagicMock(name='motion_queuing.' + name)
 
 
+class Endstop:
+    """An MCU or virtual probe endstop attached to a GenericPrinterRail."""
+
+    def __init__(self, mcu, virtual_z: bool = False):
+        self.mcu = mcu
+        self.steppers = []
+        if virtual_z:
+            self.get_position_endstop = lambda: 0.
+
+    def add_stepper(self, stepper):
+        if stepper not in self.steppers:
+            self.steppers.append(stepper)
+
+    def get_steppers(self):
+        return list(self.steppers)
+
+    def get_mcu(self):
+        return self.mcu
+
+
+class QueryEndstops:
+    """query_endstops extra as GenericPrinterRail registers rail endstops with it."""
+
+    def __init__(self):
+        self.endstops = []
+
+    def register_endstop(self, mcu_endstop, name):
+        self.endstops.append((mcu_endstop, name))
+
+
 class Pins:
     """printer.lookup_object('pins'): a stepper's enable line (a pin named twice is one
     shared line), a heater's output, a TMC's virtual endstop chip."""
+    error = ConfigError
 
     def __init__(self, mcu):
         self.mcu = mcu
         self.params = {}
+
+    def parse_pin(self, pin_desc, can_invert=False, can_pullup=False):
+        raw = pin_desc.strip()
+        invert = False
+        pullup = 0
+        while raw[:1] in ('!', '^', '~'):
+            ch, raw = raw[0], raw[1:].strip()
+            if ch == '!':
+                invert = True
+            elif ch == '^':
+                pullup = 1
+            elif ch == '~':
+                pullup = -1
+        if ':' in raw:
+            chip_name, pin_name = (part.strip() for part in raw.split(':', 1))
+        else:
+            chip_name, pin_name = 'mcu', raw
+        return {'chip': self.mcu, 'chip_name': chip_name, 'pin': pin_name,
+                'invert': invert, 'pullup': pullup}
 
     def lookup_pin(self, pin, can_invert=False, can_pullup=False, share_type=None):
         name = pin.strip().lstrip('!^~').strip()
@@ -251,7 +339,9 @@ class Pins:
         pass
 
     def setup_pin(self, pin_type, pin):
-        """A heater's PWM output."""
+        """An endstop or a heater's PWM output."""
+        if pin_type == 'endstop':
+            return Endstop(self.mcu, virtual_z=('z_virtual_endstop' in pin))
         return types.SimpleNamespace(setup_cycle_time=lambda *args, **kwargs: None,
                                      setup_max_duration=lambda duration: None,
                                      set_pwm=lambda print_time, value, *args: None,
@@ -279,15 +369,45 @@ class Stepper:
     """An MCU stepper: its name, and the callbacks Klipper runs at its next step (the
     enable line of stepper_enable)."""
 
-    def __init__(self, name: str):
+    def __init__(self, name: str, mcu=None, step_dist: float = 0.00125):
         self.name = name
+        self._mcu = mcu
+        self._step_dist = step_dist
+        self._stepper_kinematics = None
+        self._trapq = None
         self.active_callbacks = []
         self.commanded = self.mcu = 0.
 
+    def get_mcu(self):
+        return self._mcu
+
+    def get_step_dist(self):
+        return self._step_dist
+
     def get_name(self, short=False):
-        if short and self.name.startswith('stepper_'):
+        if short and self.name.startswith('stepper'):
             return self.name[8:]
         return self.name
+
+    def setup_itersolve(self, alloc_func, *params):
+        self._stepper_kinematics = (alloc_func, params)
+
+    def get_stepper_kinematics(self):
+        return self._stepper_kinematics
+
+    def set_stepper_kinematics(self, sk):
+        old, self._stepper_kinematics = self._stepper_kinematics, sk
+        return old
+
+    def set_trapq(self, tq):
+        old, self._trapq = self._trapq, tq
+        return old
+
+    def set_position(self, coord):
+        self.commanded = coord[0] if coord else 0.
+
+    def calc_position_from_coord(self, coord):
+        return coord[0] if coord else 0.
 
     def add_active_callback(self, callback):
         self.active_callbacks.append(callback)
@@ -497,6 +617,7 @@ def release_modules(source: str, front):
     bulk_sensor = types.ModuleType(prefix + 'extras.bulk_sensor')
     bulk_sensor.BatchBulkHelper = BulkHelper
     stubs = {'stepper': stepper, 'chelper': chelper, 'mcu': types.ModuleType(prefix + 'mcu'),
+             'queuelogger': types.ModuleType(prefix + 'queuelogger'),
              'extras.bus': types.ModuleType(prefix + 'extras.bus'), 'extras.tmc_uart': tmc_uart,
              'extras.bulk_sensor': bulk_sensor}
     for kinematics in ('cartesian', 'corexy', 'hbot', 'corexz', 'limited_corexy',
@@ -529,6 +650,21 @@ def release_modules(source: str, front):
             setattr(installed[parent], child, module)
     saved = dict(sys.modules)
     sys.modules.update(installed)
+    if not kalico:
+        real_stepper_path = os.path.join(root, 'stepper.py')
+        if os.path.isfile(real_stepper_path):
+            real_stepper = load('_klipper_real_stepper', real_stepper_path)
+            sys.modules.pop('_klipper_real_stepper', None)
+            if hasattr(real_stepper, 'GenericPrinterRail'):
+                stepper.GenericPrinterRail = real_stepper.GenericPrinterRail
+                stepper.parse_step_distance = real_stepper.parse_step_distance
+                stepper.parse_gear_ratio = real_stepper.parse_gear_ratio
+                stepper.PrinterStepper = lambda cfg, units_in_radians=False: (
+                    front.make_printer_stepper(cfg, real_stepper.parse_step_distance, units_in_radians)
+                )
+        mathutil_path = os.path.join(root, 'mathutil.py')
+        if os.path.isfile(mathutil_path):
+            load('mathutil', mathutil_path)
 
     def import_module(name):
         full = prefix + name
@@ -563,7 +699,7 @@ class Printer:
         self.shutdowns = []
         self.command_error = command_error
         self.config_error = ConfigError
-        self.loaders = {'motion_queuing': MotionQueuing}
+        self.loaders = {'motion_queuing': MotionQueuing, 'query_endstops': QueryEndstops}
 
     def get_start_args(self):
         return {}
@@ -598,6 +734,11 @@ class Printer:
 
     def set_rollover_info(self, *args, **kwargs):
         pass
+
+    def add_object(self, name, obj):
+        if name in self.objects:
+            raise self.config_error("Printer object '%s' already created" % (name,))
+        self.objects[name] = obj
 
     def lookup_object(self, name, default=ConfigError):
         if name in self.objects:
@@ -769,7 +910,8 @@ class Front:
             if self.fileconfig.has_section('bed_mesh'):
                 printer.objects['bed_mesh'] = BedMesh(self)
             for section in self.fileconfig.sections():
-                if section.startswith(STEPPER_SECTIONS):
+                if ((section == 'dual_carriage' or section.startswith(STEPPER_PREFIXES))
+                        and section not in self.steppers):
                     self.add_stepper(section)
             heaters = printer.load_object(Config(self, 'heaters'), 'heaters')
             heaters.have_load_sensors = True            # temperature_sensors.cfg: not here
@@ -802,15 +944,38 @@ class Front:
 
     def add_stepper(self, section: str):
         """What stepper.PrinterStepper registers a stepper with: stepper_enable, force_move."""
-        stepper = self.steppers[section] = Stepper(section)
+        stepper = self.steppers[section] = Stepper(section, mcu=self.printer.objects['mcu'])
         config = Config(self, section)
         config.get('step_pin')
         config.get('dir_pin')
         for name in ('stepper_enable', 'force_move'):
-            self.printer.objects[name].register_stepper(config, stepper)
+            self.printer.load_object(config, name).register_stepper(config, stepper)
+
+    def make_printer_stepper(self, config: Config, step_dist_fn, units_in_radians: bool = False):
+        """Real stepper.PrinterStepper hook used by generic_cartesian / kinematic_stepper."""
+        ppins = self.printer.lookup_object('pins')
+        ppins.lookup_pin(config.get('step_pin'), can_invert=True)
+        ppins.lookup_pin(config.get('dir_pin'), can_invert=True)
+        rot_dist, steps_per_rot = step_dist_fn(config, units_in_radians, True)
+        config.getfloat('step_pulse_duration', None, minval=0., maxval=.001)
+        section = config.get_name()
+        stepper = self.steppers[section] = Stepper(
+            section, mcu=self.printer.objects['mcu'], step_dist=rot_dist / steps_per_rot)
+        for name in ('stepper_enable', 'force_move'):
+            self.printer.load_object(config, name).register_stepper(config, stepper)
+        return stepper
+
+    @property
+    def is_generic_cartesian(self) -> bool:
+        return self.fileconfig.get('printer', 'kinematics', fallback='').strip() == 'generic_cartesian'
 
     def rail(self, axis: str) -> 'list[str]':
-        """The steppers of an axis's rail: stepper_x and its twins (stepper_x1...)."""
+        """The steppers of an axis's rail: stepper_x and its twins (stepper_x1...), or active generic_cartesian steppers."""
+        if self.is_generic_cartesian:
+            kin = self.toolhead.get_kinematics()
+            idx = 'xyz'.index(axis)
+            return [ks.get_name() for ks in getattr(kin, 'kin_steppers', ())
+                    if idx in ks.get_active_axes()]
         return [name for name in self.steppers
                 if name.startswith('stepper_') and name[8:9] == axis]
 
@@ -830,6 +995,9 @@ class Front:
     def microstep(self, axis: str) -> float:
         """How far the belt of an axis's rail runs on one microstep."""
         section = 'stepper_' + axis
+        if not self.fileconfig.has_section(section):
+            names = self.rail(axis)
+            return self.steppers[names[0]].get_step_dist() if names else 0.00125
         return self.fileconfig.getfloat(section, 'rotation_distance') / (
             self.fileconfig.getint(section, 'full_steps_per_rotation', fallback=200)
             * self.fileconfig.getint(section, 'microsteps'))
@@ -892,12 +1060,31 @@ class Front:
                              'cruise_ratio': self.toolhead.get_status(0.)['minimum_cruise_ratio'],
                              'chips': {section: chip.chopper() for section, chip in self.chips.items()}})
         position = self.toolhead.get_position()
-        for axis in axes:
-            position['XYZ'.index(axis)] = self.fileconfig.getfloat(
-                'stepper_' + axis.lower(), 'position_endstop',
-                fallback=self.fileconfig.getfloat('stepper_' + axis.lower(), 'position_min', fallback=0.))
-        self.step({rail for axis in axes
-                   for rail in self.turned([float(axis == name) for name in 'XYZ'])})
+        if self.is_generic_cartesian:
+            kin = self.toolhead.get_kinematics()
+            for axis in axes:
+                idx = 'XYZ'.index(axis)
+                active_c = next((c for c in kin.carriages.values()
+                                 if c.get_axis() == idx and c.is_active()), None)
+                if active_c is not None:
+                    position[idx] = active_c.get_rail().position_endstop
+                for c_ax in kin.carriages.values():
+                    if c_ax.get_axis() == idx:
+                        for st in c_ax.get_rail().get_steppers():
+                            st.step(self.toolhead.print_time)
+                if getattr(kin, 'dc_module', None) is not None:
+                    for dc in kin.dc_module.dc_rails.values():
+                        if dc.axis == idx and not dc.is_active():
+                            dc.offset = dc.rail.position_endstop
+                            dc.apply_transform()
+            self.printer.reactor.run_callbacks()
+        else:
+            for axis in axes:
+                position['XYZ'.index(axis)] = self.fileconfig.getfloat(
+                    'stepper_' + axis.lower(), 'position_endstop',
+                    fallback=self.fileconfig.getfloat('stepper_' + axis.lower(), 'position_min', fallback=0.))
+            self.step({rail for axis in axes
+                       for rail in self.turned([float(axis == name) for name in 'XYZ'])})
         self.homing = True
         try:
             self.toolhead.set_position(position, homing_axes=''.join(axis.lower() for axis in axes))
@@ -908,6 +1095,9 @@ class Front:
         """query_endstops/status: each X/Y/Z endstop, named as the release's stepper.py
         names it (the short 'x' where the rail registers stepper.get_name(short=True)),
         triggered with the head at or past it."""
+        if self.is_generic_cartesian:
+            qe = self.printer.lookup_object('query_endstops', None)
+            return {name: 'open' for _, name in getattr(qe, 'endstops', ())}
         with open(os.path.join(SRC, self.source, 'stepper.py')) as module:
             tree = ast.parse(module.read())
         short = any(isinstance(node, ast.FunctionDef) and 'register_endstop' in ast.dump(node)
