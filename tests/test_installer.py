@@ -657,8 +657,11 @@ if 'remote' in args and 'get-url' in args:
     raise SystemExit(0)
 mapped = [{str(origin)!r} if arg == {url!r} else arg for arg in args]
 code = subprocess.call([{real_git!r}, *mapped])
-if code == 0 and 'clone' in args and {dirty_clone!r}:
-    (Path(mapped[-1]) / 'untracked').write_text('tampered')
+if code == 0 and args[0] == 'clone':
+    checkout = Path(mapped[-1])
+    Path({str(home / 'clone-target')!r}).write_text(str(checkout))
+    if {dirty_clone!r}:
+        (checkout / 'untracked').write_text('tampered')
 raise SystemExit(code)
 ''')
     git_wrapper.chmod(0o755)
@@ -682,35 +685,45 @@ raise SystemExit(1 if {fail_installer!r} else 0)
     return bindir
 
 
-def test_piped_get_script_bootstraps_and_cleans_temporary_clone(host, origin):
+@pytest.fixture
+def bootstrap_tmp(host):
+    root = host.home / 'tmp'
+    root.mkdir()
+    (root / 'unrelated').write_text('keep')
+    return root
+
+
+def assert_bootstrap_cleanup(home, tmp_root):
+    # Other tools can share TMPDIR, including xcrun when Git runs on macOS.
+    checkout = Path((home / 'clone-target').read_text())
+    assert checkout.parent.parent == tmp_root
+    assert not checkout.parent.exists()
+    assert (tmp_root / 'unrelated').read_text() == 'keep'
+
+
+@pytest.mark.parametrize('args,exit_code', [(['--no-restart'], 0), ([], 1)],
+                         ids=['success', 'installer-failed'])
+def test_piped_get_script_bootstraps_and_cleans_temporary_clone(host, origin, bootstrap_tmp,
+                                                               args, exit_code):
     shutil.copytree(ROOT / 'scripts', origin / 'scripts')
     git(origin, 'add', '.')
     git(origin, 'commit', '-m', 'add installer scripts')
-    tmp_root = host.home / 'tmp'
-    tmp_root.mkdir()
-    bindir = bootstrap_tools(host.home, origin)
-    env = dict(os.environ, HOME=str(host.home), TMPDIR=str(tmp_root),
+    bindir = bootstrap_tools(host.home, origin, fail_installer=exit_code != 0)
+    env = dict(os.environ, HOME=str(host.home), TMPDIR=str(bootstrap_tmp),
                PATH=f"{bindir}:{os.environ['PATH']}")
     script = (ROOT / 'scripts/get.sh').read_text(encoding='utf-8')
 
-    result = subprocess.run(['bash', '-s', '--', '--no-restart'], input=script,
-                            text=True, capture_output=True, env=env)
-    assert result.returncode == 0, result.stderr
+    command = ['bash', '-s', '--', *args] if args else ['bash']
+    result = subprocess.run(command, input=script, text=True, capture_output=True, env=env)
+    assert result.returncode == exit_code, result.stderr
     assert (host.home / 'installer-calls').read_text().splitlines() == [
-        'source update --no-restart eof=True']
-    assert list(tmp_root.iterdir()) == []
-
-    bootstrap_tools(host.home, origin, fail_installer=True)
-    failed = subprocess.run(['bash'], input=script, text=True, capture_output=True, env=env)
-    assert failed.returncode == 1
-    assert list(tmp_root.iterdir()) == []
+        ' '.join(['source', 'update', *args, 'eof=True'])]
+    assert_bootstrap_cleanup(host.home, bootstrap_tmp)
 
 
-def test_piped_get_script_rejects_unverified_clone_and_cleans_up(host, origin):
-    tmp_root = host.home / 'tmp'
-    tmp_root.mkdir()
+def test_piped_get_script_rejects_unverified_clone_and_cleans_up(host, origin, bootstrap_tmp):
     bindir = bootstrap_tools(host.home, origin, dirty_clone=True)
-    env = dict(os.environ, HOME=str(host.home), TMPDIR=str(tmp_root),
+    env = dict(os.environ, HOME=str(host.home), TMPDIR=str(bootstrap_tmp),
                PATH=f"{bindir}:{os.environ['PATH']}")
     script = (ROOT / 'scripts/get.sh').read_text(encoding='utf-8')
     result = subprocess.run(['bash', '-s', '--', '--no-restart'], input=script,
@@ -718,7 +731,7 @@ def test_piped_get_script_rejects_unverified_clone_and_cleans_up(host, origin):
     assert result.returncode == 1
     assert 'Could not verify the downloaded Chopper main branch.' in result.stderr
     assert not (host.home / 'installer-calls').exists()
-    assert list(tmp_root.iterdir()) == []
+    assert_bootstrap_cleanup(host.home, bootstrap_tmp)
 
 
 @pytest.mark.parametrize('problem,args,code', [
