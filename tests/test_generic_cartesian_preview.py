@@ -372,7 +372,6 @@ def test_launcher_scripts_handle_vostok9_status_dry_run_and_refused_live_tune(tm
         'import json, os, socket, sys\n'
         'from pathlib import Path\n'
         'from types import SimpleNamespace\n'
-        '_orig_connect = socket.socket.connect\n'
         'def _forbid_host_sockets(self, address):\n'
         '    raise AssertionError(f"attempted host socket connection to {address!r}")\n'
         'socket.socket.connect = _forbid_host_sockets\n'
@@ -401,8 +400,12 @@ def test_launcher_scripts_handle_vostok9_status_dry_run_and_refused_live_tune(tm
         '    else:\n'
         '        code = 0 if exc.code is None else int(exc.code)\n'
         'finally:\n'
-        '    trace_file.write_text(json.dumps({"argv": sys.argv[1:], "scripts": mk.front.scripts}),\n'
-        '                          encoding="utf-8")\n'
+        '    trace_tmp = trace_file.with_suffix(".tmp")\n'
+        '    with trace_tmp.open("w", encoding="utf-8") as fh:\n'
+        '        if os.environ.get("CHOPPER_TRACE_WRITE_DELAY"):\n'
+        '            import time as _t; _t.sleep(float(os.environ["CHOPPER_TRACE_WRITE_DELAY"]))\n'
+        '        fh.write(json.dumps({"argv": sys.argv[1:], "scripts": mk.front.scripts}))\n'
+        '    os.replace(trace_tmp, trace_file)\n'
         'raise SystemExit(code)\n',
         encoding='utf-8',
     )
@@ -434,9 +437,10 @@ def test_launcher_scripts_handle_vostok9_status_dry_run_and_refused_live_tune(tm
     # Pre-seed an extruder review in ~/printer_data/config/chopper-autotune before live tune.sh.
     home = tmp_path / 'printer_data' / 'config' / 'chopper-autotune'
     seeded = _seed_results_home(home)
-    live_res = subprocess.run(['bash', str(root / 'tune.sh')], env=env,
+    delayed_env = dict(env, CHOPPER_TRACE_WRITE_DELAY='0.3')
+    live_res = subprocess.run(['bash', str(root / 'tune.sh')], env=delayed_env,
                               capture_output=True, text=True, timeout=30)
-    # Wait cleanly until any detached child exits and writes its trace file (zero race).
+    # Wait until the detached child finishes and atomically publishes run_<pid>.json.
     deadline = time.monotonic() + 10.0
     while (len(list(trace_dir.glob('run_*.json'))) < 3
            or jobs.active_job(home) is not None) and time.monotonic() < deadline:
