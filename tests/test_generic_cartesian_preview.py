@@ -37,6 +37,7 @@ from test_klipper_front import SOURCES, printer_cfg, require
 from test_rail import awd_cfg
 
 REPO = Path(__file__).resolve().parents[1]
+VOSTOK9_DISPLAY_CFG = VOSTOK9_CFG + '\n[respond]\n\n[display_status]\n'
 
 
 def _bind_results_home(monkeypatch, home: Path) -> None:
@@ -193,9 +194,12 @@ def test_tune_dry_run_on_vostok9_prints_established_missing_and_blocker_sections
     assert '[stepper motor_yl]' in out and '[stepper motor_yr]' in out
     assert '-52..302 mm' in out and '-2..352 mm' in out and '0..300 mm' in out
     assert 'safe_distance 52' in out
+    assert 'Current runtime snapshot' in out
     assert 'xc=PRIMARY' in out and 'wc=INACTIVE' in out
+    assert 'registers 2/3/5/2' not in out
+    assert '# In existing [tmc2209 extruder]' not in out
     assert 'stepper motor_z' in out and '#138' in out
-    assert 'CHOPPER_EXTRUDER' in out
+    assert 'CHOPPER_EXTRUDER ALLOW_AUTOTUNE=1 DRY_RUN=1' in out
 
 
 def test_tune_dry_run_executes_zero_gcode_enables_zero_motors_and_touches_zero_files(
@@ -303,28 +307,34 @@ def test_readonly_status_and_tune_dry_run_failures_never_send_gcode_or_invalidat
     ['envelope'],
     ['belts'],
     ['verify', 'MOTOR=A'],
+    ['verify', 'MOTOR=A', 'REVIEW=0123456789abcdef'],
     ['repeatability', 'MOTOR=A', 'SPEED=60'],
+    ['repeatability', 'MOTOR=A', 'SPEED=60', 'REVIEW=0123456789abcdef'],
 ])
-def test_live_xy_commands_on_generic_cartesian_refuse_without_motion_or_wiping_extruder_review(
+def test_live_xy_commands_on_generic_cartesian_refuse_without_gcode_motion_or_wiping_review(
         argv, tmp_path, monkeypatch):
     source = _require_master_source()
     seeded_home = tmp_path / 'seeded-home'
     before = _seed_results_home(seeded_home)
     _bind_results_home(monkeypatch, seeded_home)
-    mk = klipper_front.FrontMoonraker(source, VOSTOK9_CFG)
+    # Detached mode (no CHOPPER_SYNC) with [respond] (M118) and [display_status] (M117) enabled.
+    monkeypatch.delenv('CHOPPER_SYNC', raising=False)
+    mk = klipper_front.FrontMoonraker(source, VOSTOK9_DISPLAY_CFG)
+    mk.front.console.clear()
     _bind_front(monkeypatch, mk)
-    monkeypatch.setenv('CHOPPER_SYNC', '1')
 
-    with pytest.raises(SystemExit, match='generic_cartesian'):
+    with pytest.raises(SystemExit, match='generic_cartesian') as exc:
         cli.main(argv)
 
+    assert 'CHOPPER_EXTRUDER' not in str(exc.value)
     assert mk.front.scripts == []
+    assert mk.front.console == []
     enable_state = mk.front.status({'stepper_enable': ['steppers']})['stepper_enable']['steppers']
     assert all(enabled is False for enabled in enable_state.values())
     assert _snapshot_tree(seeded_home) == before
 
 
-def test_supported_corexy_tune_attempt_still_invalidates_pending_review(
+def test_supported_corexy_tune_attempt_still_invalidates_review_and_announces_detached_failure(
         tmp_path, monkeypatch):
     require(SOURCES[-1])
     seeded_home = tmp_path / 'seeded-home'
@@ -332,34 +342,68 @@ def test_supported_corexy_tune_attempt_still_invalidates_pending_review(
     _bind_results_home(monkeypatch, seeded_home)
     mk = klipper_front.FrontMoonraker(SOURCES[-1], printer_cfg())
     _bind_front(monkeypatch, mk)
-    monkeypatch.setenv('CHOPPER_SYNC', '1')
-    monkeypatch.setattr(tune, 'scan', lambda *a, **kw: (2, None, None))
+    monkeypatch.delenv('CHOPPER_SYNC', raising=False)
+    monkeypatch.setattr(tune, 'scan',
+                        lambda *a, **kw: (_ for _ in ()).throw(SystemExit('no accelerometer')))
 
-    assert cli.main(['tune']) == 2
+    with pytest.raises(SystemExit, match='no accelerometer'):
+        cli.main(['tune'])
     assert not (seeded_home / 'review.json').exists()
+    assert any(script.startswith('M118 ') for script in mk.front.scripts)
 
 
 def test_launcher_scripts_handle_vostok9_status_dry_run_and_refused_live_tune(tmp_path):
-    source = _require_master_source()
+    _require_master_source()
+    from chopper_autotune import jobs
+    import time
+
     root = tmp_path / 'install'
     root.mkdir()
     for name in ('run.sh', 'status.sh', 'tune.sh'):
         shutil.copy(REPO / name, root / name)
 
-    # Create a hermetic wrapper binary that runs cli.main against a real Front(VOSTOK9_CFG).
+    trace_dir = tmp_path / 'traces'
+    trace_dir.mkdir()
+
+    # Hermetic wrapper: blocks any real host AF_UNIX / TCP socket and binds every Klippy /
+    # Moonraker entrypoint to FrontMoonraker(VOSTOK9_DISPLAY_CFG).
     driver_script = tmp_path / 'run_with_front.py'
     driver_script.write_text(
-        'import sys\n'
+        'import json, os, socket, sys\n'
+        'from pathlib import Path\n'
         'from types import SimpleNamespace\n'
+        '_orig_connect = socket.socket.connect\n'
+        'def _forbid_host_sockets(self, address):\n'
+        '    raise AssertionError(f"attempted host socket connection to {address!r}")\n'
+        'socket.socket.connect = _forbid_host_sockets\n'
         f'sys.path[:0] = [{str(REPO)!r}, {str(REPO / "tests")!r}]\n'
         'import klipper_front\n'
-        'from chopper_autotune import analyze, cli, tune\n'
+        'from chopper_autotune import klippy, moonraker\n'
         f'from test_generic_cartesian_sim import MASTER_PIN, VOSTOK9_CFG\n'
-        'mk = klipper_front.FrontMoonraker(MASTER_PIN, VOSTOK9_CFG)\n'
-        'analyze.Moonraker = lambda url, timeout=600.0: mk\n'
-        'tune.Klippy = lambda path, *a, **kw: SimpleNamespace(connect=mk.front.connect)\n'
-        'tune.find_socket = lambda explicit=None: "<front>"\n'
-        'raise SystemExit(cli.main())\n',
+        'cfg = VOSTOK9_CFG + "\\n[respond]\\n\\n[display_status]\\n"\n'
+        'mk = klipper_front.FrontMoonraker(MASTER_PIN, cfg)\n'
+        'klippy.SOCKET_CANDIDATES = ()\n'
+        'klippy.find_socket = lambda explicit=None: "<front>"\n'
+        'klippy.Klippy = lambda path, *a, **kw: SimpleNamespace(connect=mk.front.connect)\n'
+        'moonraker.Moonraker = lambda url, timeout=600.0: mk\n'
+        'from chopper_autotune import analyze, cli, tune\n'
+        'analyze.Moonraker = moonraker.Moonraker\n'
+        'tune.Klippy = klippy.Klippy\n'
+        'tune.find_socket = klippy.find_socket\n'
+        f'trace_file = Path({str(trace_dir)!r}) / f"run_{{os.getpid()}}.json"\n'
+        'code = 0\n'
+        'try:\n'
+        '    code = cli.main()\n'
+        'except SystemExit as exc:\n'
+        '    if isinstance(exc.code, str):\n'
+        '        print(exc.code, file=sys.stderr, flush=True)\n'
+        '        code = 1\n'
+        '    else:\n'
+        '        code = 0 if exc.code is None else int(exc.code)\n'
+        'finally:\n'
+        '    trace_file.write_text(json.dumps({"argv": sys.argv[1:], "scripts": mk.front.scripts}),\n'
+        '                          encoding="utf-8")\n'
+        'raise SystemExit(code)\n',
         encoding='utf-8',
     )
     venv_bin = root / '.venv' / 'bin' / 'chopper-autotune'
@@ -392,11 +436,110 @@ def test_launcher_scripts_handle_vostok9_status_dry_run_and_refused_live_tune(tm
     seeded = _seed_results_home(home)
     live_res = subprocess.run(['bash', str(root / 'tune.sh')], env=env,
                               capture_output=True, text=True, timeout=30)
+    # Wait cleanly until any detached child exits and writes its trace file (zero race).
+    deadline = time.monotonic() + 10.0
+    while (len(list(trace_dir.glob('run_*.json'))) < 3
+           or jobs.active_job(home) is not None) and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+    traces = [json.loads(p.read_text(encoding='utf-8')) for p in sorted(trace_dir.glob('run_*.json'))]
+    assert len(traces) == 3
+    assert all(t['scripts'] == [] for t in traces), traces
     assert (home / 'review.json').read_bytes() == seeded['review.json'][0]
     assert (home / 'summary.html').read_bytes() == seeded['summary.html'][0]
     log_text = (home / 'tune.log').read_text(encoding='utf-8')
-    combined = live_res.stdout + '\n' + log_text
-    assert 'generic_cartesian' in combined and 'CHOPPER_TUNE DRY_RUN=1' in combined
+    assert 'generic_cartesian' in log_text and 'CHOPPER_TUNE DRY_RUN=1' in log_text
+    assert ('Log: ' + str(home / 'tune.log') in live_res.stdout
+            or 'CHOPPER_TUNE DRY_RUN=1' in live_res.stdout)
+
+
+def test_extruder_hints_check_supported_driver_and_never_suggest_bare_heating_command(
+        tmp_path, monkeypatch, capsys):
+    source = _require_master_source()
+    home = tmp_path / 'chopper-autotune'
+    _bind_results_home(monkeypatch, home)
+
+    # 1. Supported [tmc2209 extruder] without autotune: only CHOPPER_EXTRUDER DRY_RUN=1 is suggested.
+    no_auto_cfg = VOSTOK9_CFG.replace(
+        '[autotune_tmc extruder]\nmotor: ldo-36sth20-1004ahg\nsg4_thrs: 10\n', '',
+    )
+    mk_no_auto = klipper_front.FrontMoonraker(source, no_auto_cfg)
+    _bind_front(monkeypatch, mk_no_auto)
+    assert cli.main(['status']) == 0
+    st_no_auto = capsys.readouterr().out
+    assert 'CHOPPER_EXTRUDER DRY_RUN=1' in st_no_auto
+    assert cli.main(['tune', 'DRY_RUN=1']) == 0
+    td_no_auto = capsys.readouterr().out
+    assert 'CHOPPER_EXTRUDER DRY_RUN=1' in td_no_auto
+    assert 'via CHOPPER_EXTRUDER ' not in td_no_auto
+
+    # 2. [extruder] without any [tmcXXXX extruder]: never promise extruder tuning availability.
+    no_tmc_e_cfg = (
+        no_auto_cfg
+        .replace('[tmc2209 extruder]\nuart_pin: PC5\nrun_current: 0.6\ninterpolate: True\n\n', '')
+        .replace('[tmc2209 extruder]\nuart_pin: PC5\nrun_current: 0.6\ninterpolate: True\n', '')
+    )
+    mk_no_tmc_e = klipper_front.FrontMoonraker(source, no_tmc_e_cfg)
+    _bind_front(monkeypatch, mk_no_tmc_e)
+    assert cli.main(['status']) == 0
+    st_no_tmc = capsys.readouterr().out
+    assert 'supported via CHOPPER_EXTRUDER' not in st_no_tmc
+    assert 'CHOPPER_EXTRUDER' not in st_no_tmc
+    assert cli.main(['tune', 'DRY_RUN=1']) == 0
+    td_no_tmc = capsys.readouterr().out
+    assert 'extruder tuning is available' not in td_no_tmc
+    assert 'CHOPPER_EXTRUDER' not in td_no_tmc
+    assert 'has no TMC driver section' in td_no_tmc
+
+    # 3. Case-colliding [tmc2209 extruder] + [tmc2209 Extruder]: never promise extruder tuning.
+    raw_cfg, norm_settings = mk_no_auto.config_and_settings()
+    colliding_raw = dict(raw_cfg)
+    colliding_raw['tmc2209 Extruder'] = dict(raw_cfg['tmc2209 extruder'])
+    monkeypatch.setattr(analyze, 'Moonraker', lambda url, timeout=600.0: SimpleNamespace(
+        config_and_settings=lambda: (colliding_raw, norm_settings),
+    ))
+    assert cli.main(['status']) == 0
+    st_collide = capsys.readouterr().out
+    assert 'supported via CHOPPER_EXTRUDER' not in st_collide
+    assert 'CHOPPER_EXTRUDER' not in st_collide
+
+
+def test_idex_axis_only_dual_carriage_separates_config_role_from_live_snapshot(
+        tmp_path, monkeypatch, capsys):
+    source = _require_master_source()
+    home = tmp_path / 'chopper-autotune'
+    _bind_results_home(monkeypatch, home)
+
+    axis_only_dc_cfg = (
+        VOSTOK9_CFG
+        .replace('primary_carriage: xc\n', 'axis: x\n', 1)
+        .replace('safe_distance: 52\n', '', 1)
+    )
+    mk = klipper_front.FrontMoonraker(source, axis_only_dc_cfg)
+    kin = mk.front.toolhead.get_kinematics()
+    assert kin.dc_carriages[0].get_primary_carriage() is None
+    assert mk.front.run('G28 X Y Z') is None
+    assert mk.front.run('SET_DUAL_CARRIAGE CARRIAGE=wc MODE=PRIMARY') is None
+    mk.front.scripts.clear()
+    _bind_front(monkeypatch, mk)
+
+    assert cli.main(['status']) == 0
+    st_out = capsys.readouterr().out
+    assert mk.front.scripts == []
+    assert 'primary: xc' not in st_out and 'primary_carriage: xc' not in st_out
+    assert 'peer: xc' in st_out
+    assert 'wc=PRIMARY' in st_out
+
+    assert cli.main(['tune', 'DRY_RUN=1']) == 0
+    td_out = capsys.readouterr().out
+    assert mk.front.scripts == []
+    assert 'primary: xc' not in td_out and 'primary_carriage: xc' not in td_out
+    assert 'peer: xc' in td_out
+    # Live mode is in Current runtime snapshot, not inside Established from config.
+    established_block = td_out.split('Established from config:', 1)[1].split('Missing runtime', 1)[0]
+    assert 'Live dual_carriage status' not in established_block
+    assert 'Current runtime snapshot' in td_out and 'wc=PRIMARY' in td_out
+    assert 'registers 2/3/5/2' not in td_out
 
 
 def test_extruder_dry_run_on_vostok9_and_classic_printers_remain_compatible(

@@ -669,23 +669,19 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _is_readonly_cli(args, argv=()) -> bool:
-    """True when the command only reads data or prints a preview and must never send
-    M118/M117 failure G-code or invalidate pending Save confirmations."""
+    """True when the command only reads data or prints a dry-run preview and must never
+    send M118/M117 failure G-code or invalidate pending Save confirmations."""
     if args is not None:
         cmd = getattr(args, 'command', None)
         if getattr(args, 'dry_run', False):
             return True
         if cmd in ('status', 'compare', 'simulate'):
             return True
-        if cmd in ('verify', 'repeatability', 'clean') and getattr(args, 'review', None) is None:
-            return True
-        if cmd == 'analyze' and not (getattr(args, 'apply', False) or getattr(args, 'save', False)):
-            return True
-        if cmd == 'save' and not getattr(args, 'motor', None) and getattr(args, 'review', None) is None:
+        if cmd == 'repeatability' and getattr(args, 'review', None) is None:
             return True
         return False
     cmd = argv[0] if argv else ''
-    if cmd in ('status', 'compare', 'simulate', 'repeatability', 'verify', 'clean'):
+    if cmd in ('status', 'compare', 'simulate', 'repeatability'):
         return True
     for token in argv[1:]:
         if token == '--dry-run':
@@ -777,7 +773,9 @@ def main(argv=None) -> int:
                 stage = None
             return dispatch(args)
     except SystemExit as failure:
-        if not stage and isinstance(failure.code, str):
+        from .groups import GenericCartesianMotionBlocked
+        if (not stage and isinstance(failure.code, str)
+                and not isinstance(failure, GenericCartesianMotionBlocked)):
             announce_failure(args, '%s FAILED: %s' % (args.command, failure.code))
         raise
     except OSError as failure:

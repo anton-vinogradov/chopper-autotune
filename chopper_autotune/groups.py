@@ -151,6 +151,7 @@ class DriveGroup:
     motion_supported: 'bool | None'
     motion_blockers: 'tuple[str, ...]'
     live_modes: 'tuple[tuple[str, str], ...]' = ()
+    primary_carriage: 'str | None' = None
 
     @property
     def coupled_motors(self) -> bool:
@@ -1366,8 +1367,15 @@ def _build_single_rail_group(settings: dict,
         missing_list: 'list[str]' = []
         blocker_list: 'list[str]' = [_PREVIEW_BLOCKER]
         if multi_carriage_axis:
+            if all_modes:
+                missing_list.append(
+                    'locked carriage mode during motion '
+                    '(current snapshot can change via SET_DUAL_CARRIAGE before a run)')
+            else:
+                missing_list.append(
+                    'live dual_carriage mode (PRIMARY vs INACTIVE/COPY/MIRROR) '
+                    'and locked selection during motion')
             missing_list.extend([
-                'active IDEX carriage selection and mode (PRIMARY vs INACTIVE/COPY/MIRROR)',
                 'parked position of peer carriage (%s) and collision-free travel clearance'
                 % ', '.join(peers),
                 'physical accelerometer mounting per carriage (%s)'
@@ -1392,6 +1400,9 @@ def _build_single_rail_group(settings: dict,
         missing_runtime = tuple(missing_list)
         blockers = tuple(dict.fromkeys(blocker_list))
 
+    primary_key = r_info.get('primary_key')
+    primary_name = root_rails[primary_key]['name'] if primary_key in root_rails else None
+
     return DriveGroup(
         group_key='%s:%s' % (r_info['kind'], r_info['name']),
         label=None,
@@ -1411,6 +1422,7 @@ def _build_single_rail_group(settings: dict,
         motion_supported=False,
         motion_blockers=tuple(dict.fromkeys(blockers)),
         live_modes=all_modes,
+        primary_carriage=primary_name,
     )
 
 
@@ -1725,6 +1737,7 @@ def _inspect_classic(kinematics: str, settings: dict,
                 motion_supported=False,
                 motion_blockers=tuple(dict.fromkeys(dc_blockers)),
                 live_modes=dc_all_modes,
+                primary_carriage=rail_disp,
             ))
 
     z_steppers = [
@@ -1829,8 +1842,7 @@ def generic_cartesian_xy_refusal(command: str = 'tune') -> str:
     return (
         'X/Y motion on generic_cartesian is disabled in this release (%s cannot select '
         'carriages or verify clearance and accelerometer mounting yet). '
-        'Preview groups without moving: CHOPPER_TUNE DRY_RUN=1 or CHOPPER_STATUS. '
-        'Extruder tuning: CHOPPER_EXTRUDER.'
+        'Preview groups without moving: CHOPPER_TUNE DRY_RUN=1 or CHOPPER_STATUS.'
         % macro
     )
 
@@ -1860,11 +1872,15 @@ def _format_bounds_short(travel: TravelBounds) -> str:
 
 def _format_group_role(group: DriveGroup) -> str:
     if group.kind == 'idex_primary':
-        return ('IDEX primary, peer: %s' % ', '.join(group.peer_carriages)
-                if group.peer_carriages else 'IDEX primary')
+        return ('main carriage, peer: %s' % ', '.join(group.peer_carriages)
+                if group.peer_carriages else 'main carriage')
     if group.kind == 'idex_dual':
-        return ('IDEX dual, primary: %s' % ', '.join(group.peer_carriages)
-                if group.peer_carriages else 'IDEX dual')
+        if group.primary_carriage:
+            other_peers = [p for p in group.peer_carriages if p != group.primary_carriage]
+            extra = (', peer: ' + ', '.join(other_peers)) if other_peers else ''
+            return 'dual carriage, primary_carriage: %s%s' % (group.primary_carriage, extra)
+        return ('dual carriage, peer: %s' % ', '.join(group.peer_carriages)
+                if group.peer_carriages else 'dual carriage')
     if group.kind == 'coupled_rail':
         return 'coupled rail, %d motors' % len(group.drivers)
     if group.kind == 'single':
@@ -1913,7 +1929,6 @@ def _format_driver_config_details(settings: dict, drv: DriverBinding) -> str:
     tmc_key = (drv.tmc_section.lower() if drv.tmc_section
                else ('tmc%s %s' % (drv.driver_model, drv.stepper_key) if drv.driver_model else ''))
     tmc_sec = settings.get(tmc_key) if isinstance(settings.get(tmc_key), dict) else {}
-    step_sec = settings.get(drv.stepper_key) if isinstance(settings.get(drv.stepper_key), dict) else {}
 
     rc = _finite_float(tmc_sec.get('run_current'))
     if rc is not None:
@@ -1927,24 +1942,24 @@ def _format_driver_config_details(settings: dict, drv: DriverBinding) -> str:
     interp = tmc_sec.get('interpolate')
     if isinstance(interp, bool):
         items.append('interpolate %s' % interp)
-    if drv.supported_driver and drv.driver_model in tmc.DRIVERS:
-        driver_def = tmc.DRIVERS[drv.driver_model]
-        defaults = driver_def.default.fields()
-        regs = {}
-        for field, default_val in defaults.items():
-            raw_val = tmc_sec.get('driver_' + field, default_val)
-            try:
-                regs[field] = int(raw_val)
-            except (TypeError, ValueError):
-                regs[field] = default_val
-        reg_text = '%s/%s/%s/%s' % (regs['tbl'], regs['toff'], regs['hstrt'], regs['hend'])
-        if 'tpfd' in regs:
-            reg_text += ' tpfd=%s' % regs['tpfd']
-        items.append('registers ' + reg_text)
     if drv.autotune_section:
         goal = (' (goal: %s)' % drv.autotune_goal) if drv.autotune_goal else ''
         items.append('managed by [%s]%s' % (drv.autotune_section, goal))
     return (' (%s)' % ', '.join(items)) if items else ''
+
+
+def _extruder_preview_command(ext: DriverBinding) -> 'str | None':
+    if not (ext.supported_driver and ext.tmc_section and not ext.issues):
+        return None
+    if ext.autotune_section:
+        return 'CHOPPER_EXTRUDER ALLOW_AUTOTUNE=1 DRY_RUN=1'
+    return 'CHOPPER_EXTRUDER DRY_RUN=1'
+
+
+def _extruder_unavailable_reason(ext: DriverBinding) -> str:
+    if ext.issues:
+        return '; '.join(ext.issues)
+    return 'no supported TMC driver section configured'
 
 
 def _format_live_mode_summary(group: DriveGroup) -> 'str | None':
@@ -1989,7 +2004,7 @@ def format_generic_cartesian_status_lines(
         tails = [_format_bounds_short(group.travel)]
         live_text = _format_live_mode_summary(group)
         if live_text is not None:
-            tails.append('live mode: ' + live_text)
+            tails.append('current mode: ' + live_text)
         if group.kind != 'z_axis':
             if group.sensor.status == 'config_only':
                 tails.append('sensor: %s (config only)' % group.sensor.chip_section)
@@ -2012,9 +2027,13 @@ def format_generic_cartesian_status_lines(
 
     if layout.extruder is not None:
         ext = layout.extruder
-        ext_tmc = ('[%s]%s' % (ext.tmc_section, ' [autotune_tmc]' if ext.autotune_section else '')
-                   if ext.tmc_section else 'no TMC driver section')
-        lines.append('  E [%s] (supported via CHOPPER_EXTRUDER): %s' % (ext.stepper_section, ext_tmc))
+        preview_cmd = _extruder_preview_command(ext)
+        if preview_cmd is not None:
+            ext_tmc = '[%s]%s' % (ext.tmc_section, ' [autotune_tmc]' if ext.autotune_section else '')
+            lines.append('  E [%s] (preview: %s): %s' % (ext.stepper_section, preview_cmd, ext_tmc))
+        else:
+            lines.append('  E [%s] (extruder tuning unavailable): %s'
+                         % (ext.stepper_section, _extruder_unavailable_reason(ext)))
 
     for err in layout.config_errors:
         lines.append('  Config issue: ' + err)
@@ -2086,7 +2105,8 @@ def format_generic_cartesian_dry_run_lines(
             lines.append('    Sensor in config: none configured')
         live_text = _format_live_mode_summary(group)
         if live_text is not None:
-            lines.append('    Live dual_carriage status: ' + live_text)
+            lines.append('  Current runtime snapshot (point-in-time; can change before motion):')
+            lines.append('    dual_carriage mode: ' + live_text)
 
         lines.append('  Missing runtime / physical data:')
         for item in group.missing_runtime_data:
@@ -2107,27 +2127,25 @@ def format_generic_cartesian_dry_run_lines(
                          % (zg.group_key, z_drivers, _format_bounds_short(zg.travel)))
         if layout.extruder is not None:
             ext = layout.extruder
-            ext_tmc = '[%s]' % ext.tmc_section if ext.tmc_section else 'no TMC driver section'
-            if ext.autotune_section:
-                lines.append(
-                    '  E [%s]: %s managed by [%s] — extruder tuning is available via '
-                    'CHOPPER_EXTRUDER (preview without saving: '
-                    'CHOPPER_EXTRUDER ALLOW_AUTOTUNE=1 DRY_RUN=1)'
-                    % (ext.stepper_section, ext_tmc, ext.autotune_section)
-                )
-                if ext.driver_model:
-                    block = tmc.autotune_carry_over_block(settings, ext.driver_model, ext.stepper_key)
-                    if block:
-                        for b_line in block.splitlines():
-                            lines.append('    ' + b_line)
+            preview_cmd = _extruder_preview_command(ext)
+            if preview_cmd is not None:
+                if ext.autotune_section:
+                    lines.append(
+                        '  E [%s]: [%s] managed by [%s] — preview without heating or moving: %s'
+                        % (ext.stepper_section, ext.tmc_section, ext.autotune_section, preview_cmd)
+                    )
+                else:
+                    lines.append(
+                        '  E [%s]: [%s] — preview without heating or moving: %s'
+                        % (ext.stepper_section, ext.tmc_section, preview_cmd)
+                    )
             else:
                 lines.append(
-                    '  E [%s]: %s — extruder tuning is available via CHOPPER_EXTRUDER '
-                    '(preview: CHOPPER_EXTRUDER DRY_RUN=1)'
-                    % (ext.stepper_section, ext_tmc)
+                    '  E [%s]: %s (extruder tuning unavailable)'
+                    % (ext.stepper_section, _extruder_unavailable_reason(ext))
                 )
         for extra_ext in layout.extra_extruders:
             extra_tmc = '[%s]' % extra_ext.tmc_section if extra_ext.tmc_section else 'no TMC driver section'
-            lines.append('  Extra extruder [%s]: %s (CHOPPER_EXTRUDER targets [extruder] only)'
+            lines.append('  Extra extruder [%s]: %s (extruder tuning targets [extruder] only)'
                          % (extra_ext.stepper_section, extra_tmc))
     return lines
