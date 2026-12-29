@@ -10,6 +10,7 @@ import math
 import sys
 
 from . import review, tmc
+from .groups import KINEMATICS, RUNNING_OPTIONS, STEP_OPTIONS, step_option
 from .collect import (DriverTooHot, ForceMove, GantryUnhomed, Hardware, PrinterBusy,
                       RegistersStuck, RunStopped, Screen, ThermalGuard, _SigtermHold,
                       _is_stop, _log_restore, _motors_free_to_touch, autotune_goal,
@@ -25,30 +26,11 @@ from .current import (accel_along, axis_limits, belt_cap, config_limits, free_st
                       velocity_caps, velocity_needs)
 from .klippy import Klippy, KlippyDisconnected, KlippyError
 
-KINEMATICS = ('cartesian', 'limited_cartesian', 'corexy', 'limited_corexy')
 EDGE_MM = 25.0              # kept between a move and each bed edge, or EDGE_SHARE of the axis
 EDGE_SHARE = 0.1
 MIN_Z_MM = 5.0
 APPROACH_FEED = 6000
 FAILED_IN_A_ROW = 4         # attempts: then the run stops instead of re-homing before each next
-STEP_OPTIONS = ('rotation_distance', 'gear_ratio', 'full_steps_per_rotation', 'microsteps')
-# what runs a driver otherwise than its twin under the same chopper registers: named
-# before the run, not refused (the current, the mode switch, CoolStep, the high-velocity
-# switch, interpolation)
-RUNNING_OPTIONS = ('run_current', 'hold_current', 'stealthchop_threshold', 'coolstep_threshold',
-                   'driver_semin', 'driver_semax', 'driver_seup', 'driver_sedn', 'driver_seimin',
-                   'driver_sfilt', 'high_velocity_threshold', 'driver_vhighfs', 'driver_vhighchm',
-                   'interpolate')
-
-
-def step_option(settings: dict, stepper: str, option: str):
-    """How the stepper's section sets this part of its step distance, as one number."""
-    section = settings.get(stepper) or {}
-    if option == 'gear_ratio':
-        return gear_factor(section.get('gear_ratio'))
-    default = 200 if option == 'full_steps_per_rotation' else None
-    value = section.get(option, default)
-    return None if value is None else float(value)
 
 
 def refuse_unsupported(settings: dict, axis: str):

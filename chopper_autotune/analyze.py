@@ -22,7 +22,7 @@ from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 
-from . import jobs, parameters, review, tmc, verify_save
+from . import groups, jobs, parameters, review, tmc, verify_save
 from .dataset import (NON_TUNING_MODES, Dataset, RESULTS_HOME, dataset_name_key,
                       disk_free_status, load_json, measured_steppers, move_combo, save_json,
                       valid_magnitude, valid_move, validation_incomplete, write_json, written)
@@ -2999,21 +2999,11 @@ def _format_free_space(free_bytes: int, free_inodes: 'int | None') -> str:
 
 
 def _settings_rail_steppers(settings: dict, axis: str) -> 'list[str]':
-    steppers = ['stepper_' + axis]
-    for index in range(1, 99):
-        name = 'stepper_%s%d' % (axis, index)
-        if not (name in settings or _settings_driver_of(settings, name) is not None
-                or tmc.autotune_goal(settings, name) is not None):
-            break
-        steppers.append(name)
-    return steppers
+    return groups.classic_rail_steppers(settings, axis, include_driver_only=True)
 
 
 def _settings_driver_of(settings: dict, stepper: str) -> 'str | None':
-    for model in tmc.DRIVERS:
-        if ('tmc%s %s' % (model, stepper)) in settings:
-            return model
-    return None
+    return groups.supported_driver_of(settings, stepper)
 
 
 def _status_accel_line(settings: dict, config_sections=()) -> str:

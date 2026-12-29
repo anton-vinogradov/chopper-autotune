@@ -24,6 +24,8 @@ from typing import Optional
 import numpy as np
 
 from . import __version__, jobs, parameters, tmc
+from .groups import (classic_rail_steppers, classic_rail_twins, gear_factor,
+                     supported_driver_of)
 from .tmc import (autotune_advice, autotune_carry_over, autotune_carry_over_block,
                   autotune_goal, autotune_tag, tmc_sections)
 from .dataset import (NON_TUNING_MODES, Dataset, RESULTS_HOME, format_disk_write_error,
@@ -128,18 +130,6 @@ def resolve_accel_chip(settings: dict, axis: str, sections=lambda: ()) -> str:
     raise SystemExit('cannot pick the accelerometer: %s — set [resonance_tester] accel_chip'
                      % ('no accelerometer section in the config' if not found
                         else 'several sections (%s)' % ', '.join(found)))
-
-
-def gear_factor(ratio) -> float:
-    """[stepper] gear_ratio as Klipper keeps it in settings (pairs, [[80, 16]]) or as
-    written ('80:16, 2:1'): motor turns per output turn."""
-    if not ratio:
-        return 1.0
-    pairs = [pair.split(':') for pair in ratio.split(',')] if isinstance(ratio, str) else ratio
-    factor = 1.0
-    for a, b in pairs:
-        factor *= float(a) / float(b)
-    return factor
 
 
 def full_steps_per_mm(rail: dict) -> float:
@@ -393,18 +383,12 @@ def refuse_autotune_save(settings: dict, driver_name: str, *steppers: str):
 def rail_twins(settings: dict, axis: str) -> 'list[str]':
     """Extra steppers on a rail, found the way Klipper finds them (stepper.py
     LookupMultiRail): stepper_x1, stepper_x2, ... up to the first gap."""
-    twins = []
-    for index in range(1, 99):
-        name = 'stepper_%s%d' % (axis, index)
-        if name not in settings:
-            break
-        twins.append(name)
-    return twins
+    return classic_rail_twins(settings, axis)
 
 
 def rail_steppers(settings: dict, axis: str) -> 'list[str]':
     """Every stepper of an axis's rail: stepper_x, then its twins."""
-    return ['stepper_' + axis] + rail_twins(settings, axis)
+    return classic_rail_steppers(settings, axis)
 
 
 def refuse_corexz(settings: dict):
@@ -934,7 +918,7 @@ def wake_stepper(kl: Klippy, stepper: str):
 
 def driver_of(settings: dict, stepper: str) -> 'str | None':
     """The supported TMC driver ('2209') of a stepper's [tmcXXXX <stepper>] section."""
-    return next((name for name in tmc.DRIVERS if 'tmc%s %s' % (name, stepper) in settings), None)
+    return supported_driver_of(settings, stepper)
 
 
 def driver_config(settings: dict, stepper: str) -> dict:
