@@ -77,6 +77,11 @@ class Moonraker:
         config = cf.get('config')
         return (config if isinstance(config, dict) else {}), cf['settings']
 
+    def dual_carriage_status(self) -> 'dict | None':
+        result = self._request('GET', '/printer/objects/query?dual_carriage')
+        dc = (result.get('status') or {}).get('dual_carriage')
+        return dc if isinstance(dc, dict) else None
+
     def accepted_commands(self) -> 'set[str] | None':
         """As collect.accepted_commands, through Moonraker."""
         try:

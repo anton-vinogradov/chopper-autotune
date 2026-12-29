@@ -213,10 +213,29 @@ def record_completed_tune(runs, settings):
         dataset.save_json(path, updates, merge=True)
 
 
+def _read_generic_cartesian_context(kl: Klippy) -> 'tuple[dict, dict]':
+    """Best-effort read-only query of raw configfile.config and live dual_carriage status."""
+    if not hasattr(kl, 'request'):
+        return {}, {}
+    try:
+        result = kl.request('objects/query', {
+            'objects': {'configfile': ['config'], 'dual_carriage': None},
+        })
+    except Exception:
+        return {}, {}
+    status = result.get('status') if isinstance(result, dict) else None
+    if not isinstance(status, dict):
+        return {}, {}
+    cf = status.get('configfile')
+    raw = cf.get('config') if isinstance(cf, dict) else None
+    dc = status.get('dual_carriage')
+    live = {'dual_carriage': dc} if isinstance(dc, dict) else {}
+    return (raw if isinstance(raw, dict) else {}), live
+
+
 def run_tune(args) -> int:
+    from . import groups
     parameters.check_tune(args)
-    if not args.dry_run:
-        review.invalidate()
     axes = ['x', 'y'] if args.axis == 'xy' else [args.axis]
     kl = None
     unpeaked = []
@@ -224,10 +243,31 @@ def run_tune(args) -> int:
     scans = {}
     settings = None
     finished_try = False
+    invalidated_review = False
 
     try:
-        kl = Klippy(find_socket(args.socket)).connect()
-        settings = kl.settings()
+        try:
+            kl = Klippy(find_socket(args.socket)).connect()
+            settings = kl.settings()
+        except BaseException:
+            if not args.dry_run:
+                review.invalidate()
+                invalidated_review = True
+            raise
+        if groups.is_generic_cartesian(settings):
+            if not args.dry_run:
+                groups.refuse_generic_cartesian_xy(settings, 'tune')
+            raw_config, live_status = _read_generic_cartesian_context(kl)
+            layout = groups.inspect_kinematics(settings, raw_config, live_status=live_status)
+            for line in groups.format_generic_cartesian_dry_run_lines(
+                    layout, settings, raw_config,
+                    requested_axis=args.axis, save_requested=bool(args.save)):
+                print(line)
+            finished_try = True
+            return 0
+        if not args.dry_run:
+            review.invalidate()
+            invalidated_review = True
         refuse_multi_motor(settings, args.axis, rails=True)
         if any(rail_twins(settings, axis) for axis in axes):
             # say it now, not after the other motor's tune
@@ -417,7 +457,7 @@ def run_tune(args) -> int:
         kl_cfg = settings if isinstance(settings, dict) else summary_report.kl_settings(kl)
         if kl is not None:
             kl.close()
-        if not finished_try and not args.dry_run:
+        if not finished_try and not args.dry_run and invalidated_review:
             summary_report.refresh_safely(kl_cfg,
                                           settings_source='live' if kl_cfg else 'offline',
                                           only_if_home_exists=True)

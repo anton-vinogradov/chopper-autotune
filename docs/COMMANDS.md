@@ -81,6 +81,8 @@ If a motor has no clear peak, tuning skips it and continues with the next motor.
 | `NO_RAW` | `1` | raw samples are off by default (`RECOMPUTE=1` unavailable); set `0` to record `raw.sqlite3` on both the speed scan and register search |
 | `DRY_RUN` | `0` | print the plan, its ranges and the ETA, do not move anything |
 
+**`generic_cartesian` and IDEX (`DRY_RUN=1`).** On `generic_cartesian`, `CHOPPER_TUNE DRY_RUN=1` maps carriages, coupled rails and `[stepper …]` drivers without moving or sending G-code. For each group it shows the carriages, motors, TMC sections, travel bounds and any live `dual_carriage` mode. It also lists missing runtime checks, such as sensor mounting per IDEX carriage, and why motion is blocked. Without `DRY_RUN=1`, `CHOPPER_TUNE` and other X/Y motion commands stop before moving and keep pending `CHOPPER_EXTRUDER` results intact.
+
 **Disk space and raw samples.** Before moving, Tune, Collect, Find Speed and Map check free bytes and inodes across target partitions. With `MOTOR=AB`, Tune checks the combined budget of both motors upfront. Writes repeat the check during the run because other host processes can consume free space. New `CHOPPER_TUNE` runs default to `NO_RAW=1` and warn before motion that `RECOMPUTE=1` will be unavailable. The tool never disables an explicit `NO_RAW=0` silently; if space is short, it stops before motion.
 
 ## CHOPPER_FIND_SPEED
@@ -465,7 +467,7 @@ Request a stop before config writing starts. The reply `stop requested.` cancels
 
 Works right after installation, even before the first measurement. Without `DATASET=`, it checks the directory lock on `~/printer_data/config/chopper-autotune` and reports free bytes and inodes. It reads loaded settings from Moonraker without sending G-code; `URL=` overrides `http://127.0.0.1:7125`. The output shows kinematics, configured TMC drivers, one-option-per-line `[autotune_tmc …]` carry-over blocks and sensor config presence. It prints the `ACCELEROMETER_QUERY CHIP=…` command for each selected sensor so you can verify live readings separately. Before any measurement exists, the command prints `Saved runs: none yet` and exits cleanly.
 
-On `generic_cartesian`, use `CHOPPER_STATUS` to check driver section names such as `[tmc5160 stepper motor_x]`. Chopper does not support X/Y tuning on these printers or accept `MOTOR=motor_x`. The names do not tell Chopper which IDEX carriage is active or which Y motors must move together.
+On `generic_cartesian`, `CHOPPER_STATUS` lists `[tmcXXXX stepper …]` sections and groups carriages, coupled rails, bounds and sensors. When Klipper reports `dual_carriage` status, the summary also shows active IDEX modes such as `PRIMARY`, `COPY` or `MIRROR`. Chopper does not move X/Y on these printers or accept `MOTOR=motor_x`. Run `CHOPPER_TUNE DRY_RUN=1` to see missing runtime checks and motion blockers per group; use `CHOPPER_EXTRUDER` for the extruder.
 
 When saved runs exist or `DATASET=` names a run folder, `CHOPPER_STATUS` shows measurement counts and pace. With `DATASET=`, the command stays offline. Register searches with multiple starts or rechecks have an estimated move count. Once the count reaches that estimate, `CHOPPER_STATUS` stops showing time remaining. Wait for the result in the log.
 

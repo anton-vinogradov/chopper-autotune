@@ -96,9 +96,12 @@ def _show_round(screen, samples, repeats, motor=''):
 
 def run_demo(args) -> int:
     from argparse import Namespace
+    from . import groups
+    blocked_kinematics = False
     kl = Klippy(find_socket(args.socket)).connect()
     try:
         settings = kl.settings()
+        groups.refuse_generic_cartesian_xy(settings, 'demo')
         # before the per-motor loop: a refusal there reads as 'motor A/B skipped', after
         # motor A played, and only in the log
         refuse_multi_motor(settings, args.axis, rails=True)
@@ -129,11 +132,14 @@ def run_demo(args) -> int:
         if len(skipped) == len(axes):
             raise skipped[0]
         return worst
+    except groups.GenericCartesianMotionBlocked:
+        blocked_kinematics = True
+        raise
     finally:
         from . import summary
         kl_cfg = summary.kl_settings(kl)
         kl.close()
-        if not args.dry_run:
+        if not args.dry_run and not blocked_kinematics:
             summary.refresh_safely(kl_cfg, settings_source='live',
                                    only_if_home_exists=True)
 

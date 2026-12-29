@@ -330,12 +330,15 @@ def _measure(hw, plan, motion, original, candidate, screen):
 
 
 def run_verify(args):
+    from . import groups
     check_verify(args)
     if args.review is not None and (args.dry_run or os.environ.get('CHOPPER_SYNC')):
         raise SystemExit(STALE)
+    blocked_kinematics = False
     kl = Klippy(find_socket(args.socket)).connect()
     try:
         settings = kl.settings()
+        groups.refuse_generic_cartesian_xy(settings, 'verify')
         collect.refuse_multi_motor(settings, args.axis)
         hw = collect.detect_hardware(kl, args.axis)
         if not supports_xy_drivers(collect.xy_driver_sections(settings)):
@@ -394,10 +397,13 @@ def run_verify(args):
             print(line)
             screen.tell(line)
         return 0 if 'incomplete' not in result['issues'] else 2
+    except groups.GenericCartesianMotionBlocked:
+        blocked_kinematics = True
+        raise
     finally:
         from . import summary
         kl_cfg = summary.kl_settings(kl)
         kl.close()
-        if not args.dry_run and args.review is not None:
+        if not args.dry_run and args.review is not None and not blocked_kinematics:
             summary.refresh_safely(kl_cfg, settings_source='live',
                                    only_if_home_exists=True)

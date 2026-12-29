@@ -3057,6 +3057,7 @@ def _status_accel_line(settings: dict, config_sections=()) -> str:
 
 
 def _print_host_readiness(url: str) -> 'str | None':
+    mk = None
     try:
         mk = Moonraker(url, timeout=1.5)
         if hasattr(mk, 'config_and_settings'):
@@ -3077,19 +3078,36 @@ def _print_host_readiness(url: str) -> 'str | None':
     print(_status_accel_line(settings, config_sections))
 
     driver_parts = []
+    generic_layout = None
     if kinematics == 'generic_cartesian':
-        print('  X/Y tuning is not supported on generic_cartesian. Driver names are for reference only.')
+        print('  X/Y tuning is not supported on generic_cartesian (preview groups without moving: '
+              'CHOPPER_TUNE DRY_RUN=1).')
         sections = config_sections or settings
         named = [s for s in sections if isinstance(s, str) and s.lower() in settings
                  and re.fullmatch(r'tmc[0-9]{4} stepper \S+', s)]
         driver_parts.extend('[%s]' % s for s in sorted(named, key=str.lower))
+        live_status = {}
+        if mk is not None and hasattr(mk, 'dual_carriage_status') and any(
+                isinstance(s, str) and (s == 'dual_carriage' or s.startswith('dual_carriage '))
+                for s in settings):
+            try:
+                dc_status = mk.dual_carriage_status()
+            except (MoonrakerError, OSError, KeyError, TypeError, ValueError):
+                dc_status = None
+            if isinstance(dc_status, dict):
+                live_status = {'dual_carriage': dc_status}
+        generic_layout = groups.inspect_kinematics(
+            settings,
+            raw_config if isinstance(raw_config, dict) else (),
+            live_status=live_status,
+        )
     autotune_notes = []
-    groups = (
+    axis_groups = (
         ('A', _settings_rail_steppers(settings, 'x')),
         ('B', _settings_rail_steppers(settings, 'y')),
         ('E', ['extruder']),
     )
-    for label, steppers in groups:
+    for label, steppers in axis_groups:
         present = [s for s in steppers
                    if s in settings or _settings_driver_of(settings, s) is not None
                    or tmc.autotune_goal(settings, s) is not None]
@@ -3121,6 +3139,10 @@ def _print_host_readiness(url: str) -> 'str | None':
                         autotune_notes.append(block)
     if driver_parts:
         print('Drivers: ' + '; '.join(driver_parts))
+    if generic_layout is not None:
+        for line in groups.format_generic_cartesian_status_lines(
+                generic_layout, settings, raw_config if isinstance(raw_config, dict) else ()):
+            print(line)
     for note in autotune_notes:
         print(note)
     return kinematics
@@ -3181,10 +3203,7 @@ def run_status(args) -> int:
 
     latest = newest_dataset(optional=True)
     if latest is None:
-        message = 'Saved runs: none yet.'
-        if kinematics != 'generic_cartesian':
-            message += ' Preview without moving: CHOPPER_TUNE DRY_RUN=1'
-        print(message)
+        print('Saved runs: none yet. Preview without moving: CHOPPER_TUNE DRY_RUN=1')
         return 0
     return _print_dataset_status(latest)
 

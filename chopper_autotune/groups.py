@@ -1811,3 +1811,323 @@ def inspect_kinematics(settings: dict,
         kinematics, norm_settings, case_map, case_conflicts, has_config, exact_case_known,
         tmc_by_target, tmc_collisions, base_errors, live_status,
     )
+
+
+class GenericCartesianMotionBlocked(SystemExit):
+    """Raised when an X/Y motion command refuses generic_cartesian before touching state."""
+
+
+def is_generic_cartesian(settings: 'dict | None') -> bool:
+    if not isinstance(settings, dict):
+        return False
+    printer = settings.get('printer')
+    return isinstance(printer, dict) and str(printer.get('kinematics') or '').strip() == 'generic_cartesian'
+
+
+def generic_cartesian_xy_refusal(command: str = 'tune') -> str:
+    macro = 'CHOPPER_' + command.upper().replace('-', '_')
+    return (
+        'X/Y motion on generic_cartesian is disabled in this release (%s cannot select '
+        'carriages or verify clearance and accelerometer mounting yet). '
+        'Preview groups without moving: CHOPPER_TUNE DRY_RUN=1 or CHOPPER_STATUS. '
+        'Extruder tuning: CHOPPER_EXTRUDER.'
+        % macro
+    )
+
+
+def refuse_generic_cartesian_xy(settings: 'dict | None', command: str = 'tune') -> None:
+    if is_generic_cartesian(settings):
+        raise GenericCartesianMotionBlocked(generic_cartesian_xy_refusal(command))
+
+
+def _fmt_num(val: 'float | None') -> str:
+    return '?' if val is None else ('%g' % val)
+
+
+def _format_bounds_short(travel: TravelBounds) -> str:
+    if travel.position_min is None or travel.position_max is None:
+        return 'bounds incomplete'
+    extras: 'list[str]' = []
+    if travel.position_endstop is not None:
+        extras.append('endstop %s' % _fmt_num(travel.position_endstop))
+    if travel.safe_distance is not None:
+        extras.append('safe_distance %s mm' % _fmt_num(travel.safe_distance))
+    elif travel.derived_safe_distance is not None:
+        extras.append('derived safe_distance %s mm' % _fmt_num(travel.derived_safe_distance))
+    suffix = (' (%s)' % ', '.join(extras)) if extras else ''
+    return 'bounds %s..%s mm%s' % (_fmt_num(travel.position_min), _fmt_num(travel.position_max), suffix)
+
+
+def _format_group_role(group: DriveGroup) -> str:
+    if group.kind == 'idex_primary':
+        return ('IDEX primary, peer: %s' % ', '.join(group.peer_carriages)
+                if group.peer_carriages else 'IDEX primary')
+    if group.kind == 'idex_dual':
+        return ('IDEX dual, primary: %s' % ', '.join(group.peer_carriages)
+                if group.peer_carriages else 'IDEX dual')
+    if group.kind == 'coupled_rail':
+        return 'coupled rail, %d motors' % len(group.drivers)
+    if group.kind == 'single':
+        return 'single carriage'
+    if group.kind == 'mixed_kinematics':
+        return 'mixed carriage linkage'
+    if group.kind == 'z_axis':
+        return 'reference only, #138'
+    return 'unresolved carriage reference'
+
+
+def _format_carriage_headers(settings: dict, carriages: 'Sequence[str]',
+                             case_map: 'Mapping[str, str]') -> str:
+    parts: 'list[str]' = []
+    for name in carriages:
+        low = name.lower()
+        found = None
+        for prefix in ('carriage ', 'dual_carriage ', 'extra_carriage '):
+            key = prefix + low
+            if key in settings:
+                found = '[%s]' % case_map.get(key, prefix + name)
+                break
+        if found is None and low == 'dual_carriage' and 'dual_carriage' in settings:
+            found = '[%s]' % case_map.get('dual_carriage', 'dual_carriage')
+        parts.append(found or ('[carriage? %s]' % name))
+    return ' + '.join(parts) if parts else '[unassigned]'
+
+
+def _format_driver_short(drv: DriverBinding, *, with_coeffs: bool = False) -> str:
+    stepper = '[%s]' % drv.stepper_section
+    if with_coeffs and drv.kin_coeffs:
+        terms = ', '.join('%s:%+g' % (c, k) for c, k in drv.kin_coeffs)
+        stepper = '%s (%s)' % (stepper, terms)
+    if drv.tmc_section:
+        tag = ' [autotune_tmc]' if drv.autotune_section else ''
+        tmc_part = '[%s]%s' % (drv.tmc_section, tag)
+    elif drv.driver_model:
+        tmc_part = 'tmc%s (ambiguous section case)' % drv.driver_model
+    else:
+        tmc_part = 'no TMC driver section'
+    return '%s -> %s' % (stepper, tmc_part)
+
+
+def _format_driver_config_details(settings: dict, drv: DriverBinding) -> str:
+    items: 'list[str]' = []
+    tmc_key = (drv.tmc_section.lower() if drv.tmc_section
+               else ('tmc%s %s' % (drv.driver_model, drv.stepper_key) if drv.driver_model else ''))
+    tmc_sec = settings.get(tmc_key) if isinstance(settings.get(tmc_key), dict) else {}
+    step_sec = settings.get(drv.stepper_key) if isinstance(settings.get(drv.stepper_key), dict) else {}
+
+    rc = _finite_float(tmc_sec.get('run_current'))
+    if rc is not None:
+        items.append('run_current %g A' % rc)
+    try:
+        ms = step_option(settings, drv.stepper_key, 'microsteps')
+    except (TypeError, ValueError, ZeroDivisionError):
+        ms = None
+    if ms is not None:
+        items.append('%g microsteps' % ms)
+    interp = tmc_sec.get('interpolate')
+    if isinstance(interp, bool):
+        items.append('interpolate %s' % interp)
+    if drv.supported_driver and drv.driver_model in tmc.DRIVERS:
+        driver_def = tmc.DRIVERS[drv.driver_model]
+        defaults = driver_def.default.fields()
+        regs = {}
+        for field, default_val in defaults.items():
+            raw_val = tmc_sec.get('driver_' + field, default_val)
+            try:
+                regs[field] = int(raw_val)
+            except (TypeError, ValueError):
+                regs[field] = default_val
+        reg_text = '%s/%s/%s/%s' % (regs['tbl'], regs['toff'], regs['hstrt'], regs['hend'])
+        if 'tpfd' in regs:
+            reg_text += ' tpfd=%s' % regs['tpfd']
+        items.append('registers ' + reg_text)
+    if drv.autotune_section:
+        goal = (' (goal: %s)' % drv.autotune_goal) if drv.autotune_goal else ''
+        items.append('managed by [%s]%s' % (drv.autotune_section, goal))
+    return (' (%s)' % ', '.join(items)) if items else ''
+
+
+def _format_live_mode_summary(group: DriveGroup) -> 'str | None':
+    if group.live_carriage_mode is not None:
+        own = group.root_carriage or (group.carriages[0] if group.carriages else group.group_key)
+        peers = ', '.join('%s=%s' % (p, m) for p, m in group.live_peer_modes)
+        return '%s=%s%s' % (own, group.live_carriage_mode, (' (peer %s)' % peers) if peers else '')
+    if group.live_modes:
+        return ', '.join('%s=%s' % (c, m) for c, m in group.live_modes)
+    return None
+
+
+def _has_generic_cartesian_structure(layout: KinematicsLayout, settings: dict) -> bool:
+    if layout.xy_groups or layout.z_groups:
+        return True
+    return any(
+        isinstance(sec, str) and sec.startswith(('carriage ', 'dual_carriage', 'extra_carriage ', 'stepper '))
+        for sec in settings
+    )
+
+
+def format_generic_cartesian_status_lines(
+        layout: KinematicsLayout,
+        settings: dict,
+        config_sections: 'Sequence[str] | Mapping[str, Any]' = ()) -> 'list[str]':
+    """Format concise read-only generic_cartesian group diagnostics for CHOPPER_STATUS."""
+    case_map, _conflicts, _has_cfg, _exact = _build_case_map(config_sections)
+    lines: 'list[str]' = []
+    if not layout.exact_case_known and any(k != 'printer' for k in settings):
+        lines.append('  Note: exact section-name case was not confirmed by configfile.config; '
+                     'match names to printer.cfg.')
+    if not _has_generic_cartesian_structure(layout, settings):
+        return lines
+
+    lines.append('Drive groups (from Klipper config, no motion):')
+    for group in (*layout.xy_groups, *layout.z_groups):
+        axis_text = '/'.join(a.upper() for a in group.axes) or '?'
+        carriages_text = _format_carriage_headers(settings, group.carriages, case_map)
+        role_text = _format_group_role(group)
+        drivers_text = (', '.join(_format_driver_short(d) for d in group.drivers)
+                        or 'no stepper assigned')
+        tails = [_format_bounds_short(group.travel)]
+        live_text = _format_live_mode_summary(group)
+        if live_text is not None:
+            tails.append('live mode: ' + live_text)
+        if group.kind != 'z_axis':
+            if group.sensor.status == 'config_only':
+                tails.append('sensor: %s (config only)' % group.sensor.chip_section)
+            elif group.sensor.status == 'unverified_carriage':
+                sensor_name = (group.sensor.chip_section
+                               or ', '.join(group.sensor.candidate_sections)
+                               or 'configured')
+                tails.append('sensor: %s (carriage mounting unverified)' % sensor_name)
+            elif group.sensor.status == 'ambiguous':
+                tails.append('sensor: ambiguous (%s)' % group.sensor.reason)
+            else:
+                tails.append('sensor: not configured')
+        lines.append('  %s %s (%s): %s; %s'
+                     % (axis_text, carriages_text, role_text, drivers_text, '; '.join(tails)))
+        for warn in group.warnings:
+            lines.append('    Warning: ' + warn)
+        for issue in group.config_issues:
+            if issue not in group.warnings:
+                lines.append('    Issue: ' + issue)
+
+    if layout.extruder is not None:
+        ext = layout.extruder
+        ext_tmc = ('[%s]%s' % (ext.tmc_section, ' [autotune_tmc]' if ext.autotune_section else '')
+                   if ext.tmc_section else 'no TMC driver section')
+        lines.append('  E [%s] (supported via CHOPPER_EXTRUDER): %s' % (ext.stepper_section, ext_tmc))
+
+    for err in layout.config_errors:
+        lines.append('  Config issue: ' + err)
+    return lines
+
+
+def format_generic_cartesian_dry_run_lines(
+        layout: KinematicsLayout,
+        settings: dict,
+        config_sections: 'Sequence[str] | Mapping[str, Any]' = (),
+        *,
+        requested_axis: str = 'xy',
+        save_requested: bool = False) -> 'list[str]':
+    """Format the full read-only CHOPPER_TUNE DRY_RUN=1 diagnostic plan on generic_cartesian."""
+    case_map, _conflicts, _has_cfg, _exact = _build_case_map(config_sections)
+    lines = [
+        '=== generic_cartesian preview (read-only: no motion, no G-code) ===',
+        'X/Y motion tuning on generic_cartesian is disabled in this release.',
+    ]
+    if requested_axis in ('x', 'y'):
+        lines.append(
+            'Note: MOTOR=%s addresses classic stepper_%s and cannot select among '
+            'generic_cartesian carriages without guessing. Showing all groups below.'
+            % (motor_label(requested_axis), requested_axis)
+        )
+    if save_requested:
+        lines.append(
+            'Note: SAVE=1 is inactive because X/Y motion and [tmc* stepper ...] group '
+            'saving are disabled on generic_cartesian.'
+        )
+    if not layout.exact_case_known:
+        lines.append(
+            'Note: exact section-name case was not confirmed by configfile.config; '
+            'match section names to printer.cfg.'
+        )
+    if layout.config_errors:
+        lines.append('Configuration issues:')
+        for err in layout.config_errors:
+            lines.append('  - ' + err)
+
+    for group in layout.xy_groups:
+        axis_text = '/'.join(a.upper() for a in group.axes) or '?'
+        lines.append('')
+        lines.append('[%s · %s] %s' % (axis_text, group.group_key, _format_group_role(group)))
+        lines.append('  Established from config:')
+        lines.append('    Carriages: %s; %s'
+                     % (_format_carriage_headers(settings, group.carriages, case_map),
+                        _format_bounds_short(group.travel)))
+        if group.drivers:
+            for drv in group.drivers:
+                lines.append('    Motor & driver: %s%s'
+                             % (_format_driver_short(drv, with_coeffs=True),
+                                _format_driver_config_details(settings, drv)))
+        else:
+            lines.append('    Motor & driver: no [stepper ...] references this carriage')
+        if group.sensor.status == 'config_only' and group.sensor.chip_section:
+            cmds = ' and '.join('ACCELEROMETER_QUERY CHIP=' + c for c in group.sensor.command_chips)
+            lines.append('    Sensor: [%s] in config (verify live readings with %s)'
+                         % (group.sensor.chip_section, cmds))
+        elif group.sensor.status == 'unverified_carriage':
+            sensor_name = (group.sensor.chip_section
+                           or ', '.join(group.sensor.candidate_sections)
+                           or 'configured')
+            lines.append('    Sensor in config: [%s] (carriage mounting unverified in static config)'
+                         % sensor_name)
+        elif group.sensor.status == 'ambiguous':
+            lines.append('    Sensor in config: ambiguous — ' + group.sensor.reason)
+        else:
+            lines.append('    Sensor in config: none configured')
+        live_text = _format_live_mode_summary(group)
+        if live_text is not None:
+            lines.append('    Live dual_carriage status: ' + live_text)
+
+        lines.append('  Missing runtime / physical data:')
+        for item in group.missing_runtime_data:
+            text = (item[0].upper() + item[1:]) if item else item
+            lines.append('    - ' + text)
+        lines.append('    - Live driver CHOPCONF/DRV_STATUS readback (skipped in read-only mode)')
+
+        lines.append('  Why motion is blocked:')
+        for blocker in group.motion_blockers:
+            lines.append('    - ' + blocker)
+
+    if layout.z_groups or layout.extruder is not None or layout.extra_extruders:
+        lines.append('')
+        lines.append('Other axes:')
+        for zg in layout.z_groups:
+            z_drivers = ', '.join(_format_driver_short(d) for d in zg.drivers) or 'no stepper assigned'
+            lines.append('  Z [%s]: %s; %s; Z axis tuning is out of scope (#138)'
+                         % (zg.group_key, z_drivers, _format_bounds_short(zg.travel)))
+        if layout.extruder is not None:
+            ext = layout.extruder
+            ext_tmc = '[%s]' % ext.tmc_section if ext.tmc_section else 'no TMC driver section'
+            if ext.autotune_section:
+                lines.append(
+                    '  E [%s]: %s managed by [%s] — extruder tuning is available via '
+                    'CHOPPER_EXTRUDER (preview without saving: '
+                    'CHOPPER_EXTRUDER ALLOW_AUTOTUNE=1 DRY_RUN=1)'
+                    % (ext.stepper_section, ext_tmc, ext.autotune_section)
+                )
+                if ext.driver_model:
+                    block = tmc.autotune_carry_over_block(settings, ext.driver_model, ext.stepper_key)
+                    if block:
+                        for b_line in block.splitlines():
+                            lines.append('    ' + b_line)
+            else:
+                lines.append(
+                    '  E [%s]: %s — extruder tuning is available via CHOPPER_EXTRUDER '
+                    '(preview: CHOPPER_EXTRUDER DRY_RUN=1)'
+                    % (ext.stepper_section, ext_tmc)
+                )
+        for extra_ext in layout.extra_extruders:
+            extra_tmc = '[%s]' % extra_ext.tmc_section if extra_ext.tmc_section else 'no TMC driver section'
+            lines.append('  Extra extruder [%s]: %s (CHOPPER_EXTRUDER targets [extruder] only)'
+                         % (extra_ext.stepper_section, extra_tmc))
+    return lines

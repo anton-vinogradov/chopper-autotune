@@ -1264,6 +1264,13 @@ class FrontMoonraker:
     def settings(self) -> dict:
         return self.front.status({'configfile': ['settings']})['configfile']['settings']
 
+    def config_and_settings(self) -> 'tuple[dict, dict]':
+        cf = self.front.status({'configfile': ['config', 'settings']})['configfile']
+        return cf['config'], cf['settings']
+
+    def dual_carriage_status(self) -> 'dict | None':
+        return self.front.status({'dual_carriage': None}).get('dual_carriage')
+
     def accepted_commands(self) -> 'set[str]':
         return set(self.front.status({'gcode': ['commands']})['gcode']['commands'])
 

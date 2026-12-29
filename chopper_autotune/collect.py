@@ -3217,15 +3217,29 @@ def check_resume(manifest: dict, speeds: 'list[int]', accel: float, measure_time
 
 
 def run_collect(args) -> int:
+    from . import groups
     from .moonraker import Moonraker
-    if not args.dry_run:
-        from .review import invalidate
-        invalidate()
     completed = False
     kl = None
+    invalidated_review = False
     try:
-        kl = Klippy(find_socket(args.socket)).connect()
-        code, root = collect(kl, args)
+        try:
+            kl = Klippy(find_socket(args.socket)).connect()
+            loaded_settings = kl.settings()
+            groups.refuse_generic_cartesian_xy(loaded_settings, 'collect')
+        except groups.GenericCartesianMotionBlocked:
+            raise
+        except BaseException:
+            if not args.dry_run:
+                from .review import invalidate
+                invalidate()
+                invalidated_review = True
+            raise
+        if not args.dry_run:
+            from .review import invalidate
+            invalidate()
+            invalidated_review = True
+        code, root = collect(kl, args, settings=loaded_settings)
         if root and not code:
             what_next(kl, Dataset.open(root), Moonraker(args.url))
         completed = bool(root) and code == 0
@@ -3235,7 +3249,7 @@ def run_collect(args) -> int:
         kl_cfg = summary.kl_settings(kl)
         if kl is not None:
             kl.close()
-        if not args.dry_run:
+        if not args.dry_run and invalidated_review:
             summary.refresh_safely(kl_cfg,
                                    settings_source='live' if kl_cfg else 'offline',
                                    only_if_home_exists=not completed)
@@ -3340,14 +3354,18 @@ def extra_moves_on_resume(ds: Dataset, args, plan, done: set, space: tmc.Space,
         tmc.Chopper(r['tbl'], r['toff'], r['hstrt'], r['hend'], r.get('tpfd'))))
 
 
-def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
+def collect(kl: Klippy, args, popup: bool = True, *,
+            settings: 'dict | None' = None) -> 'tuple[int, str | None]':
+    from . import groups
     parameters.check_collect(args)
     args.source = 'csv' if args.csv else 'stream'
     if args.trim is None:
         args.trim = 0.25 if args.csv else 0.1
 
     from .rail import motion_for
-    refuse_multi_motor(kl.settings(), args.axis, rails=True)
+    loaded = settings if settings is not None else kl.settings()
+    groups.refuse_generic_cartesian_xy(loaded, 'collect')
+    refuse_multi_motor(loaded, args.axis, rails=True)
     hw = rail_of(detect_hardware(kl, args.axis))
     motion = motion_for(kl, hw, args)
     print('Driver tmc%s on %s (motor %s), accelerometer %s, kinematics %s, baseline %s'

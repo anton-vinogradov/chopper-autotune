@@ -668,6 +668,34 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _is_readonly_cli(args, argv=()) -> bool:
+    """True when the command only reads data or prints a preview and must never send
+    M118/M117 failure G-code or invalidate pending Save confirmations."""
+    if args is not None:
+        cmd = getattr(args, 'command', None)
+        if getattr(args, 'dry_run', False):
+            return True
+        if cmd in ('status', 'compare', 'simulate'):
+            return True
+        if cmd in ('verify', 'repeatability', 'clean') and getattr(args, 'review', None) is None:
+            return True
+        if cmd == 'analyze' and not (getattr(args, 'apply', False) or getattr(args, 'save', False)):
+            return True
+        if cmd == 'save' and not getattr(args, 'motor', None) and getattr(args, 'review', None) is None:
+            return True
+        return False
+    cmd = argv[0] if argv else ''
+    if cmd in ('status', 'compare', 'simulate', 'repeatability', 'verify', 'clean'):
+        return True
+    for token in argv[1:]:
+        if token == '--dry-run':
+            return True
+        match = re.fullmatch(r'([A-Za-z][A-Za-z0-9_]*)=(.*)', token)
+        if match and match.group(1).lower() == 'dry_run' and match.group(2).lower() in TRUE_VALUES:
+            return True
+    return False
+
+
 def announce_failure(args, message: str):
     """Best-effort last words on the printer display: the tools run detached, so a
     failure that only lands in the log looks like 'nothing starts' at the machine
@@ -677,7 +705,7 @@ def announce_failure(args, message: str):
     error reaches the console directly anyway."""
     if os.environ.get('CHOPPER_SYNC'):
         return
-    if getattr(args, 'command', None) == 'repeatability' and (args.review is None or args.dry_run):
+    if args is not None and _is_readonly_cli(args):
         return
     try:
         from .klippy import Klippy, find_socket
@@ -725,7 +753,7 @@ def main(argv=None) -> int:
         reason = macro_reason(failure.reason, command) if isinstance(failure, BadParameter) \
             else failure.code
         if isinstance(reason, str):
-            if stage or os.environ.get('CHOPPER_SYNC') or command == 'repeatability':
+            if stage or os.environ.get('CHOPPER_SYNC') or _is_readonly_cli(None, argv):
                 _safe_stderr(reason)
             else:
                 announce_failure(None, '%s FAILED: %s' % (command, reason))
@@ -757,7 +785,8 @@ def main(argv=None) -> int:
         from .dataset import format_disk_write_error, is_disk_write_error
         if is_disk_write_error(failure):
             inv_warn = ''
-            if args.command in ('tune', 'collect', 'current', 'extruder', 'save', 'restore'):
+            if (not _is_readonly_cli(args)
+                    and args.command in ('tune', 'collect', 'current', 'extruder', 'save', 'restore')):
                 inv_warn = review.try_invalidate()
                 summary.invalidate_safely()
             reason = format_disk_write_error(

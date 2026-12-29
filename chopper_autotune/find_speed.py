@@ -197,7 +197,9 @@ def write_report(curve: 'list[tuple[int, float]]', peaks: 'list[int]', title: st
 
 
 def run_find_speed(args) -> int:
+    from . import groups
     completed = False
+    blocked_kinematics = False
     kl = Klippy(find_socket(args.socket)).connect()
     try:
         code, peak, loudest = scan(kl, args)
@@ -209,11 +211,14 @@ def run_find_speed(args) -> int:
             tell_next(kl, [no_peak(motor, tune_at(args.axis, loudest))])
         completed = code == 0
         return code
+    except groups.GenericCartesianMotionBlocked:
+        blocked_kinematics = True
+        raise
     finally:
         from . import summary
         kl_cfg = summary.kl_settings(kl)
         kl.close()
-        if not args.dry_run:
+        if not args.dry_run and not blocked_kinematics:
             summary.refresh_safely(kl_cfg, settings_source='live',
                                    only_if_home_exists=not completed)
 
@@ -286,12 +291,15 @@ def _scan_complete(ds: Dataset) -> bool:
 def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | None]':
     """(exit code, the resonance speed to tune at, the speed that vibrates most): None
     for a speed not found, both None for a dry run, an abort or an incomplete scan."""
+    from . import groups
     parameters.check_scan(args)
     args.source = 'csv' if args.csv else 'stream'
     if args.trim is None:
         args.trim = 0.25 if args.csv else 0.1
 
-    refuse_multi_motor(kl.settings(), args.axis, rails=True)
+    loaded_settings = kl.settings()
+    groups.refuse_generic_cartesian_xy(loaded_settings, 'find-speed')
+    refuse_multi_motor(loaded_settings, args.axis, rails=True)
     hw = rail_of(detect_hardware(kl, args.axis))
     motion = motion_for(kl, hw, args)
     print('Driver tmc%s on %s (motor %s), accelerometer %s, kinematics %s, registers %s'

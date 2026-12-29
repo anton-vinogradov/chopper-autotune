@@ -26,10 +26,11 @@ def _require_master_source() -> str:
     pytest.skip(msg)
 
 
-# Carriages (xc, wc, ylc, yrc, zc), steppers (motor_x, motor_w, motor_yl, motor_yr, motor_z),
-# 5x TMC5160, TMC2209 extruder with [autotune_tmc extruder], and [adxl345] follow #246 and
-# #issuecomment-8196000802. MCU pin assignments, travel numbers, and heater PID constants below
-# are synthetic simulator fixture values required by Klipper's config loader (every pin unique).
+# X/Y carriages (xc, wc, ylc, yrc), X/Y/Z steppers (motor_x, motor_w, motor_yl, motor_yr,
+# motor_z), 5x TMC5160, TMC2209 extruder with [autotune_tmc extruder], and [adxl345] follow
+# #246 and #issuecomment-8196000802. The Z carriage section name ([carriage zc]) and motor_z -> zc
+# linkage, MCU pin assignments, travel numbers, and heater PID constants below are synthetic
+# simulator fixture values required by Klipper's config loader (every pin unique).
 VOSTOK9_CFG = textwrap.dedent("""\
     [printer]
     kinematics: generic_cartesian

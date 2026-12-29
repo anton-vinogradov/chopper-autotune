@@ -1060,27 +1060,39 @@ def amps_text(amps: float) -> str:
 
 
 def run_current_tune(args) -> int:
+    from . import groups
     completed = False
+    blocked_kinematics = False
     kl = Klippy(find_socket(args.socket)).connect()
     try:
         code = current_tune(kl, args)
         completed = code == 0
         return code
+    except groups.GenericCartesianMotionBlocked:
+        blocked_kinematics = True
+        raise
     finally:
         from . import summary
         kl_cfg = summary.kl_settings(kl)
         kl.close()
-        if not args.dry_run:
+        if not args.dry_run and not blocked_kinematics:
             summary.refresh_safely(kl_cfg, settings_source='live',
                                    only_if_home_exists=not completed)
 
 
 def current_tune(kl: Klippy, args) -> int:
+    from . import groups
     parameters.check_current(args)
+    motors = ['x', 'y'] if args.axis == 'xy' else [args.axis]
+    try:
+        settings = kl.settings()
+    except BaseException:
+        if not args.dry_run:
+            review.invalidate()
+        raise
+    groups.refuse_generic_cartesian_xy(settings, 'current')
     if not args.dry_run:
         review.invalidate()
-    motors = ['x', 'y'] if args.axis == 'xy' else [args.axis]
-    settings = kl.settings()
     refuse_multi_motor(settings, ''.join(motors))
     hw = {m: detect_hardware(kl, m, accel=False) for m in motors}
     board = hw[motors[0]]
