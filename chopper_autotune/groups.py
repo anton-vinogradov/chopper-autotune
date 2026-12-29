@@ -1,14 +1,13 @@
 """Klipper drive-group, driver-address, travel-bound, and accelerometer-binding discovery.
 
-Models both classic stepper_x/stepper_y (+ AWD stepper_x1..N) kinematics and Klipper's
-generic_cartesian ([carriage ...], [dual_carriage ...], [extra_carriage ...], [stepper ...])
-purely from Klipper configuration relationships — without brand or motor-name heuristics
-and without importing NumPy or sending G-code.
+Models Klipper's generic_cartesian ([carriage ...], [dual_carriage ...], [extra_carriage ...],
+[stepper ...]) purely from Klipper configuration relationships — without brand or motor-name
+heuristics, without importing NumPy, and without sending G-code — and shares classic A/B rail
+helpers with rail.py, collect.py, and analyze.py.
 """
 from __future__ import annotations
 
 from dataclasses import dataclass
-import itertools
 import math
 import re
 from typing import Any, Mapping, Sequence
@@ -29,6 +28,7 @@ RUNNING_OPTIONS = (
 )
 _CARRIAGE_TERM_SPLIT_RE = re.compile(r'[+-]')
 _TMC_SECTION_RE = re.compile(r'^tmc([0-9a-z_]+)\s+(.+)$')
+_PREVIEW_BLOCKER = 'X/Y motion on generic_cartesian is disabled in this release (read-only preview only)'
 
 
 def gear_factor(ratio) -> float:
@@ -43,24 +43,26 @@ def gear_factor(ratio) -> float:
 
 
 def step_option(settings: dict, stepper: str, option: str) -> 'float | None':
-    """How the stepper's section sets this part of its step distance, as one number."""
+    """How the stepper's section sets this part of its step distance, as one number.
+
+    Raises ValueError/TypeError/ZeroDivisionError on malformed values so two invalid
+    entries are never treated as matching None == None.
+    """
     section = settings.get(stepper)
     if not isinstance(section, dict):
         section = {}
     if option == 'gear_ratio':
-        try:
-            return gear_factor(section.get('gear_ratio'))
-        except (TypeError, ValueError, ZeroDivisionError):
-            return None
+        return gear_factor(section.get('gear_ratio'))
     default = 200 if option == 'full_steps_per_rotation' else None
     value = section.get(option, default)
     if value is None:
         return None
-    try:
-        parsed = float(value)
-    except (TypeError, ValueError):
-        return None
-    return parsed if math.isfinite(parsed) else None
+    if isinstance(value, bool):
+        raise ValueError('invalid boolean %s=%r on %s' % (option, value, stepper))
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        raise ValueError('non-finite %s=%r on %s' % (option, value, stepper))
+    return parsed
 
 
 def supported_driver_of(settings: dict, stepper: str) -> 'str | None':
@@ -146,8 +148,9 @@ class DriveGroup:
     config_issues: 'tuple[str, ...]'
     warnings: 'tuple[str, ...]'
     missing_runtime_data: 'tuple[str, ...]'
-    motion_supported: bool
+    motion_supported: 'bool | None'
     motion_blockers: 'tuple[str, ...]'
+    live_modes: 'tuple[tuple[str, str], ...]' = ()
 
     @property
     def coupled_motors(self) -> bool:
@@ -157,7 +160,7 @@ class DriveGroup:
 @dataclass(frozen=True)
 class KinematicsLayout:
     kinematics: str
-    supported_xy_motion: bool
+    supported_xy_motion: 'bool | None'
     xy_groups: 'tuple[DriveGroup, ...]'
     z_groups: 'tuple[DriveGroup, ...]'
     extruder: 'DriverBinding | None'
@@ -176,38 +179,49 @@ def _finite_float(value) -> 'float | None':
     return num if math.isfinite(num) else None
 
 
-def _build_case_map(config_sections: 'Sequence[str] | Mapping[str, Any]') -> 'dict[str, str]':
-    names = list(config_sections.keys()) if isinstance(config_sections, Mapping) else list(config_sections or ())
+def _raw_section_names(config_sections: 'Sequence[str] | Mapping[str, Any]') -> 'list[str]':
+    items = config_sections.keys() if isinstance(config_sections, Mapping) else (config_sections or ())
+    return [raw.strip() for raw in items if isinstance(raw, str) and raw.strip()]
+
+
+def _build_case_map(config_sections: 'Sequence[str] | Mapping[str, Any]'):
+    """Return (case_map, case_conflicts, has_config, exact_case_known)."""
+    names = _raw_section_names(config_sections)
+    variants: 'dict[str, set[str]]' = {}
+    for clean in names:
+        variants.setdefault(clean.lower(), set()).add(clean)
     case_map: 'dict[str, str]' = {}
-    ambiguous: 'set[str]' = set()
-    for raw in names:
-        if not isinstance(raw, str) or not raw.strip():
-            continue
-        clean = raw.strip()
-        low = clean.lower()
-        if low in ambiguous:
-            continue
-        if low in case_map and case_map[low] != clean:
-            del case_map[low]
-            ambiguous.add(low)
+    case_conflicts: 'dict[str, tuple[str, ...]]' = {}
+    for low in sorted(variants):
+        distinct = tuple(sorted(variants[low]))
+        if len(distinct) == 1:
+            case_map[low] = distinct[0]
         else:
-            case_map[low] = clean
-    return case_map
+            case_conflicts[low] = distinct
+    has_config = bool(names)
+    return case_map, case_conflicts, has_config, (has_config and not case_conflicts)
 
 
-def _scan_tmc_index(settings: dict, case_map: 'dict[str, str]', exact_case: bool):
-    """Index all [tmc* <target>] sections and detect duplicates or STEPPER= mux collisions."""
+def _scan_tmc_index(settings: dict, raw_names: 'Sequence[str]',
+                    case_map: 'dict[str, str]',
+                    case_conflicts: 'dict[str, tuple[str, ...]]',
+                    has_config: bool):
+    """Index [tmc* <target>] sections across settings and raw config; flag collisions."""
     by_target: 'dict[str, list[tuple[str, str, str]]]' = {}
     by_mux: 'dict[str, list[str]]' = {}
     orphan_errors: 'list[str]' = []
 
+    seen_headers: 'set[str]' = set()
+    headers: 'list[str]' = []
+    for raw in sorted(set(raw_names)):
+        if _TMC_SECTION_RE.match(raw.lower()):
+            headers.append(raw)
+            seen_headers.add(raw.lower())
     for sec_low in sorted(settings):
-        if not isinstance(sec_low, str):
-            continue
-        match = _TMC_SECTION_RE.match(sec_low)
-        if not match:
-            continue
-        sec_disp = case_map.get(sec_low, sec_low)
+        if isinstance(sec_low, str) and sec_low not in seen_headers and _TMC_SECTION_RE.match(sec_low):
+            headers.append(case_map.get(sec_low, sec_low))
+
+    for sec_disp in headers:
         parts = sec_disp.split()
         if len(parts) < 2:
             continue
@@ -215,24 +229,34 @@ def _scan_tmc_index(settings: dict, case_map: 'dict[str, str]', exact_case: bool
         target_disp = ' '.join(parts[1:])
         target_low = target_disp.lower()
         mux_name = parts[-1]
-        mux_key = mux_name if exact_case else mux_name.lower()
+        mux_key = mux_name if (has_config and not case_conflicts) else mux_name.lower()
         by_target.setdefault(target_low, []).append((sec_disp, model, mux_name))
         by_mux.setdefault(mux_key, []).append(sec_disp)
         if target_low not in settings:
             orphan_errors.append(
                 '[%s] targets missing stepper section [%s]' % (sec_disp, target_disp))
 
-    collisions: 'dict[str, tuple[str, ...]]' = {
+    collisions = {
         mux_key: tuple(secs) for mux_key, secs in by_mux.items() if len(secs) > 1
     }
     return by_target, collisions, orphan_errors
 
 
-def _bind_driver(settings: dict, stepper_low: str, case_map: 'dict[str, str]',
-                 exact_case: bool, tmc_by_target: dict, tmc_collisions: dict,
+def _bind_driver(settings: dict, stepper_low: str,
+                 case_map: 'dict[str, str]',
+                 case_conflicts: 'dict[str, tuple[str, ...]]',
+                 has_config: bool,
+                 tmc_by_target: dict, tmc_collisions: dict,
                  kin_coeffs: 'tuple[tuple[str, float], ...]' = ()) -> DriverBinding:
-    stepper_disp = case_map.get(stepper_low, stepper_low)
+    stepper_conflict = case_conflicts.get(stepper_low)
+    stepper_disp = stepper_low if stepper_conflict else case_map.get(stepper_low, stepper_low)
     issues: 'list[str]' = []
+    if stepper_conflict:
+        issues.append(
+            'ambiguous stepper section case (%s): settings collapse multiple sections, '
+            'so group composition and driver address are not established'
+            % ', '.join('[%s]' % s for s in stepper_conflict))
+
     entries = tmc_by_target.get(stepper_low, ())
     tmc_sec: 'str | None' = None
     model: 'str | None' = None
@@ -242,9 +266,16 @@ def _bind_driver(settings: dict, stepper_low: str, case_map: 'dict[str, str]',
     if not entries:
         issues.append('[%s] has no TMC driver section' % stepper_disp)
     elif len(entries) > 1:
-        tmc_sec, model, mux_name = entries[0]
-        issues.append('[%s] has multiple TMC driver sections (%s)'
-                      % (stepper_disp, ', '.join('[%s]' % e[0] for e in entries)))
+        distinct_lows = {e[0].lower() for e in entries}
+        if len(distinct_lows) == 1 and next(iter(distinct_lows)) in case_conflicts:
+            issues.append(
+                'ambiguous TMC section case (%s): settings collapse multiple sections, '
+                'so exact STEPPER= address is not established'
+                % ', '.join('[%s]' % e[0] for e in entries))
+        else:
+            tmc_sec, model, mux_name = entries[0]
+            issues.append('[%s] has multiple TMC driver sections (%s)'
+                          % (stepper_disp, ', '.join('[%s]' % e[0] for e in entries)))
     else:
         tmc_sec, model, mux_name = entries[0]
         if model in tmc.DRIVERS:
@@ -253,22 +284,30 @@ def _bind_driver(settings: dict, stepper_low: str, case_map: 'dict[str, str]',
             issues.append('[%s] uses unsupported TMC driver model tmc%s' % (tmc_sec, model))
 
     if mux_name is not None:
-        mux_key = mux_name if exact_case else mux_name.lower()
+        mux_key = mux_name if (has_config and not case_conflicts) else mux_name.lower()
         colliding = tmc_collisions.get(mux_key)
         if colliding:
             supported = False
+            mux_name = None
             issues.append(
                 'TMC G-code STEPPER=%s collides across %s'
-                % (mux_name, ', '.join('[%s]' % s for s in colliding)))
+                % (entries[0][2], ', '.join('[%s]' % s for s in colliding)))
+
+    if stepper_conflict:
+        supported = False
+        mux_name = None
 
     auto_low = 'autotune_tmc ' + stepper_low
     auto_sec: 'str | None' = None
     auto_goal = tmc.autotune_goal(settings, stepper_low)
+    if auto_low in case_conflicts:
+        issues.append(
+            'ambiguous autotune section case (%s)'
+            % ', '.join('[%s]' % s for s in case_conflicts[auto_low]))
     if auto_goal is not None:
         auto_sec = case_map.get(auto_low, auto_low)
     elif ' ' in stepper_low:
-        short_low = stepper_low.split()[-1]
-        short_auto = 'autotune_tmc ' + short_low
+        short_auto = 'autotune_tmc ' + stepper_low.split()[-1]
         if short_auto in settings:
             short_disp = case_map.get(short_auto, short_auto)
             issues.append(
@@ -376,13 +415,30 @@ def _read_rail_bounds(settings: dict, rail_low: 'str | None', rail_disp: 'str | 
     )
 
 
-def _is_sensor_section(sec_low: str) -> bool:
-    head = sec_low.split()[:1]
-    return bool(head) and (head[0] in ACCEL_SECTIONS or head[0] == 'beacon')
+def _is_implicit_accel_section(sec_low: str) -> bool:
+    """Only dedicated accelerometer sections count implicitly; [beacon] requires explicit binding."""
+    parts = sec_low.split()
+    return bool(parts) and parts[0] in ACCEL_SECTIONS
 
 
-def _resolve_sensor_for_axis(settings: dict, case_map: 'dict[str, str]', exact_case: bool,
-                             axis: 'str | None', *, multi_carriage_axis: bool = False,
+def _is_explicit_accel_target(settings: dict, name: str) -> bool:
+    """Validate an explicit [resonance_tester] chip name (excluding [beacon model ...])."""
+    low = name.strip().lower()
+    parts = low.split()
+    if not parts or low not in settings:
+        return False
+    if parts[0] in ACCEL_SECTIONS:
+        return True
+    if parts[0] == 'beacon':
+        return low == 'beacon' or (len(parts) == 3 and parts[1] == 'sensor')
+    return False
+
+
+def _resolve_sensor_for_axis(settings: dict, case_map: 'dict[str, str]',
+                             case_conflicts: 'dict[str, tuple[str, ...]]',
+                             has_config: bool,
+                             axis: 'str | None', *,
+                             multi_carriage_axis: bool = False,
                              allow_x_fallback_on_y: bool = False) -> SensorBinding:
     raw_res = settings.get('resonance_tester')
     resonance = raw_res if isinstance(raw_res, dict) else {}
@@ -393,7 +449,7 @@ def _resolve_sensor_for_axis(settings: dict, case_map: 'dict[str, str]', exact_c
 
     sensors_low = sorted(
         name for name in settings
-        if isinstance(name, str) and _is_sensor_section(name)
+        if isinstance(name, str) and _is_implicit_accel_section(name)
     )
     candidates_disp = tuple(case_map.get(s, s) for s in sensors_low)
     chips = [c.strip() for c in opt('accel_chips').split(',') if c.strip()]
@@ -403,29 +459,41 @@ def _resolve_sensor_for_axis(settings: dict, case_map: 'dict[str, str]', exact_c
         return accel_command_chip(settings, sec_name)
 
     if multi_carriage_axis:
-        listed: 'list[str]' = []
-        for entry in (
+        explicit_entries = (
             ([chip_x] if axis == 'x' and chip_x else [])
             + ([chip_y] if axis == 'y' and chip_y else [])
             + chips
             + ([chip] if chip else [])
-            + list(candidates_disp)
-        ):
+        )
+        valid_explicit = [
+            case_map.get(e.lower(), e)
+            for e in explicit_entries
+            if _is_explicit_accel_target(settings, e)
+        ]
+        listed: 'list[str]' = []
+        for entry in (valid_explicit + list(candidates_disp)):
             if entry and entry not in listed:
                 listed.append(entry)
         if not listed:
+            bad = next((e for e in explicit_entries if e), None)
+            reason = (
+                '[resonance_tester] names %r, which is not a configured accelerometer section' % bad
+                if bad else 'no accelerometer configured in [resonance_tester] or sensor sections'
+            )
             return SensorBinding(
                 status='missing', chip_section=None, candidate_sections=(),
-                command_chips=(), case_unconfirmed=False,
-                reason='no accelerometer configured in [resonance_tester] or sensor sections',
+                command_chips=(), case_unconfirmed=False, reason=reason,
             )
         cmds = tuple(dict.fromkeys(cmd_for(s) for s in listed))
+        unconfirmed = (not has_config and any(' ' in s for s in listed)) or any(
+            s.lower() in case_conflicts for s in listed
+        )
         return SensorBinding(
             status='unverified_carriage',
             chip_section=None,
             candidate_sections=tuple(listed),
             command_chips=cmds,
-            case_unconfirmed=(not exact_case and any(' ' in s for s in listed)),
+            case_unconfirmed=unconfirmed,
             reason=('multiple independent carriages share axis %s; Klipper config does not bind '
                     'an accelerometer to a specific carriage' % (axis or '?').upper()),
         )
@@ -441,7 +509,7 @@ def _resolve_sensor_for_axis(settings: dict, case_map: 'dict[str, str]', exact_c
         return SensorBinding(
             status='ambiguous', chip_section=None, candidate_sections=candidates_disp,
             command_chips=cmds,
-            case_unconfirmed=(not exact_case and any(' ' in s for s in candidates_disp)),
+            case_unconfirmed=(not has_config and any(' ' in s for s in candidates_disp)),
             reason='cannot select a single axis accelerometer for this group',
         )
 
@@ -476,14 +544,14 @@ def _resolve_sensor_for_axis(settings: dict, case_map: 'dict[str, str]', exact_c
             from_resonance_tester = True
         elif len(sensors_low) == 1:
             selected = case_map.get(sensors_low[0], sensors_low[0])
-            if not exact_case and len(sensors_low[0].split()) > 1:
+            if not has_config and len(sensors_low[0].split()) > 1:
                 case_unconfirmed = True
         elif len(sensors_low) > 1:
             cmds = tuple(dict.fromkeys(cmd_for(s) for s in candidates_disp))
             return SensorBinding(
                 status='ambiguous', chip_section=None, candidate_sections=candidates_disp,
                 command_chips=cmds,
-                case_unconfirmed=(not exact_case and any(' ' in s for s in candidates_disp)),
+                case_unconfirmed=(not has_config and any(' ' in s for s in candidates_disp)),
                 reason='several accelerometer sections configured; set [resonance_tester] accel_chip',
             )
         else:
@@ -494,7 +562,7 @@ def _resolve_sensor_for_axis(settings: dict, case_map: 'dict[str, str]', exact_c
             )
 
     sel_low = selected.lower()
-    if from_resonance_tester and (sel_low not in settings or not _is_sensor_section(sel_low)):
+    if from_resonance_tester and not _is_explicit_accel_target(settings, selected):
         return SensorBinding(
             status='missing',
             chip_section=None,
@@ -503,14 +571,23 @@ def _resolve_sensor_for_axis(settings: dict, case_map: 'dict[str, str]', exact_c
             case_unconfirmed=False,
             reason='[resonance_tester] names %r, which is not a configured accelerometer section' % selected,
         )
+    if sel_low in case_conflicts:
+        return SensorBinding(
+            status='ambiguous',
+            chip_section=None,
+            candidate_sections=case_conflicts[sel_low],
+            command_chips=(),
+            case_unconfirmed=True,
+            reason='conflicting sensor section case (%s)'
+            % ', '.join('[%s]' % s for s in case_conflicts[sel_low]),
+        )
     if sel_low in case_map:
         selected = case_map[sel_low]
-    cmd = cmd_for(selected)
     return SensorBinding(
         status='config_only',
         chip_section=selected,
         candidate_sections=(selected,),
-        command_chips=(cmd,),
+        command_chips=(cmd_for(selected),),
         case_unconfirmed=case_unconfirmed,
         reason='configured as %s (live readings not queried)' % selected,
     )
@@ -525,6 +602,22 @@ def _check_coupled_drivers(settings: dict, drivers: 'Sequence[DriverBinding]',
         for item in drv.issues:
             if item not in issues:
                 issues.append(item)
+
+    for opt in STEP_OPTIONS:
+        vals: 'dict[str, float | None]' = {}
+        opt_failed = False
+        for drv in drivers:
+            try:
+                vals[drv.stepper_section] = step_option(settings, drv.stepper_key, opt)
+            except (TypeError, ValueError, ZeroDivisionError):
+                raw_val = (settings.get(drv.stepper_key) or {}).get(opt)
+                issues.append('[%s] has invalid %s=%r' % (drv.stepper_section, opt, raw_val))
+                opt_failed = True
+        if len(drivers) > 1 and not opt_failed and len(set(vals.values())) > 1:
+            issues.append(
+                'coupled motors differ in %s (%s)'
+                % (opt, ', '.join(
+                    '%s=%s' % (s, 'unset' if v is None else '%g' % v) for s, v in vals.items())))
 
     if len(drivers) <= 1:
         return issues, warnings
@@ -541,14 +634,6 @@ def _check_coupled_drivers(settings: dict, drivers: 'Sequence[DriverBinding]',
             'klipper_tmc_autotune manages only part of the coupled group (%s of %s)'
             % (', '.join(managed), ', '.join(d.stepper_section for d in drivers)))
 
-    for opt in STEP_OPTIONS:
-        vals = {drv.stepper_section: step_option(settings, drv.stepper_key, opt) for drv in drivers}
-        if len(set(vals.values())) > 1:
-            issues.append(
-                'coupled motors differ in %s (%s)'
-                % (opt, ', '.join(
-                    '%s=%s' % (s, 'unset' if v is None else '%g' % v) for s, v in vals.items())))
-
     if axis_coeffs and len(axis_coeffs) > 1:
         distinct = {round(val, 9) for val in axis_coeffs.values()}
         if len(distinct) > 1:
@@ -563,11 +648,11 @@ def _check_coupled_drivers(settings: dict, drivers: 'Sequence[DriverBinding]',
     }
     if len(tmc_secs) == len(drivers):
         for opt in RUNNING_OPTIONS:
-            vals = {s: (sec or {}).get(opt) for s, sec in tmc_secs.items()}
-            if len(set(map(str, vals.values()))) > 1:
+            r_vals = {s: (sec or {}).get(opt) for s, sec in tmc_secs.items()}
+            if len(set(map(str, r_vals.values()))) > 1:
                 warnings.append(
                     'coupled drivers differ in %s (%s)'
-                    % (opt, ', '.join('%s=%s' % (s, v) for s, v in vals.items())))
+                    % (opt, ', '.join('%s=%s' % (s, v) for s, v in r_vals.items())))
 
     return issues, warnings
 
@@ -644,50 +729,6 @@ def parse_klipper_carriages_expr(expr: Any, carriages_lookup: 'Mapping[str, dict
     return parsed, errors
 
 
-def _det3(m: 'list[list[float]]') -> float:
-    return (
-        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
-        - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
-    )
-
-
-def _check_independent_axes_rank(root_rails: 'dict[str, dict]',
-                                 stepper_entries: 'Sequence[dict]') -> 'list[str]':
-    """Mirror GenericCartesianKinematics._check_kinematics across active IDEX combinations."""
-    rails_by_axis: 'dict[str, list[str]]' = {'x': [], 'y': [], 'z': []}
-    for r_key, r_info in root_rails.items():
-        ax = r_info.get('axis')
-        if ax in rails_by_axis:
-            rails_by_axis[ax].append(r_key)
-    if any(not rails_by_axis[ax] for ax in VALID_AXES) or not stepper_entries:
-        return []
-
-    choices_per_axis = [rails_by_axis[ax] for ax in VALID_AXES]
-    errors: 'list[str]' = []
-    for active_x, active_y, active_z in itertools.product(*choices_per_axis):
-        active_set = {active_x, active_y, active_z}
-        rows: 'list[list[float]]' = []
-        for st in stepper_entries:
-            vec = [0.0, 0.0, 0.0]
-            for r_key, axis, coeff in st['root_terms']:
-                if axis in VALID_AXES:
-                    scale = 1.0 if r_key in active_set else 0.0
-                    vec[VALID_AXES.index(axis)] += coeff * scale
-            rows.append(vec)
-        mtm = [[0.0, 0.0, 0.0] for _ in range(3)]
-        for row in rows:
-            for i in range(3):
-                for j in range(3):
-                    mtm[i][j] += row[i] * row[j]
-        if abs(_det3(mtm)) <= 1e-9:
-            combo = ', '.join(root_rails[k]['name'] for k in (active_x, active_y, active_z))
-            errors.append(
-                'stepper carriages do not allow independent X/Y/Z motion when (%s) are active'
-                % combo)
-    return errors
-
-
 def _printer_limit_issues(settings: dict) -> 'tuple[bool, list[str]]':
     printer = settings.get('printer')
     if not isinstance(printer, dict):
@@ -700,12 +741,14 @@ def _printer_limit_issues(settings: dict) -> 'tuple[bool, list[str]]':
     return not issues, issues
 
 
-def _extruder_bindings(settings: dict, case_map: 'dict[str, str]', exact_case: bool,
+def _extruder_bindings(settings: dict, case_map: 'dict[str, str]',
+                       case_conflicts: 'dict[str, tuple[str, ...]]',
+                       has_config: bool,
                        tmc_by_target: dict, tmc_collisions: dict):
     primary = None
     if 'extruder' in settings or 'extruder' in tmc_by_target:
-        primary = _bind_driver(settings, 'extruder', case_map, exact_case,
-                               tmc_by_target, tmc_collisions)
+        primary = _bind_driver(settings, 'extruder', case_map, case_conflicts,
+                               has_config, tmc_by_target, tmc_collisions)
     extras = []
     all_keys = sorted(
         {s for s in settings if isinstance(s, str)}
@@ -713,49 +756,61 @@ def _extruder_bindings(settings: dict, case_map: 'dict[str, str]', exact_case: b
     )
     for sec_low in all_keys:
         if re.fullmatch(r'extruder[1-9][0-9]*', sec_low) or sec_low.startswith('extruder_stepper '):
-            extras.append(_bind_driver(settings, sec_low, case_map, exact_case,
-                                       tmc_by_target, tmc_collisions))
+            extras.append(_bind_driver(settings, sec_low, case_map, case_conflicts,
+                                       has_config, tmc_by_target, tmc_collisions))
     return primary, tuple(extras)
 
 
-def _live_dc_modes(live_status: 'dict | None') -> 'dict[str, str]':
+def _extract_live_dc(live_status: 'dict | None') -> 'tuple[dict[str, str], tuple[str | None, str | None]]':
+    """Read both dual_carriage['carriages'] and top-level carriage_0 / carriage_1 keys."""
     if not isinstance(live_status, dict):
-        return {}
+        return {}, (None, None)
     dc = live_status.get('dual_carriage')
     if not isinstance(dc, dict):
-        return {}
+        return {}, (None, None)
     carriages = dc.get('carriages')
-    if not isinstance(carriages, dict):
-        return {}
-    return {
-        str(k): str(v).strip().upper()
-        for k, v in carriages.items()
-        if isinstance(k, str) and isinstance(v, str) and v.strip()
-    }
+    named = (
+        {
+            str(k): str(v).strip().upper()
+            for k, v in carriages.items()
+            if isinstance(k, str) and isinstance(v, str) and v.strip()
+        }
+        if isinstance(carriages, dict) else {}
+    )
+    c0 = dc.get('carriage_0')
+    c1 = dc.get('carriage_1')
+    idx0 = c0.strip().upper() if isinstance(c0, str) and c0.strip() else None
+    idx1 = c1.strip().upper() if isinstance(c1, str) and c1.strip() else None
+    return named, (idx0, idx1)
 
 
-def _lookup_live_mode(live_modes: 'dict[str, str]', rail_disp: str, short_name: str) -> 'str | None':
-    if not live_modes:
-        return None
+def _lookup_live_mode(named_modes: 'dict[str, str]', rail_disp: str, short_name: str,
+                      fallback_mode: 'str | None' = None) -> 'str | None':
     for candidate in (rail_disp, short_name):
-        if candidate in live_modes:
-            return live_modes[candidate]
+        if candidate in named_modes:
+            return named_modes[candidate]
     low_targets = {rail_disp.lower(), short_name.lower()}
-    for k, mode in live_modes.items():
+    for k, mode in named_modes.items():
         if k.lower() in low_targets:
             return mode
-    return None
+    return fallback_mode
 
 
-def _inspect_generic_cartesian(settings: dict, case_map: 'dict[str, str]', exact_case: bool,
-                               tmc_by_target: dict, tmc_collisions: dict,
-                               orphan_tmc_errors: 'list[str]',
-                               live_status: 'dict | None') -> KinematicsLayout:
-    config_errors: 'list[str]' = list(orphan_tmc_errors)
-    limits_ok, limit_issues = _printer_limit_issues(settings)
-    config_errors.extend(limit_issues)
+def _rail_sort_key(root_rails: 'Mapping[str, dict]', r_key: str):
+    info = root_rails[r_key]
+    ax_ord = VALID_AXES.index(info['axis']) if info['axis'] in VALID_AXES else 9
+    kind_ord = 0 if info['kind'] == 'carriage' else 1
+    return (ax_ord, kind_ord, info['name'].lower(), info['name'])
 
-    # 1. Primary carriages: [carriage <name>]
+
+def _parse_generic_carriages(settings: dict,
+                             case_map: 'dict[str, str]',
+                             case_conflicts: 'dict[str, tuple[str, ...]]',
+                             exact_case: bool,
+                             limits_ok: bool,
+                             limit_issues: 'Sequence[str]'):
+    """Parse [carriage ...], [dual_carriage ...], and [extra_carriage ...] definitions."""
+    config_errors: 'list[str]' = []
     primary_rails: 'dict[str, dict]' = {}
     carriages_lookup: 'dict[str, dict]' = {}
     primary_by_axis: 'dict[str, list[str]]' = {'x': [], 'y': [], 'z': []}
@@ -763,7 +818,7 @@ def _inspect_generic_cartesian(settings: dict, case_map: 'dict[str, str]', exact
     for sec_low in sorted(settings):
         if not isinstance(sec_low, str) or not sec_low.startswith('carriage '):
             continue
-        sec_disp = case_map.get(sec_low, sec_low)
+        sec_disp = sec_low if sec_low in case_conflicts else case_map.get(sec_low, sec_low)
         tokens = sec_disp.split()
         if len(tokens) != 2:
             config_errors.append('[%s] must be named [carriage <name>] without spaces in <name>' % sec_disp)
@@ -775,16 +830,16 @@ def _inspect_generic_cartesian(settings: dict, case_map: 'dict[str, str]', exact
         raw_axis = opts.get('axis')
         axis: 'str | None' = None
         if raw_axis is None:
-            check_name = short if exact_case else short.lower()
-            if check_name in VALID_AXES:
-                axis = check_name
+            cand = short if exact_case else short.lower()
+            if cand in VALID_AXES:
+                axis = cand
             else:
                 config_errors.append('[%s] is missing required option axis (x, y or z)' % sec_disp)
         else:
-            ax_text = str(raw_axis).strip()
-            ax_norm = ax_text if exact_case else ax_text.lower()
-            if ax_norm in VALID_AXES:
-                axis = ax_norm
+            cand = str(raw_axis).strip()
+            cand = cand if exact_case else cand.lower()
+            if cand in VALID_AXES:
+                axis = cand
             else:
                 config_errors.append('[%s] has invalid axis=%r (expected x, y or z)' % (sec_disp, raw_axis))
 
@@ -796,20 +851,24 @@ def _inspect_generic_cartesian(settings: dict, case_map: 'dict[str, str]', exact
             is_dual=False, require_endstop=True,
             printer_limits_ok=limits_ok, printer_limit_issues=limit_issues,
         )
+        sec_issues = (
+            ('ambiguous carriage section case (%s)'
+             % ', '.join('[%s]' % s for s in case_conflicts[sec_low]),)
+            if sec_low in case_conflicts else ()
+        )
         info = {
-            'key': key,
-            'name': short,
-            'kind': 'carriage',
-            'section_low': sec_low,
-            'section_disp': sec_disp,
-            'axis': axis,
-            'root_key': key,
-            'primary_key': None,
-            'bounds': bounds,
-            'extra_names': [],
+            'key': key, 'name': short, 'kind': 'carriage',
+            'section_low': sec_low, 'section_disp': sec_disp,
+            'axis': axis, 'root_key': key, 'primary_key': None,
+            'bounds': bounds, 'extra_names': [], 'section_issues': list(sec_issues),
         }
         primary_rails[key] = info
         carriages_lookup[key] = info
+        if sec_low in case_conflicts:
+            for variant in case_conflicts[sec_low]:
+                v_parts = variant.split()
+                if len(v_parts) == 2:
+                    carriages_lookup.setdefault(v_parts[-1] if exact_case else v_parts[-1].lower(), info)
         if axis in primary_by_axis:
             primary_by_axis[axis].append(short)
 
@@ -821,13 +880,12 @@ def _inspect_generic_cartesian(settings: dict, case_map: 'dict[str, str]', exact
         elif not found:
             config_errors.append('no primary [carriage ...] defined for axis %r' % ax)
 
-    # 2. Dual carriages: [dual_carriage <name>]
     dual_rails: 'dict[str, dict]' = {}
     dual_raw_entries: 'list[tuple[str, str, str, str, dict]]' = []
     for sec_low in sorted(settings):
         if not isinstance(sec_low, str) or not sec_low.startswith('dual_carriage '):
             continue
-        sec_disp = case_map.get(sec_low, sec_low)
+        sec_disp = sec_low if sec_low in case_conflicts else case_map.get(sec_low, sec_low)
         tokens = sec_disp.split()
         if len(tokens) != 2:
             config_errors.append('[%s] must be named [dual_carriage <name>] without spaces in <name>'
@@ -840,29 +898,33 @@ def _inspect_generic_cartesian(settings: dict, case_map: 'dict[str, str]', exact
             config_errors.append('redefinition of carriage %r in [%s]' % (short, sec_disp))
             continue
         opts = settings.get(sec_low) if isinstance(settings.get(sec_low), dict) else {}
+        sec_issues = (
+            ['ambiguous carriage section case (%s)'
+             % ', '.join('[%s]' % s for s in case_conflicts[sec_low])]
+            if sec_low in case_conflicts else []
+        )
         info = {
-            'key': key,
-            'name': short,
-            'kind': 'dual_carriage',
-            'section_low': sec_low,
-            'section_disp': sec_disp,
-            'axis': None,
-            'root_key': key,
-            'primary_key': None,
-            'bounds': None,
-            'extra_names': [],
+            'key': key, 'name': short, 'kind': 'dual_carriage',
+            'section_low': sec_low, 'section_disp': sec_disp,
+            'axis': None, 'root_key': key, 'primary_key': None,
+            'bounds': None, 'extra_names': [], 'section_issues': sec_issues,
         }
         dual_rails[key] = info
         carriages_lookup[key] = info
+        if sec_low in case_conflicts:
+            for variant in case_conflicts[sec_low]:
+                v_parts = variant.split()
+                if len(v_parts) == 2:
+                    carriages_lookup.setdefault(v_parts[-1] if exact_case else v_parts[-1].lower(), info)
         dual_raw_entries.append((key, short, sec_low, sec_disp, opts))
 
     dual_count_by_primary: 'dict[str, list[str]]' = {}
-    for key, short, sec_low, sec_disp, opts in dual_raw_entries:
+    for key, short, _sec_low, sec_disp, opts in dual_raw_entries:
         raw_primary = opts.get('primary_carriage')
         raw_axis = opts.get('axis')
         primary_key: 'str | None' = None
         primary_info: 'dict | None' = None
-        axis: 'str | None' = None
+        axis = None
 
         if raw_primary is not None and str(raw_primary).strip():
             p_text = str(raw_primary).strip()
@@ -872,7 +934,7 @@ def _inspect_generic_cartesian(settings: dict, case_map: 'dict[str, str]', exact
                 config_errors.append(
                     '[%s] primary_carriage=%r does not reference a defined carriage'
                     % (sec_disp, raw_primary))
-            elif p_info['kind'] == 'dual_carriage' and opts.get('primary_carriage') and (
+            elif p_info['kind'] == 'dual_carriage' and (
                 (settings.get(p_info['section_low']) or {}).get('primary_carriage')
             ):
                 config_errors.append(
@@ -891,8 +953,8 @@ def _inspect_generic_cartesian(settings: dict, case_map: 'dict[str, str]', exact
                             p_axis = cand_ax
                 dual_count_by_primary.setdefault(primary_key, []).append(short)
                 if raw_axis is not None and str(raw_axis).strip():
-                    ax_text = str(raw_axis).strip()
-                    ax_norm = ax_text if exact_case else ax_text.lower()
+                    ax_norm = str(raw_axis).strip()
+                    ax_norm = ax_norm if exact_case else ax_norm.lower()
                     if p_axis and ax_norm != p_axis:
                         config_errors.append(
                             '[%s] axis=%r mismatches primary_carriage %r (axis=%s)'
@@ -904,8 +966,8 @@ def _inspect_generic_cartesian(settings: dict, case_map: 'dict[str, str]', exact
             if raw_axis is None or not str(raw_axis).strip():
                 config_errors.append('[%s] requires primary_carriage or axis' % sec_disp)
             else:
-                ax_text = str(raw_axis).strip()
-                ax_norm = ax_text if exact_case else ax_text.lower()
+                ax_norm = str(raw_axis).strip()
+                ax_norm = ax_norm if exact_case else ax_norm.lower()
                 if ax_norm in VALID_AXES:
                     axis = ax_norm
                 else:
@@ -942,13 +1004,12 @@ def _inspect_generic_cartesian(settings: dict, case_map: 'dict[str, str]', exact
 
     root_rails: 'dict[str, dict]' = {**primary_rails, **dual_rails}
 
-    # 3. Extra carriages: [extra_carriage <name>] (must target a primary or dual carriage, never extra_carriage)
-    extra_entries: 'list[tuple[str, str, str, dict]]' = []
+    extra_entries: 'list[tuple[str, str, str, str, dict]]' = []
     extra_keys: 'set[str]' = set()
     for sec_low in sorted(settings):
         if not isinstance(sec_low, str) or not sec_low.startswith('extra_carriage '):
             continue
-        sec_disp = case_map.get(sec_low, sec_low)
+        sec_disp = sec_low if sec_low in case_conflicts else case_map.get(sec_low, sec_low)
         tokens = sec_disp.split()
         if len(tokens) != 2:
             config_errors.append('[%s] must be named [extra_carriage <name>] without spaces in <name>'
@@ -958,10 +1019,10 @@ def _inspect_generic_cartesian(settings: dict, case_map: 'dict[str, str]', exact
         short = tokens[-1]
         key = short if exact_case else short.lower()
         opts = settings.get(sec_low) if isinstance(settings.get(sec_low), dict) else {}
-        extra_entries.append((key, short, sec_disp, opts))
+        extra_entries.append((key, short, sec_low, sec_disp, opts))
         extra_keys.add(key)
 
-    for key, short, sec_disp, opts in extra_entries:
+    for key, short, sec_low, sec_disp, opts in extra_entries:
         if key in carriages_lookup:
             config_errors.append('redefinition of carriage %r in [%s]' % (short, sec_disp))
             continue
@@ -971,8 +1032,8 @@ def _inspect_generic_cartesian(settings: dict, case_map: 'dict[str, str]', exact
         if raw_primary is None or not str(raw_primary).strip():
             config_errors.append('[%s] is missing required primary_carriage' % sec_disp)
             continue
-        p_text = str(raw_primary).strip()
-        p_lookup = p_text if exact_case else p_text.lower()
+        p_lookup = str(raw_primary).strip()
+        p_lookup = p_lookup if exact_case else p_lookup.lower()
         target_root = root_rails.get(p_lookup)
         if target_root is None:
             if p_lookup in extra_keys:
@@ -984,37 +1045,110 @@ def _inspect_generic_cartesian(settings: dict, case_map: 'dict[str, str]', exact
                     '[%s] primary_carriage=%r is not a defined carriage or dual_carriage'
                     % (sec_disp, raw_primary))
             continue
+        if sec_low in case_conflicts:
+            target_root['section_issues'].append(
+                'ambiguous extra_carriage section case (%s)'
+                % ', '.join('[%s]' % s for s in case_conflicts[sec_low]))
         target_root['extra_names'].append(short)
         carriages_lookup[key] = {
-            'key': key,
-            'name': short,
-            'kind': 'extra_carriage',
-            'section_low': sec_disp.lower(),
-            'section_disp': sec_disp,
-            'axis': target_root['axis'],
-            'root_key': target_root['key'],
-            'primary_key': target_root['key'],
-            'bounds': target_root['bounds'],
+            'key': key, 'name': short, 'kind': 'extra_carriage',
+            'section_low': sec_low, 'section_disp': sec_disp,
+            'axis': target_root['axis'], 'root_key': target_root['key'],
+            'primary_key': target_root['key'], 'bounds': target_root['bounds'],
         }
+        if sec_low in case_conflicts:
+            for variant in case_conflicts[sec_low]:
+                v_parts = variant.split()
+                if len(v_parts) == 2:
+                    carriages_lookup.setdefault(
+                        v_parts[-1] if exact_case else v_parts[-1].lower(),
+                        carriages_lookup[key],
+                    )
 
-    # 4. Steppers: [stepper <name>] (including orphaned [tmc* stepper <name>] targets)
+    return primary_rails, dual_rails, root_rails, carriages_lookup, config_errors
+
+
+def _parse_generic_steppers(settings: dict,
+                            raw_config: 'Mapping[str, Any] | None',
+                            root_rails: 'Mapping[str, dict]',
+                            carriages_lookup: 'Mapping[str, dict]',
+                            case_map: 'dict[str, str]',
+                            case_conflicts: 'dict[str, tuple[str, ...]]',
+                            has_config: bool,
+                            exact_case: bool,
+                            tmc_by_target: dict,
+                            tmc_collisions: dict,
+                            limits_ok: bool,
+                            limit_issues: 'Sequence[str]'):
+    """Bind all [stepper ...] and orphaned [tmc* stepper ...] entries to carriages."""
     referenced_carriages: 'set[str]' = set()
     stepper_entries: 'list[dict]' = []
     unresolved_groups: 'list[DriveGroup]' = []
+    config_errors: 'list[str]' = []
+
     all_stepper_keys = sorted(
         {s for s in settings if isinstance(s, str) and s.startswith('stepper ')}
         | {t for t in tmc_by_target if t.startswith('stepper ')}
     )
+    empty_sensor = _resolve_sensor_for_axis(
+        settings, case_map, case_conflicts, has_config, None)
+    empty_bounds = _read_rail_bounds(
+        settings, None, None, printer_limits_ok=limits_ok, printer_limit_issues=limit_issues)
 
     for sec_low in all_stepper_keys:
-        if sec_low in case_map:
+        if sec_low in case_conflicts:
+            sec_disp = sec_low
+        elif sec_low in case_map:
             sec_disp = case_map[sec_low]
         elif sec_low in tmc_by_target:
             sec_disp = ' '.join(tmc_by_target[sec_low][0][0].split()[1:])
         else:
             sec_disp = sec_low
+
+        variant_exprs: 'list[tuple[str, Any]]' = []
+        if sec_low in case_conflicts and isinstance(raw_config, Mapping):
+            for v_name in case_conflicts[sec_low]:
+                v_sec = raw_config.get(v_name)
+                if isinstance(v_sec, Mapping):
+                    v_expr = next((v_sec[k] for k in v_sec if str(k).lower() == 'carriages'), None)
+                    variant_exprs.append((v_name, v_expr))
+
         if sec_low not in settings:
-            parsed_terms, expr_errors = [], ['missing [%s] stepper section (carriages linkage unknown)' % sec_disp]
+            parsed_terms, expr_errors = [], [
+                'missing [%s] stepper section (carriages linkage unknown)' % sec_disp,
+            ]
+        elif len(variant_exprs) > 1:
+            parsed_by_variant = []
+            expr_errors = []
+            for v_name, v_expr in variant_exprs:
+                v_terms, v_errs = parse_klipper_carriages_expr(
+                    v_expr, carriages_lookup, exact_case=exact_case)
+                for err in v_errs:
+                    config_errors.append('[%s] %s' % (v_name, err))
+                    expr_errors.append(err)
+                for c_name, _ in v_terms:
+                    referenced_carriages.add(c_name if exact_case else c_name.lower())
+                parsed_by_variant.append((v_name, v_terms))
+            distinct_targets = {
+                tuple((c_name, round(c_val, 9)) for c_name, c_val in v_terms)
+                for _, v_terms in parsed_by_variant
+            }
+            if len(distinct_targets) > 1:
+                conflict_msg = (
+                    'conflicting carriages across case-colliding sections (%s)'
+                    % ', '.join('[%s]' % v_name for v_name, _ in parsed_by_variant)
+                )
+                expr_errors.append(conflict_msg)
+                config_errors.append(conflict_msg)
+                for _, v_terms in parsed_by_variant:
+                    for c_name, _ in v_terms:
+                        c_meta = carriages_lookup[c_name if exact_case else c_name.lower()]
+                        r_target = root_rails.get(c_meta['root_key'])
+                        if r_target is not None and conflict_msg not in r_target['section_issues']:
+                            r_target['section_issues'].append(conflict_msg)
+                parsed_terms = []
+            else:
+                parsed_terms = parsed_by_variant[0][1]
         else:
             opts = settings.get(sec_low) if isinstance(settings.get(sec_low), dict) else {}
             parsed_terms, expr_errors = parse_klipper_carriages_expr(
@@ -1023,16 +1157,16 @@ def _inspect_generic_cartesian(settings: dict, case_map: 'dict[str, str]', exact
                 config_errors.append('[%s] %s' % (sec_disp, err))
 
         binding = _bind_driver(
-            settings, sec_low, case_map, exact_case,
-            tmc_by_target, tmc_collisions,
-            kin_coeffs=tuple(parsed_terms),
+            settings, sec_low, case_map, case_conflicts, has_config,
+            tmc_by_target, tmc_collisions, kin_coeffs=tuple(parsed_terms),
         )
         for c_name, _ in parsed_terms:
-            c_key = c_name if exact_case else c_name.lower()
-            referenced_carriages.add(c_key)
+            referenced_carriages.add(c_name if exact_case else c_name.lower())
 
         if not parsed_terms or expr_errors:
-            issues = tuple(['[%s] %s' % (sec_disp, e) for e in expr_errors] + list(binding.issues))
+            issues = tuple(dict.fromkeys(
+                ['[%s] %s' % (sec_disp, e) for e in expr_errors] + list(binding.issues)
+            ))
             unresolved_groups.append(DriveGroup(
                 group_key='unresolved:' + sec_disp,
                 label=None,
@@ -1042,28 +1176,25 @@ def _inspect_generic_cartesian(settings: dict, case_map: 'dict[str, str]', exact
                 root_carriage=None,
                 peer_carriages=(),
                 drivers=(binding,),
-                travel=_read_rail_bounds(settings, None, None,
-                                         printer_limits_ok=limits_ok,
-                                         printer_limit_issues=limit_issues),
-                sensor=_resolve_sensor_for_axis(settings, case_map, exact_case, None),
+                travel=empty_bounds,
+                sensor=empty_sensor,
                 live_carriage_mode=None,
                 live_peer_modes=(),
                 config_issues=issues,
                 warnings=(),
                 missing_runtime_data=('valid carriages binding required before axis/sensor resolution',),
                 motion_supported=False,
-                motion_blockers=('generic_cartesian X/Y motion is disabled', *issues),
+                motion_blockers=(_PREVIEW_BLOCKER, *issues),
+                live_modes=(),
             ))
             continue
 
         root_terms = []
         for c_name, coeff in parsed_terms:
-            c_key = c_name if exact_case else c_name.lower()
-            c_meta = carriages_lookup[c_key]
+            c_meta = carriages_lookup[c_name if exact_case else c_name.lower()]
             root_terms.append((c_meta['root_key'], c_meta['axis'], coeff))
         stepper_entries.append({
             'binding': binding,
-            'parsed_terms': parsed_terms,
             'root_terms': root_terms,
             'root_keys': tuple(dict.fromkeys(r_key for r_key, _, _ in root_terms)),
         })
@@ -1077,10 +1208,301 @@ def _inspect_generic_cartesian(settings: dict, case_map: 'dict[str, str]', exact
             'carriage(s) %s must be referenced by at least one [stepper ...] section'
             % ', '.join(unreferenced))
 
-    if not config_errors:
-        config_errors.extend(_check_independent_axes_rank(root_rails, stepper_entries))
+    return stepper_entries, referenced_carriages, unresolved_groups, config_errors
 
-    # Warn if legacy [stepper_x] / [stepper_y] exist alongside generic_cartesian.
+
+def _connected_rail_components(root_rails: 'Mapping[str, dict]',
+                               stepper_entries: 'Sequence[dict]'):
+    """Find connected (rails, steppers) components in deterministic axis/name order."""
+    rail_to_steppers: 'dict[str, list[int]]' = {r_key: [] for r_key in root_rails}
+    for idx, st in enumerate(stepper_entries):
+        for r_key in st['root_keys']:
+            rail_to_steppers.setdefault(r_key, []).append(idx)
+
+    visited_rails: 'set[str]' = set()
+    visited_steppers: 'set[int]' = set()
+    components: 'list[tuple[list[str], list[int]]]' = []
+    sort_key = lambda rk: _rail_sort_key(root_rails, rk)
+
+    for start_rail in sorted(root_rails, key=sort_key):
+        if start_rail in visited_rails or not rail_to_steppers.get(start_rail):
+            continue
+        comp_rails: 'list[str]' = []
+        comp_steppers: 'list[int]' = []
+        queue = [start_rail]
+        visited_rails.add(start_rail)
+        while queue:
+            rk = queue.pop(0)
+            comp_rails.append(rk)
+            for s_idx in rail_to_steppers.get(rk, ()):
+                if s_idx not in visited_steppers:
+                    visited_steppers.add(s_idx)
+                    comp_steppers.append(s_idx)
+                    for other_rk in stepper_entries[s_idx]['root_keys']:
+                        if other_rk not in visited_rails:
+                            visited_rails.add(other_rk)
+                            queue.append(other_rk)
+        comp_rails.sort(key=sort_key)
+        comp_steppers.sort(key=lambda i: (
+            stepper_entries[i]['binding'].stepper_section.lower(),
+            stepper_entries[i]['binding'].stepper_section,
+        ))
+        components.append((comp_rails, comp_steppers))
+    return components
+
+
+def _collect_component_live_modes(comp_rails: 'Sequence[str]',
+                                  axes: 'Sequence[str]',
+                                  root_rails: 'Mapping[str, dict]',
+                                  roots_by_axis: 'Mapping[str, Sequence[str]]',
+                                  named_modes: 'dict[str, str]',
+                                  fallback_by_key: 'Mapping[str, str | None]'):
+    """Collect named live dual_carriage modes and COPY/MIRROR warnings for any group."""
+    sort_key = lambda rk: _rail_sort_key(root_rails, rk)
+    own_modes: 'list[tuple[str, str]]' = []
+    for rk in comp_rails:
+        r_info = root_rails[rk]
+        mode = _lookup_live_mode(
+            named_modes, r_info['section_disp'], r_info['name'], fallback_by_key.get(rk))
+        if mode is not None:
+            own_modes.append((r_info['name'], mode))
+
+    comp_set = set(comp_rails)
+    peer_modes: 'list[tuple[str, str]]' = []
+    for ax in axes:
+        for pk in sorted(roots_by_axis.get(ax, ()), key=sort_key):
+            if pk in comp_set:
+                continue
+            p_info = root_rails[pk]
+            p_mode = _lookup_live_mode(
+                named_modes, p_info['section_disp'], p_info['name'], fallback_by_key.get(pk))
+            if p_mode is not None:
+                peer_modes.append((p_info['name'], p_mode))
+
+    all_modes = tuple(own_modes + peer_modes)
+    copy_mirror_notes = [
+        'dual_carriage %s is in %s mode (couples carriages on G1 moves)' % (c_name, c_mode)
+        for c_name, c_mode in all_modes
+        if c_mode in ('COPY', 'MIRROR')
+    ]
+    return own_modes, peer_modes, all_modes, copy_mirror_notes
+
+
+def _build_single_rail_group(settings: dict,
+                             r_info: dict,
+                             comp_steppers: 'Sequence[int]',
+                             stepper_entries: 'Sequence[dict]',
+                             referenced_carriages: 'set[str]',
+                             root_rails: 'Mapping[str, dict]',
+                             roots_by_axis: 'Mapping[str, Sequence[str]]',
+                             case_map: 'dict[str, str]',
+                             case_conflicts: 'dict[str, tuple[str, ...]]',
+                             has_config: bool,
+                             exact_case: bool,
+                             named_modes: 'dict[str, str]',
+                             fallback_by_key: 'Mapping[str, str | None]') -> DriveGroup:
+    axis = r_info['axis']
+    drivers = tuple(stepper_entries[i]['binding'] for i in comp_steppers)
+    used_carriages = [r_info['name']]
+    for extra_name in r_info['extra_names']:
+        ex_key = extra_name if exact_case else extra_name.lower()
+        if ex_key in referenced_carriages and extra_name not in used_carriages:
+            used_carriages.append(extra_name)
+
+    sort_key = lambda rk: _rail_sort_key(root_rails, rk)
+    peers = tuple(
+        root_rails[pk]['name']
+        for pk in sorted(roots_by_axis.get(axis or '', ()), key=sort_key)
+        if pk != r_info['key']
+    )
+    multi_carriage_axis = len(peers) > 0
+    if axis == 'z':
+        kind = 'z_axis'
+    elif r_info['kind'] == 'dual_carriage':
+        kind = 'idex_dual'
+    elif multi_carriage_axis:
+        kind = 'idex_primary'
+    elif len(drivers) > 1:
+        kind = 'coupled_rail'
+    else:
+        kind = 'single'
+
+    travel = r_info['bounds']
+    axis_coeffs = {
+        stepper_entries[i]['binding'].stepper_section: next(
+            coeff for rk, _, coeff in stepper_entries[i]['root_terms'] if rk == r_info['key']
+        )
+        for i in comp_steppers
+    }
+    drv_issues, warnings = _check_coupled_drivers(settings, drivers, axis_coeffs=axis_coeffs)
+    group_issues = list(dict.fromkeys([
+        *r_info.get('section_issues', ()),
+        *travel.issues,
+        *drv_issues,
+    ]))
+
+    own_modes, peer_modes, all_modes, copy_mirror_notes = _collect_component_live_modes(
+        (r_info['key'],), (axis,) if axis else (), root_rails, roots_by_axis,
+        named_modes, fallback_by_key,
+    )
+    live_own = own_modes[0][1] if own_modes else None
+    for note in copy_mirror_notes:
+        if note not in warnings:
+            warnings.append(note)
+
+    if axis == 'z':
+        sensor = SensorBinding(
+            status='missing', chip_section=None, candidate_sections=(),
+            command_chips=(), case_unconfirmed=False,
+            reason='Z axis tuning is not supported (#138)',
+        )
+        missing_runtime = ('Z axis motion and tuning are out of scope (#138)',)
+        blockers = ('Z axis tuning is not supported (#138)', *group_issues)
+    else:
+        sensor = _resolve_sensor_for_axis(
+            settings, case_map, case_conflicts, has_config, axis,
+            multi_carriage_axis=multi_carriage_axis,
+        )
+        missing_list: 'list[str]' = []
+        blocker_list: 'list[str]' = [_PREVIEW_BLOCKER]
+        if multi_carriage_axis:
+            missing_list.extend([
+                'active IDEX carriage selection and mode (PRIMARY vs INACTIVE/COPY/MIRROR)',
+                'parked position of peer carriage (%s) and collision-free travel clearance'
+                % ', '.join(peers),
+                'physical accelerometer mounting per carriage (%s)'
+                % ', '.join((r_info['name'], *peers)),
+            ])
+        elif sensor.status == 'config_only':
+            missing_list.append(
+                'live accelerometer stream check (%s)'
+                % (' and '.join('ACCELEROMETER_QUERY CHIP=' + c for c in sensor.command_chips)))
+        elif sensor.status in ('missing', 'ambiguous'):
+            blocker_list.append('accelerometer: ' + sensor.reason)
+
+        if len(drivers) > 1:
+            missing_list.append(
+                'synchronized G1 rail motion and abort recovery for %s '
+                '(single-motor FORCE_MOVE would rack the coupled rail)'
+                % ', '.join(d.stepper_section for d in drivers))
+        missing_list.append(
+            'live carriage coefficients (SET_STEPPER_CARRIAGES can change coefficients at runtime)')
+        blocker_list.extend(copy_mirror_notes)
+        blocker_list.extend(group_issues)
+        missing_runtime = tuple(missing_list)
+        blockers = tuple(dict.fromkeys(blocker_list))
+
+    return DriveGroup(
+        group_key='%s:%s' % (r_info['kind'], r_info['name']),
+        label=None,
+        axes=(axis,) if axis else (),
+        kind=kind,
+        carriages=tuple(used_carriages),
+        root_carriage=r_info['name'],
+        peer_carriages=peers,
+        drivers=drivers,
+        travel=travel,
+        sensor=sensor,
+        live_carriage_mode=live_own,
+        live_peer_modes=tuple(peer_modes),
+        config_issues=tuple(group_issues),
+        warnings=tuple(warnings),
+        missing_runtime_data=missing_runtime,
+        motion_supported=False,
+        motion_blockers=tuple(dict.fromkeys(blockers)),
+        live_modes=all_modes,
+    )
+
+
+def _build_mixed_rail_group(settings: dict,
+                            comp_rails: 'Sequence[str]',
+                            comp_steppers: 'Sequence[int]',
+                            stepper_entries: 'Sequence[dict]',
+                            root_rails: 'Mapping[str, dict]',
+                            roots_by_axis: 'Mapping[str, Sequence[str]]',
+                            case_map: 'dict[str, str]',
+                            case_conflicts: 'dict[str, tuple[str, ...]]',
+                            has_config: bool,
+                            named_modes: 'dict[str, str]',
+                            fallback_by_key: 'Mapping[str, str | None]') -> DriveGroup:
+    drivers = tuple(stepper_entries[i]['binding'] for i in comp_steppers)
+    axes = tuple(dict.fromkeys(
+        root_rails[rk]['axis'] for rk in comp_rails if root_rails[rk]['axis'] is not None
+    ))
+    r_names = tuple(root_rails[rk]['name'] for rk in comp_rails)
+    drv_issues, warnings = _check_coupled_drivers(settings, drivers)
+    rail_issues: 'list[str]' = []
+    for rk in comp_rails:
+        for item in (*root_rails[rk].get('section_issues', ()), *root_rails[rk]['bounds'].issues):
+            if item not in rail_issues:
+                rail_issues.append(item)
+    mixed_issue = (
+        'mixed multi-carriage linkage across (%s) couples axes (%s)'
+        % (', '.join(r_names), ', '.join(axes) or 'unknown')
+    )
+    all_issues = tuple(dict.fromkeys([mixed_issue, *rail_issues, *drv_issues]))
+
+    _own, _peers, all_modes, copy_mirror_notes = _collect_component_live_modes(
+        comp_rails, axes, root_rails, roots_by_axis, named_modes, fallback_by_key,
+    )
+    for note in copy_mirror_notes:
+        if note not in warnings:
+            warnings.append(note)
+
+    sensor = _resolve_sensor_for_axis(settings, case_map, case_conflicts, has_config, None)
+    return DriveGroup(
+        group_key='mixed:' + '+'.join(r_names),
+        label=None,
+        axes=axes,
+        kind='mixed_kinematics',
+        carriages=r_names,
+        root_carriage=None,
+        peer_carriages=(),
+        drivers=drivers,
+        travel=TravelBounds(
+            rail_section=', '.join(root_rails[rk]['section_disp'] for rk in comp_rails),
+            position_min=None, position_max=None, position_endstop=None,
+            safe_distance=None, derived_safe_distance=None,
+            complete=False, span=None, issues=tuple(rail_issues),
+        ),
+        sensor=sensor,
+        live_carriage_mode=None,
+        live_peer_modes=all_modes,
+        config_issues=all_issues,
+        warnings=tuple(warnings),
+        missing_runtime_data=(
+            'coupled multi-carriage stress vectors and safe stroke bounds are unknown',
+            'physical accelerometer binding across coupled carriages is unknown',
+        ),
+        motion_supported=False,
+        motion_blockers=tuple(dict.fromkeys([_PREVIEW_BLOCKER, *copy_mirror_notes, *all_issues])),
+        live_modes=all_modes,
+    )
+
+
+def _inspect_generic_cartesian(settings: dict,
+                               raw_config: 'Mapping[str, Any] | None',
+                               case_map: 'dict[str, str]',
+                               case_conflicts: 'dict[str, tuple[str, ...]]',
+                               has_config: bool,
+                               exact_case_known: bool,
+                               tmc_by_target: dict,
+                               tmc_collisions: dict,
+                               base_errors: 'Sequence[str]',
+                               live_status: 'dict | None') -> KinematicsLayout:
+    config_errors = list(base_errors)
+    limits_ok, limit_issues = _printer_limit_issues(settings)
+    config_errors.extend(limit_issues)
+
+    primary_rails, dual_rails, root_rails, carriages_lookup, carriage_errors = _parse_generic_carriages(
+        settings, case_map, case_conflicts, has_config, limits_ok, limit_issues)
+    config_errors.extend(carriage_errors)
+
+    stepper_entries, referenced_carriages, unresolved_groups, stepper_errors = _parse_generic_steppers(
+        settings, raw_config, root_rails, carriages_lookup, case_map, case_conflicts,
+        has_config, has_config, tmc_by_target, tmc_collisions, limits_ok, limit_issues)
+    config_errors.extend(stepper_errors)
+
     legacy_xy = sorted(
         case_map.get(s, s) for s in settings
         if isinstance(s, str) and re.fullmatch(r'stepper_[xy](?:[1-9][0-9]?)?', s)
@@ -1090,232 +1512,46 @@ def _inspect_generic_cartesian(settings: dict, case_map: 'dict[str, str]', exact
             'legacy section(s) %s are ignored by generic_cartesian (use [stepper <name>] with carriages)'
             % ', '.join('[%s]' % s for s in legacy_xy))
 
-    # 5. Connected components on bipartite graph (root_rails <-> steppers).
-    rail_to_steppers: 'dict[str, list[int]]' = {r_key: [] for r_key in root_rails}
-    for idx, st in enumerate(stepper_entries):
-        for r_key in st['root_keys']:
-            rail_to_steppers.setdefault(r_key, []).append(idx)
-
     roots_by_axis: 'dict[str, list[str]]' = {'x': [], 'y': [], 'z': []}
     for r_key, r_info in root_rails.items():
         if r_info['axis'] in roots_by_axis:
             roots_by_axis[r_info['axis']].append(r_key)
 
-    live_modes = _live_dc_modes(live_status)
-    visited_rails: 'set[str]' = set()
-    visited_steppers: 'set[int]' = set()
+    named_modes, indexed_modes = _extract_live_dc(live_status)
+    fallback_by_key: 'dict[str, str | None]' = {}
+    if not named_modes and dual_rails and any(indexed_modes):
+        dc_axes = {d['axis'] for d in dual_rails.values() if d['axis'] in ('x', 'y')}
+        idex_order = (
+            [p['key'] for p in primary_rails.values() if p['axis'] in dc_axes]
+            + [d['key'] for d in dual_rails.values()]
+        )
+        if len(idex_order) == 2:
+            fallback_by_key[idex_order[0]] = indexed_modes[0]
+            fallback_by_key[idex_order[1]] = indexed_modes[1]
+
     xy_groups: 'list[DriveGroup]' = []
     z_groups: 'list[DriveGroup]' = []
-
-    def rail_sort_key(r_key: str):
-        info = root_rails[r_key]
-        ax_ord = VALID_AXES.index(info['axis']) if info['axis'] in VALID_AXES else 9
-        kind_ord = 0 if info['kind'] == 'carriage' else 1
-        return (ax_ord, kind_ord, info['name'].lower(), info['name'])
-
-    for start_rail in sorted(root_rails, key=rail_sort_key):
-        if start_rail in visited_rails or not rail_to_steppers.get(start_rail):
-            continue
-        comp_rails: 'list[str]' = []
-        comp_steppers: 'list[int]' = []
-        queue_rails = [start_rail]
-        visited_rails.add(start_rail)
-        while queue_rails:
-            rk = queue_rails.pop(0)
-            comp_rails.append(rk)
-            for s_idx in rail_to_steppers.get(rk, ()):
-                if s_idx not in visited_steppers:
-                    visited_steppers.add(s_idx)
-                    comp_steppers.append(s_idx)
-                    for other_rk in stepper_entries[s_idx]['root_keys']:
-                        if other_rk not in visited_rails:
-                            visited_rails.add(other_rk)
-                            queue_rails.append(other_rk)
-
-        comp_rails.sort(key=rail_sort_key)
-        comp_steppers.sort(key=lambda i: (
-            stepper_entries[i]['binding'].stepper_section.lower(),
-            stepper_entries[i]['binding'].stepper_section,
-        ))
-        drivers = tuple(stepper_entries[i]['binding'] for i in comp_steppers)
-        axes = tuple(dict.fromkeys(
-            root_rails[rk]['axis'] for rk in comp_rails if root_rails[rk]['axis'] is not None
-        ))
-
+    for comp_rails, comp_steppers in _connected_rail_components(root_rails, stepper_entries):
         if len(comp_rails) == 1:
-            r_info = root_rails[comp_rails[0]]
-            axis = r_info['axis']
-            group_key = '%s:%s' % (r_info['kind'], r_info['name'])
-            used_carriage_names: 'list[str]' = [r_info['name']]
-            for extra_name in r_info['extra_names']:
-                ex_key = extra_name if exact_case else extra_name.lower()
-                if ex_key in referenced_carriages and extra_name not in used_carriage_names:
-                    used_carriage_names.append(extra_name)
-            carriages_tuple = tuple(used_carriage_names)
-            peers = tuple(
-                root_rails[pk]['name']
-                for pk in sorted(roots_by_axis.get(axis or '', ()), key=rail_sort_key)
-                if pk != r_info['key']
+            group = _build_single_rail_group(
+                settings, root_rails[comp_rails[0]], comp_steppers, stepper_entries,
+                referenced_carriages, root_rails, roots_by_axis, case_map, case_conflicts,
+                has_config, has_config, named_modes, fallback_by_key,
             )
-            multi_carriage_axis = len(peers) > 0
-            if axis == 'z':
-                kind = 'z_axis'
-            elif r_info['kind'] == 'dual_carriage':
-                kind = 'idex_dual'
-            elif multi_carriage_axis:
-                kind = 'idex_primary'
-            elif len(drivers) > 1:
-                kind = 'coupled_rail'
-            else:
-                kind = 'single'
-
-            travel = r_info['bounds']
-            axis_coeffs = {
-                stepper_entries[i]['binding'].stepper_section: next(
-                    coeff for rk, _, coeff in stepper_entries[i]['root_terms'] if rk == r_info['key']
-                )
-                for i in comp_steppers
-            }
-            drv_issues, warnings = _check_coupled_drivers(settings, drivers, axis_coeffs=axis_coeffs)
-            group_issues = list(travel.issues) + [x for x in drv_issues if x not in travel.issues]
-
-            live_own = _lookup_live_mode(live_modes, r_info['section_disp'], r_info['name'])
-            live_peers = []
-            for pk in sorted(roots_by_axis.get(axis or '', ()), key=rail_sort_key):
-                if pk == r_info['key']:
-                    continue
-                p_info = root_rails[pk]
-                p_mode = _lookup_live_mode(live_modes, p_info['section_disp'], p_info['name'])
-                if p_mode is not None:
-                    live_peers.append((p_info['name'], p_mode))
-
-            if axis == 'z':
-                sensor = SensorBinding(
-                    status='missing', chip_section=None, candidate_sections=(),
-                    command_chips=(), case_unconfirmed=False,
-                    reason='Z axis tuning is not supported (#138)',
-                )
-                missing_runtime = ('Z axis motion and tuning are out of scope (#138)',)
-                blockers = ('Z axis tuning is not supported (#138)',)
-            else:
-                sensor = _resolve_sensor_for_axis(
-                    settings, case_map, exact_case, axis,
-                    multi_carriage_axis=multi_carriage_axis,
-                )
-                missing_list: 'list[str]' = []
-                blocker_list: 'list[str]' = [
-                    'X/Y motion on generic_cartesian is disabled in this release (read-only preview only)',
-                ]
-                if multi_carriage_axis:
-                    missing_list.append(
-                        'active IDEX carriage selection and mode (PRIMARY vs INACTIVE/COPY/MIRROR)')
-                    missing_list.append(
-                        'parked position of peer carriage (%s) and collision-free travel clearance'
-                        % ', '.join(peers))
-                    missing_list.append(
-                        'physical accelerometer mounting per carriage (%s)'
-                        % ', '.join((r_info['name'], *peers)))
-                else:
-                    if sensor.status == 'config_only':
-                        missing_list.append(
-                            'live accelerometer stream check (%s)'
-                            % (' and '.join('ACCELEROMETER_QUERY CHIP=' + c
-                                            for c in sensor.command_chips)))
-                    elif sensor.status in ('missing', 'ambiguous'):
-                        blocker_list.append('accelerometer: ' + sensor.reason)
-                if len(drivers) > 1:
-                    missing_list.append(
-                        'synchronized G1 rail motion and abort recovery for %s '
-                        '(single-motor FORCE_MOVE would rack the coupled rail)'
-                        % ', '.join(d.stepper_section for d in drivers))
-                missing_list.append(
-                    'live carriage coefficients (SET_STEPPER_CARRIAGES can change coefficients at runtime)')
-                if live_own in ('COPY', 'MIRROR'):
-                    blocker_list.append(
-                        'live dual_carriage mode on %s is %s (couples carriages on G1 moves)'
-                        % (r_info['name'], live_own))
-                for p_name, p_mode in live_peers:
-                    if p_mode in ('COPY', 'MIRROR'):
-                        blocker_list.append(
-                            'peer carriage %s is in %s mode (couples carriages on G1 moves)'
-                            % (p_name, p_mode))
-                blocker_list.extend(group_issues)
-                missing_runtime = tuple(missing_list)
-                blockers = tuple(dict.fromkeys(blocker_list))
-
-            group = DriveGroup(
-                group_key=group_key,
-                label=None,
-                axes=(axis,) if axis else (),
-                kind=kind,
-                carriages=carriages_tuple,
-                root_carriage=r_info['name'],
-                peer_carriages=peers,
-                drivers=drivers,
-                travel=travel,
-                sensor=sensor,
-                live_carriage_mode=live_own,
-                live_peer_modes=tuple(live_peers),
-                config_issues=tuple(group_issues),
-                warnings=tuple(warnings),
-                missing_runtime_data=missing_runtime,
-                motion_supported=False,
-                motion_blockers=blockers,
-            )
-            if axis == 'z':
+            if group.axes == ('z',):
                 z_groups.append(group)
             else:
                 xy_groups.append(group)
         else:
-            # Multi-rail / multi-axis coupled component (e.g. CoreXY-like xc-yc inside generic_cartesian).
-            r_names = tuple(root_rails[rk]['name'] for rk in comp_rails)
-            group_key = 'mixed:' + '+'.join(r_names)
-            drv_issues, warnings = _check_coupled_drivers(settings, drivers)
-            rail_bound_issues: 'list[str]' = []
-            for rk in comp_rails:
-                for b_issue in root_rails[rk]['bounds'].issues:
-                    if b_issue not in rail_bound_issues:
-                        rail_bound_issues.append(b_issue)
-            mixed_issue = (
-                'mixed multi-carriage linkage across (%s) couples axes (%s)'
-                % (', '.join(r_names), ', '.join(axes) or 'unknown')
-            )
-            all_issues = (mixed_issue, *rail_bound_issues, *drv_issues)
-            sensor = _resolve_sensor_for_axis(settings, case_map, exact_case, None)
-            xy_groups.append(DriveGroup(
-                group_key=group_key,
-                label=None,
-                axes=axes,
-                kind='mixed_kinematics',
-                carriages=r_names,
-                root_carriage=None,
-                peer_carriages=(),
-                drivers=drivers,
-                travel=TravelBounds(
-                    rail_section=', '.join(root_rails[rk]['section_disp'] for rk in comp_rails),
-                    position_min=None, position_max=None, position_endstop=None,
-                    safe_distance=None, derived_safe_distance=None,
-                    complete=False, span=None, issues=tuple(rail_bound_issues),
-                ),
-                sensor=sensor,
-                live_carriage_mode=None,
-                live_peer_modes=(),
-                config_issues=all_issues,
-                warnings=tuple(warnings),
-                missing_runtime_data=(
-                    'coupled multi-carriage stress vectors and safe stroke bounds are unknown',
-                    'physical accelerometer binding across coupled carriages is unknown',
-                ),
-                motion_supported=False,
-                motion_blockers=(
-                    'X/Y motion on generic_cartesian is disabled in this release (read-only preview only)',
-                    *all_issues,
-                ),
+            xy_groups.append(_build_mixed_rail_group(
+                settings, comp_rails, comp_steppers, stepper_entries,
+                root_rails, roots_by_axis, case_map, case_conflicts,
+                has_config, named_modes, fallback_by_key,
             ))
 
     xy_groups.extend(unresolved_groups)
     extruder, extra_extruders = _extruder_bindings(
-        settings, case_map, exact_case, tmc_by_target, tmc_collisions)
+        settings, case_map, case_conflicts, has_config, tmc_by_target, tmc_collisions)
     return KinematicsLayout(
         kinematics='generic_cartesian',
         supported_xy_motion=False,
@@ -1324,19 +1560,38 @@ def _inspect_generic_cartesian(settings: dict, case_map: 'dict[str, str]', exact
         extruder=extruder,
         extra_extruders=extra_extruders,
         config_errors=tuple(dict.fromkeys(config_errors)),
-        exact_case_known=exact_case,
+        exact_case_known=exact_case_known,
     )
 
 
-def _inspect_classic(kinematics: str, settings: dict, case_map: 'dict[str, str]',
-                     exact_case: bool, tmc_by_target: dict, tmc_collisions: dict,
-                     orphan_tmc_errors: 'list[str]',
+def _inspect_classic(kinematics: str, settings: dict,
+                     case_map: 'dict[str, str]',
+                     case_conflicts: 'dict[str, tuple[str, ...]]',
+                     has_config: bool,
+                     exact_case_known: bool,
+                     tmc_by_target: dict, tmc_collisions: dict,
+                     base_errors: 'Sequence[str]',
                      live_status: 'dict | None') -> KinematicsLayout:
+    """Structural A/B (+ legacy [dual_carriage]) grouping without static motion admission."""
     limits_ok, limit_issues = _printer_limit_issues(settings)
-    config_errors: 'list[str]' = list(orphan_tmc_errors) + list(limit_issues)
+    config_errors = list(base_errors) + list(limit_issues)
     kin_supported = kinematics in SUPPORTED_KINEMATICS
-    has_legacy_dc = 'dual_carriage' in settings
-    live_modes = _live_dc_modes(live_status)
+    named_modes, indexed_modes = _extract_live_dc(live_status)
+
+    has_legacy_dc = 'dual_carriage' in settings or 'dual_carriage' in tmc_by_target
+    dc_axis: 'str | None' = None
+    dc_axes: 'set[str]' = set()
+    if has_legacy_dc:
+        dc_opts = settings.get('dual_carriage') if isinstance(settings.get('dual_carriage'), dict) else {}
+        raw_dc_ax = dc_opts.get('axis')
+        cand_ax = str(raw_dc_ax).strip().lower() if raw_dc_ax is not None else ''
+        if cand_ax in ('x', 'y'):
+            dc_axis = cand_ax
+            dc_axes = {cand_ax}
+        else:
+            dc_axes = {'x', 'y'}
+            config_errors.append(
+                '[dual_carriage] has invalid or missing axis=%r (expected x or y)' % (raw_dc_ax,))
 
     xy_groups: 'list[DriveGroup]' = []
     for axis in ('x', 'y'):
@@ -1348,8 +1603,8 @@ def _inspect_classic(kinematics: str, settings: dict, case_map: 'dict[str, str]'
         if not present:
             continue
         drivers = tuple(
-            _bind_driver(settings, s, case_map, exact_case, tmc_by_target, tmc_collisions,
-                         kin_coeffs=((axis, 1.0),))
+            _bind_driver(settings, s, case_map, case_conflicts, has_config,
+                         tmc_by_target, tmc_collisions, kin_coeffs=((axis, 1.0),))
             for s in present
         )
         rail_disp = case_map.get('stepper_' + axis, 'stepper_' + axis)
@@ -1359,32 +1614,50 @@ def _inspect_classic(kinematics: str, settings: dict, case_map: 'dict[str, str]'
             printer_limits_ok=limits_ok, printer_limit_issues=limit_issues,
         )
         drv_issues, warnings = _check_coupled_drivers(settings, drivers)
-        group_issues = list(travel.issues) + [x for x in drv_issues if x not in travel.issues]
+        group_issues = list(dict.fromkeys([*travel.issues, *drv_issues]))
+        shares_dc = axis in dc_axes
+        sensor = _resolve_sensor_for_axis(
+            settings, case_map, case_conflicts, has_config, axis,
+            multi_carriage_axis=shares_dc, allow_x_fallback_on_y=True,
+        )
+
         blockers: 'list[str]' = []
         if not kin_supported:
-            if kinematics.endswith('corexz'):
-                blockers.append('%s is not supported for X/Y tuning (X motors move Z too)' % kinematics)
-            else:
-                blockers.append('kinematics %r is not supported for X/Y tuning' % kinematics)
-        if has_legacy_dc and len(drivers) > 1:
-            blockers.append('[dual_carriage] with a multi-motor axis is not supported')
-        blockers.extend(group_issues)
-
-        sensor = _resolve_sensor_for_axis(
-            settings, case_map, exact_case, axis,
-            multi_carriage_axis=(has_legacy_dc and axis == 'x'),
-            allow_x_fallback_on_y=True,
-        )
+            blockers.append(
+                '%s is not supported for X/Y tuning (X motors move Z too)' % kinematics
+                if kinematics.endswith('corexz')
+                else 'kinematics %r is not supported for X/Y tuning' % kinematics
+            )
+        if shares_dc:
+            blockers.append(
+                '[dual_carriage] shares axis %s; carriage selection, clearance, '
+                'and sensor mounting are not established from static config' % axis.upper())
         if sensor.status in ('missing', 'ambiguous'):
             blockers.append('accelerometer: ' + sensor.reason)
+        blockers.extend(group_issues)
 
-        kind = 'coupled_rail' if len(drivers) > 1 else 'single'
-        motion_ok = (
-            kin_supported
-            and not (has_legacy_dc and len(drivers) > 1)
-            and not group_issues
-            and sensor.status == 'config_only'
+        dc_disp = case_map.get('dual_carriage', 'dual_carriage')
+        live_own = None
+        live_peers: 'tuple[tuple[str, str], ...]' = ()
+        all_modes: 'tuple[tuple[str, str], ...]' = ()
+        if shares_dc and dc_axis == axis:
+            live_own = _lookup_live_mode(named_modes, rail_disp, rail_disp, indexed_modes[0])
+            peer_mode = _lookup_live_mode(named_modes, dc_disp, dc_disp, indexed_modes[1])
+            if peer_mode is not None:
+                live_peers = ((dc_disp, peer_mode),)
+            all_modes = tuple(
+                item for item in ((rail_disp, live_own), (dc_disp, peer_mode)) if item[1] is not None
+            )
+            for c_name, c_mode in all_modes:
+                if c_mode in ('COPY', 'MIRROR'):
+                    note = 'dual_carriage %s is in %s mode (couples carriages on G1 moves)' % (c_name, c_mode)
+                    warnings.append(note)
+                    blockers.append(note)
+
+        kind = 'idex_primary' if (shares_dc and dc_axis == axis) else (
+            'coupled_rail' if len(drivers) > 1 else 'single'
         )
+        dedup_blockers = tuple(dict.fromkeys(blockers))
         xy_groups.append(DriveGroup(
             group_key=axis,
             label=motor_label(axis),
@@ -1392,22 +1665,67 @@ def _inspect_classic(kinematics: str, settings: dict, case_map: 'dict[str, str]'
             kind=kind,
             carriages=(rail_disp,),
             root_carriage=rail_disp,
-            peer_carriages=('dual_carriage',) if (has_legacy_dc and axis == 'x') else (),
+            peer_carriages=(dc_disp,) if (shares_dc and dc_axis == axis) else (),
             drivers=drivers,
             travel=travel,
             sensor=sensor,
-            live_carriage_mode=live_modes.get('carriage_0') if (has_legacy_dc and axis == 'x') else None,
-            live_peer_modes=(
-                (('dual_carriage', live_modes['carriage_1']),)
-                if (has_legacy_dc and axis == 'x' and 'carriage_1' in live_modes)
-                else ()
-            ),
+            live_carriage_mode=live_own,
+            live_peer_modes=live_peers,
             config_issues=tuple(group_issues),
-            warnings=tuple(warnings),
+            warnings=tuple(dict.fromkeys(warnings)),
             missing_runtime_data=(),
-            motion_supported=motion_ok,
-            motion_blockers=tuple(dict.fromkeys(blockers)),
+            motion_supported=False if dedup_blockers else None,
+            motion_blockers=dedup_blockers,
+            live_modes=all_modes,
         ))
+
+        if shares_dc and dc_axis == axis:
+            dc_drv = _bind_driver(
+                settings, 'dual_carriage', case_map, case_conflicts, has_config,
+                tmc_by_target, tmc_collisions, kin_coeffs=((axis, 1.0),))
+            dc_travel = _read_rail_bounds(
+                settings, 'dual_carriage', dc_disp,
+                is_dual=True, require_endstop=False, primary_bounds=travel,
+                printer_limits_ok=limits_ok, printer_limit_issues=limit_issues,
+            )
+            dc_issues, dc_warnings = _check_coupled_drivers(settings, (dc_drv,))
+            dc_group_issues = list(dict.fromkeys([*dc_travel.issues, *dc_issues]))
+            dc_own = _lookup_live_mode(named_modes, dc_disp, dc_disp, indexed_modes[1])
+            pri_mode = _lookup_live_mode(named_modes, rail_disp, rail_disp, indexed_modes[0])
+            dc_peers = ((rail_disp, pri_mode),) if pri_mode is not None else ()
+            dc_all_modes = tuple(
+                item for item in ((dc_disp, dc_own), (rail_disp, pri_mode)) if item[1] is not None
+            )
+            dc_blockers = [
+                '[dual_carriage] tuning is not supported without verified carriage selection, '
+                'clearance, and accelerometer mounting',
+                *dc_group_issues,
+            ]
+            for c_name, c_mode in dc_all_modes:
+                if c_mode in ('COPY', 'MIRROR'):
+                    note = 'dual_carriage %s is in %s mode (couples carriages on G1 moves)' % (c_name, c_mode)
+                    dc_warnings.append(note)
+                    dc_blockers.append(note)
+            xy_groups.append(DriveGroup(
+                group_key='dual_carriage',
+                label=None,
+                axes=(axis,),
+                kind='idex_dual',
+                carriages=(dc_disp,),
+                root_carriage=dc_disp,
+                peer_carriages=(rail_disp,),
+                drivers=(dc_drv,),
+                travel=dc_travel,
+                sensor=sensor,
+                live_carriage_mode=dc_own,
+                live_peer_modes=dc_peers,
+                config_issues=tuple(dc_group_issues),
+                warnings=tuple(dict.fromkeys(dc_warnings)),
+                missing_runtime_data=(),
+                motion_supported=False,
+                motion_blockers=tuple(dict.fromkeys(dc_blockers)),
+                live_modes=dc_all_modes,
+            ))
 
     z_steppers = [
         s for s in ['stepper_z', *[f'stepper_z{i}' for i in range(1, 17)]]
@@ -1416,8 +1734,8 @@ def _inspect_classic(kinematics: str, settings: dict, case_map: 'dict[str, str]'
     z_groups: 'list[DriveGroup]' = []
     if z_steppers:
         z_drivers = tuple(
-            _bind_driver(settings, s, case_map, exact_case, tmc_by_target, tmc_collisions,
-                         kin_coeffs=(('z', 1.0),))
+            _bind_driver(settings, s, case_map, case_conflicts, has_config,
+                         tmc_by_target, tmc_collisions, kin_coeffs=(('z', 1.0),))
             for s in z_steppers
         )
         z_disp = case_map.get('stepper_z', 'stepper_z')
@@ -1446,20 +1764,20 @@ def _inspect_classic(kinematics: str, settings: dict, case_map: 'dict[str, str]'
             warnings=(),
             missing_runtime_data=('Z axis tuning is out of scope (#138)',),
             motion_supported=False,
-            motion_blockers=('Z axis tuning is not supported (#138)',),
+            motion_blockers=('Z axis tuning is not supported (#138)', *z_issues),
         ))
 
     extruder, extra_extruders = _extruder_bindings(
-        settings, case_map, exact_case, tmc_by_target, tmc_collisions)
+        settings, case_map, case_conflicts, has_config, tmc_by_target, tmc_collisions)
     return KinematicsLayout(
         kinematics=kinematics,
-        supported_xy_motion=kin_supported,
+        supported_xy_motion=False if not kin_supported else None,
         xy_groups=tuple(xy_groups),
         z_groups=tuple(z_groups),
         extruder=extruder,
         extra_extruders=extra_extruders,
         config_errors=tuple(dict.fromkeys(config_errors)),
-        exact_case_known=exact_case,
+        exact_case_known=exact_case_known,
     )
 
 
@@ -1469,19 +1787,27 @@ def inspect_kinematics(settings: dict,
                        live_status: 'dict | None' = None) -> KinematicsLayout:
     """Inspect a Klipper configuration dict without moving or mutating printer state."""
     norm_settings = settings if isinstance(settings, dict) else {}
-    case_map = _build_case_map(config_sections)
-    exact_case = bool(case_map)
+    raw_names = _raw_section_names(config_sections)
+    case_map, case_conflicts, has_config, exact_case_known = _build_case_map(config_sections)
+    conflict_errors = [
+        'conflicting section names differ only in case (%s); Klipper settings collapse them into one entry'
+        % ', '.join('[%s]' % s for s in variants)
+        for _low, variants in sorted(case_conflicts.items())
+    ]
     tmc_by_target, tmc_collisions, orphan_tmc_errors = _scan_tmc_index(
-        norm_settings, case_map, exact_case)
+        norm_settings, raw_names, case_map, case_conflicts, has_config)
+    base_errors = [*conflict_errors, *orphan_tmc_errors]
+
     printer = norm_settings.get('printer') if isinstance(norm_settings.get('printer'), dict) else {}
     kinematics = str(printer.get('kinematics') or 'unknown').strip()
 
+    raw_mapping = config_sections if isinstance(config_sections, Mapping) else None
     if kinematics == 'generic_cartesian':
         return _inspect_generic_cartesian(
-            norm_settings, case_map, exact_case,
-            tmc_by_target, tmc_collisions, orphan_tmc_errors, live_status,
+            norm_settings, raw_mapping, case_map, case_conflicts, has_config, exact_case_known,
+            tmc_by_target, tmc_collisions, base_errors, live_status,
         )
     return _inspect_classic(
-        kinematics, norm_settings, case_map, exact_case,
-        tmc_by_target, tmc_collisions, orphan_tmc_errors, live_status,
+        kinematics, norm_settings, case_map, case_conflicts, has_config, exact_case_known,
+        tmc_by_target, tmc_collisions, base_errors, live_status,
     )
