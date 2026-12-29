@@ -465,6 +465,8 @@ Request a stop before config writing starts. The reply `stop requested.` cancels
 
 Works right after installation, even before the first measurement. Without `DATASET=`, it checks the directory lock on `~/printer_data/config/chopper-autotune` and reports free bytes and inodes. It reads loaded settings from Moonraker without sending G-code; `URL=` overrides `http://127.0.0.1:7125`. The output shows kinematics, configured TMC drivers, one-option-per-line `[autotune_tmc …]` carry-over blocks and sensor config presence. It prints the `ACCELEROMETER_QUERY CHIP=…` command for each selected sensor so you can verify live readings separately. Before any measurement exists, the command prints `Saved runs: none yet` and exits cleanly.
 
+On `generic_cartesian`, use `CHOPPER_STATUS` to check driver section names such as `[tmc5160 stepper motor_x]`. Chopper does not support X/Y tuning on these printers or accept `MOTOR=motor_x`. The names do not tell Chopper which IDEX carriage is active or which Y motors must move together.
+
 When saved runs exist or `DATASET=` names a run folder, `CHOPPER_STATUS` shows measurement counts and pace. With `DATASET=`, the command stays offline. Register searches with multiple starts or rechecks have an estimated move count. Once the count reaches that estimate, `CHOPPER_STATUS` stops showing time remaining. Wait for the result in the log.
 
 ## CHOPPER_CLEAN

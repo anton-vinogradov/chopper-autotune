@@ -58,6 +58,40 @@ def test_status_works_before_first_measurement_and_separates_accel_config_from_l
     assert 'Saved runs: none yet. Preview without moving: CHOPPER_TUNE DRY_RUN=1' in out
 
 
+@pytest.mark.parametrize('with_config', [True, False])
+def test_status_lists_generic_cartesian_drivers_by_section_name(monkeypatch, capsys, with_config):
+    config = {
+        'printer': {'kinematics': 'generic_cartesian'},
+        'tmc5160 stepper motor_yr': {},
+        'tmc5160 stepper motor_X': {},
+        'tmc5160 stepper motor_w': {},
+        'tmc5160 stepper motor_yl': {},
+        'tmc2209 extruder': {},
+        'tmc2209 manual_stepper latch': {},
+    }
+    settings = {name.lower(): options for name, options in config.items()}
+    monkeypatch.setattr(analyze, 'Moonraker', lambda url, timeout: SimpleNamespace(
+        config_and_settings=lambda: (config if with_config else {}, settings)))
+
+    assert cli.main(['status']) == 0
+    drivers = [line for line in capsys.readouterr().out.splitlines() if line.startswith('Drivers:')]
+    motor_x = 'motor_X' if with_config else 'motor_x'
+    assert drivers == [
+        'Drivers: [tmc5160 stepper motor_w]; [tmc5160 stepper %s]; '
+        '[tmc5160 stepper motor_yl]; [tmc5160 stepper motor_yr]; E tmc2209 (extruder)' % motor_x]
+
+
+def test_status_explains_why_generic_cartesian_cannot_preview_xy_tuning(monkeypatch, capsys):
+    settings = {'printer': {'kinematics': 'generic_cartesian'}}
+    monkeypatch.setattr(analyze, 'Moonraker', lambda url, timeout: SimpleNamespace(
+        settings=lambda: settings))
+
+    assert cli.main(['status']) == 0
+    out = capsys.readouterr().out
+    assert 'X/Y tuning is not supported on generic_cartesian' in out
+    assert 'CHOPPER_TUNE' not in out
+
+
 @pytest.mark.parametrize('source', SOURCES)
 def test_printed_tmc2240_carry_over_blocks_parse_on_old_and_new_firmware(
         source, tmp_path, monkeypatch, capsys):
