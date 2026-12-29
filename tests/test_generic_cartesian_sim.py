@@ -1,6 +1,9 @@
 """Simulator contract tests for Klipper generic_cartesian and IDEX using real Klipper modules."""
 from __future__ import annotations
 
+import configparser
+import contextlib
+import io
 import os
 import textwrap
 
@@ -23,6 +26,10 @@ def _require_master_source() -> str:
     pytest.skip(msg)
 
 
+# Carriages (xc, wc, ylc, yrc, zc), steppers (motor_x, motor_w, motor_yl, motor_yr, motor_z),
+# 5x TMC5160, TMC2209 extruder with [autotune_tmc extruder], and [adxl345] follow #246 and
+# #issuecomment-8196000802. MCU pin assignments, travel numbers, and heater PID constants below
+# are synthetic simulator fixture values required by Klipper's config loader (every pin unique).
 VOSTOK9_CFG = textwrap.dedent("""\
     [printer]
     kinematics: generic_cartesian
@@ -111,7 +118,7 @@ VOSTOK9_CFG = textwrap.dedent("""\
     [stepper motor_yr]
     carriages: yrc
     step_pin: PG4
-    dir_pin: PC1
+    dir_pin: PG15
     enable_pin: !PA0
     microsteps: 16
     rotation_distance: 40
@@ -163,10 +170,34 @@ VOSTOK9_CFG = textwrap.dedent("""\
 """)
 
 
-def _query_layout_readonly(front: klipper_front.Front) -> groups.KinematicsLayout:
-    """Query configfile, dual_carriage, and toolhead over Klippy socket without G-code."""
-    import contextlib
+def _edit_cfg(base_cfg: str, *,
+              updates: 'dict[str, dict[str, str | None]] | None' = None,
+              renames: 'dict[str, str] | None' = None) -> str:
+    """Deterministically edit INI sections/options without fragile multi-line string replace."""
+    parser = configparser.RawConfigParser(strict=False)
+    parser.optionxform = str
+    parser.read_string(base_cfg)
+    for old_sec, new_sec in (renames or {}).items():
+        assert parser.has_section(old_sec), f'missing section {old_sec!r}'
+        items = list(parser.items(old_sec))
+        parser.remove_section(old_sec)
+        parser.add_section(new_sec)
+        for k, v in items:
+            parser.set(new_sec, k, v)
+    for sec, opts in (updates or {}).items():
+        if not parser.has_section(sec):
+            parser.add_section(sec)
+        for opt, val in opts.items():
+            if val is None:
+                assert parser.remove_option(sec, opt), f'missing option {opt!r} in {sec!r}'
+            else:
+                parser.set(sec, opt, str(val))
+    buf = io.StringIO()
+    parser.write(buf)
+    return buf.getvalue()
 
+
+def _query_status_readonly(front: klipper_front.Front) -> dict:
     before = len(front.scripts)
     with contextlib.closing(front.connect()) as kl:
         resp = kl.request('objects/query', {
@@ -178,8 +209,28 @@ def _query_layout_readonly(front: klipper_front.Front) -> groups.KinematicsLayou
         })['status']
     assert front.scripts[before:] == []
     assert front.crashes == []
+    return resp
+
+
+def _query_layout_readonly(front: klipper_front.Front) -> groups.KinematicsLayout:
+    """Query configfile, dual_carriage, and toolhead over Klippy socket without G-code."""
+    resp = _query_status_readonly(front)
     cfg = resp['configfile']
     return groups.inspect_kinematics(cfg['settings'], cfg['config'], live_status=resp)
+
+
+def test_vostok9_fixture_uses_unique_pins():
+    parser = configparser.RawConfigParser(strict=False)
+    parser.read_string(VOSTOK9_CFG)
+    seen_pins: dict[str, tuple[str, str]] = {}
+    for sec in parser.sections():
+        for opt, val in parser.items(sec):
+            if opt.endswith('_pin'):
+                pin = val.strip().lstrip('!^~')
+                assert pin not in seen_pins, (
+                    f'duplicate pin {pin} in [{sec}] {opt} and {seen_pins[pin]}'
+                )
+                seen_pins[pin] = (sec, opt)
 
 
 def test_vostok9_sim_loads_real_generic_cartesian_and_readonly_query_sends_zero_gcode():
@@ -210,7 +261,6 @@ def test_vostok9_sim_loads_real_generic_cartesian_and_readonly_query_sends_zero_
     assert layout.extruder.autotune_goal == 'auto'
     assert all(g.motion_supported is False for g in layout.xy_groups)
 
-    # Match groups.inspect_kinematics against real GenericPrinterRail steppers inside Klipper.
     kin = front.toolhead.get_kinematics()
     assert [s.get_name() for s in kin.carriages['xc'].get_rail().get_steppers()] == ['stepper motor_x']
     assert [s.get_name() for s in kin.carriages['wc'].get_rail().get_steppers()] == ['stepper motor_w']
@@ -224,15 +274,39 @@ def test_real_klipper_splits_tmc_short_name_from_stepper_enable_full_section_nam
     source = _require_master_source()
     front = klipper_front.Front(source, VOSTOK9_CFG)
 
-    # DUMP_TMC registers only the short last word ('motor_x'), rejecting full section name.
     assert front.run('DUMP_TMC STEPPER=motor_x REGISTER=CHOPCONF') is None
     err_tmc = front.run('DUMP_TMC STEPPER="stepper motor_x" REGISTER=CHOPCONF')
     assert err_tmc is not None
+    assert 'STEPPER' in err_tmc and 'stepper motor_x' in err_tmc
 
-    # SET_STEPPER_ENABLE and FORCE_MOVE register the full section name ('stepper motor_x').
     assert front.run('SET_STEPPER_ENABLE STEPPER="stepper motor_x" ENABLE=1') is None
     err_en = front.run('SET_STEPPER_ENABLE STEPPER=motor_x ENABLE=1')
     assert err_en is not None
+    assert 'STEPPER' in err_en and 'motor_x' in err_en
+
+
+def test_sim_active_rail_tracks_idex_transform_and_refuses_generic_cartesian_vibration():
+    source = _require_master_source()
+    front = klipper_front.Front(source, VOSTOK9_CFG)
+
+    assert front.run('G28') is None
+    assert front.rail('x') == ['stepper motor_x']
+
+    assert front.run('SET_DUAL_CARRIAGE CARRIAGE=wc MODE=PRIMARY') is None
+    assert front.rail('x') == ['stepper motor_w']
+
+    assert front.run('SET_DUAL_CARRIAGE CARRIAGE=xc MODE=PRIMARY') is None
+    assert front.run('SET_DUAL_CARRIAGE CARRIAGE=wc MODE=COPY') is None
+    assert front.rail('x') == ['stepper motor_x', 'stepper motor_w']
+
+    # Pseudo-physics vibration synthesis is explicitly refused on generic_cartesian.
+    assert front.run('SET_DUAL_CARRIAGE CARRIAGE=wc MODE=INACTIVE') is None
+    assert front.run('G1 X150 F1200\nM400') is None
+    assert front.head_moves
+    with pytest.raises(NotImplementedError, match='generic_cartesian'):
+        front.head_vibration(front.head_moves[-1])
+    with pytest.raises(NotImplementedError, match='generic_cartesian'):
+        front.samples(0.0, front.toolhead.print_time + 0.1)
 
 
 def test_simple_generic_cartesian_default_axis_carriages_on_sim():
@@ -417,11 +491,9 @@ def test_active_carriage_switch_and_copy_mirror_modes_via_real_idex_modes():
     source = _require_master_source()
     front = klipper_front.Front(source, VOSTOK9_CFG)
 
-    # Real idex_modes refuses COPY/MIRROR before homing X.
     unhomed_err = front.run('SET_DUAL_CARRIAGE CARRIAGE=wc MODE=COPY')
     assert unhomed_err is not None and 'must be homed' in unhomed_err
 
-    # Fixture setup: home and switch active carriage to wc.
     assert front.run('G28') is None
     assert front.run('SET_DUAL_CARRIAGE CARRIAGE=wc MODE=PRIMARY') is None
     setup_count = len(front.scripts)
@@ -434,7 +506,6 @@ def test_active_carriage_switch_and_copy_mirror_modes_via_real_idex_modes():
     assert gx.motion_supported is False
     assert gw.motion_supported is False
 
-    # Fixture setup: activate xc as PRIMARY and put wc into COPY, then MIRROR.
     assert front.run('SET_DUAL_CARRIAGE CARRIAGE=xc MODE=PRIMARY') is None
     for mode in ('COPY', 'MIRROR'):
         assert front.run('SET_DUAL_CARRIAGE CARRIAGE=wc MODE=' + mode) is None
@@ -506,48 +577,67 @@ def test_runtime_set_stepper_carriages_mutates_live_coeffs_without_changing_conf
     """)
     front = klipper_front.Front(source, mixed_cfg)
 
-    # Real Klipper allows changing coefficients at runtime while configfile keeps the startup string.
     assert front.run('SET_STEPPER_CARRIAGES STEPPER=core_a CARRIAGES=0.5*xc-0.5*yc') is None
     kin = front.toolhead.get_kinematics()
     core_a = next(s for s in kin.kin_steppers if s.get_name(short=True) == 'core_a')
     assert core_a.get_kin_coeffs() == (0.5, -0.5, 0.0)
 
-    # Real Klipper rejects adding/removing carriages via SET_STEPPER_CARRIAGES.
     add_err = front.run('SET_STEPPER_CARRIAGES STEPPER=core_b CARRIAGES=xc')
     assert add_err is not None and 'cannot add or remove' in add_err
 
     setup_count = len(front.scripts)
-    layout = _query_layout_readonly(front)
+    resp = _query_status_readonly(front)
     assert front.scripts[setup_count:] == []
+    # configfile.settings and configfile.config still report the startup 'xc-yc' expression.
+    assert resp['configfile']['settings']['stepper core_a']['carriages'] == 'xc-yc'
+    assert resp['configfile']['config']['stepper core_a']['carriages'] == 'xc-yc'
+
+    layout = groups.inspect_kinematics(
+        resp['configfile']['settings'], resp['configfile']['config'], live_status=resp)
     assert len(layout.xy_groups) == 1
     assert layout.xy_groups[0].kind == 'mixed_kinematics'
     assert layout.xy_groups[0].motion_supported is False
 
 
-@pytest.mark.parametrize('mutate_fn', [
-    lambda cfg: cfg.replace('carriages: xc', 'carriages: xc - ylc'),
-    lambda cfg: cfg + '\n[extra_carriage yrc2]\nprimary_carriage: yrc\nendstop_pin: PG14\n',
-    lambda cfg: cfg.replace('position_max: 302\n', ''),
-    lambda cfg: cfg.replace('carriages: xc\n', 'carriages: xc+ylc\n').replace(
-        'carriages: ylc\n', 'carriages: 2*xc+2*ylc\n'
-    ).replace('carriages: yrc\n', 'carriages: 2*xc+2*yrc\n'),
+@pytest.mark.parametrize(('mutate_fn', 'expected_match'), [
+    (
+        lambda cfg: _edit_cfg(cfg, updates={'stepper motor_x': {'carriages': 'xc - ylc'}}),
+        r"Invalid ' ylc'",
+    ),
+    (
+        lambda cfg: _edit_cfg(cfg, updates={
+            'extra_carriage yrc2': {'primary_carriage': 'yrc', 'endstop_pin': 'PG14'},
+        }),
+        r"Choice 'yrc' for option 'primary_carriage'",
+    ),
+    (
+        lambda cfg: _edit_cfg(cfg, updates={'carriage xc': {'position_max': None}}),
+        r"Option 'position_max' in section 'carriage xc' must be specified",
+    ),
+    (
+        lambda cfg: _edit_cfg(cfg, updates={
+            'stepper motor_x': {'carriages': 'xc+ylc'},
+            'stepper motor_yl': {'carriages': '2*xc+2*ylc'},
+            'stepper motor_yr': {'carriages': '2*xc+2*yrc'},
+        }),
+        r'allow independent movements',
+    ),
 ])
-def test_real_klipper_rejects_invalid_or_singular_generic_cartesian_configs(mutate_fn):
+def test_real_klipper_rejects_invalid_or_singular_generic_cartesian_configs(mutate_fn, expected_match):
     source = _require_master_source()
-    with pytest.raises(klipper_front.ConfigError):
+    with pytest.raises(klipper_front.ConfigError, match=expected_match):
         klipper_front.Front(source, mutate_fn(VOSTOK9_CFG))
 
 
 def test_real_klipper_accepts_small_scaled_coefficients():
     source = _require_master_source()
-    scaled_cfg = (
-        VOSTOK9_CFG
-        .replace('carriages: xc\n', 'carriages: 0.01*xc\n')
-        .replace('carriages: wc\n', 'carriages: 0.01*wc\n')
-        .replace('carriages: ylc\n', 'carriages: 0.01*ylc\n')
-        .replace('carriages: yrc\n', 'carriages: 0.01*yrc\n')
-        .replace('carriages: zc\n', 'carriages: 0.01*zc\n')
-    )
+    scaled_cfg = _edit_cfg(VOSTOK9_CFG, updates={
+        'stepper motor_x': {'carriages': '0.01*xc'},
+        'stepper motor_w': {'carriages': '0.01*wc'},
+        'stepper motor_yl': {'carriages': '0.01*ylc'},
+        'stepper motor_yr': {'carriages': '0.01*yrc'},
+        'stepper motor_z': {'carriages': '0.01*zc'},
+    })
     scaled_front = klipper_front.Front(source, scaled_cfg)
     scaled_layout = _query_layout_readonly(scaled_front)
     assert scaled_layout.config_errors == ()
@@ -560,11 +650,10 @@ def test_real_klipper_accepts_small_scaled_coefficients():
 
 def test_mixed_idex_carriage_linkage_preserves_live_copy_mode_on_sim():
     source = _require_master_source()
-    mixed_idex_cfg = (
-        VOSTOK9_CFG
-        .replace('carriages: xc\n', 'carriages: xc+ylc\n')
-        .replace('carriages: wc\n', 'carriages: wc-ylc\n')
-    )
+    mixed_idex_cfg = _edit_cfg(VOSTOK9_CFG, updates={
+        'stepper motor_x': {'carriages': 'xc+ylc'},
+        'stepper motor_w': {'carriages': 'wc-ylc'},
+    })
     mixed_front = klipper_front.Front(source, mixed_idex_cfg)
     assert mixed_front.run('G28') is None
     assert mixed_front.run('SET_DUAL_CARRIAGE CARRIAGE=wc MODE=COPY') is None
@@ -582,12 +671,13 @@ def test_mixed_idex_carriage_linkage_preserves_live_copy_mode_on_sim():
 
 def test_coupled_rail_driver_mismatches_load_in_klipper_but_groups_block_them():
     source = _require_master_source()
-    mismatched_cfg = VOSTOK9_CFG.replace(
-        '[tmc5160 stepper motor_yr]\ncs_pin: PC4\nrun_current: 1.5\ninterpolate: True',
-        '[tmc2209 stepper motor_yr]\nuart_pin: PC4\nrun_current: 1.2\ninterpolate: True',
-    ).replace(
-        '[stepper motor_yr]\ncarriages: yrc\nstep_pin: PG4\ndir_pin: PC1\nenable_pin: !PA0\nmicrosteps: 16',
-        '[stepper motor_yr]\ncarriages: yrc\nstep_pin: PG4\ndir_pin: PC1\nenable_pin: !PA0\nmicrosteps: 32',
+    mismatched_cfg = _edit_cfg(
+        VOSTOK9_CFG,
+        renames={'tmc5160 stepper motor_yr': 'tmc2209 stepper motor_yr'},
+        updates={
+            'tmc2209 stepper motor_yr': {'cs_pin': None, 'uart_pin': 'PC4', 'run_current': '1.2'},
+            'stepper motor_yr': {'microsteps': '32'},
+        },
     )
     front = klipper_front.Front(source, mismatched_cfg)
     layout = _query_layout_readonly(front)
@@ -596,5 +686,24 @@ def test_coupled_rail_driver_mismatches_load_in_klipper_but_groups_block_them():
     gy = next(g for g in layout.xy_groups if g.group_key == 'carriage:ylc')
     issues_text = ' | '.join(gy.config_issues)
     assert 'TMC5160' in issues_text and 'TMC2209' in issues_text
-    assert 'microsteps' in issues_text
+    assert 'microsteps' in issues_text and '32' in issues_text
     assert gy.motion_supported is False
+
+
+def test_release_modules_restores_sys_modules_if_extra_import_fails(monkeypatch):
+    source = _require_master_source()
+    orig_load = klipper_front.load
+    before_keys = set(klipper_front.sys.modules)
+
+    def boom_on_mathutil(name: str, path: str):
+        if name == 'mathutil':
+            raise RuntimeError('simulated mathutil load failure')
+        return orig_load(name, path)
+
+    monkeypatch.setattr(klipper_front, 'load', boom_on_mathutil)
+    dummy_front = type('DummyFront', (), {})()
+    with pytest.raises(RuntimeError, match='simulated mathutil load failure'):
+        with klipper_front.release_modules(source, dummy_front):
+            pass
+
+    assert set(klipper_front.sys.modules) == before_keys

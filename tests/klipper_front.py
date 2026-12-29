@@ -42,7 +42,7 @@ CHOPPER_FIELDS = ('tbl', 'toff', 'hstrt', 'hend', 'tpfd', 'en_spreadcycle', 'en_
 STEPPER_PREFIXES = ('stepper_', 'extruder', 'manual_stepper ')
 # what a release's modules import by name: klippy/*.py, its packages, Kalico's klippy
 KLIPPY_NAMES = {'klippy', 'gcode', 'toolhead', 'mcu', 'chelper', 'stepper', 'mathutil',
-                'queuelogger', 'extras', 'kinematics'}
+                'queuelogger', '_klipper_real_stepper', 'extras', 'kinematics'}
 # the extras built from the release's own module; any other one an object loads (homing,
 # statistics, verify_heater...) is a bare stand-in the tools never meet
 REAL_EXTRAS = {'gcode_move', 'display_status', 'stepper_enable', 'force_move', 'respond', 'heaters'}
@@ -649,22 +649,6 @@ def release_modules(source: str, front):
         if parent in installed:
             setattr(installed[parent], child, module)
     saved = dict(sys.modules)
-    sys.modules.update(installed)
-    if not kalico:
-        real_stepper_path = os.path.join(root, 'stepper.py')
-        if os.path.isfile(real_stepper_path):
-            real_stepper = load('_klipper_real_stepper', real_stepper_path)
-            sys.modules.pop('_klipper_real_stepper', None)
-            if hasattr(real_stepper, 'GenericPrinterRail'):
-                stepper.GenericPrinterRail = real_stepper.GenericPrinterRail
-                stepper.parse_step_distance = real_stepper.parse_step_distance
-                stepper.parse_gear_ratio = real_stepper.parse_gear_ratio
-                stepper.PrinterStepper = lambda cfg, units_in_radians=False: (
-                    front.make_printer_stepper(cfg, real_stepper.parse_step_distance, units_in_radians)
-                )
-        mathutil_path = os.path.join(root, 'mathutil.py')
-        if os.path.isfile(mathutil_path):
-            load('mathutil', mathutil_path)
 
     def import_module(name):
         full = prefix + name
@@ -675,6 +659,22 @@ def release_modules(source: str, front):
                 load(full, os.path.join(root, name + '.py'))
         return sys.modules[full]
     try:
+        sys.modules.update(installed)
+        if not kalico:
+            real_stepper_path = os.path.join(root, 'stepper.py')
+            if os.path.isfile(real_stepper_path):
+                real_stepper = load('_klipper_real_stepper', real_stepper_path)
+                sys.modules.pop('_klipper_real_stepper', None)
+                if hasattr(real_stepper, 'GenericPrinterRail'):
+                    stepper.GenericPrinterRail = real_stepper.GenericPrinterRail
+                    stepper.parse_step_distance = real_stepper.parse_step_distance
+                    stepper.parse_gear_ratio = real_stepper.parse_gear_ratio
+                    stepper.PrinterStepper = lambda cfg, units_in_radians=False: (
+                        front.make_printer_stepper(cfg, real_stepper.parse_step_distance, units_in_radians)
+                    )
+            mathutil_path = os.path.join(root, 'mathutil.py')
+            if os.path.isfile(mathutil_path):
+                load('mathutil', mathutil_path)
         yield import_module
     finally:
         # every module the release imported goes, its own imports too: the next release
@@ -834,12 +834,18 @@ class Front:
 
     def vibration(self, move: dict) -> float:
         """How hard the head shakes, in mg, during a FORCE_MOVE: its motor alone."""
+        if self.is_generic_cartesian:
+            raise NotImplementedError(
+                'accelerometer vibration synthesis is not modeled for generic_cartesian')
         return self.shake(move['speed'], self.chopper(move, move['stepper']))
 
     def head_vibration(self, move: dict) -> float:
         """How hard the head shakes, in mg, during a toolhead move: each X/Y rail whose
         belt runs, as its motors do on the average (a twin left on other registers
         shows); standstill noise when neither runs."""
+        if self.is_generic_cartesian:
+            raise NotImplementedError(
+                'accelerometer vibration synthesis is not modeled for generic_cartesian')
         mg = 0.
         for axis in 'xy':
             motors = self.rail(axis)
@@ -851,6 +857,9 @@ class Front:
     def samples(self, start: float, end: float) -> list:
         """The accelerometer's samples over [start, end): standstill noise, a move shaking
         the head as hard as vibration() or head_vibration() says."""
+        if self.is_generic_cartesian:
+            raise NotImplementedError(
+                'accelerometer vibration synthesis is not modeled for generic_cartesian')
         out = []
         moves = [(move['window'], self.vibration(move)) for move in self.moves
                  if move['window'][1] > start and move['window'][0] < end]
@@ -970,12 +979,13 @@ class Front:
         return self.fileconfig.get('printer', 'kinematics', fallback='').strip() == 'generic_cartesian'
 
     def rail(self, axis: str) -> 'list[str]':
-        """The steppers of an axis's rail: stepper_x and its twins (stepper_x1...), or active generic_cartesian steppers."""
+        """The steppers of an axis's rail: stepper_x and its twins (stepper_x1...), or
+        steppers with non-zero post-IDEX kinematic coefficient on generic_cartesian."""
         if self.is_generic_cartesian:
             kin = self.toolhead.get_kinematics()
             idx = 'xyz'.index(axis)
-            return [ks.get_name() for ks in getattr(kin, 'kin_steppers', ())
-                    if idx in ks.get_active_axes()]
+            matr, _ = kin._get_kinematics_coeffs()
+            return [ks.get_name() for ks, row in zip(kin.kin_steppers, matr) if row[idx]]
         return [name for name in self.steppers
                 if name.startswith('stepper_') and name[8:9] == axis]
 
