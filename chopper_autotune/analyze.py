@@ -3066,7 +3066,7 @@ def _status_accel_line(settings: dict, config_sections=()) -> str:
             % (' / '.join(selected), ' and '.join(commands), case_note))
 
 
-def _print_host_readiness(url: str):
+def _print_host_readiness(url: str) -> 'str | None':
     try:
         mk = Moonraker(url, timeout=1.5)
         if hasattr(mk, 'config_and_settings'):
@@ -3087,6 +3087,12 @@ def _print_host_readiness(url: str):
     print(_status_accel_line(settings, config_sections))
 
     driver_parts = []
+    if kinematics == 'generic_cartesian':
+        print('  X/Y tuning is not supported on generic_cartesian. Driver names are for reference only.')
+        sections = config_sections or settings
+        named = [s for s in sections if isinstance(s, str) and s.lower() in settings
+                 and re.fullmatch(r'tmc[0-9]{4} stepper \S+', s)]
+        driver_parts.extend('[%s]' % s for s in sorted(named, key=str.lower))
     autotune_notes = []
     groups = (
         ('A', _settings_rail_steppers(settings, 'x')),
@@ -3127,6 +3133,7 @@ def _print_host_readiness(url: str):
         print('Drivers: ' + '; '.join(driver_parts))
     for note in autotune_notes:
         print(note)
+    return kinematics
 
 
 def _print_dataset_status(path: Path) -> int:
@@ -3180,11 +3187,14 @@ def run_status(args) -> int:
     space = disk_free_status(RESULTS_HOME)
     if space is not None:
         print('Free disk space (%s): %s' % (RESULTS_HOME, _format_free_space(*space)))
-    _print_host_readiness(getattr(args, 'url', None) or 'http://127.0.0.1:7125')
+    kinematics = _print_host_readiness(getattr(args, 'url', None) or 'http://127.0.0.1:7125')
 
     latest = newest_dataset(optional=True)
     if latest is None:
-        print('Saved runs: none yet. Preview without moving: CHOPPER_TUNE DRY_RUN=1')
+        message = 'Saved runs: none yet.'
+        if kinematics != 'generic_cartesian':
+            message += ' Preview without moving: CHOPPER_TUNE DRY_RUN=1'
+        print(message)
         return 0
     return _print_dataset_status(latest)
 
