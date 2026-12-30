@@ -28,7 +28,16 @@ RUNNING_OPTIONS = (
 )
 _CARRIAGE_TERM_SPLIT_RE = re.compile(r'[+-]')
 _TMC_SECTION_RE = re.compile(r'^tmc([0-9a-z_]+)\s+(.+)$')
-_PREVIEW_BLOCKER = 'X/Y motion on generic_cartesian is disabled in this release (read-only preview only)'
+_PREVIEW_BLOCKER = (
+    'static config preview only: pass CARRIAGE=<name> (plus CHIP=<sensor> on multi-carriage '
+    'axes) with chopper_autotune_guard active'
+)
+GUARD_COMMANDS = (
+    'CHOPPER_GUARD_CHECK',
+    'CHOPPER_GUARD_HOME',
+    'CHOPPER_GUARD_MOVE',
+    'CHOPPER_GUARD_CLEAR_XY_HOMING',
+)
 
 
 def gear_factor(ratio) -> float:
@@ -1830,6 +1839,29 @@ class GenericCartesianMotionBlocked(SystemExit):
     """Raised when an X/Y motion command refuses generic_cartesian before touching state."""
 
 
+@dataclass(frozen=True)
+class GenericMotionTarget:
+    group: DriveGroup
+    carriage: str
+    axis: str
+    accel_chip: str
+    axis_range: 'tuple[float, float]'
+    peer_carriage: 'str | None'
+    peer_endstop: 'float | None'
+    other_axis_endstop: float
+    kin_scale: float
+
+
+@dataclass(frozen=True)
+class GenericMotionPlan:
+    layout: KinematicsLayout
+    raw_config: dict
+    live_status: dict
+    expected_xy_spec: 'dict[str, dict]'
+    expected_xy_hex: str
+    targets: 'tuple[GenericMotionTarget, ...]'
+
+
 def is_generic_cartesian(settings: 'dict | None') -> bool:
     if not isinstance(settings, dict):
         return False
@@ -1837,12 +1869,43 @@ def is_generic_cartesian(settings: 'dict | None') -> bool:
     return isinstance(printer, dict) and str(printer.get('kinematics') or '').strip() == 'generic_cartesian'
 
 
+class ClassicGenericFlagsRefused(SystemExit):
+    """CARRIAGE=/CHIP= was passed on classic kinematics before any work started."""
+
+
+def refuse_classic_generic_flags(settings: 'dict | None', args) -> None:
+    """Reject generic_cartesian-only CARRIAGE= and CHIP= flags on classic kinematics."""
+    if is_generic_cartesian(settings):
+        return
+    printer = (settings or {}).get('printer') if isinstance(settings, dict) else None
+    kin = str((printer or {}).get('kinematics') or 'classic').strip()
+    if getattr(args, 'carriage', None):
+        raise ClassicGenericFlagsRefused(
+            'drop CARRIAGE=: %s kinematics uses MOTOR=A or MOTOR=B '
+            '(CARRIAGE= is for generic_cartesian only)'
+            % kin
+        )
+    if getattr(args, 'chip', None):
+        raise ClassicGenericFlagsRefused(
+            'drop CHIP=: %s kinematics selects the accelerometer from [resonance_tester] '
+            'or config (CHIP= is for generic_cartesian only)'
+            % kin
+        )
+
+
 def generic_cartesian_xy_refusal(command: str = 'tune') -> str:
     macro = 'CHOPPER_' + command.upper().replace('-', '_')
+    if command in ('tune', 'collect', 'find-speed', 'demo'):
+        return (
+            '%s on generic_cartesian requires explicit CARRIAGE=<name> '
+            '(plus CHIP=<sensor> on multi-carriage axes). '
+            'Preview groups without moving: CHOPPER_TUNE DRY_RUN=1 or CHOPPER_STATUS.'
+            % macro
+        )
     return (
-        'X/Y motion on generic_cartesian is disabled in this release (%s cannot select '
-        'carriages or verify clearance and accelerometer mounting yet). '
-        'Preview groups without moving: CHOPPER_TUNE DRY_RUN=1 or CHOPPER_STATUS.'
+        '%s is not supported on generic_cartesian X/Y carriages. '
+        'Use CHOPPER_TUNE CARRIAGE=<name> (or preview groups without moving: '
+        'CHOPPER_TUNE DRY_RUN=1 or CHOPPER_STATUS).'
         % macro
     )
 
@@ -1850,6 +1913,565 @@ def generic_cartesian_xy_refusal(command: str = 'tune') -> str:
 def refuse_generic_cartesian_xy(settings: 'dict | None', command: str = 'tune') -> None:
     if is_generic_cartesian(settings):
         raise GenericCartesianMotionBlocked(generic_cartesian_xy_refusal(command))
+
+
+def query_generic_runtime_context(kl) -> 'tuple[dict, dict]':
+    """Read raw configfile.config and live guard/IDEX/coordinate state without sending G-code."""
+    if not hasattr(kl, 'request'):
+        return {}, {}
+    try:
+        result = kl.request('objects/query', {
+            'objects': {
+                'configfile': ['config'],
+                'dual_carriage': None,
+                'chopper_autotune_guard': None,
+                'toolhead': ['homed_axes', 'position'],
+                'gcode_move': [
+                    'homing_origin',
+                    'position',
+                    'gcode_position',
+                    'speed_factor',
+                    'absolute_coordinates',
+                ],
+                'bed_tilt': None,
+                'skew_correction': None,
+                'gcode': ['commands'],
+            },
+        })
+    except Exception:
+        return {}, {}
+    status = result.get('status') if isinstance(result, dict) else None
+    if not isinstance(status, dict):
+        return {}, {}
+    cf = status.get('configfile')
+    raw = cf.get('config') if isinstance(cf, dict) else None
+    live = {
+        key: val for key, val in status.items()
+        if key != 'configfile' and isinstance(val, dict)
+    }
+    return (raw if isinstance(raw, dict) else {}), live
+
+
+def expected_xy_steppers_spec(layout: KinematicsLayout) -> 'dict[str, dict]':
+    """Build the expected live generic_cartesian stepper mapping across all X and Y groups."""
+    import json as _json  # local keep-light import
+
+    _ = _json
+    spec: 'dict[str, dict]' = {}
+    for group in layout.xy_groups:
+        if group.kind not in ('single', 'coupled_rail', 'idex_primary', 'idex_dual'):
+            raise GenericCartesianMotionBlocked(
+                'cannot run generic_cartesian X/Y motion while group %s (%s) is present: %s'
+                % (
+                    group.group_key,
+                    group.kind,
+                    '; '.join(group.config_issues) or 'unsupported carriage linkage',
+                )
+            )
+        if len(group.axes) != 1 or group.axes[0] not in ('x', 'y'):
+            raise GenericCartesianMotionBlocked(
+                'group %s on generic_cartesian does not map cleanly to X or Y' % group.group_key
+            )
+        ax_idx = 'xyz'.index(group.axes[0])
+        for drv in group.drivers:
+            if not drv.kin_coeffs:
+                raise GenericCartesianMotionBlocked(
+                    '[%s] on generic_cartesian has no valid carriages expression'
+                    % drv.stepper_section
+                )
+            carriages = [c_name for c_name, _ in drv.kin_coeffs]
+            coeffs = [0.0, 0.0, 0.0]
+            coeffs[ax_idx] = sum(float(c_val) for _, c_val in drv.kin_coeffs)
+            spec[drv.stepper_section] = {'carriages': carriages, 'coeffs': coeffs}
+    if not spec:
+        raise GenericCartesianMotionBlocked(
+            'no X/Y [stepper ...] groups found in generic_cartesian configuration'
+        )
+    return spec
+
+
+def encode_expected_xy_steppers(spec: 'Mapping[str, Any]') -> str:
+    import json
+    return json.dumps(dict(spec), sort_keys=True, separators=(',', ':')).encode('utf-8').hex()
+
+
+def _rail_positive_dir(settings: dict, bounds: TravelBounds) -> bool:
+    rail_low = (bounds.rail_section or '').lower()
+    sec = settings.get(rail_low) if isinstance(settings.get(rail_low), dict) else {}
+    explicit = sec.get('homing_positive_dir')
+    if isinstance(explicit, bool):
+        return explicit
+    pmin = float(bounds.position_min or 0.0)
+    pmax = float(bounds.position_max or 0.0)
+    pend = float(bounds.position_endstop if bounds.position_endstop is not None else pmin)
+    span = pmax - pmin
+    return not (span and (pend - pmin) <= span / 2.0)
+
+
+def _compute_safe_group_range(
+        settings: dict,
+        layout: KinematicsLayout,
+        group: DriveGroup) -> 'tuple[tuple[float, float], str | None, float | None]':
+    if (not group.travel.complete
+            or group.travel.position_min is None
+            or group.travel.position_max is None
+            or group.travel.position_endstop is None):
+        raise GenericCartesianMotionBlocked(
+            'CARRIAGE=%s on generic_cartesian has incomplete travel bounds: %s'
+            % (
+                group.root_carriage or group.group_key,
+                '; '.join(group.travel.issues) or 'missing position_min/max/endstop',
+            )
+        )
+    lo = float(group.travel.position_min)
+    hi = float(group.travel.position_max)
+    if not group.peer_carriages:
+        return (lo, hi), None, None
+    if len(group.peer_carriages) != 1:
+        raise GenericCartesianMotionBlocked(
+            'CARRIAGE=%s shares axis %s with multiple peers (%s) on generic_cartesian; '
+            'only paired 2-carriage IDEX axes have confirmed clearance'
+            % (group.root_carriage, group.axes[0].upper(), ', '.join(group.peer_carriages))
+        )
+    peer_name = group.peer_carriages[0]
+    peer_group = next(
+        (g for g in layout.xy_groups if g.root_carriage == peer_name and g.axes == group.axes),
+        None,
+    )
+    if (peer_group is None
+            or not peer_group.travel.complete
+            or peer_group.travel.position_endstop is None):
+        raise GenericCartesianMotionBlocked(
+            'peer carriage %s on axis %s has incomplete bounds on generic_cartesian'
+            % (peer_name, group.axes[0].upper())
+        )
+    explicit_safe = [
+        v for v in (group.travel.safe_distance, peer_group.travel.safe_distance)
+        if v is not None
+    ]
+    if any((not math.isfinite(v)) or v <= 0.0 for v in explicit_safe):
+        raise GenericCartesianMotionBlocked(
+            'CARRIAGE=%s on multi-carriage axis %s requires positive safe_distance > 0 '
+            'on generic_cartesian'
+            % (group.root_carriage, group.axes[0].upper())
+        )
+    candidates = [
+        v for v in (
+            group.travel.safe_distance,
+            group.travel.derived_safe_distance,
+            peer_group.travel.safe_distance,
+            peer_group.travel.derived_safe_distance,
+        )
+        if v is not None and math.isfinite(v)
+    ]
+    safe_dist = max(candidates) if candidates else None
+    if safe_dist is None or not (safe_dist > 0.0):
+        raise GenericCartesianMotionBlocked(
+            'CARRIAGE=%s on multi-carriage axis %s requires positive safe_distance > 0 '
+            'on generic_cartesian'
+            % (group.root_carriage, group.axes[0].upper())
+        )
+    own_pos_dir = _rail_positive_dir(settings, group.travel)
+    peer_pos_dir = _rail_positive_dir(settings, peer_group.travel)
+    own_end = float(group.travel.position_endstop)
+    peer_end = float(peer_group.travel.position_endstop)
+    if own_pos_dir != peer_pos_dir:
+        order = 1 if own_pos_dir else -1
+    else:
+        order = 1 if own_end > peer_end else -1
+    if order < 0:
+        hi = min(hi, peer_end - safe_dist)
+    else:
+        lo = max(lo, peer_end + safe_dist)
+    if not (hi > lo):
+        raise GenericCartesianMotionBlocked(
+            'empty post-homing safe IDEX range [%g, %g] for CARRIAGE=%s on axis %s '
+            '(endstops %g vs %g, safe_distance %g) on generic_cartesian'
+            % (lo, hi, group.root_carriage, group.axes[0].upper(), own_end, peer_end, safe_dist)
+        )
+    return (lo, hi), peer_name, peer_end
+
+
+def verify_guard_pre_motion(settings: dict, layout: KinematicsLayout,
+                            live_status: dict,
+                            expected_spec: 'Mapping[str, Any]') -> None:
+    """Verify chopper_autotune_guard, intact G28, live kin_coeffs, IDEX safety, and
+    absence of coordinate transforms before any G-code or state invalidation."""
+    guard = live_status.get('chopper_autotune_guard')
+    if not isinstance(guard, dict) or guard.get('version') != 1 or not guard.get('generic_cartesian'):
+        raise GenericCartesianMotionBlocked(
+            'chopper_autotune_guard is not loaded in Klipper on generic_cartesian; '
+            'run ~/chopper-autotune/install.sh and restart the klipper service'
+        )
+    if not guard.get('commands_intact') or guard.get('hijacked_commands'):
+        raise GenericCartesianMotionBlocked(
+            'CHOPPER_GUARD commands are overridden or missing on generic_cartesian (%s)'
+            % ', '.join(guard.get('hijacked_commands') or ('check macro conflicts',))
+        )
+    gcode_info = live_status.get('gcode')
+    if isinstance(gcode_info, dict) and isinstance(gcode_info.get('commands'), dict):
+        known_cmds = set(gcode_info['commands'])
+        missing_cmds = [cmd for cmd in GUARD_COMMANDS if cmd not in known_cmds]
+        if missing_cmds:
+            raise GenericCartesianMotionBlocked(
+                'required guard commands missing in Klipper on generic_cartesian: %s'
+                % ', '.join(missing_cmds)
+            )
+    if not guard.get('g28_intact'):
+        raise GenericCartesianMotionBlocked(
+            'refusing generic_cartesian motion because G28 is not Klipper native homing: %s'
+            % (guard.get('g28_reason') or 'G28 overridden')
+        )
+    if guard.get('non_finite'):
+        raise GenericCartesianMotionBlocked(
+            'non-finite runtime kinematics values reported on generic_cartesian: %s'
+            % ', '.join(str(x) for x in guard['non_finite'])
+        )
+
+    live_kin = guard.get('kin_steppers')
+    if not isinstance(live_kin, dict):
+        raise GenericCartesianMotionBlocked(
+            'chopper_autotune_guard did not report live kin_steppers on generic_cartesian'
+        )
+    for st_name in sorted(expected_spec):
+        exp = expected_spec[st_name]
+        live_entry = live_kin.get(st_name)
+        if not isinstance(live_entry, dict):
+            raise GenericCartesianMotionBlocked(
+                "expected stepper '%s' is missing from live generic_cartesian kinematics"
+                % st_name
+            )
+        live_carriages = live_entry.get('carriages')
+        live_coeffs = live_entry.get('coeffs')
+        if live_carriages != exp['carriages']:
+            raise GenericCartesianMotionBlocked(
+                "live stepper '%s' controls carriages %r != config %r on generic_cartesian "
+                '(SET_STEPPER_CARRIAGES modified runtime kinematics; restart Klipper)'
+                % (st_name, live_carriages, exp['carriages'])
+            )
+        if (not isinstance(live_coeffs, list)
+                or len(live_coeffs) != 3
+                or not all(
+                    _finite_float(a) is not None and abs(float(a) - float(b)) <= 1e-9
+                    for a, b in zip(live_coeffs, exp['coeffs'])
+                )):
+            raise GenericCartesianMotionBlocked(
+                "live stepper '%s' has coefficients %r != config %r on generic_cartesian "
+                '(SET_STEPPER_CARRIAGES modified runtime kinematics; restart Klipper)'
+                % (st_name, live_coeffs, exp['coeffs'])
+            )
+    for st_name, live_entry in sorted(live_kin.items()):
+        if st_name in expected_spec or not isinstance(live_entry, dict):
+            continue
+        coeffs = live_entry.get('coeffs') or ()
+        for ax_idx, ax_name in ((0, 'X'), (1, 'Y')):
+            if ax_idx < len(coeffs):
+                c_val = _finite_float(coeffs[ax_idx])
+                if c_val is None or abs(c_val) > 1e-9:
+                    raise GenericCartesianMotionBlocked(
+                        "unexpected stepper '%s' has non-zero %s coefficient %r on "
+                        'generic_cartesian (SET_STEPPER_CARRIAGES coupled it into X/Y)'
+                        % (st_name, ax_name, coeffs[ax_idx])
+                    )
+
+    dc_live = guard.get('dual_carriage')
+    if isinstance(dc_live, dict) and dc_live:
+        by_ax: 'dict[int, list[tuple[str, dict]]]' = {}
+        for short_name, info in dc_live.items():
+            if not isinstance(info, dict):
+                continue
+            ax = info.get('axis')
+            if ax in (0, 1):
+                by_ax.setdefault(int(ax), []).append((short_name, info))
+                if info.get('mode') in ('COPY', 'MIRROR'):
+                    raise GenericCartesianMotionBlocked(
+                        "dual_carriage '%s' is in %s mode on generic_cartesian; "
+                        'switch out of COPY/MIRROR before running Chopper'
+                        % (short_name, info.get('mode'))
+                    )
+        for ax_idx, entries in sorted(by_ax.items()):
+            if len(entries) > 1:
+                for short_name, info in entries:
+                    sdist = _finite_float(info.get('safe_dist'))
+                    if not info.get('has_peer') or sdist is None or not (sdist > 0.0):
+                        raise GenericCartesianMotionBlocked(
+                            "carriage '%s' on multi-carriage axis %s lacks confirmed peer link "
+                            'or positive safe_distance > 0 on generic_cartesian'
+                            % (short_name, 'XY'[ax_idx])
+                        )
+
+    tilt_cfg = settings.get('bed_tilt') if isinstance(settings.get('bed_tilt'), dict) else {}
+    if any(abs(float(tilt_cfg.get(opt) or 0.0)) > 1e-12 for opt in ('x_adjust', 'y_adjust', 'z_adjust')):
+        raise GenericCartesianMotionBlocked(
+            '[bed_tilt] couples Z into X/Y moves and is not supported on generic_cartesian'
+        )
+
+    gm = live_status.get('gcode_move')
+    if isinstance(gm, dict):
+        origin = gm.get('homing_origin')
+        pos = gm.get('position')
+        gpos = gm.get('gcode_position')
+        if (isinstance(origin, (list, tuple)) and len(origin) >= 2
+                and any(abs(float(v or 0.0)) > 1e-6 for v in origin[:2])):
+            raise GenericCartesianMotionBlocked(
+                'clear X/Y SET_GCODE_OFFSET before generic_cartesian motion'
+            )
+        if (isinstance(pos, (list, tuple)) and isinstance(gpos, (list, tuple))
+                and len(pos) >= 2 and len(gpos) >= 2
+                and any(abs(float(a) - float(b)) > 1e-4 for a, b in zip(pos[:2], gpos[:2]))):
+            raise GenericCartesianMotionBlocked(
+                'clear X/Y G92 coordinate offset before generic_cartesian motion'
+            )
+
+
+def resolve_generic_sensor(settings: dict, raw_config: 'Mapping[str, Any]',
+                           group: DriveGroup,
+                           explicit_chip: 'str | None') -> str:
+    """Resolve and validate the exact-case accelerometer section for `group`."""
+    case_map, case_conflicts, has_config, _exact = _build_case_map(raw_config)
+    configured_disp = [
+        case_map.get(sec, sec)
+        for sec in sorted(settings)
+        if isinstance(sec, str) and _is_explicit_accel_target(settings, sec)
+    ]
+    if explicit_chip is not None:
+        normalized = ' '.join(explicit_chip.strip().split())
+        low = normalized.lower()
+        if low in case_conflicts:
+            raise GenericCartesianMotionBlocked(
+                'CHIP=%r matches conflicting case sections (%s) on generic_cartesian'
+                % (explicit_chip, ', '.join('[%s]' % s for s in case_conflicts[low]))
+            )
+        if not _is_explicit_accel_target(settings, normalized):
+            avail = ', '.join('CHIP="%s"' % s if ' ' in s else 'CHIP=%s' % s
+                              for s in configured_disp) or 'none configured'
+            raise GenericCartesianMotionBlocked(
+                'CHIP=%r is not a configured accelerometer section on generic_cartesian '
+                '(available: %s)'
+                % (explicit_chip, avail)
+            )
+        exact = case_map.get(low, normalized)
+        if has_config and exact != normalized:
+            suggestion = ('CHIP="%s"' % exact) if ' ' in exact else ('CHIP=' + exact)
+            raise GenericCartesianMotionBlocked(
+                'CHIP=%r does not match exact section case [%s] in printer.cfg on '
+                'generic_cartesian; pass %s'
+                % (explicit_chip, exact, suggestion)
+            )
+        return exact
+
+    if group.peer_carriages:
+        avail = ', '.join('CHIP="%s"' % s if ' ' in s else 'CHIP=%s' % s
+                          for s in (group.sensor.candidate_sections or configured_disp)) or 'none'
+        raise GenericCartesianMotionBlocked(
+            'pass CHIP=<sensor_section> with CARRIAGE=%s on generic_cartesian: multiple '
+            'carriages (%s) share axis %s, so Klipper config cannot prove which carriage '
+            'carries the accelerometer (configured sensors: %s)'
+            % (
+                group.root_carriage,
+                ', '.join((group.root_carriage or '', *group.peer_carriages)),
+                group.axes[0].upper(),
+                avail,
+            )
+        )
+
+    if (group.sensor.status == 'config_only'
+            and group.sensor.chip_section
+            and not group.sensor.case_unconfirmed):
+        return group.sensor.chip_section
+    raise GenericCartesianMotionBlocked(
+        'pass CHIP=<sensor_section> with CARRIAGE=%s on generic_cartesian: %s'
+        % (group.root_carriage, group.sensor.reason)
+    )
+
+
+def resolve_generic_cartesian_targets(
+        kl,
+        settings: dict,
+        args,
+        *,
+        command: str,
+        allow_multiple: bool) -> GenericMotionPlan:
+    """Validate CARRIAGE=, CHIP=, static layout, and live chopper_autotune_guard before
+    sending any G-code or invalidating pending review state."""
+    from .cli import is_motor_explicit, macro_name
+
+    if getattr(args, 'csv', False):
+        raise GenericCartesianMotionBlocked(
+            'drop CSV=1 on generic_cartesian: X/Y carriage motion requires live '
+            'accelerometer streaming'
+        )
+    if command == 'tune' and getattr(args, 'save', False):
+        raise GenericCartesianMotionBlocked(
+            'drop SAVE=1 on generic_cartesian: automatic saving is disabled; run CHOPPER_TUNE '
+            'without SAVE=1, review the result (and run CHOPPER_VERIFY), then save manually '
+            'with CHOPPER_SAVE CARRIAGE=<name> REVIEW=<code>'
+        )
+    if is_motor_explicit(args):
+        raise GenericCartesianMotionBlocked(
+            'drop MOTOR= on generic_cartesian: select a carriage explicitly with '
+            'CARRIAGE=<name> (preview groups with CHOPPER_TUNE DRY_RUN=1 or CHOPPER_STATUS)'
+        )
+
+    raw_config, live_status = query_generic_runtime_context(kl)
+    layout = inspect_kinematics(settings, raw_config, live_status=live_status)
+    valid_groups = {
+        g.root_carriage: g
+        for g in layout.xy_groups
+        if g.root_carriage and g.kind in ('single', 'coupled_rail', 'idex_primary', 'idex_dual')
+    }
+    raw_carriage = getattr(args, 'carriage', None)
+    if not raw_carriage:
+        examples = list(valid_groups)
+        hint = (' (available X/Y carriages: %s)' % ', '.join(examples)) if examples else ''
+        raise GenericCartesianMotionBlocked(
+            '%s on generic_cartesian requires explicit CARRIAGE=<name>%s. '
+            'Preview groups without moving: CHOPPER_TUNE DRY_RUN=1 or CHOPPER_STATUS.'
+            % (macro_name(command), hint)
+        )
+
+    if not layout.exact_case_known:
+        raise GenericCartesianMotionBlocked(
+            'cannot confirm exact section-name case from configfile.config on generic_cartesian'
+        )
+    if layout.config_errors:
+        raise GenericCartesianMotionBlocked(
+            'fix generic_cartesian configuration issues before running %s: %s'
+            % (macro_name(command), '; '.join(layout.config_errors))
+        )
+
+    requested = [part.strip() for part in raw_carriage.split(',') if part.strip()]
+    if not allow_multiple and len(requested) > 1:
+        raise GenericCartesianMotionBlocked(
+            '%s accepts one CARRIAGE= per run on generic_cartesian (got %r)'
+            % (macro_name(command), raw_carriage)
+        )
+
+    selected_groups: 'list[DriveGroup]' = []
+    seen_axes: 'dict[str, str]' = {}
+    for name in requested:
+        if name in valid_groups:
+            grp = valid_groups[name]
+        else:
+            z_match = next((g for g in layout.z_groups if name in g.carriages), None)
+            if z_match is not None:
+                raise GenericCartesianMotionBlocked(
+                    'CARRIAGE=%s is on the Z axis on generic_cartesian; '
+                    'Z axis tuning is not supported (#138)'
+                    % name
+                )
+            extra_match = next(
+                (
+                    g for g in layout.xy_groups
+                    if g.root_carriage and name in g.carriages and name != g.root_carriage
+                ),
+                None,
+            )
+            if extra_match is not None:
+                raise GenericCartesianMotionBlocked(
+                    'CARRIAGE=%s is an [extra_carriage] coupled to %s on generic_cartesian; '
+                    'pass CARRIAGE=%s to run the coupled rail (%s) together'
+                    % (
+                        name,
+                        extra_match.root_carriage,
+                        extra_match.root_carriage,
+                        ', '.join(d.stepper_section for d in extra_match.drivers),
+                    )
+                )
+            mixed_match = next(
+                (g for g in layout.xy_groups if g.kind == 'mixed_kinematics' and name in g.carriages),
+                None,
+            )
+            if mixed_match is not None:
+                raise GenericCartesianMotionBlocked(
+                    'CARRIAGE=%s belongs to mixed multi-axis generic_cartesian group %s (%s), '
+                    'which is not supported'
+                    % (name, mixed_match.group_key, '; '.join(mixed_match.config_issues))
+                )
+            ci_match = next((k for k in valid_groups if k.lower() == name.lower()), None)
+            if ci_match is not None:
+                raise GenericCartesianMotionBlocked(
+                    'CARRIAGE=%s does not match exact carriage case %r in printer.cfg on '
+                    'generic_cartesian; pass CARRIAGE=%s'
+                    % (name, ci_match, ci_match)
+                )
+            avail = ', '.join(valid_groups) or 'none'
+            raise GenericCartesianMotionBlocked(
+                'unknown CARRIAGE=%r on generic_cartesian (available X/Y carriages: %s)'
+                % (name, avail)
+            )
+
+        if grp.config_issues:
+            raise GenericCartesianMotionBlocked(
+                'cannot run CARRIAGE=%s on generic_cartesian: %s'
+                % (name, '; '.join(grp.config_issues))
+            )
+        if not grp.drivers or any(
+            not d.supported_driver or not d.tmc_command_stepper or not d.tmc_section
+            for d in grp.drivers
+        ):
+            raise GenericCartesianMotionBlocked(
+                'CARRIAGE=%s on generic_cartesian lacks a supported TMC driver binding'
+                % name
+            )
+        ax = grp.axes[0]
+        if ax in seen_axes:
+            raise GenericCartesianMotionBlocked(
+                'cannot run two carriages on axis %s (%s and %s) in one generic_cartesian '
+                'command: measure one carriage per axis at a time with its mounted CHIP='
+                % (ax.upper(), seen_axes[ax], name)
+            )
+        seen_axes[ax] = name
+        selected_groups.append(grp)
+
+    expected_spec = expected_xy_steppers_spec(layout)
+    verify_guard_pre_motion(settings, layout, live_status, expected_spec)
+
+    primary_endstop_by_axis: 'dict[str, float]' = {}
+    for g in layout.xy_groups:
+        if len(g.axes) == 1 and g.axes[0] in ('x', 'y') and g.travel.position_endstop is not None:
+            ax = g.axes[0]
+            if ax not in primary_endstop_by_axis or g.kind in ('single', 'coupled_rail', 'idex_primary'):
+                primary_endstop_by_axis[ax] = float(g.travel.position_endstop)
+
+    explicit_chip = getattr(args, 'chip', None)
+    targets: 'list[GenericMotionTarget]' = []
+    for grp in selected_groups:
+        ax = grp.axes[0]
+        other_ax = 'y' if ax == 'x' else 'x'
+        if other_ax not in primary_endstop_by_axis:
+            raise GenericCartesianMotionBlocked(
+                'axis %s has no configured endstop position on generic_cartesian'
+                % other_ax.upper()
+            )
+        axis_range, peer_name, peer_end = _compute_safe_group_range(settings, layout, grp)
+        chip_sec = resolve_generic_sensor(settings, raw_config, grp, explicit_chip)
+        kin_scale = abs(sum(float(val) for _, val in grp.drivers[0].kin_coeffs))
+        if not (math.isfinite(kin_scale) and kin_scale > 0.0):
+            raise GenericCartesianMotionBlocked(
+                'CARRIAGE=%s has invalid kinematic scale %r on generic_cartesian'
+                % (grp.root_carriage, kin_scale)
+            )
+        targets.append(GenericMotionTarget(
+            group=grp,
+            carriage=grp.root_carriage or grp.group_key,
+            axis=ax,
+            accel_chip=chip_sec,
+            axis_range=axis_range,
+            peer_carriage=peer_name,
+            peer_endstop=peer_end,
+            other_axis_endstop=primary_endstop_by_axis[other_ax],
+            kin_scale=kin_scale,
+        ))
+
+    return GenericMotionPlan(
+        layout=layout,
+        raw_config=raw_config,
+        live_status=live_status,
+        expected_xy_spec=expected_spec,
+        expected_xy_hex=encode_expected_xy_steppers(expected_spec),
+        targets=tuple(targets),
+    )
 
 
 def _fmt_num(val: 'float | None') -> str:
@@ -2051,7 +2673,8 @@ def format_generic_cartesian_dry_run_lines(
     case_map, _conflicts, _has_cfg, _exact = _build_case_map(config_sections)
     lines = [
         '=== generic_cartesian preview (read-only: no motion, no G-code) ===',
-        'X/Y motion tuning on generic_cartesian is disabled in this release.',
+        'Select a carriage with CARRIAGE=<name> (plus CHIP=<sensor> on multi-carriage axes) '
+        'to preview or run X/Y motion.',
     ]
     if requested_axis in ('x', 'y'):
         lines.append(
@@ -2061,8 +2684,8 @@ def format_generic_cartesian_dry_run_lines(
         )
     if save_requested:
         lines.append(
-            'Note: SAVE=1 is inactive because X/Y motion and [tmc* stepper ...] group '
-            'saving are disabled on generic_cartesian.'
+            'Note: automatic SAVE=1 is disabled on generic_cartesian; review and confirm '
+            'saves manually with CHOPPER_SAVE CARRIAGE=<name> REVIEW=<code>.'
         )
     if not layout.exact_case_known:
         lines.append(

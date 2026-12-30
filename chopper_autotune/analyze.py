@@ -2039,10 +2039,14 @@ def shares_enable(settings: dict, stepper: str) -> bool:
     """No enable_pin of its own (none, or one another stepper uses): Klipper switches such
     a driver off with toff=0 and puts its config toff back at every enable (tmc.py)."""
     def pin(name):
-        value = (settings.get(name) or {}).get('enable_pin')
+        sec = settings.get(name) if name in settings else settings.get(name.lower())
+        value = (sec or {}).get('enable_pin')
         return value.strip().lstrip('!^~').strip() if isinstance(value, str) else None
     own = pin(stepper)
-    return not own or any(pin(name) == own for name in settings if name != stepper)
+    low = stepper.lower()
+    return not own or any(
+        pin(name) == own for name in settings if isinstance(name, str) and name.lower() != low
+    )
 
 
 def run_apply(mk, driver_name: str, steppers: 'list[str]', chopper: tmc.Chopper):
@@ -2641,7 +2645,10 @@ MOTOR_AXES = {'A': 'x', 'B': 'y'}
 def configured(settings: dict, driver_name: str, stepper: str, fields: dict) -> bool:
     """Whether the config already gives [tmc<driver_name> <stepper>] these registers; a
     register without its driver_* line runs at the driver's stock value."""
-    section = settings.get('tmc%s %s' % (driver_name, stepper), {})
+    key = 'tmc%s %s' % (driver_name, stepper)
+    section = settings.get(key) if key in settings else settings.get(key.lower(), {})
+    if not isinstance(section, dict):
+        section = {}
     stock = tmc.DRIVERS[driver_name].default.fields()
     return all(int(section.get('driver_' + field, stock[field])) == value
                for field, value in fields.items())
@@ -3080,8 +3087,8 @@ def _print_host_readiness(url: str) -> 'str | None':
     driver_parts = []
     generic_layout = None
     if kinematics == 'generic_cartesian':
-        print('  X/Y tuning is not supported on generic_cartesian (preview groups without moving: '
-              'CHOPPER_TUNE DRY_RUN=1).')
+        print('  X/Y tuning on generic_cartesian uses CARRIAGE=<name> (plus CHIP=<sensor> on '
+              'multi-carriage axes); preview groups without moving: CHOPPER_TUNE DRY_RUN=1.')
         sections = config_sections or settings
         named = [s for s in sections if isinstance(s, str) and s.lower() in settings
                  and re.fullmatch(r'tmc[0-9]{4} stepper \S+', s)]

@@ -9,11 +9,12 @@ from pathlib import Path
 
 from . import __version__, check_results, parameters
 from .collect import (OVERHEAD_CSV_SEC, OVERHEAD_STREAM_SEC, ForceMove, RunStopped, Screen,
-                      _SigtermHold, check_motor_settings, confirmed, default_dataset_root,
-                      detect_hardware, enter_spreadcycle, measure_baseline, measure_move,
-                      motor_label, now, rail_of, refuse_if_printing, refuse_live_changes,
-                      refuse_multi_motor, refuse_other_motion, report_motor_settings,
-                      set_rail_fields, tell_next, travel_for)
+                      _SigtermHold, _dataset_slug, check_motor_settings, confirmed,
+                      default_dataset_root, detect_generic_hardware, detect_hardware,
+                      enter_spreadcycle, lcd_short, measure_baseline, measure_move, motor_label,
+                      now, rail_of, refuse_if_printing, refuse_live_changes, refuse_multi_motor,
+                      refuse_other_motion, report_motor_settings, set_rail_fields, tell_next,
+                      travel_for)
 from .dataset import (Dataset, HTML_REPORT_BYTES, STATE_RESERVE_BYTES,
                       dataset_storage_target, default_datasets_dir, format_disk_write_error,
                       is_disk_write_error, require_storage, scan_id, state_storage_target,
@@ -134,7 +135,7 @@ def run_sweep(hw, ds: Dataset, args, plan: 'list[tuple[int, float]]', accel: flo
             median = statistics.median(previous.get(speed, []) + magnitudes)
             print('[%d/%d] %d mm/s: median %.1f' % (index, len(plan), speed, median))
         screen.update('Chopper speed scan %d/%d' % (index, len(plan)),
-                      short='%s speed %d/%d' % (hw.motor, index, len(plan)))
+                      short=lcd_short(hw.motor, 'speed %d/%d' % (index, len(plan))))
     return failed
 
 
@@ -203,15 +204,23 @@ def run_find_speed(args) -> int:
     kl = Klippy(find_socket(args.socket)).connect()
     try:
         code, peak, loudest = scan(kl, args)
-        motor = motor_label(args.axis)
-        if peak is not None:
-            tell_next(kl, ['To tune motor %s at its resonance speed: %s'
-                           % (motor, tune_at(args.axis, peak))])
-        elif loudest is not None:
-            tell_next(kl, [no_peak(motor, tune_at(args.axis, loudest))])
+        if getattr(args, 'carriage', None):
+            carr = args.carriage
+            if peak is not None:
+                tell_next(kl, ['To tune carriage %s at its resonance speed: %s'
+                               % (carr, tune_at(args.axis, peak, args, carriage=carr))])
+            elif loudest is not None:
+                tell_next(kl, [no_peak(carr, tune_at(args.axis, loudest, args, carriage=carr))])
+        else:
+            motor = motor_label(args.axis)
+            if peak is not None:
+                tell_next(kl, ['To tune motor %s at its resonance speed: %s'
+                               % (motor, tune_at(args.axis, peak))])
+            elif loudest is not None:
+                tell_next(kl, [no_peak(motor, tune_at(args.axis, loudest))])
         completed = code == 0
         return code
-    except groups.GenericCartesianMotionBlocked:
+    except (groups.GenericCartesianMotionBlocked, groups.ClassicGenericFlagsRefused):
         blocked_kinematics = True
         raise
     finally:
@@ -223,10 +232,13 @@ def run_find_speed(args) -> int:
                                    only_if_home_exists=not completed)
 
 
-def tune_at(axis: str, speed: int, args=None) -> str:
-    """CHOPPER_TUNE of the motor on `axis` at `speed`, with the other parameters of `args`,
-    a CHOPPER_TUNE run, kept."""
+def tune_at(axis: str, speed: int, args=None, *, carriage: 'str | None' = None) -> str:
+    """CHOPPER_TUNE of the motor on `axis` (or `carriage`) at `speed`, with the other
+    parameters of `args`, a CHOPPER_TUNE run, kept."""
     from .cli import command_line
+    carr = carriage or getattr(args, 'carriage', None)
+    if carr:
+        return command_line('tune', args, carriage=carr, speed=speed)
     return command_line('tune', args, axis=axis, speed=speed)
 
 
@@ -255,10 +267,13 @@ def _resume_plan(ds: Dataset, manifest: dict, plan: list, ceiling: int):
                          'registers. Only CHOPPER_MAP can resume this map')
     refuse_other_motion(saved, manifest)
     check_motor_settings(saved, manifest['motor_settings'])
-    for key in ('mode', 'axis', 'driver', 'iterations', 'autotune_goals', 'stepper', 'scan_registers',
-                'accel_chip', 'kinematics', 'accel', 'measure_time', 'trim', 'capture',
-                'initial_speeds', 'scan_step', 'travel_limit', 'head_accel', 'vector'):
-        if key not in saved and key not in ('mode', 'axis', 'driver', 'iterations', 'autotune_goals'):
+    for key in ('mode', 'axis', 'group_key', 'carriage', 'driver', 'iterations', 'autotune_goals',
+                'stepper', 'scan_registers', 'accel_chip', 'kinematics', 'accel', 'measure_time',
+                'trim', 'capture', 'initial_speeds', 'scan_step', 'travel_limit', 'head_accel',
+                'vector'):
+        if (key not in saved
+                and key not in ('mode', 'axis', 'group_key', 'carriage', 'driver', 'iterations',
+                                'autotune_goals')):
             continue  # Older scans did not record every setting.
         if saved.get(key) != manifest.get(key):
             raise SystemExit('start a new dataset without DATASET=: different %s for this scan' % key)
@@ -288,7 +303,8 @@ def _scan_complete(ds: Dataset) -> bool:
     return not issues
 
 
-def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | None]':
+def scan(kl: Klippy, args, popup: bool = True, *,
+         generic_plan=None) -> 'tuple[int, int | None, int | None]':
     """(exit code, the resonance speed to tune at, the speed that vibrates most): None
     for a speed not found, both None for a dry run, an abort or an incomplete scan."""
     from . import groups
@@ -298,9 +314,17 @@ def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | 
         args.trim = 0.25 if args.csv else 0.1
 
     loaded_settings = kl.settings()
-    groups.refuse_generic_cartesian_xy(loaded_settings, 'find-speed')
-    refuse_multi_motor(loaded_settings, args.axis, rails=True)
-    hw = rail_of(detect_hardware(kl, args.axis))
+    groups.refuse_classic_generic_flags(loaded_settings, args)
+    if groups.is_generic_cartesian(loaded_settings):
+        plan_ctx = generic_plan or groups.resolve_generic_cartesian_targets(
+            kl, loaded_settings, args, command='find-speed', allow_multiple=False
+        )
+        target = plan_ctx.targets[0]
+        args.axis = target.axis
+        hw = detect_generic_hardware(kl, loaded_settings, plan_ctx, target)
+    else:
+        refuse_multi_motor(loaded_settings, args.axis, rails=True)
+        hw = rail_of(detect_hardware(kl, args.axis))
     motion = motion_for(kl, hw, args)
     print('Driver tmc%s on %s (motor %s), accelerometer %s, kinematics %s, registers %s'
           % (hw.driver.name, hw.stepper, hw.motor, hw.accel_chip, hw.kinematics, hw.baseline))
@@ -393,7 +417,7 @@ def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | 
         kl.subscribe_accel(hw.accel_chip)
 
     root = Path(args.dataset) if args.dataset else default_dataset_root(
-        '%s_speed_%s' % (datetime.now().strftime('%Y%m%d_%H%M%S'), args.axis))
+        '%s_speed_%s' % (datetime.now().strftime('%Y%m%d_%H%M%S'), _dataset_slug(hw, args.axis)))
     if not args.dataset and (root / 'manifest.json').exists():
         raise SystemExit('a scan already exists here. Retry in a new dataset')
     try:
@@ -474,7 +498,10 @@ def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | 
             from .verify import scan_context
             args.completed_scan = root
             recommended = recommend(curve, peaks)
-            context = scan_context(args.axis, args, recommended)
+            context = scan_context(
+                args.axis, args, recommended,
+                group_key=hw.group_key if hw.carriage else None,
+            )
         write_report(curve, peaks, ('incomplete ' if failed else '') + title, path,
                      incomplete=failed, scan=context, primary=recommended)
         print('Done in %dm: report %s' % ((time.time() - started) // 60, path))
@@ -487,7 +514,7 @@ def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | 
         # TUNE and DEMO announce their own failure when this scan was a stage.
         if popup:
             screen.final('Motor %s: incomplete speed scan. Check the log and repeat the scan.'
-                         % hw.motor, '%s scan failed' % hw.motor)
+                         % hw.motor, lcd_short(hw.motor, 'scan failed'))
         return 2, None, None
 
     top = max(curve, key=lambda point: point[1])
@@ -495,7 +522,7 @@ def scan(kl: Klippy, args, popup: bool = True) -> 'tuple[int, int | None, int | 
         print('Resonance peaks: %s'
               % ', '.join('%d mm/s (magnitude %.0f)' % curve[i] for i in peaks))
         screen.final('Chopper: resonance %d mm/s' % recommended,
-                     '%s peak %d mm/s' % (hw.motor, recommended))
+                     lcd_short(hw.motor, 'peak %d mm/s' % recommended))
     else:
         if peaks:
             print('The peaks inside the scan are too weak compared with the edge. No speed recommended.')

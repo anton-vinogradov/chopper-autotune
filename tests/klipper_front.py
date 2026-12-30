@@ -973,9 +973,16 @@ class Front:
         out = []
         moves = [(move['window'], self.vibration(move)) for move in self.moves
                  if move['window'][1] > start and move['window'][0] < end]
-        moves += [(move['window'], self.head_vibration(move, sensor=canon))
-                  for move in self.head_moves
-                  if move['window'][1] > start and move['window'][0] < end]
+        use_sensor_arg = bool(self.is_generic_cartesian or self._sensor_mounts)
+        moves += [
+            (
+                move['window'],
+                self.head_vibration(move, sensor=canon)
+                if use_sensor_arg else self.head_vibration(move),
+            )
+            for move in self.head_moves
+            if move['window'][1] > start and move['window'][0] < end
+        ]
         for i in range(count):
             t = start + i / SAMPLE_HZ
             mg = next((mg for (low, high), mg in moves if low <= t <= high), STANDSTILL_MG)

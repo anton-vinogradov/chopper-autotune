@@ -56,6 +56,47 @@ def _save_motors(text: str) -> str:
     return ''.join(motor for motor in 'ABE' if motor in letters)
 
 
+def _carriage_token(item: str, raw: str) -> str:
+    clean = item.strip()
+    if not clean or any(ch.isspace() for ch in clean):
+        raise argparse.ArgumentTypeError(
+            'expected carriage name without spaces, e.g. CARRIAGE=xc, got %r' % raw
+        )
+    return clean
+
+
+def _carriage_one(text: str) -> str:
+    parts = text.split(',')
+    if len(parts) != 1:
+        raise argparse.ArgumentTypeError(
+            'expected one carriage per run, e.g. CARRIAGE=xc, got %r' % text
+        )
+    return _carriage_token(parts[0], text)
+
+
+def _carriage_list(text: str) -> str:
+    parts = [_carriage_token(part, text) for part in text.split(',')]
+    if not parts:
+        raise argparse.ArgumentTypeError('expected CARRIAGE=<name>, e.g. CARRIAGE=xc')
+    seen: 'set[str]' = set()
+    for name in parts:
+        if name in seen:
+            raise argparse.ArgumentTypeError(
+                'duplicate carriage %r in CARRIAGE=%r' % (name, text)
+            )
+        seen.add(name)
+    return ','.join(parts)
+
+
+def _chip_name(text: str) -> str:
+    clean = text.strip()
+    if not clean or any(ch in clean for ch in '\r\n\x00'):
+        raise argparse.ArgumentTypeError(
+            'expected accelerometer section name, e.g. CHIP=adxl345, got %r' % text
+        )
+    return clean
+
+
 def _speed(text: str) -> int:
     """One speed or speed increment in whole mm/s."""
     try:
@@ -147,6 +188,7 @@ def add_hearing(parser: argparse.ArgumentParser, recorded: bool = False):
 
 
 _EXPLICIT_RAW: 'dict[int, weakref.ReferenceType[argparse.Namespace]]' = {}
+_EXPLICIT_MOTOR: 'dict[int, weakref.ReferenceType[argparse.Namespace]]' = {}
 
 
 def is_raw_explicit(args: argparse.Namespace) -> bool:
@@ -154,6 +196,11 @@ def is_raw_explicit(args: argparse.Namespace) -> bool:
         return False
     ref = _EXPLICIT_RAW.get(id(args))
     return getattr(args, 'command', None) != 'collect' or (ref is not None and ref() is args)
+
+
+def is_motor_explicit(args: argparse.Namespace) -> bool:
+    ref = _EXPLICIT_MOTOR.get(id(args))
+    return ref is not None and ref() is args
 
 
 def add_raw(parser: argparse.ArgumentParser, default: bool, help_text: 'str | None' = None):
@@ -278,6 +325,7 @@ def command_line(command: str, args=None, **changes) -> str:
     """The console line of a run of `command`: the parameters of `args` that differ from
     their defaults, with `changes` (by dest) applied, so it can be pasted as is."""
     values = dict(vars(args) if args else {}, **changes)
+    has_carriage = bool(values.get('carriage'))
     subparsers = next(action for action in build_parser()._actions
                       if isinstance(action, argparse._SubParsersAction))
     params = []
@@ -285,6 +333,8 @@ def command_line(command: str, args=None, **changes) -> str:
         value = values.get(action.dest, action.default)
         # a macro runs without a terminal and never asks to proceed
         if not action.option_strings or action.dest == 'yes' or value == action.default:
+            continue
+        if has_carriage and action.dest == 'axis':
             continue
         if action.dest == 'raw':
             params.append('NO_RAW=%d' % (not value))
@@ -297,6 +347,8 @@ def command_line(command: str, args=None, **changes) -> str:
             value = ','.join(str(field) for field in (value.tbl, value.toff, value.hstrt, value.hend))
         elif action.dest == 'axis':
             value = ''.join(parameters.motor_label(axis) for axis in value)
+        elif isinstance(value, str) and any(ch.isspace() for ch in value):
+            value = '"%s"' % value.replace('"', "'")
         params.append('%s=%s' % (macro_key(action.option_strings[0]),
                                  '%g' % value if isinstance(value, float) else value))
     return ' '.join([macro_name(command)] + params)
@@ -330,10 +382,14 @@ class Parser(argparse.ArgumentParser):
     def parse_args(self, args=None, namespace=None):
         seq = list(sys.argv[1:] if args is None else args)
         parsed = super().parse_args(seq, namespace)
+        key = id(parsed)
         if getattr(parsed, 'raw', False) and '--raw' in seq:
-            key = id(parsed)
             _EXPLICIT_RAW[key] = weakref.ref(
                 parsed, lambda _ref, k=key: _EXPLICIT_RAW.pop(k, None))
+        if any(tok in ('--motor', '--axis') or tok.startswith(('--motor=', '--axis='))
+               for tok in seq):
+            _EXPLICIT_MOTOR[key] = weakref.ref(
+                parsed, lambda _ref, k=key: _EXPLICIT_MOTOR.pop(k, None))
         return parsed
 
     def error(self, message: str):
@@ -351,6 +407,11 @@ def build_parser() -> argparse.ArgumentParser:
     u = sub.add_parser('tune', help='the whole pipeline in one command: resonance speed + descent per motor')
     add_motor(u, True, 'motor a/b/ab (a=stepper_x, b=stepper_y); default ab: both motors, '
                        'the second seeded with the first winner (x/y/xy also accepted)')
+    u.add_argument('--carriage', type=_carriage_list, default=None,
+                   help='generic_cartesian X/Y carriage(s), e.g. xc or xc,ylc (at most one per axis)')
+    u.add_argument('--chip', type=_chip_name, default=None,
+                   help='generic_cartesian accelerometer section mounted on the selected carriage(s), '
+                        'required on multi-carriage axes')
     u.add_argument('--speed', type=_speed, default=None,
                    help='skip the resonance scan and tune at this speed (mm/s); needs --motor a or b')
     u.add_argument('--save', action='store_true',
@@ -383,6 +444,10 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument('--csv', action='store_true',
                    help='fallback capture via ACCELEROMETER_MEASURE and its CSV instead of streaming')
     add_motor(c, False, 'motor a or b, one per run (a=stepper_x, b=stepper_y); x/y also accepted')
+    c.add_argument('--carriage', type=_carriage_one, default=None,
+                   help='generic_cartesian X/Y carriage, one per run, e.g. xc')
+    c.add_argument('--chip', type=_chip_name, default=None,
+                   help='generic_cartesian accelerometer section mounted on CARRIAGE=')
     c.add_argument('--speed', type=Range.parse, required=True,
                    help='speed or range in mm/s, e.g. 55 or 40:70 (resonance speed of the axis)')
     add_ranges(c)
@@ -414,6 +479,10 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument('--csv', action='store_true',
                    help='fallback capture via ACCELEROMETER_MEASURE and its CSV instead of streaming')
     add_motor(f, False, 'motor a or b, one per run (a=stepper_x, b=stepper_y); x/y also accepted')
+    f.add_argument('--carriage', type=_carriage_one, default=None,
+                   help='generic_cartesian X/Y carriage, one per run, e.g. xc')
+    f.add_argument('--chip', type=_chip_name, default=None,
+                   help='generic_cartesian accelerometer section mounted on CARRIAGE=')
     f.add_argument('--min-speed', type=int, default=20)
     f.add_argument('--max-speed', type=int, default=120)
     f.add_argument('--step', type=int, default=2, help='speed increment in mm/s, default 2')
@@ -474,6 +543,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     d = sub.add_parser('demo', help='play the driver defaults against the tuned registers so you can hear the gain')
     add_motor(d, True, 'motor a/b/ab (a=stepper_x, b=stepper_y); default ab = both; x/y/xy also accepted')
+    d.add_argument('--carriage', type=_carriage_list, default=None,
+                   help='generic_cartesian X/Y carriage(s), e.g. xc or xc,ylc (at most one per axis)')
+    d.add_argument('--chip', type=_chip_name, default=None,
+                   help='generic_cartesian accelerometer section mounted on the selected carriage(s)')
     d.add_argument('--speed', type=_speed, default=None,
                    help='play at this speed (mm/s); needs --motor a or b, since each motor has its '
                         'own resonance speed; default: each motor at the speed of its last tune')
@@ -507,6 +580,10 @@ def build_parser() -> argparse.ArgumentParser:
     v = sub.add_parser('verify', allow_abbrev=False,
                        help='preview or run a comparison of an unsaved Tune result at several speeds')
     add_motor(v, False, 'one motor, a or b', optional=True)
+    v.add_argument('--carriage', type=_carriage_one, default=None,
+                   help='generic_cartesian X/Y carriage, e.g. xc')
+    v.add_argument('--chip', type=_chip_name, default=None,
+                   help='generic_cartesian accelerometer section mounted on CARRIAGE=')
     v.add_argument('--speeds', help='additional motor speeds in whole mm/s, e.g. 25,50')
     v.add_argument('--review', help='run the exact plan shown by the preview, once')
     v.add_argument('--socket')
@@ -549,6 +626,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help='same as the positional argument, for DATASET= macro params')
     add_motor(a, False, 'motor a or b: take the newest run of this motor, not the newest run of '
                         'any motor; x/y also accepted', optional=True)
+    a.add_argument('--carriage', type=_carriage_one, default=None,
+                   help='generic_cartesian X/Y carriage: take the newest run of this carriage')
     a.add_argument('--top', type=_count, default=15, help='rows in the console table')
     add_hearing(a, recorded=True)
     a.add_argument('--trim', type=_trim, help='recompute with a new trim fraction on each side')
@@ -568,6 +647,8 @@ def build_parser() -> argparse.ArgumentParser:
     sv.add_argument('--motor', type=_save_motors,
                     help='write a, b, e (extruder) or several, e.g. ab or abe. '
                          'Omit to preview all three. Required with --review')
+    sv.add_argument('--carriage', type=_carriage_list, default=None,
+                    help='generic_cartesian X/Y carriage(s) to save manually with --review')
     sv.add_argument('--review', help='confirm the reviewed result. Use the new code if Verify '
                                      'found higher vibration')
     add_hearing(sv, recorded=True)

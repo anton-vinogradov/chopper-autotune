@@ -338,8 +338,9 @@ def edge_penalty(c: Chopper, driver: Driver, hearing: Hearing) -> float:
     return penalty
 
 
-def cfg_snippet(driver: Driver, stepper: str, c: Chopper) -> str:
-    lines = ['[tmc%s %s]' % (driver.name, stepper)]
+def cfg_snippet(driver: Driver, stepper: str, c: Chopper, *, section: 'Optional[str]' = None) -> str:
+    header = '[%s]' % section if section else '[tmc%s %s]' % (driver.name, stepper)
+    lines = [header]
     lines += ['driver_%s: %d' % (name.upper(), value) for name, value in c.fields().items()]
     return '\n'.join(lines)
 
@@ -360,7 +361,8 @@ def autotune_goal(settings: dict, stepper: str) -> 'str | None':
     """The tuning goal of a klipper_tmc_autotune section on this stepper, None without
     one. Autotune writes its own tbl, toff, hstrt and hend at every Klipper start
     (autotune_tmc.py tune_driver), over the driver_* values of the [tmc...] section."""
-    section = settings.get('autotune_tmc ' + stepper)
+    key = 'autotune_tmc ' + stepper
+    section = settings.get(key) if key in settings else settings.get(key.lower())
     if section is None:
         return None
     goal = section.get('tuning_goal') if isinstance(section, dict) else None
@@ -376,7 +378,8 @@ def autotune_carry_over(settings: dict, driver_name: str, stepper: str) -> 'list
     values come from the settings, where Klipper records defaults too, and so does every
     option the [tmc...] section can take: a line naming another one stops Klipper at
     start (Klipper v0.13.0 has no driver_SG4_THRS)."""
-    raw_section = settings.get('autotune_tmc ' + stepper)
+    auto_key = 'autotune_tmc ' + stepper
+    raw_section = settings.get(auto_key) if auto_key in settings else settings.get(auto_key.lower())
     section = raw_section if isinstance(raw_section, dict) else {}
     lines = []
     if driver_name == '2209':
@@ -384,7 +387,8 @@ def autotune_carry_over(settings: dict, driver_name: str, stepper: str) -> 'list
     elif driver_name in ('2130', '2240', '2660', '5160'):
         lines.append('driver_SGT: %d' % _carry_int(section.get('sgt'), 1, -64, 63))
     if driver_name == '2240':
-        tmc_section = settings.get('tmc2240 ' + stepper)
+        tmc_key = 'tmc2240 ' + stepper
+        tmc_section = settings.get(tmc_key) if tmc_key in settings else settings.get(tmc_key.lower())
         if isinstance(tmc_section, dict) and 'driver_sg4_thrs' in tmc_section:
             # 0 too: it replaces an old line, and Klipper homes on SG4 when it is not 0
             lines.append('driver_SG4_THRS: %d' % _carry_int(section.get('sg4_thrs'), 0, 0, 255))
@@ -496,5 +500,6 @@ def set_fields_script(stepper: str, fields: dict) -> str:
     for name, value in fields.items():
         if name not in ('tbl', 'toff', 'hstrt', 'hend'):
             ordered.append((name, value))
-    return '\n'.join('SET_TMC_FIELD STEPPER=%s FIELD=%s VALUE=%d' % (stepper, name, value)
+    mux_stepper = stepper.split()[-1] if ' ' in stepper else stepper
+    return '\n'.join('SET_TMC_FIELD STEPPER=%s FIELD=%s VALUE=%d' % (mux_stepper, name, value)
                      for name, value in ordered)

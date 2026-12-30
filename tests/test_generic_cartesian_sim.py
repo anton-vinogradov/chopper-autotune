@@ -1683,3 +1683,90 @@ def test_sim_short_move_with_dropped_stream_fails_wait_for_sample_instead_of_usi
         t1 = kl.print_time()
         with pytest.raises(KlippyError, match='accelerometer stream stalled'):
             kl.wait_for_sample(t1, timeout=0.15)
+
+
+def test_guard_enforces_continuous_xy_holding_across_peer_twins_reenable_primary_switch_and_g28_error():
+    source = _require_master_source()
+    front = klipper_front.Front(source, _vostok9_with_guard())
+    expected = _vostok9_expected_xy()
+
+    assert front.run('CHOPPER_GUARD_HOME TOKEN=h0 AXES=xy EXPECTED=%s' % expected) is None
+    st0 = front.status({'chopper_autotune_guard': None})['chopper_autotune_guard']
+    assert st0['holding_ok'] is True
+    assert st0['holding_lost'] == []
+
+    # 1. Switching PRIMARY between xc and wc keeps all X/Y steppers enabled and trusted.
+    assert front.run('SET_DUAL_CARRIAGE CARRIAGE=wc MODE=PRIMARY') is None
+    assert front.run(
+        'CHOPPER_GUARD_MOVE TOKEN=m_wc EXPECTED=%s CARRIAGE=wc AXIS=x X=300 '
+        'F=3600 BASE_X=0 BASE_Y=0 PEER_POS=-52 WAIT=1' % expected
+    ) is None
+    assert len(front.head_moves) == 1
+    assert front.run('CHOPPER_GUARD_HOME TOKEN=h1 AXES=xy EXPECTED=%s' % expected) is None
+    front.head_moves.clear()
+
+    # 2. Disabling parked IDEX peer motor_w leaves homed_axes='xy', so guard must block xc move!
+    assert front.run('SET_STEPPER_ENABLE STEPPER="stepper motor_w" ENABLE=0') is None
+    assert front.status({'toolhead': ['homed_axes']})['toolhead']['homed_axes'] == 'xy'
+    err_w_off = front.run(
+        'CHOPPER_GUARD_MOVE TOKEN=m_free_w EXPECTED=%s CARRIAGE=xc AXIS=x X=290 '
+        'F=3600 BASE_X=0 BASE_Y=0 WAIT=1' % expected
+    )
+    assert err_w_off is not None and 'stepper motor_w' in err_w_off and 'holding' in err_w_off.lower()
+    assert front.head_moves == []
+
+    # Re-enabling motor_w without homing must STILL be rejected (wc could have drifted while free).
+    assert front.run('SET_STEPPER_ENABLE STEPPER="stepper motor_w" ENABLE=1') is None
+    err_w_reen = front.run(
+        'CHOPPER_GUARD_MOVE TOKEN=m_reen_w EXPECTED=%s CARRIAGE=xc AXIS=x X=290 '
+        'F=3600 BASE_X=0 BASE_Y=0 WAIT=1' % expected
+    )
+    assert err_w_reen is not None and 'stepper motor_w' in err_w_reen and 're-enabled' in err_w_reen.lower()
+    assert front.head_moves == []
+
+    # Normal printer operation outside Chopper commands remains unaffected.
+    assert front.run('G1 X10 F3600\nM400') is None
+    assert len(front.head_moves) == 1
+    front.head_moves.clear()
+
+    # Only a fresh successful homing restores trust.
+    assert front.run('CHOPPER_GUARD_HOME TOKEN=h2 AXES=xy EXPECTED=%s' % expected) is None
+    assert front.run(
+        'CHOPPER_GUARD_MOVE TOKEN=m_ok_x EXPECTED=%s CARRIAGE=xc AXIS=x X=120 '
+        'F=3600 BASE_X=0 BASE_Y=0 WAIT=1' % expected
+    ) is None
+    assert len(front.head_moves) == 1
+    front.head_moves.clear()
+
+    # 3. Disabling coupled Y twin motor_yl (and even re-enabling it) blocks Y move before auto-enable.
+    assert front.run('SET_STEPPER_ENABLE STEPPER="stepper motor_yl" ENABLE=0') is None
+    err_yl_off = front.run(
+        'CHOPPER_GUARD_MOVE TOKEN=m_yl0 EXPECTED=%s CARRIAGE=ylc AXIS=y Y=150 '
+        'F=3600 BASE_X=0 BASE_Y=0 WAIT=1' % expected
+    )
+    assert err_yl_off is not None and 'stepper motor_yl' in err_yl_off
+    assert front.head_moves == []
+    assert front.run('SET_STEPPER_ENABLE STEPPER="stepper motor_yl" ENABLE=1') is None
+    err_yl_reen = front.run(
+        'CHOPPER_GUARD_MOVE TOKEN=m_yl1 EXPECTED=%s CARRIAGE=ylc AXIS=y Y=150 '
+        'F=3600 BASE_X=0 BASE_Y=0 WAIT=1' % expected
+    )
+    assert err_yl_reen is not None and 'stepper motor_yl' in err_yl_reen
+    assert front.head_moves == []
+
+    # 4. CHOPPER_GUARD_CLEAR_XY_HOMING (used by CHOPPER_STOP / release_gantry) and failed G28
+    # both revoke holding trust until a fresh G28 succeeds.
+    assert front.run('CHOPPER_GUARD_HOME TOKEN=h3 AXES=xy EXPECTED=%s' % expected) is None
+    assert front.run('CHOPPER_GUARD_CLEAR_XY_HOMING TOKEN=stop1') is None
+    st_stop = front.status({'chopper_autotune_guard': None})['chopper_autotune_guard']
+    assert st_stop['holding_ok'] is False
+
+    assert front.run('CHOPPER_GUARD_HOME TOKEN=h4 AXES=xy EXPECTED=%s' % expected) is None
+    kin = front.toolhead.get_kinematics()
+    orig_home = kin.home
+    kin.home = lambda _hs: (_ for _ in ()).throw(front.printer.command_error('no endstop'))
+    assert front.run('CHOPPER_GUARD_HOME TOKEN=h_err AXES=xy EXPECTED=%s' % expected) is not None
+    assert front.status({'chopper_autotune_guard': None})['chopper_autotune_guard']['holding_ok'] is False
+    kin.home = orig_home
+    assert front.run('CHOPPER_GUARD_HOME TOKEN=h5 AXES=xy EXPECTED=%s' % expected) is None
+    assert front.status({'chopper_autotune_guard': None})['chopper_autotune_guard']['holding_ok'] is True

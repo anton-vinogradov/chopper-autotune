@@ -17,17 +17,39 @@ NO_TUNE = ('No pending result for this motor. Verify needs an unsaved CHOPPER_TU
            'that differs from your settings.')
 
 
-def _setup(settings, axis):
-    """Changes that can move a peak even with identical chopper registers and current."""
-    stepper = 'stepper_' + axis
-    driver = collect.driver_of(settings, stepper)
-    section = settings.get('tmc%s %s' % (driver, stepper), {})
-    setup = {key: settings.get(stepper, {}).get(key)
+def _stepper_setup(settings: dict, stepper: str, driver: str, tmc_section: str = '') -> dict:
+    st_sec = settings.get(stepper) if stepper in settings else settings.get(stepper.lower(), {})
+    if not isinstance(st_sec, dict):
+        st_sec = {}
+    tmc_key = tmc_section or ('tmc%s %s' % (driver, stepper))
+    section = settings.get(tmc_key) if tmc_key in settings else settings.get(tmc_key.lower(), {})
+    if not isinstance(section, dict):
+        section = {}
+    setup = {key: st_sec.get(key)
              for key in ('rotation_distance', 'gear_ratio', 'full_steps_per_rotation')}
     setup['stealthchop_threshold'] = section.get('stealthchop_threshold')
     if driver == '2240':
         setup['slope_control'] = section.get('driver_slope_control', tmc.KLIPPER_DEFAULT_SLOPE_CONTROL)
     return setup
+
+
+def _setup(settings, axis):
+    """Changes that can move a peak even with identical chopper registers and current."""
+    stepper = 'stepper_' + axis
+    driver = collect.driver_of(settings, stepper)
+    return _stepper_setup(settings, stepper, driver or '')
+
+
+def _section_current(kl, section: str) -> 'float | None':
+    for key in dict.fromkeys((section, section.lower())):
+        try:
+            reply = kl.request('objects/query', {'objects': {key: ['run_current']}})
+            current = reply['status'][key]['run_current']
+        except (KlippyError, OSError, KeyError, TypeError):
+            continue
+        if type(current) in (float, int) and 0 < current < math.inf:
+            return current
+    return None
 
 
 def _current(kl, settings, axis):
@@ -36,33 +58,45 @@ def _current(kl, settings, axis):
     driver = collect.driver_of(settings, stepper)
     if not driver:
         return None
-    section = 'tmc%s %s' % (driver, stepper)
-    try:
-        reply = kl.request('objects/query', {'objects': {section: ['run_current']}})
-        current = reply['status'][section]['run_current']
-    except (KlippyError, OSError, KeyError, TypeError):
-        return None
-    if type(current) in (float, int) and 0 < current < math.inf:
-        return current
-    return None
+    return _section_current(kl, 'tmc%s %s' % (driver, stepper))
 
 
 def supports_xy_drivers(sections):
     # Verify reads GCONF on both axes before homing. The TMC2660 has no GCONF.
-    return not any(section.startswith('tmc2660 ') for section in sections)
+    return not any(section.lower().startswith('tmc2660 ') for section in sections)
 
 
-def tune_context(kl, settings, axis, scan):
+def tune_context(kl, settings, axis, scan, *, hw=None, raw_config=None):
     """Keep the original driver settings and scan together for a later Verify."""
-    source = dict(setup=_setup(settings, axis), run_current=_current(kl, settings, axis),
-                  **scan)
+    if hw is not None and getattr(hw, 'carriage', ''):
+        setup = {
+            drive.stepper: _stepper_setup(settings, drive.stepper, drive.driver.name, drive.tmc_section)
+            for drive in hw.rail
+        }
+        run_currents = {
+            drive.tmc_section: _section_current(kl, drive.tmc_section)
+            for drive in hw.rail
+        }
+        source = dict(
+            setup=setup,
+            run_current=run_currents.get(hw.tmc_section),
+            run_currents=run_currents,
+            group_key=hw.group_key,
+            carriage=hw.carriage,
+            **scan,
+        )
+        xy_sections = collect.xy_driver_sections(settings, raw_config)
+    else:
+        source = dict(setup=_setup(settings, axis), run_current=_current(kl, settings, axis),
+                      **scan)
+        xy_sections = collect.xy_driver_sections(settings)
     # Klipper sets DEDGE from MCU capabilities. The config alone cannot tell
     # us how many pulses a step takes, including on the other motor during G28.
     edges = {}
-    for section in collect.xy_driver_sections(settings):
-        stepper = section.split()[1]
+    for section in xy_sections:
+        mux_stepper = section.split()[-1]
         try:
-            lines = kl.gcode_output('DUMP_TMC STEPPER=%s REGISTER=CHOPCONF' % stepper)
+            lines = kl.gcode_output('DUMP_TMC STEPPER=%s REGISTER=CHOPCONF' % mux_stepper)
         except (KlippyError, OSError) as exc:
             collect.refuse_after_shutdown(exc)
             lines = []
@@ -71,7 +105,7 @@ def tune_context(kl, settings, axis, scan):
     return source
 
 
-def scan_context(axis, sweep, speed):
+def scan_context(axis, sweep, speed, *, group_key: 'str | None' = None):
     """Use the same peaks for automatic saving and the optional Verify plan."""
     source = dict(scan=None, checkpoints=[])
     if sweep is None:
@@ -80,7 +114,9 @@ def scan_context(axis, sweep, speed):
     if root is not None:
         try:
             scan = check_results.summarize(root)
-            if (scan.get('recommended_speed') == speed and not scan['issues']
+            manifest = check_results.read_manifest(root) if group_key else {}
+            group_ok = (not group_key) or manifest.get('group_key') == group_key
+            if (group_ok and scan.get('recommended_speed') == speed and not scan['issues']
                     and scan['motor'] == collect.motor_label(axis)):
                 curve = scan['curve']
                 return dict(scan=root.name, checkpoints=scan['checkpoints'],
@@ -338,6 +374,7 @@ def run_verify(args):
     kl = Klippy(find_socket(args.socket)).connect()
     try:
         settings = kl.settings()
+        groups.refuse_classic_generic_flags(settings, args)
         groups.refuse_generic_cartesian_xy(settings, 'verify')
         collect.refuse_multi_motor(settings, args.axis)
         hw = collect.detect_hardware(kl, args.axis)
@@ -397,7 +434,7 @@ def run_verify(args):
             print(line)
             screen.tell(line)
         return 0 if 'incomplete' not in result['issues'] else 2
-    except groups.GenericCartesianMotionBlocked:
+    except (groups.GenericCartesianMotionBlocked, groups.ClassicGenericFlagsRefused):
         blocked_kinematics = True
         raise
     finally:

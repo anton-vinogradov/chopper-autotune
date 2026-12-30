@@ -16,14 +16,15 @@ from datetime import datetime
 
 from . import __version__, tmc
 from .collect import (MOVE_MARGIN, DriverTooHot, Hardware, PrinterBusy, RunStopped, Screen,
-                      ThermalGuard, _SigtermHold, capture_stream, chopper_before_motion, coupled_xy,
-                      current_registers, default_dataset_root, detect_hardware,
-                      enter_spreadcycle, fit_measure_time, home_xy, measure_baseline,
-                      motion_started, motor_label, now, rail_of, rail_twins,
-                      refuse_after_shutdown, refuse_blind_z_hop, refuse_if_printing,
-                      refuse_multi_motor, refused, release_gantry, release_gantry_if_idle,
-                      report_motor_settings, restore_drivers, round_order, run_measurement,
-                      run_restore, set_rail_fields, tell_next, travel_for, untouched_autotune)
+                      ThermalGuard, _SigtermHold, _dataset_slug, capture_stream,
+                      chopper_before_motion, coupled_xy, current_registers, default_dataset_root,
+                      detect_generic_hardware, detect_hardware, enter_spreadcycle,
+                      fit_measure_time, home_xy, lcd_short, measure_baseline, motion_started,
+                      motor_label, now, rail_of, rail_twins, refuse_after_shutdown,
+                      refuse_blind_z_hop, refuse_if_printing, refuse_multi_motor, refused,
+                      release_gantry, release_gantry_if_idle, report_motor_settings,
+                      restore_drivers, round_order, run_measurement, run_restore, set_rail_fields,
+                      tell_next, travel_for, untouched_autotune)
 from .current import (accel_along, axis_limits, check_xy_path, free_strokes, live_limits,
                       motion_restores, velocity_caps)
 from .dataset import Dataset, format_disk_write_error, is_disk_write_error, valid_move
@@ -70,15 +71,18 @@ def _missing(samples, expected):
             return '%s has %d/%d valid measurements' % (name, valid, expected)
 
 
-def _overall(samples, expected, axis=None, tuned=None):
+def _overall(samples, expected, state_key=None, tuned=None, *, label: 'str | None' = None):
     missing = _missing(samples, expected)
     if missing:
         # A joint show cannot replace either motor's individual result.
-        if axis is not None:
-            write_state(axis, tuned, None)
-        motor = 'motor %s: ' % motor_label(axis) if axis else ''
+        if state_key is not None:
+            write_state(state_key, tuned, None)
+        prefix = (
+            '%s: ' % label if label
+            else ('motor %s: ' % motor_label(state_key) if state_key else '')
+        )
         raise RunStopped('%sincomplete demo: %s. Check the capture and repeat the demo '
-                         'for a comparison' % (motor, missing))
+                         'for a comparison' % (prefix, missing))
     return statistics.mean(samples['default']), statistics.mean(samples['tuned'])
 
 
@@ -89,7 +93,10 @@ def _show_round(screen, samples, repeats, motor=''):
     else:
         d, t = statistics.mean(samples['default']), statistics.mean(samples['tuned'])
         summary = round_result('motor ' + motor if motor else 'both motors', d, t)
-        short = (motor + ' ' if motor else '') + gain(d, t, short=True)
+        short = (
+            lcd_short(motor, gain(d, t, short=True))
+            if motor else gain(d, t, short=True)
+        )
     screen.update(summary, force=True, short=short)
     print('   => %s' % summary)
 
@@ -101,7 +108,49 @@ def run_demo(args) -> int:
     kl = Klippy(find_socket(args.socket)).connect()
     try:
         settings = kl.settings()
-        groups.refuse_generic_cartesian_xy(settings, 'demo')
+        groups.refuse_classic_generic_flags(settings, args)
+        if groups.is_generic_cartesian(settings):
+            plan_ctx = groups.resolve_generic_cartesian_targets(
+                kl, settings, args, command='demo', allow_multiple=True
+            )
+            refuse_rail_run(kl, False, args.dry_run)
+            if not args.dry_run:
+                refuse_if_printing(kl)
+                refuse_set_live(
+                    kl,
+                    [
+                        detect_generic_hardware(
+                            kl, settings, replace(plan_ctx, targets=(t,)), t, accel=False
+                        )
+                        for t in plan_ctx.targets
+                    ],
+                )
+            if args.speed is not None and len(plan_ctx.targets) > 1:
+                from .cli import command_line
+                first_c = plan_ctx.targets[0].carriage
+                raise SystemExit(
+                    'choose one carriage (e.g. CARRIAGE=%s) or leave SPEED out: each carriage '
+                    'has its own resonance speed. To play only carriage %s at this speed: %s'
+                    % (first_c, first_c, command_line('demo', args, carriage=first_c))
+                )
+            worst = 0
+            skipped = []
+            for target in plan_ctx.targets:
+                sub_plan = replace(plan_ctx, targets=(target,))
+                per_carr = Namespace(**vars(args))
+                per_carr.carriage = target.carriage
+                per_carr.axis = target.axis
+                try:
+                    worst = max(worst, demo(kl, per_carr, generic_plan=sub_plan))
+                except SystemExit as skip:
+                    if len(plan_ctx.targets) == 1 or not refused(skip):
+                        raise
+                    print('carriage %s skipped: %s' % (target.carriage, skip))
+                    skipped.append(skip)
+                    worst = max(worst, 2)
+            if len(skipped) == len(plan_ctx.targets):
+                raise skipped[0]
+            return worst
         # before the per-motor loop: a refusal there reads as 'motor A/B skipped', after
         # motor A played, and only in the log
         refuse_multi_motor(settings, args.axis, rails=True)
@@ -132,7 +181,7 @@ def run_demo(args) -> int:
         if len(skipped) == len(axes):
             raise skipped[0]
         return worst
-    except groups.GenericCartesianMotionBlocked:
+    except (groups.GenericCartesianMotionBlocked, groups.ClassicGenericFlagsRefused):
         blocked_kinematics = True
         raise
     finally:
@@ -255,8 +304,13 @@ def refuse_set_live(kl: Klippy, hws: 'list[Hardware]'):
             continue
         for drive in hw.rail:
             config = tmc.baseline_chopper(drive.baseline, default=drive.driver.default)
+            tmc_st = getattr(drive, 'tmc_stepper', '')
             try:
-                live = chopper_before_motion(kl, drive.stepper, config)
+                live = (
+                    chopper_before_motion(kl, drive.stepper, config, tmc_stepper=tmc_st)
+                    if tmc_st and tmc_st != drive.stepper
+                    else chopper_before_motion(kl, drive.stepper, config)
+                )
             except (KlippyError, OSError) as error:
                 refuse_after_shutdown(error)
                 unreadable.append('%s (%s)' % (drive.stepper, error))
@@ -281,9 +335,25 @@ def refuse_set_live(kl: Klippy, hws: 'list[Hardware]'):
                      % (' and '.join(steppers), 'run' if len(steppers) > 1 else 'runs', live,
                         'them' if len(steppers) > 1 else 'it', config)
                      for (live, config), steppers in apart.items())
+    has_generic = any(getattr(hw, 'carriage', '') for hw in hws)
+    if has_generic:
+        review_step = (
+            'run CHOPPER_ANALYZE with CARRIAGE= for each carriage and save manually with '
+            'CHOPPER_SAVE CARRIAGE=... REVIEW=...'
+            if len(motors) > 1 else
+            'run CHOPPER_ANALYZE CARRIAGE=%s and save manually with CHOPPER_SAVE CARRIAGE=%s REVIEW=...'
+            % (next(iter(motors)), motors.pop())
+        )
+        raise SystemExit(
+            'save or drop the registers set live, then retry: %s. The demo plays the '
+            'registers of that config. At its end it puts them back, which would undo '
+            'the ones set live. To keep them, %s. Or write them into the config and '
+            'restart Klipper (RESTART). To drop them, restart Klipper. Nothing was moved'
+            % (runs, review_step)
+        )
     # without MOTOR= that CHOPPER_ANALYZE takes the newest run of any motor
-    analyze = ('repeat for each motor the CHOPPER_ANALYZE that set its registers, with MOTOR=A or '
-               'MOTOR=B added' if len(motors) > 1 else
+    analyze = ('repeat for each motor the CHOPPER_ANALYZE that set its registers, with MOTOR= added'
+               if len(motors) > 1 else
                'repeat the CHOPPER_ANALYZE that set them, with MOTOR=%s added' % motors.pop())
     # the action first: the display shows its first characters (failure_display)
     raise SystemExit('save or drop the registers set live, then retry: %s. The demo plays the '
@@ -574,13 +644,24 @@ def _rail_sweep(board, motion, feed, accel, stroke, args):
     return mags
 
 
-def demo(kl: Klippy, args) -> int:
+def demo(kl: Klippy, args, *, generic_plan=None) -> int:
+    from . import groups
     from .cli import command_line
     args.source = 'stream'
     args.csv = False
     args.raw = False
 
-    hw = rail_of(detect_hardware(kl, args.axis))
+    loaded = kl.settings()
+    if generic_plan is not None or groups.is_generic_cartesian(loaded):
+        plan_ctx = generic_plan or groups.resolve_generic_cartesian_targets(
+            kl, loaded, args, command='demo', allow_multiple=False
+        )
+        target = plan_ctx.targets[0]
+        args.axis = target.axis
+        hw = detect_generic_hardware(kl, loaded, plan_ctx, target)
+    else:
+        plan_ctx = None
+        hw = rail_of(detect_hardware(kl, args.axis))
     settings = report_motor_settings(hw)
     motion = motion_for(kl, hw, args)
     tuned = rail_registers(hw)
@@ -588,14 +669,16 @@ def demo(kl: Klippy, args) -> int:
     if plays_same(hw, default):
         refuse_on_defaults([(hw, default)])
 
+    carr = getattr(hw, 'carriage', '')
+    state_key = getattr(hw, 'group_key', None) or args.axis
     if args.speed is not None:
         speed = args.speed
     else:
-        speed = known_speed(args.axis)
+        speed = known_speed(args.axis, group_key=state_key) if carr else known_speed(args.axis)
         if speed is not None:
-            # SPEED= without MOTOR= refuses where the demo plays both motors (run_demo)
+            sel_flag = ('CARRIAGE=%s' % carr) if carr else ('MOTOR=%s' % hw.motor)
             print('Using resonance speed %d mm/s from the last motor %s run (pass SPEED= with '
-                  'MOTOR=%s to override)' % (speed, hw.motor, hw.motor))
+                  '%s to override)' % (speed, hw.motor, sel_flag))
         elif args.dry_run:
             print('Demo on motor %s (dry run): no recorded speed, a resonance scan would run first'
                   % hw.motor)
@@ -603,7 +686,16 @@ def demo(kl: Klippy, args) -> int:
         else:
             print('No previous run to reuse a speed from; scanning for resonance first')
             from .find_speed import scan
-            code, speed, loudest = scan(kl, _scan_args(args), popup=False)
+            code, speed, loudest = (
+                scan(
+                    kl,
+                    _scan_args(args, carriage=carr),
+                    popup=False,
+                    generic_plan=plan_ctx,
+                )
+                if plan_ctx is not None or carr
+                else scan(kl, _scan_args(args), popup=False)
+            )
             if code:
                 raise RunStopped('motor %s: incomplete speed scan. Check the log and repeat the demo.'
                                  % hw.motor)
@@ -620,7 +712,7 @@ def demo(kl: Klippy, args) -> int:
     # re-tensioned rig moved motor B's resonance to ~100 mm/s and the demo refused) —
     # shrink the cruise like collect does instead of skipping the motor
     cruise = fit_measure_time([int(speed)], accel, motion.limit, args.measure_time,
-                              keep_limit=bool(hw.twins))
+                              keep_limit=bool(hw.twins or carr))
     if cruise < args.measure_time:
         print('Cruise %.2fs does not fit the axis at %d mm/s: shrinking to %.2fs'
               % (args.measure_time, speed, cruise))
@@ -640,7 +732,9 @@ def demo(kl: Klippy, args) -> int:
 
     refuse_if_printing(kl)
     kl.subscribe_accel(hw.accel_chip)
-    root = default_dataset_root('%s_demo_%s' % (datetime.now().strftime('%Y%m%d_%H%M%S'), args.axis))
+    root = default_dataset_root(
+        '%s_demo_%s' % (datetime.now().strftime('%Y%m%d_%H%M%S'), _dataset_slug(hw, args.axis))
+    )
     try:
         ds = Dataset.create(root, {'version': __version__, 'created': now(), 'mode': 'demo',
                                    'axis': args.axis, 'stepper': hw.stepper, 'driver': hw.driver.name,
@@ -687,8 +781,8 @@ def demo(kl: Klippy, args) -> int:
                             if valid_move(record):
                                 results[name].append(record['score']['median_magnitude'])
                         screen.update('Chopper demo %s %d/%d' % (name, iteration + 1, args.iterations),
-                                      short='%s %s %d/%d' % (hw.motor, name, iteration + 1,
-                                                             args.iterations))
+                                      short=lcd_short(hw.motor, '%s %d/%d'
+                                                      % (name, iteration + 1, args.iterations)))
             hold.hold()
         except BaseException:
             hold.hold()
@@ -697,7 +791,13 @@ def demo(kl: Klippy, args) -> int:
             hold.hold()
             motion.restore(ds.flush_raw, hold=hold)
 
-        d, t = _overall(results, 2 * rounds * repeats, args.axis, tuned)
+        d, t = _overall(
+            results,
+            2 * rounds * repeats,
+            state_key,
+            tuned,
+            label=('carriage ' + carr if carr else None),
+        )
         records = ds.records()
         noise = records[0]['score']['median_magnitude'] if records and valid_move(records[0]) else 0.0
     except OSError as error:
@@ -712,11 +812,11 @@ def demo(kl: Klippy, args) -> int:
     # a rail's floor is measured with every motor holding: their noise at standstill, which
     # the moves have not, would make the gain above it too high. Subtracting the
     # floor can also amplify a difference too small to show in the overall result.
-    if not hw.twins and 0 < noise < min(d, t) and round(_factor(d, t), 2) > 1:
+    if not motion.standstill and 0 < noise < min(d, t) and round(_factor(d, t), 2) > 1:
         print('  %s above the %.0f noise floor' % (gain(d - noise, t - noise), noise))
     screen.final('Chopper demo: motor %s, %s' % (hw.motor, gain(d, t)),
-                 '%s %s' % (hw.motor, gain(d, t, short=True)))
-    write_state(args.axis, tuned, d / t, speed, default != hw.driver.default)
+                 lcd_short(hw.motor, gain(d, t, short=True)))
+    write_state(state_key, tuned, d / t, speed, default != hw.driver.default)
     return 0
 
 
@@ -771,15 +871,18 @@ def _showcase(kl, hw, args, ds, configs, speed, travel, accel, motion, screen):
     return results
 
 
-def known_speed(axis: str) -> 'int | None':
-    """Resonance speed the axis was tuned at, from the most recent collect/descent run,
-    so the show starts immediately instead of re-scanning for ~2.5 minutes. Only tuning
-    datasets (a 'search' mode, single speed) are trusted — find-speed carries the whole
-    scan range and demo datasets only echo whatever speed they were told."""
+def known_speed(axis: str, *, group_key: 'str | None' = None) -> 'int | None':
+    """Resonance speed the axis (or generic_cartesian DriveGroup) was tuned at, from the
+    most recent collect/descent run, so the show starts immediately instead of re-scanning
+    for ~2.5 minutes. Only tuning datasets (a 'search' mode, single speed) are trusted."""
     from .analyze import dataset_dirs
+    want = group_key or axis
     for path in reversed(dataset_dirs()):
         manifest = Dataset(path).search_manifest()
-        if not manifest or manifest['axis'] != axis:
+        if not manifest:
+            continue
+        recorded_key = manifest.get('group_key') or manifest['axis']
+        if recorded_key != want:
             continue
         speeds = manifest.get('speeds') or []
         if len(speeds) == 1:
@@ -787,8 +890,8 @@ def known_speed(axis: str) -> 'int | None':
     return None
 
 
-def _scan_args(args):
+def _scan_args(args, *, carriage: 'str | None' = None):
     """Through the real find-speed parser (as tune does), so scan defaults live in one place;
     demo() has already set args.csv and args.raw, and dry_run never reaches here (early return)."""
     from .tune import scan_args
-    return scan_args(args, args.axis)
+    return scan_args(args, args.axis, carriage=carriage)

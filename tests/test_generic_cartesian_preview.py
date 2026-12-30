@@ -106,7 +106,7 @@ def test_status_on_vostok9_shows_two_x_carriages_coupled_y_z_and_extruder(
     out = capsys.readouterr().out
 
     assert 'Kinematics: generic_cartesian' in out
-    assert 'X/Y tuning is not supported on generic_cartesian' in out
+    assert 'X/Y tuning on generic_cartesian uses CARRIAGE=<name>' in out
     assert ('Drivers: [tmc5160 stepper motor_w]; [tmc5160 stepper motor_x]; '
             '[tmc5160 stepper motor_yl]; [tmc5160 stepper motor_yr]; '
             '[tmc5160 stepper motor_z]; E tmc2209 (extruder) [autotune_tmc]') in out

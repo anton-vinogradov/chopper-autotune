@@ -85,6 +85,9 @@ class ChopperAutotuneGuard:
         self.last_token = None
         self.last_op = None
         self._own_handlers = {}
+        self._trusted_holding = set()
+        self._lost_holding = set()
+        self._watched_enable_lines = set()
         registrations = (
             (
                 'CHOPPER_GUARD_CHECK',
@@ -112,6 +115,121 @@ class ChopperAutotuneGuard:
             self.gcode.register_command(cmd, handler, desc=desc)
             if isinstance(ready_handlers, dict):
                 self._own_handlers[cmd] = ready_handlers.get(cmd)
+        self.printer.register_event_handler('klippy:connect', self._handle_connect)
+        self.printer.register_event_handler('klippy:ready', self._handle_connect)
+        self.printer.register_event_handler('homing:home_rails_end', self._handle_home_rails_end)
+        self.printer.register_event_handler('stepper_enable:motor_off', self._handle_motor_off)
+
+    def _handle_connect(self):
+        self._attach_enable_callbacks()
+
+    def _attach_enable_callbacks(self):
+        se = self.printer.lookup_object('stepper_enable', None)
+        if se is None:
+            return None
+        names = (
+            se.get_steppers() if hasattr(se, 'get_steppers')
+            else list(getattr(se, 'enable_lines', ()))
+        )
+        for st_name in names:
+            if st_name in self._watched_enable_lines:
+                continue
+            try:
+                el = se.lookup_enable(st_name)
+            except Exception:
+                continue
+            if hasattr(el, 'register_state_callback'):
+                el.register_state_callback(
+                    lambda _pt, enabled, name=st_name: self._on_stepper_state(name, enabled)
+                )
+                self._watched_enable_lines.add(st_name)
+        return se
+
+    @staticmethod
+    def _xy_steppers_for_axes(kin, axes='xy'):
+        indices = tuple('xyz'.index(ax) for ax in axes if ax in ('x', 'y'))
+        out = []
+        for ks in getattr(kin, 'kin_steppers', ()):
+            raw_coeffs = ks.get_kin_coeffs()
+            if any(
+                idx < len(raw_coeffs)
+                and _is_finite_number(raw_coeffs[idx])
+                and abs(float(raw_coeffs[idx])) > 1e-9
+                for idx in indices
+            ):
+                out.append(ks.get_name())
+        return sorted(dict.fromkeys(out))
+
+    def _on_stepper_state(self, st_name, is_enabled):
+        if is_enabled:
+            return
+        if st_name in self._trusted_holding:
+            self._trusted_holding.discard(st_name)
+            self._lost_holding.add(st_name)
+            return
+        _th, kin = self._toolhead_and_kin()
+        if self._is_generic_cartesian(kin):
+            homed = kin.get_status(0.).get('homed_axes', '')
+            homed_xy = ''.join(ax for ax in ('x', 'y') if ax in homed)
+            if homed_xy and st_name in self._xy_steppers_for_axes(kin, homed_xy):
+                self._lost_holding.add(st_name)
+
+    def _handle_motor_off(self):
+        self._lost_holding.update(self._trusted_holding)
+        self._trusted_holding.clear()
+
+    def _handle_home_rails_end(self, _homing_state, rails):
+        se = self._attach_enable_callbacks()
+        if se is None:
+            return
+        for rail in rails or ():
+            if not hasattr(rail, 'get_steppers'):
+                continue
+            for st in rail.get_steppers():
+                st_name = st.get_name()
+                try:
+                    is_on = bool(se.lookup_enable(st_name).is_motor_enabled())
+                except Exception:
+                    is_on = False
+                if is_on:
+                    self._trusted_holding.add(st_name)
+                    self._lost_holding.discard(st_name)
+
+    def _holding_summary(self, kin, axes='xy'):
+        se = self._attach_enable_callbacks()
+        if not self._is_generic_cartesian(kin):
+            return False, [], [], []
+        if se is None:
+            return False, sorted(self._trusted_holding), sorted(self._lost_holding), [
+                'stepper_enable object unavailable'
+            ]
+        xy_steppers = self._xy_steppers_for_axes(kin, axes)
+        problems = []
+        for st_name in xy_steppers:
+            try:
+                is_on = bool(se.lookup_enable(st_name).is_motor_enabled())
+            except Exception:
+                is_on = False
+            if not is_on:
+                problems.append('%s (currently disabled)' % (st_name,))
+            elif st_name not in self._trusted_holding or st_name in self._lost_holding:
+                if st_name in self._lost_holding:
+                    problems.append('%s (disabled and re-enabled since homing)' % (st_name,))
+                else:
+                    problems.append('%s (not continuously held since homing)' % (st_name,))
+        homed = kin.get_status(0.).get('homed_axes', '')
+        all_homed = all(ax in homed for ax in axes if ax in ('x', 'y'))
+        ok = bool(xy_steppers) and all_homed and not problems
+        return ok, sorted(self._trusted_holding), sorted(self._lost_holding), problems
+
+    def _verify_continuous_xy_holding(self, gcmd, kin, axes='xy'):
+        ok, _trusted, _lost, problems = self._holding_summary(kin, axes)
+        if not ok:
+            detail = ', '.join(problems) if problems else 'X/Y axes are not homed'
+            raise gcmd.error(
+                'X/Y continuous holding lost since homing: %s; run a fresh G28 before moving'
+                % (detail,)
+            )
 
     def _toolhead_and_kin(self):
         toolhead = self.printer.lookup_object('toolhead', None)
@@ -184,6 +302,9 @@ class ChopperAutotuneGuard:
         is_gc = self._is_generic_cartesian(kin)
         cmds_ok, hijacked = self._command_integrity()
         g28_ok, _g28_fn, g28_reason = self._g28_integrity()
+        holding_ok, holding_trusted, holding_lost, holding_problems = (
+            self._holding_summary(kin, 'xy') if is_gc else (False, [], [], [])
+        )
         non_finite = []
         kin_steppers = {}
         kin_limits = []
@@ -241,6 +362,10 @@ class ChopperAutotuneGuard:
             'hijacked_commands': hijacked,
             'g28_intact': g28_ok,
             'g28_reason': g28_reason,
+            'holding_ok': holding_ok,
+            'holding_trusted': holding_trusted,
+            'holding_lost': holding_lost,
+            'holding_problems': holding_problems,
             'non_finite': non_finite,
             'kin_steppers': kin_steppers,
             'kin_limits': kin_limits,
@@ -700,6 +825,7 @@ class ChopperAutotuneGuard:
             missing = [ax.upper() for ax in req_homed if ax not in homed]
             if missing:
                 raise gcmd.error('axes not homed: %s' % (', '.join(missing),))
+            self._verify_continuous_xy_holding(gcmd, kin, req_homed)
         carriage = gcmd.get('CARRIAGE', '').strip()
         if carriage:
             axis = self._parse_axes(gcmd, 'AXIS', '')
@@ -742,8 +868,11 @@ class ChopperAutotuneGuard:
             if se_obj is not None and hasattr(se_obj, 'get_status') else {}
         )
 
-        # Clear homing state on the requested axes first so a skipped/no-op homing
-        # cannot leave stale coordinates marked homed.
+        # Clear homing state and pre-existing holding trust on the requested axes first so
+        # a skipped/failed homing cannot leave stale coordinates trusted.
+        self._attach_enable_callbacks()
+        for st_name in self._xy_steppers_for_axes(kin, axes):
+            self._trusted_holding.discard(st_name)
         kin.clear_homing_state(axes)
         g28_line = 'G28 ' + ' '.join(ax.upper() for ax in axes)
         g28_params = {ax.upper(): '' for ax in axes}
@@ -794,6 +923,7 @@ class ChopperAutotuneGuard:
         missing = [ax.upper() for ax in axes if ax not in homed]
         if missing:
             raise gcmd.error('G28 did not leave expected axes homed: %s' % (', '.join(missing),))
+        self._verify_continuous_xy_holding(gcmd, kin, axes)
         self._verify_idex_structural_safety(gcmd, dc_mod, axes)
         cur_pos = toolhead.get_position()
         for idx, coord in enumerate(cur_pos[:4]):
@@ -872,6 +1002,7 @@ class ChopperAutotuneGuard:
         homed = kin.get_status(0.).get('homed_axes', '')
         if 'x' not in homed or 'y' not in homed:
             raise gcmd.error('X and Y must both be homed before guarded move (homed=%r)' % (homed,))
+        self._verify_continuous_xy_holding(gcmd, kin, 'xy')
 
         gm = self.printer.lookup_object('gcode_move')
         self._verify_no_active_coordinate_transforms(gcmd, gm, toolhead)
@@ -959,6 +1090,10 @@ class ChopperAutotuneGuard:
         )
         token = self._require_token(gcmd)
         _toolhead, kin = self._require_generic_kin(gcmd)
+        for st_name in self._xy_steppers_for_axes(kin, 'xy'):
+            if st_name in self._trusted_holding:
+                self._trusted_holding.discard(st_name)
+                self._lost_holding.add(st_name)
         kin.clear_homing_state('xy')
         self.last_token = token
         self.last_op = 'clear_xy_homing'

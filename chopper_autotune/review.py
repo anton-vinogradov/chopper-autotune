@@ -200,16 +200,26 @@ def publish(lines: list, runs: list, unchanged: dict | None = None) -> str:
     from .collect import run_motors
     from .peaks import add_speeds
     token = review_id(lines, runs)
+    is_generic = bool(runs and runs[0].get('carriage'))
     record = {'id': token, 'motors': run_motors(runs), 'lines': lines, 'verify_warnings': {}}
+    if is_generic:
+        record['carriages'] = [run['carriage'] for run in runs]
+        record['group_keys'] = [run['group_key'] for run in runs]
     counts = {}
     record['tune_settings'] = {}
-    for motor, run in zip(record['motors'], runs):
-        record['tune_settings'][motor] = dict(driver=run['driver'],
-                                               settings=dataset.recorded_motor_settings(run),
-                                               registers=run['tune_comparison']['current'])
+    keys = [run['group_key'] for run in runs] if is_generic else list(record['motors'])
+    for key, run in zip(keys, runs):
+        entry = dict(driver=run['driver'],
+                     settings=dataset.recorded_motor_settings(run),
+                     registers=run['tune_comparison']['current'])
+        if is_generic:
+            entry['carriage'] = run['carriage']
+            if 'kin_coeffs' in run:
+                entry['kin_coeffs'] = run['kin_coeffs']
+        record['tune_settings'][key] = entry
         source = run.get('verification')
         if source and not source.get('incomplete') and len(run['speeds']) == 1:
-            counts[motor] = len(add_speeds(source['checkpoints'], run['speeds'][0]))
+            counts[key] = len(add_speeds(source['checkpoints'], run['speeds'][0]))
     if counts:
         record['verify_speed_counts'] = counts
     if unchanged:

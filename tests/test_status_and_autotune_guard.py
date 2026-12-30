@@ -88,7 +88,7 @@ def test_status_explains_that_generic_cartesian_only_supports_dry_run_preview(mo
 
     assert cli.main(['status']) == 0
     out = capsys.readouterr().out
-    assert 'X/Y tuning is not supported on generic_cartesian' in out
+    assert 'X/Y tuning on generic_cartesian uses CARRIAGE=<name>' in out
     assert 'Preview without moving: CHOPPER_TUNE DRY_RUN=1' in out
 
 
