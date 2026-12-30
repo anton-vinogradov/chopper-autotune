@@ -1710,6 +1710,76 @@ def test_thermal_otpw_after_home_or_probe_move_stops_before_centering_move(
         assert st_b['stepper_enable']['steppers'][xy_name] is False
     assert st_b['toolhead']['homed_axes'] == 'z'
 
+    # 3. otpw triggered right after the approach move to Y=134.700 (start of first 30.6 mm stroke)
+    # must stop inside capture_stream BEFORE executing 134.7 -> 165.3, with zero false position-loss
+    # warning and with all 4 X/Y motors disabled (both in Collect and in Demo).
+    for mode_name, cfg_src, argv in (
+        (
+            'collect',
+            _vostok9_single_sensor_guard_cfg(),
+            [
+                'collect', 'CARRIAGE=ylc', 'SPEED=60', 'SEARCH=grid',
+                'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2',
+                'VALIDATE=0', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+            ],
+        ),
+        (
+            'demo',
+            _edit_cfg(
+                _vostok9_single_sensor_guard_cfg(),
+                updates={
+                    'tmc5160 stepper motor_yl': {'driver_TOFF': '4'},
+                    'tmc5160 stepper motor_yr': {'driver_TOFF': '4'},
+                },
+            ),
+            [
+                'demo', 'CARRIAGE=ylc', 'SPEED=60',
+                'ROUNDS=1', 'REPEATS=1', 'MEASURE_TIME=0.45',
+            ],
+        ),
+    ):
+        home_c = tmp_path / f'otpw-after-approach-{mode_name}'
+        _bind_results_home(monkeypatch, home_c)
+        mk_c = klipper_front.FrontMoonraker(source, cfg_src)
+        mk_c.front.mount_sensor('adxl345', ('xc', 'ylc'))
+        assert mk_c.front.run('G28 Z\nG1 Z20 F600\nSET_STEPPER_ENABLE STEPPER=extruder ENABLE=1') is None
+        mk_c.front.head_moves.clear()
+        _bind_front(monkeypatch, mk_c)
+
+        orig_run_c = mk_c.front.run
+        heated_approach = False
+
+        def heat_right_after_approach(script: str, mk_ref=mk_c, orig_fn=orig_run_c):
+            nonlocal heated_approach
+            err = orig_fn(script)
+            if (
+                err is None
+                and not heated_approach
+                and 'CHOPPER_GUARD_MOVE' in script
+                and 'Y=134.700' in script
+                and 'WAIT=1' in script
+            ):
+                heated_approach = True
+                mk_ref.front.chips['tmc5160 stepper motor_yl'].registers['DRV_STATUS'] = 1 << 26
+                klipper_front.sleep(1.1)
+                mk_ref.front.printer.reactor.poll_drivers()
+            return err
+
+        monkeypatch.setattr(mk_c.front, 'run', heat_right_after_approach)
+        with pytest.raises(collect.DriverTooHot, match='motor_yl') as hot_exc:
+            cli.main(argv)
+        assert heated_approach is True
+        assert 'unconfirmed' not in str(hot_exc.value)
+        y_strokes = [(round(m['start'][1], 1), round(m['end'][1], 1)) for m in mk_c.front.head_moves]
+        assert (150.0, 134.7) in y_strokes
+        assert (134.7, 165.3) not in y_strokes
+        st_c = mk_c.front.status({'stepper_enable': ['steppers'], 'toolhead': ['homed_axes']})
+        for xy_name in ('stepper motor_x', 'stepper motor_w', 'stepper motor_yl', 'stepper motor_yr'):
+            assert st_c['stepper_enable']['steppers'][xy_name] is False
+        assert st_c['stepper_enable']['steppers']['stepper motor_z'] is True
+        assert st_c['stepper_enable']['steppers']['extruder'] is True
+        assert st_c['toolhead']['homed_axes'] == 'z'
+
 
 def test_overridden_m204_or_g90_and_inflated_set_velocity_limit_accel_refuse_before_homing_or_mutating_state(
         tmp_path, monkeypatch):

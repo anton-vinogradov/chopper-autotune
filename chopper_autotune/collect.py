@@ -2192,11 +2192,19 @@ def capture_stream(hw: Hardware, script: str, duration: float,
             hw.kl.gcode('G4 P%d\nM400' % min(1000, left))
             left -= 1000
     else:
-        if check is not None:
-            check()
-        if hasattr(hw.kl, 'is_printing'):
-            refuse_if_printing(hw.kl)
         motion = _prepared_rail_move(hw.kl, script)
+        eff_check = check
+        if eff_check is None and motion is not None and getattr(motion, 'carriage', ''):
+            eff_check = getattr(getattr(motion, 'guard', None), 'check', None)
+        try:
+            if eff_check is not None:
+                eff_check()
+            if hasattr(hw.kl, 'is_printing'):
+                refuse_if_printing(hw.kl)
+        except BaseException:
+            if motion is not None:
+                motion._clear_prepared_move()
+            raise
         if motion is not None:
             motion.begin_prepared_move()
         try:
@@ -2368,8 +2376,15 @@ def measure_move(hw: Hardware, ds: Dataset, args, record: dict, speed: float, cr
             else:
                 overflows = hw.kl.overflows
                 short_err = None
+                is_generic_move = bool(
+                    getattr(hw, 'carriage', '') or getattr(motion, 'carriage', '')
+                )
                 try:
-                    t_end, data = capture_stream(hw, move, duration)
+                    t_end, data = (
+                        capture_stream(hw, move, duration, check)
+                        if (is_generic_move and check is not None)
+                        else capture_stream(hw, move, duration)
+                    )
                 except ShortStreamError as err:
                     short_err = err
                 lost = hw.kl.overflows - overflows
