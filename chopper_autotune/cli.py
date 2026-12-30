@@ -587,6 +587,7 @@ def build_parser() -> argparse.ArgumentParser:
     v.add_argument('--speeds', help='additional motor speeds in whole mm/s, e.g. 25,50')
     v.add_argument('--review', help='run the exact plan shown by the preview, once')
     v.add_argument('--socket')
+    v.add_argument('--url', default='http://127.0.0.1:7125')
     v.add_argument('--dry-run', action='store_true', help='show the plan without a confirmation code')
 
     repeat = sub.add_parser('repeatability',

@@ -1398,6 +1398,12 @@ class GenericCarriageMove(RailMove):
         self._reply_lost = False
         self._lost_reason = ''
         self.preserve_review = bool(getattr(args, 'preserve_review', False))
+        raw_url = getattr(args, 'url', None)
+        self._moonraker_url = (
+            str(raw_url).strip()
+            if isinstance(raw_url, str) and raw_url.strip() and raw_url.strip() != 'http://127.0.0.1:7125'
+            else None
+        )
         self._preflight_done = False
         self._expected_hex = self.plan_ctx.expected_xy_hex
         self._idex_primary: 'dict[str, str]' = {}
@@ -1555,7 +1561,9 @@ class GenericCarriageMove(RailMove):
                 drv.stepper_section: [[c_name, float(c_val)] for c_name, c_val in drv.kin_coeffs]
                 for drv in grp.drivers
             },
-            'hardware_binding': groups.extract_group_hardware_binding(self.settings, grp),
+            'hardware_binding': groups.extract_group_hardware_binding(
+                self.settings, grp, self.plan_ctx.raw_config
+            ),
             'raw_hardware_binding': groups.raw_group_explicit_options(
                 self.plan_ctx.raw_config, grp
             ),
@@ -1565,6 +1573,8 @@ class GenericCarriageMove(RailMove):
             'axis_safe_range': [round(self.axis_range[0], 3), round(self.axis_range[1], 3)],
             'noise_floor': 'motors holding',
         }
+        if self._moonraker_url:
+            fields['moonraker_url'] = self._moonraker_url
         if self.hw.driver.has_tpfd:
             fields['rail_tpfd'] = {
                 drive.stepper: (drive.baseline or {}).get('tpfd', self.hw.driver.default.tpfd)

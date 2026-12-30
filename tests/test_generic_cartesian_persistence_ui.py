@@ -1320,3 +1320,346 @@ tension = 0.2
     assert cli.main(['save', 'CARRIAGE=xc', f'REVIEW={tune_tok}']) == 0
     assert mk.restarts == 1
     assert mk.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 4
+
+
+def test_generic_verify_and_apply_fail_closed_when_moonraker_config_listing_unavailable(
+        tmp_path, monkeypatch, capsys):
+    from chopper_autotune import moonraker, verify
+    source = _require_master_source()
+    monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0.0)
+    home = tmp_path / 'chopper-autotune'
+    _bind_results_home(monkeypatch, home)
+
+    cfg = _edit_cfg(
+        _vostok9_single_sensor_guard_cfg(),
+        updates={
+            'tmc5160 stepper motor_x': {'cs_pin': 'PC1'},
+            'tmc5160 stepper motor_z': {'cs_pin': 'PC6', 'driver_TOFF': '6'},
+        },
+    )
+    mk = klipper_front.FrontMoonraker(source, cfg)
+    mk.front.mount_sensor('adxl345', ('xc', 'ylc'))
+    _bind_front(monkeypatch, mk)
+    _two_peak_shake(mk, second_peak_worse_on_toff4=False)
+
+    custom_url = 'http://127.0.0.1:18125'
+    seen_urls: list[str] = []
+
+    def strict_url_moonraker(url, timeout=600.0):
+        seen_urls.append(url)
+        if url != custom_url:
+            raise AssertionError(f'unexpected hardcoded Moonraker URL: {url}')
+        return mk
+
+    monkeypatch.setattr(analyze, 'Moonraker', strict_url_moonraker)
+    monkeypatch.setattr(verify, 'Moonraker', strict_url_moonraker)
+    monkeypatch.setattr(moonraker, 'Moonraker', strict_url_moonraker)
+
+    assert cli.main([
+        'tune', 'CARRIAGE=xc', 'CHIP=adxl345', f'URL={custom_url}',
+        'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2', 'TPFD=4', 'NO_RAW=1',
+    ]) == 0
+    capsys.readouterr()
+
+    # Verify preview without explicit URL= inherits custom_url from Tune's manifest (never 7125).
+    assert cli.main(['verify', 'CARRIAGE=xc', 'CHIP=adxl345']) == 0
+    ver_code = re.search(r'REVIEW=([0-9a-f]{16})', capsys.readouterr().out).group(1)
+    assert seen_urls and all(u == custom_url for u in seen_urls)
+
+    # Swap cs_pin X <-> Z on disk after preview, then make list_config_files fail / empty / omit printer.cfg.
+    mk.files['printer.cfg'] = _edit_cfg(
+        cfg,
+        updates={
+            'tmc5160 stepper motor_x': {'cs_pin': 'PC6'},
+            'tmc5160 stepper motor_z': {'cs_pin': 'PC1', 'driver_TOFF': '6'},
+        },
+    )
+    moves_before = len(mk.front.head_moves)
+    homings_before = len(mk.front.homings)
+
+    def raise_mr_error():
+        raise moonraker.MoonrakerError('Moonraker files endpoint unavailable')
+
+    for bad_listing in (raise_mr_error, lambda: [], lambda: ['other.cfg']):
+        monkeypatch.setattr(mk, 'list_config_files', bad_listing)
+        with pytest.raises(SystemExit, match=r'Cannot verify on-disk printer\.cfg via Moonraker'):
+            cli.main(['verify', 'CARRIAGE=xc', 'CHIP=adxl345', f'REVIEW={ver_code}'])
+        with pytest.raises(SystemExit, match=r'Cannot verify on-disk printer\.cfg via Moonraker'):
+            cli.main(['analyze', 'CARRIAGE=xc', 'APPLY=1', 'NO_HTML=1', f'URL={custom_url}'])
+        assert len(mk.front.head_moves) == moves_before
+        assert len(mk.front.homings) == homings_before
+        assert mk.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 3
+        assert mk.front.chips['tmc5160 stepper motor_z'].chopper()['toff'] == 6
+
+
+def test_classic_verify_still_runs_over_klippy_socket_when_moonraker_unavailable(
+        tmp_path, monkeypatch, capsys):
+    from chopper_autotune import moonraker, verify
+    source = _require_master_source()
+    monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0.0)
+    home = tmp_path / 'chopper-autotune'
+    _bind_results_home(monkeypatch, home)
+
+    classic_cfg = """
+[printer]
+kinematics: cartesian
+max_velocity: 300
+max_accel: 5000
+
+[stepper_x]
+step_pin: PF13
+dir_pin: PF12
+enable_pin: !PF14
+microsteps: 16
+rotation_distance: 40
+endstop_pin: PG6
+position_endstop: 0
+position_max: 250
+
+[tmc2209 stepper_x]
+uart_pin: PC4
+run_current: 0.8
+
+[stepper_y]
+step_pin: PG0
+dir_pin: PG1
+enable_pin: !PF15
+microsteps: 16
+rotation_distance: 40
+endstop_pin: PG9
+position_endstop: 0
+position_max: 250
+
+[tmc2209 stepper_y]
+uart_pin: PD11
+run_current: 0.8
+
+[stepper_z]
+step_pin: PF11
+dir_pin: PG3
+enable_pin: !PG5
+microsteps: 16
+rotation_distance: 8
+endstop_pin: PG10
+position_endstop: 0
+position_max: 250
+
+[adxl345]
+cs_pin: PA15
+
+[resonance_tester]
+accel_chip: adxl345
+probe_points: 125, 125, 20
+
+[force_move]
+enable_force_move: True
+"""
+    mk = klipper_front.FrontMoonraker(source, classic_cfg)
+    _bind_front(monkeypatch, mk)
+    _two_peak_shake(mk, second_peak_worse_on_toff4=False)
+
+    assert cli.main([
+        'tune', 'MOTOR=A', 'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=0', 'NO_RAW=1',
+    ]) == 0
+    capsys.readouterr()
+
+    def dead_moonraker(*_a, **_kw):
+        raise moonraker.MoonrakerError('Moonraker offline')
+
+    monkeypatch.setattr(analyze, 'Moonraker', dead_moonraker)
+    monkeypatch.setattr(verify, 'Moonraker', dead_moonraker)
+    monkeypatch.setattr(moonraker, 'Moonraker', dead_moonraker)
+
+    assert cli.main(['verify', 'MOTOR=A']) == 0
+    ver_code = re.search(r'REVIEW=([0-9a-f]{16})', capsys.readouterr().out).group(1)
+    assert cli.main(['verify', 'MOTOR=A', f'REVIEW={ver_code}']) == 0
+    assert 'Lower vibration' in capsys.readouterr().out
+
+
+def test_generic_restore_defaults_blocks_on_disk_xz_swap_and_pre_plan_edits_toctou(
+        tmp_path, monkeypatch):
+    source = _require_master_source()
+    monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0.0)
+    home = tmp_path / 'chopper-autotune'
+    _bind_results_home(monkeypatch, home)
+
+    base_cfg = _edit_cfg(
+        _vostok9_single_sensor_guard_cfg(),
+        updates={'tmc5160 stepper motor_z': {'driver_TOFF': '6'}},
+    )
+    mk = klipper_front.FrontMoonraker(source, base_cfg)
+    mk.front.mount_sensor('adxl345', ('xc', 'ylc'))
+    _bind_front(monkeypatch, mk)
+    _two_peak_shake(mk, second_peak_worse_on_toff4=False)
+
+    assert cli.main([
+        'tune', 'CARRIAGE=xc', 'CHIP=adxl345',
+        'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2', 'TPFD=4', 'NO_RAW=1',
+    ]) == 0
+    tune_tok = json.loads((home / 'review.json').read_text())['id']
+    assert cli.main(['save', 'CARRIAGE=xc', f'REVIEW={tune_tok}']) == 0
+    assert mk.restarts == 1
+    assert mk.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 4
+    assert mk.front.chips['tmc5160 stepper motor_z'].chopper()['toff'] == 6
+    saved_printer_cfg = mk.files['printer.cfg']
+
+    # 1. Swap X <-> Z carriages ONLY on disk before DEFAULTS=1 CARRIAGE=xc: must refuse before touching Z!
+    mk.files['printer.cfg'] = _edit_cfg(
+        saved_printer_cfg,
+        updates={
+            'stepper motor_x': {'carriages': 'zc'},
+            'stepper motor_z': {'carriages': 'xc'},
+        },
+    )
+    with pytest.raises(SystemExit, match=r'differ from the running Klipper configuration'):
+        cli.main(['restore', 'DEFAULTS=1', 'CARRIAGE=xc'])
+    assert mk.restarts == 1
+    assert mk.front.chips['tmc5160 stepper motor_z'].chopper()['toff'] == 6
+
+    # 2. Restore disk printer.cfg, then swap X <-> Z between run_restore_config's first read and plan_edits!
+    mk.files['printer.cfg'] = saved_printer_cfg
+    orig_plan_edits = analyze.plan_edits
+
+    def swap_before_plan_edits(mk_arg, writes, checked, **kwargs):
+        mk_arg.files['printer.cfg'] = _edit_cfg(
+            saved_printer_cfg,
+            updates={
+                'stepper motor_x': {'carriages': 'zc'},
+                'stepper motor_z': {'carriages': 'xc'},
+            },
+        )
+        return orig_plan_edits(mk_arg, writes, checked, **kwargs)
+
+    monkeypatch.setattr(analyze, 'plan_edits', swap_before_plan_edits)
+    with pytest.raises(SystemExit, match=r'printer\.cfg changed during the operation'):
+        cli.main(['restore', 'DEFAULTS=1', 'CARRIAGE=xc'])
+    monkeypatch.setattr(analyze, 'plan_edits', orig_plan_edits)
+    assert mk.restarts == 1
+    assert mk.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 4
+    assert mk.front.chips['tmc5160 stepper motor_z'].chopper()['toff'] == 6
+
+    # Restoring disk printer.cfg leaves BACKUP=1 completely functional!
+    mk.files['printer.cfg'] = saved_printer_cfg
+    assert cli.main(['restore', 'BACKUP=1']) == 0
+    assert mk.restarts == 2
+    assert mk.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 3
+    assert mk.front.chips['tmc5160 stepper motor_z'].chopper()['toff'] == 6
+
+
+def test_board_pins_alias_swap_blocks_verify_apply_save_and_restore_across_restart(
+        tmp_path, monkeypatch, capsys):
+    source = _require_master_source()
+    monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0.0)
+    home = tmp_path / 'chopper-autotune'
+    _bind_results_home(monkeypatch, home)
+
+    cfg = (
+        '[board_pins myboard]\n'
+        'aliases: X_CS=PC1,Z_CS=PC6\n\n'
+        + _edit_cfg(
+            _vostok9_single_sensor_guard_cfg(),
+            updates={
+                'tmc5160 stepper motor_x': {'cs_pin': 'X_CS'},
+                'tmc5160 stepper motor_z': {'cs_pin': 'Z_CS', 'driver_TOFF': '6'},
+            },
+        )
+    )
+    mk = klipper_front.FrontMoonraker(source, cfg)
+    mk.front.mount_sensor('adxl345', ('xc', 'ylc'))
+    _bind_front(monkeypatch, mk)
+    _two_peak_shake(mk, second_peak_worse_on_toff4=False)
+
+    assert cli.main([
+        'tune', 'CARRIAGE=xc', 'CHIP=adxl345',
+        'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2', 'TPFD=4', 'NO_RAW=1',
+    ]) == 0
+    tune_tok = json.loads((home / 'review.json').read_text())['id']
+    capsys.readouterr()
+
+    # 1. Edit ONLY [board_pins myboard] aliases on disk (cs_pin: X_CS/Z_CS lines stay identical!).
+    mk.files['printer.cfg'] = cfg.replace(
+        'aliases: X_CS=PC1,Z_CS=PC6', 'aliases: X_CS=PC6,Z_CS=PC1', 1
+    )
+    with pytest.raises(SystemExit, match=r'pin|binding'):
+        cli.main(['verify', 'CARRIAGE=xc', 'CHIP=adxl345'])
+    with pytest.raises(SystemExit, match=r'pin|binding'):
+        cli.main(['analyze', 'CARRIAGE=xc', 'APPLY=1', 'NO_HTML=1'])
+    with pytest.raises(SystemExit, match=r'pin|binding'):
+        cli.main(['save', 'CARRIAGE=xc', f'REVIEW={tune_tok}'])
+    with pytest.raises(SystemExit, match=r'pin|binding'):
+        cli.main(['restore', 'DEFAULTS=1', 'CARRIAGE=xc'])
+    assert mk.restarts == 0
+    assert mk.front.chips['tmc5160 stepper motor_z'].chopper()['toff'] == 6
+
+    # 2. Restore original aliases, save xc (TOFF=4), then swap aliases and restart Klipper:
+    # BACKUP=1 and ALL=1 must refuse because X_CS now points to PC6!
+    mk.files['printer.cfg'] = cfg
+    assert cli.main(['save', 'CARRIAGE=xc', f'REVIEW={tune_tok}']) == 0
+    assert mk.restarts == 1
+    assert mk.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 4
+
+    mk.files['printer.cfg'] = mk.files['printer.cfg'].replace(
+        'aliases: X_CS=PC1,Z_CS=PC6', 'aliases: X_CS=PC6,Z_CS=PC1', 1
+    )
+    mk.gcode('RESTART')
+    assert mk.restarts == 2
+    with pytest.raises(SystemExit, match=r'pin|binding'):
+        cli.main(['restore', 'BACKUP=1'])
+    with pytest.raises(SystemExit, match=r'pin|binding'):
+        cli.main(['restore', 'ALL=1'])
+    assert mk.restarts == 2
+    assert mk.front.chips['tmc5160 stepper motor_z'].chopper()['toff'] == 6
+
+
+def test_gear_ratio_on_z_or_x_passes_verify_apply_save_when_unchanged_and_blocks_real_change(
+        tmp_path, monkeypatch, capsys):
+    source = _require_master_source()
+    monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0.0)
+    home = tmp_path / 'chopper-autotune'
+    _bind_results_home(monkeypatch, home)
+
+    cfg = _edit_cfg(
+        _vostok9_single_sensor_guard_cfg(),
+        updates={
+            'stepper motor_x': {'gear_ratio': '50:10'},
+            'stepper motor_z': {'gear_ratio': '50:10', 'rotation_distance': '40'},
+            'tmc5160 stepper motor_z': {'driver_TOFF': '6'},
+        },
+    )
+    mk = klipper_front.FrontMoonraker(source, cfg)
+    mk.front.mount_sensor('adxl345', ('xc', 'ylc'))
+    _bind_front(monkeypatch, mk)
+    _two_peak_shake(mk, second_peak_worse_on_toff4=False)
+
+    # Live Klipper stores ((50.0, 10.0),) while disk has '50:10': Tune -> Verify -> Apply -> Save -> Backup pass!
+    assert isinstance(mk.settings()['stepper motor_z']['gear_ratio'], (list, tuple))
+    assert cli.main([
+        'tune', 'CARRIAGE=xc', 'CHIP=adxl345',
+        'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2', 'TPFD=4', 'NO_RAW=1',
+    ]) == 0
+    tune_tok = json.loads((home / 'review.json').read_text())['id']
+    capsys.readouterr()
+
+    assert cli.main(['verify', 'CARRIAGE=xc', 'CHIP=adxl345']) == 0
+    ver_code = re.search(r'REVIEW=([0-9a-f]{16})', capsys.readouterr().out).group(1)
+    assert cli.main(['verify', 'CARRIAGE=xc', 'CHIP=adxl345', f'REVIEW={ver_code}']) == 0
+    capsys.readouterr()
+
+    # A real gear_ratio change on xc (50:10 -> 40:10 or 100:20) on disk IS detected and blocked!
+    mk.files['printer.cfg'] = _edit_cfg(cfg, updates={'stepper motor_x': {'gear_ratio': '100:20'}})
+    with pytest.raises(SystemExit, match=r'pin|binding'):
+        cli.main(['verify', 'CARRIAGE=xc', 'CHIP=adxl345'])
+    with pytest.raises(SystemExit, match=r'pin|binding'):
+        cli.main(['save', 'CARRIAGE=xc', f'REVIEW={tune_tok}'])
+
+    # Unchanged 50:10 saves, applies, and restores cleanly.
+    mk.files['printer.cfg'] = cfg
+    assert cli.main(['analyze', 'CARRIAGE=xc', 'APPLY=1', 'NO_HTML=1']) == 0
+    assert mk.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 4
+    mk.gcode('RESTART')
+    assert cli.main(['save', 'CARRIAGE=xc', f'REVIEW={tune_tok}']) == 0
+    assert mk.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 4
+    assert mk.front.chips['tmc5160 stepper motor_z'].chopper()['toff'] == 6
+    assert cli.main(['restore', 'BACKUP=1']) == 0
+    assert mk.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 3
+    assert mk.front.chips['tmc5160 stepper motor_z'].chopper()['toff'] == 6

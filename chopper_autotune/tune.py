@@ -67,6 +67,8 @@ def collect_args(args, axis: str, speed: int, seed_from: 'str | None',
         argv += ['--seed-from', seed_from]
     search = sub_args(args, argv)
     search.for_tune = True
+    if getattr(args, 'url', None):
+        search.url = args.url
     for field in fields(tmc.Space):
         setattr(search, field.name, getattr(args, field.name))
     return search
@@ -485,6 +487,8 @@ def _run_generic_tune_targets(
             )
             if need_chip and run.get('accel_chip'):
                 verify_kw['chip'] = run['accel_chip']
+            if getattr(args, 'url', 'http://127.0.0.1:7125') != 'http://127.0.0.1:7125':
+                verify_kw['url'] = args.url
             previews.append('Other peaks on carriage %s (%s mm/s) — preview check before saving: %s'
                             % (run['carriage'], ', '.join(extra),
                                command_line('verify', **verify_kw)))

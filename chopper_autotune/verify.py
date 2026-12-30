@@ -7,10 +7,35 @@ import sys
 import time
 from types import SimpleNamespace
 
-from . import analyze, check_results, collect, dataset, peaks, review, tmc, verification_report, verify_save
+from . import (
+    analyze,
+    check_results,
+    collect,
+    dataset,
+    moonraker as _moonraker_mod,
+    peaks,
+    review,
+    tmc,
+    verification_report,
+    verify_save,
+)
 from .cli import command_line
 from .klippy import Klippy, KlippyError, find_socket
+from .moonraker import Moonraker
 from .parameters import check_verify
+
+_DEFAULT_MOONRAKER = Moonraker
+_DEFAULT_MOONRAKER_URL = 'http://127.0.0.1:7125'
+
+
+def _make_moonraker(url: str):
+    own_cls = getattr(sys.modules[__name__], 'Moonraker', None)
+    if own_cls is not None and own_cls is not _DEFAULT_MOONRAKER:
+        return own_cls(url)
+    if analyze.Moonraker is not _DEFAULT_MOONRAKER:
+        return analyze.Moonraker(url)
+    return _moonraker_mod.Moonraker(url)
+
 
 STALE = 'Repeat CHOPPER_VERIFY without REVIEW to see the current plan. Nothing moved.'
 NO_TUNE = ('No pending result for this motor. Verify needs an unsaved CHOPPER_TUNE result '
@@ -27,6 +52,9 @@ def _stepper_setup(settings: dict, stepper: str, driver: str, tmc_section: str =
         section = {}
     setup = {key: st_sec.get(key)
              for key in ('rotation_distance', 'gear_ratio', 'full_steps_per_rotation')}
+    gr = setup.get('gear_ratio')
+    if isinstance(gr, tuple):
+        setup['gear_ratio'] = [list(item) if isinstance(item, tuple) else item for item in gr]
     setup['stealthchop_threshold'] = section.get('stealthchop_threshold')
     if driver == '2240':
         setup['slope_control'] = section.get('driver_slope_control', tmc.KLIPPER_DEFAULT_SLOPE_CONTROL)
@@ -127,7 +155,7 @@ def scan_context(axis, sweep, speed, *, group_key: 'str | None' = None):
     return dict(source, incomplete=True)
 
 
-def _pending_generic(hw, settings):
+def _pending_generic(hw, settings, *, url: str = _DEFAULT_MOONRAKER_URL):
     from . import groups
     record = dataset.load_json(review.path())
     if (not isinstance(record, dict) or not record.get('id') or record.get('kind')
@@ -193,23 +221,25 @@ def _pending_generic(hw, settings):
     )
     if mismatch:
         raise SystemExit('Motor or carriage topology changed since Tune (%s).' % mismatch)
-    try:
-        mk_probe = analyze.Moonraker('http://127.0.0.1:7125')
-        disk_listing = mk_probe.list_config_files() if hasattr(mk_probe, 'list_config_files') else []
-    except (analyze.MoonrakerError, OSError, TypeError):
-        mk_probe, disk_listing = None, []
-    if mk_probe is not None and 'printer.cfg' in disk_listing:
-        disk_raw_cfg, disk_settings = analyze.restart_config_and_settings(mk_probe)
-        disk_mismatch, _, _ = groups.generic_manifest_topology_mismatch(
-            run, disk_settings, disk_raw_cfg
+    effective_url = (
+        url
+        if (isinstance(url, str) and url.strip() and url.strip() != _DEFAULT_MOONRAKER_URL)
+        else (run.get('moonraker_url') or url or _DEFAULT_MOONRAKER_URL)
+    )
+    mk_probe = _make_moonraker(str(effective_url))
+    disk_raw_cfg, disk_settings = analyze.require_generic_disk_config(
+        mk_probe, action='CHOPPER_VERIFY'
+    )
+    disk_mismatch, _, _ = groups.generic_manifest_topology_mismatch(
+        run, disk_settings, disk_raw_cfg
+    )
+    if not disk_mismatch:
+        disk_mismatch = analyze._generic_live_vs_disk_mismatch(
+            run, settings, raw_cfg, disk_settings, disk_raw_cfg
         )
-        if not disk_mismatch:
-            disk_mismatch = analyze._generic_live_vs_disk_mismatch(
-                run, settings, raw_cfg, disk_settings, disk_raw_cfg
-            )
-        if disk_mismatch:
-            raise SystemExit('On-disk config changed since Tune (%s).' % disk_mismatch)
-        review.check_config(run, disk_settings, raw_config=disk_raw_cfg)
+    if disk_mismatch:
+        raise SystemExit('On-disk config changed since Tune (%s).' % disk_mismatch)
+    review.check_config(run, disk_settings, raw_config=disk_raw_cfg)
     expected_setup = {
         drive.stepper: _stepper_setup(settings, drive.stepper, drive.driver.name, drive.tmc_section)
         for drive in hw.rail
@@ -231,9 +261,9 @@ def _pending_generic(hw, settings):
     return record['id'], run, original, candidate
 
 
-def _pending(hw, settings):
+def _pending(hw, settings, *, url: str = _DEFAULT_MOONRAKER_URL):
     if getattr(hw, 'carriage', ''):
-        return _pending_generic(hw, settings)
+        return _pending_generic(hw, settings, url=url)
     record = dataset.load_json(review.path())
     if not isinstance(record, dict) or not record.get('id') or record.get('kind'):
         raise SystemExit(NO_TUNE)
@@ -283,7 +313,9 @@ def _pending(hw, settings):
 
 
 def _plan(hw, settings, args):
-    token, run, original, candidate = _pending(hw, settings)
+    token, run, original, candidate = _pending(
+        hw, settings, url=getattr(args, 'url', _DEFAULT_MOONRAKER_URL)
+    )
     source = run['verification']
     primary, = run['speeds']
     extra = []

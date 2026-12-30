@@ -2007,15 +2007,14 @@ def encode_tmc_expect_payload(spec: 'Mapping[str, Any]') -> str:
     return json.dumps(dict(spec), sort_keys=True, separators=(',', ':')).encode('utf-8').hex()
 
 
-_STEPPER_PIN_OPTIONS = ('step_pin', 'dir_pin', 'enable_pin', 'carriages', 'endstop_pin', 'gear_ratio')
-_TMC_PIN_BUS_OPTIONS = (
+_STEPPER_TRUE_PIN_OPTIONS = ('step_pin', 'dir_pin', 'enable_pin', 'endstop_pin')
+_TMC_TRUE_PIN_OPTIONS = (
     'cs_pin',
     'uart_pin',
     'tx_pin',
     'diag_pin',
     'diag0_pin',
     'diag1_pin',
-    'spi_bus',
     'spi_software_sclk_pin',
     'spi_software_mosi_pin',
     'spi_software_miso_pin',
@@ -2039,6 +2038,173 @@ def _norm_binding_str(val: Any) -> 'str | None':
         return cleaned or None
     text = ' '.join(str(val).strip().split())
     return text or None
+
+
+def _norm_gear_ratio(val: Any) -> 'list[list[float]] | str | None':
+    """Normalize [stepper] gear_ratio across live Klipper (((50.0, 10.0),)) and raw config
+    text ('50:10, 2:1') into JSON-round-trippable [[50.0, 10.0], ...] lists."""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, str):
+        raw = val.strip()
+        if not raw:
+            return None
+        raw_pairs = [part.strip() for part in raw.split(',') if part.strip()]
+        if not raw_pairs:
+            return None
+        stages: 'list[list[float]]' = []
+        for item in raw_pairs:
+            pieces = item.split(':')
+            if len(pieces) != 2:
+                return 'invalid:' + ' '.join(raw.split())
+            a_num = _finite_float(pieces[0])
+            b_num = _finite_float(pieces[1])
+            if a_num is None or b_num is None or a_num <= 0.0 or b_num <= 0.0:
+                return 'invalid:' + ' '.join(raw.split())
+            stages.append([round(float(a_num), 6), round(float(b_num), 6)])
+        return stages
+    if isinstance(val, (list, tuple)):
+        if not val:
+            return None
+        stages = []
+        for pair in val:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2:
+                return 'invalid:' + repr(val)
+            a_num = _finite_float(pair[0])
+            b_num = _finite_float(pair[1])
+            if a_num is None or b_num is None or a_num <= 0.0 or b_num <= 0.0:
+                return 'invalid:' + repr(val)
+            stages.append([round(float(a_num), 6), round(float(b_num), 6)])
+        return stages
+    return 'invalid:' + repr(val)
+
+
+def _iter_alias_pairs(raw_val: Any) -> 'list[tuple[str, str]]':
+    pairs: 'list[tuple[str, str]]' = []
+    if raw_val is None or isinstance(raw_val, bool):
+        return pairs
+    if isinstance(raw_val, (list, tuple)):
+        for item in raw_val:
+            if isinstance(item, (list, tuple)) and len(item) == 2:
+                a_name = str(item[0]).strip()
+                p_name = str(item[1]).strip()
+                if a_name and p_name:
+                    pairs.append((a_name, p_name))
+            elif isinstance(item, str) and '=' in item:
+                a_name, p_name = item.split('=', 1)
+                if a_name.strip() and p_name.strip():
+                    pairs.append((a_name.strip(), p_name.strip()))
+        return pairs
+    for chunk in re.split(r'[,\r\n]+', str(raw_val)):
+        entry = chunk.strip()
+        if not entry or '=' not in entry:
+            continue
+        a_name, p_name = entry.split('=', 1)
+        a_name, p_name = a_name.strip(), p_name.strip()
+        if a_name and p_name:
+            pairs.append((a_name, p_name))
+    return pairs
+
+
+def _extract_board_pin_aliases(
+        settings: 'Mapping[str, Any]',
+        raw_config: 'Sequence[str] | Mapping[str, Any]' = ()) -> 'dict[str, dict[str, str]]':
+    """Extract per-MCU [board_pins ...] alias tables from loaded settings and/or raw config."""
+    by_mcu: 'dict[str, dict[str, str]]' = {}
+    sources: 'list[Mapping[str, Any]]' = []
+    if isinstance(settings, Mapping) and settings:
+        sources.append(settings)
+    if isinstance(raw_config, Mapping) and raw_config:
+        sources.append(raw_config)
+    for src in sources:
+        for sec_name in (k for k in src if isinstance(k, str)):
+            sec_low = ' '.join(sec_name.strip().lower().split())
+            if sec_low != 'board_pins' and not sec_low.startswith('board_pins '):
+                continue
+            sec_cfg = src.get(sec_name)
+            if not isinstance(sec_cfg, Mapping):
+                continue
+            raw_mcu = next(
+                (v for k, v in sec_cfg.items() if isinstance(k, str) and k.strip().lower() == 'mcu'),
+                None,
+            )
+            if isinstance(raw_mcu, (list, tuple)):
+                mcus = [str(m).strip() for m in raw_mcu if str(m).strip()]
+            elif isinstance(raw_mcu, str) and raw_mcu.strip():
+                mcus = [m.strip() for m in re.split(r'[,\r\n]+', raw_mcu) if m.strip()]
+            else:
+                mcus = ['mcu']
+            if not mcus:
+                mcus = ['mcu']
+            alias_keys = [
+                k for k in sec_cfg
+                if isinstance(k, str)
+                and (k.strip().lower() == 'aliases' or k.strip().lower().startswith('aliases_'))
+            ]
+            for opt_key in alias_keys:
+                for alias_name, target_pin in _iter_alias_pairs(sec_cfg.get(opt_key)):
+                    if target_pin.startswith('<') and target_pin.endswith('>'):
+                        continue
+                    for mcu_name in mcus:
+                        by_mcu.setdefault(mcu_name, {})[alias_name] = target_pin
+    return by_mcu
+
+
+def _strip_pin_modifiers(text: str) -> 'tuple[bool, str, str]':
+    invert = False
+    pullup = ''
+    rest = text.strip()
+    while rest[:1] in ('!', '^', '~'):
+        mod = rest[0]
+        rest = rest[1:].strip()
+        if mod == '!':
+            invert = not invert
+        elif mod in ('^', '~'):
+            pullup = mod
+    return invert, pullup, rest
+
+
+def _resolve_pin_binding(
+        val: Any,
+        board_aliases: 'Mapping[str, Mapping[str, str]] | None' = None) -> 'str | None':
+    """Normalize a Klipper pin descriptor and expand any [board_pins] alias on its MCU."""
+    if val is None or isinstance(val, bool):
+        return None
+    raw = ' '.join(str(val).strip().split())
+    if not raw:
+        return None
+    inv1, pull1, rest = _strip_pin_modifiers(raw)
+    if ':' in rest:
+        chip_raw, pin_raw = rest.split(':', 1)
+        chip_name = chip_raw.strip() or 'mcu'
+        inv2, pull2, pin_name = _strip_pin_modifiers(pin_raw)
+    else:
+        chip_name = 'mcu'
+        inv2, pull2, pin_name = False, '', rest.strip()
+    invert = inv1 ^ inv2
+    pullup = pull2 or pull1
+    if board_aliases and pin_name:
+        mcu_map = board_aliases.get(chip_name)
+        if mcu_map is None:
+            mcu_map = next(
+                (tbl for k, tbl in board_aliases.items() if k.lower() == chip_name.lower()),
+                None,
+            )
+        if mcu_map:
+            seen: 'set[str]' = set()
+            while pin_name in mcu_map and pin_name not in seen and len(seen) < 4:
+                seen.add(pin_name)
+                inv_a, pull_a, target_pin = _strip_pin_modifiers(mcu_map[pin_name])
+                if not target_pin:
+                    break
+                invert = invert ^ inv_a
+                if not pullup and pull_a:
+                    pullup = pull_a
+                pin_name = target_pin
+    prefix = pullup + ('!' if invert else '')
+    if chip_name == 'mcu':
+        return '%s%s' % (prefix, pin_name)
+    return '%s%s:%s' % (prefix, chip_name, pin_name)
 
 
 def _norm_binding_int(val: Any, *, default: 'int | None' = None) -> 'int | None':
@@ -2070,13 +2236,21 @@ def _lookup_ci_section(mapping: 'Mapping[str, Any]', section: str) -> dict:
 def _extract_single_driver_hardware(
         settings: 'Mapping[str, Any]',
         stepper_section: str,
-        tmc_section: 'str | None') -> dict:
+        tmc_section: 'str | None',
+        *,
+        board_aliases: 'Mapping[str, Mapping[str, str]] | None' = None) -> dict:
     st_cfg = _lookup_ci_section(settings, stepper_section)
     st_out: 'dict[str, Any]' = {}
-    for opt in _STEPPER_PIN_OPTIONS:
-        norm = _norm_binding_str(st_cfg.get(opt))
+    for opt in _STEPPER_TRUE_PIN_OPTIONS:
+        norm = _resolve_pin_binding(st_cfg.get(opt), board_aliases)
         if norm is not None:
             st_out[opt] = norm
+    carriages_norm = _norm_binding_str(st_cfg.get('carriages'))
+    if carriages_norm is not None:
+        st_out['carriages'] = carriages_norm
+    gr_norm = _norm_gear_ratio(st_cfg.get('gear_ratio'))
+    if gr_norm is not None:
+        st_out['gear_ratio'] = gr_norm
     rot = _finite_float(st_cfg.get('rotation_distance'))
     if rot is not None:
         st_out['rotation_distance'] = round(float(rot), 6)
@@ -2087,10 +2261,13 @@ def _extract_single_driver_hardware(
     tmc_out: 'dict[str, Any]' = {}
     if tmc_section:
         tmc_cfg = _lookup_ci_section(settings, tmc_section)
-        for opt in _TMC_PIN_BUS_OPTIONS:
-            norm = _norm_binding_str(tmc_cfg.get(opt))
+        for opt in _TMC_TRUE_PIN_OPTIONS:
+            norm = _resolve_pin_binding(tmc_cfg.get(opt), board_aliases)
             if norm is not None:
                 tmc_out[opt] = norm
+        spi_bus_norm = _norm_binding_str(tmc_cfg.get('spi_bus'))
+        if spi_bus_norm is not None:
+            tmc_out['spi_bus'] = spi_bus_norm
         uaddr = _norm_binding_int(tmc_cfg.get('uart_address'), default=0)
         if uaddr is not None:
             tmc_out['uart_address'] = uaddr
@@ -2103,9 +2280,14 @@ def _extract_single_driver_hardware(
 
 def extract_group_hardware_binding(
         settings: 'Mapping[str, Any]',
-        group: DriveGroup) -> dict:
-    """Normalized physical pin, bus/select address, and carriage endstop fingerprint for
-    every carriage and stepper/TMC driver in `group`."""
+        group: DriveGroup,
+        raw_config: 'Sequence[str] | Mapping[str, Any]' = (),
+        *,
+        board_aliases: 'Mapping[str, Mapping[str, str]] | None' = None) -> dict:
+    """Normalized physical pin (with [board_pins] aliases expanded), bus/select address,
+    gear_ratio, and carriage endstop fingerprint for every carriage and driver in `group`."""
+    if board_aliases is None:
+        board_aliases = _extract_board_pin_aliases(settings, raw_config)
     carriages_out: 'dict[str, dict[str, Any]]' = {}
     for cname in group.carriages:
         for prefix in ('carriage ', 'dual_carriage ', 'extra_carriage '):
@@ -2113,16 +2295,23 @@ def extract_group_hardware_binding(
             cfg = _lookup_ci_section(settings, sec_name)
             if cfg:
                 c_entry: 'dict[str, Any]' = {'kind': prefix.strip()}
-                for opt in ('axis', 'primary_carriage', 'endstop_pin'):
-                    norm = _norm_binding_str(cfg.get(opt))
-                    if norm is not None:
-                        c_entry[opt] = norm
+                axis_norm = _norm_binding_str(cfg.get('axis'))
+                if axis_norm is None and prefix == 'carriage ' and cname in VALID_AXES:
+                    axis_norm = cname
+                if axis_norm is not None:
+                    c_entry['axis'] = axis_norm
+                prim_norm = _norm_binding_str(cfg.get('primary_carriage'))
+                if prim_norm is not None:
+                    c_entry['primary_carriage'] = prim_norm
+                end_norm = _resolve_pin_binding(cfg.get('endstop_pin'), board_aliases)
+                if end_norm is not None:
+                    c_entry['endstop_pin'] = end_norm
                 carriages_out[cname] = c_entry
                 break
     drivers_out: 'dict[str, dict[str, Any]]' = {}
     for drv in group.drivers:
         drivers_out[drv.stepper_key] = _extract_single_driver_hardware(
-            settings, drv.stepper_section, drv.tmc_section
+            settings, drv.stepper_section, drv.tmc_section, board_aliases=board_aliases
         )
     return {'carriages': carriages_out, 'drivers': drivers_out}
 
@@ -2165,6 +2354,7 @@ def config_bindings_snapshot(
     journal verification in CHOPPER_RESTORE BACKUP=1 / ALL=1 / CURRENT=1."""
     if not is_generic_cartesian(dict(settings)):
         return {}
+    board_aliases = _extract_board_pin_aliases(settings, raw_config)
     layout = inspect_kinematics(dict(settings), raw_config)
     xy_out = {}
     for grp in layout.xy_groups:
@@ -2174,7 +2364,9 @@ def config_bindings_snapshot(
             'carriages': list(grp.carriages),
             'steppers': [d.stepper_key for d in grp.drivers],
             'tmc_sections': [(d.tmc_section or '').lower() for d in grp.drivers],
-            'hardware': extract_group_hardware_binding(settings, grp),
+            'hardware': extract_group_hardware_binding(
+                settings, grp, raw_config, board_aliases=board_aliases
+            ),
             'raw_hardware': raw_group_explicit_options(raw_config, grp),
         }
     z_out = {}
@@ -2183,7 +2375,9 @@ def config_bindings_snapshot(
             'carriages': list(grp.carriages),
             'steppers': [d.stepper_key for d in grp.drivers],
             'tmc_sections': [(d.tmc_section or '').lower() for d in grp.drivers],
-            'hardware': extract_group_hardware_binding(settings, grp),
+            'hardware': extract_group_hardware_binding(
+                settings, grp, raw_config, board_aliases=board_aliases
+            ),
             'raw_hardware': raw_group_explicit_options(raw_config, grp),
         }
     ext_out = None
@@ -2192,7 +2386,7 @@ def config_bindings_snapshot(
         ext_out = {
             'tmc_section': (ext.tmc_section or '').lower(),
             'hardware': _extract_single_driver_hardware(
-                settings, ext.stepper_section, ext.tmc_section
+                settings, ext.stepper_section, ext.tmc_section, board_aliases=board_aliases
             ),
         }
     return {'xy_groups': xy_out, 'z_groups': z_out, 'extruder': ext_out}
@@ -2328,7 +2522,8 @@ def generic_manifest_topology_mismatch(
             layout,
             grp,
         )
-    if isinstance(rec_hw, dict) and extract_group_hardware_binding(settings, grp) != rec_hw:
+    if (isinstance(rec_hw, dict)
+            and extract_group_hardware_binding(settings, grp, raw_config) != rec_hw):
         return (
             'physical pin or driver bus binding changed for %s; %s'
             % (group_key, retry),

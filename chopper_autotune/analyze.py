@@ -1081,6 +1081,49 @@ def restart_config_and_settings(mk) -> 'tuple[dict[str, dict[str, str]], dict]':
     return raw_cfg, settings
 
 
+def require_generic_disk_config(
+        mk,
+        *,
+        action: str) -> 'tuple[dict[str, dict[str, str]], dict]':
+    """Fail-closed read of on-disk printer.cfg and its [include] tree via Moonraker for
+    generic_cartesian operations (Verify, Analyze APPLY=1, Save, Restore)."""
+    if not hasattr(mk, 'list_config_files') or not hasattr(mk, 'download_config'):
+        raise SystemExit(
+            'Cannot verify on-disk printer.cfg via Moonraker before %s '
+            '(Moonraker file listing unavailable). Check the Moonraker service and URL '
+            '(--url / URL=), then retry.' % action
+        )
+    try:
+        listing = list(mk.list_config_files())
+    except (MoonrakerError, OSError, TypeError, ValueError) as exc:
+        raise SystemExit(
+            'Cannot verify on-disk printer.cfg via Moonraker before %s (%s). '
+            'Check the Moonraker service, config root, and URL (--url / URL=), then retry.'
+            % (action, ' '.join(str(exc).split()))
+        ) from None
+    if not listing or 'printer.cfg' not in listing:
+        raise SystemExit(
+            'Cannot verify on-disk printer.cfg via Moonraker before %s '
+            '(printer.cfg is missing from Moonraker config root). '
+            'Check Moonraker config_path and printer.cfg, then retry.' % action
+        )
+    try:
+        disk_raw_cfg, disk_settings = restart_config_and_settings(mk)
+    except (MoonrakerError, OSError) as exc:
+        raise SystemExit(
+            'Cannot read included config files via Moonraker before %s (%s). '
+            'Check Moonraker and your [include] files, then retry.'
+            % (action, ' '.join(str(exc).split()))
+        ) from None
+    if not disk_settings:
+        raise SystemExit(
+            'Cannot verify on-disk printer.cfg via Moonraker before %s '
+            '(printer.cfg parsed to zero sections). Check printer.cfg, then retry.'
+            % action
+        )
+    return disk_raw_cfg, disk_settings
+
+
 def restart_settings(mk) -> dict:
     """file_settings of Klipper's next start, the old copies gone (move_old_copies). Klipper
     runs what it read at its last start: old copies it read then, copies moved since, or a
@@ -1830,13 +1873,7 @@ def verify_all_active_files_match(mk, expected_files: 'dict[str, str]') -> None:
     stop the operation before writing remaining files or restarting Klipper."""
     if not expected_files:
         return
-    listing: 'list[str]' = []
-    if hasattr(mk, 'list_config_files'):
-        try:
-            listing = list(mk.list_config_files())
-        except Exception:
-            listing = []
-    if not listing or 'printer.cfg' not in listing or 'printer.cfg' not in expected_files:
+    if 'printer.cfg' not in expected_files or not hasattr(mk, 'list_config_files'):
         for fname, exp_text in expected_files.items():
             if mk.download_config(fname, missing_ok=True) != exp_text:
                 raise SystemExit(
@@ -1844,6 +1881,19 @@ def verify_all_active_files_match(mk, expected_files: 'dict[str, str]') -> None:
                     'before retrying or restarting Klipper.' % fname
                 )
         return
+    try:
+        listing = list(mk.list_config_files())
+    except (MoonrakerError, OSError, TypeError, ValueError) as exc:
+        raise SystemExit(
+            'Cannot re-verify active config files via Moonraker (%s). '
+            'Check the files and the journal before retrying or restarting Klipper.'
+            % ' '.join(str(exc).split())
+        ) from None
+    if 'printer.cfg' not in listing:
+        raise SystemExit(
+            'printer.cfg changed or disappeared during the operation. Check the files '
+            'and the journal before retrying or restarting Klipper.'
+        )
     omit = {
         name for name in listing
         if name.endswith(OLD_BACKUP_SUFFIX) and name not in expected_files
@@ -2062,10 +2112,19 @@ def _select_empty_save_migration_copies(mk, motors: str) -> 'set[str]':
     return selected
 
 
-def plan_edits(mk, writes, checked):
+def plan_edits(mk, writes, checked, *,
+               initial_files: 'dict[str, str] | None' = None,
+               initial_moves: 'tuple[dict, list[str]] | None' = None):
     """Use the same files, parser and section checks for preview and Save."""
-    moves, migration = _select_migration_copies(mk, writes)
-    files = active_config_files(mk, moves) if moves else active_config_files(mk)
+    if initial_files is not None:
+        verify_all_active_files_match(mk, initial_files)
+        moves, migration = (
+            initial_moves if initial_moves is not None else _select_migration_copies(mk, writes)
+        )
+        files = dict(initial_files)
+    else:
+        moves, migration = _select_migration_copies(mk, writes)
+        files = active_config_files(mk, moves) if moves else active_config_files(mk)
     if not files:
         raise SystemExit('could not read printer.cfg via Moonraker')
     raw_cfg = raw_config_of_files(files)
@@ -2111,7 +2170,9 @@ def preview_edits(mk, writes, checked) -> dict:
 def _persist(mk, writes: 'list[tuple[str, dict[str, str]]]', what: str, lines: 'list[str]' = (),
              checked: review.ReviewedSave | review.MeasurementSave | review.ExtruderSave | None = None,
              *, restored: 'list[str] | tuple[str, ...]' = (),
-             log_line: 'str | None' = None):
+             log_line: 'str | None' = None,
+             initial_files: 'dict[str, str] | None' = None,
+             initial_moves: 'tuple[dict, list[str]] | None' = None):
     """Write options (driver_*, run_current) into config sections through the Moonraker
     files API. Plan edits in memory before moving old copies. Back up every file and
     write LAST_SAVE before uploading the edits and restarting Klipper. A failure mid-upload
@@ -2123,7 +2184,9 @@ def _persist(mk, writes: 'list[tuple[str, dict[str, str]]]', what: str, lines: '
     jobs.finish_measurement()
     jobs.raise_if_stopped()
     refuse_if_printing(mk, 'not touching the config')
-    originals, edits, record, moves, migration = plan_edits(mk, writes, checked)
+    originals, edits, record, moves, migration = plan_edits(
+        mk, writes, checked, initial_files=initial_files, initial_moves=initial_moves
+    )
     previous = None
     if moves:
         previous, _ = checked_copies(mk, moves)
@@ -2398,22 +2461,19 @@ def run_apply(mk, driver_name: str, steppers: 'list[str]', chopper: tmc.Chopper,
             live_guard=live_guard,
             require_live_guard=True,
         )
-        if not why and hasattr(mk, 'list_config_files'):
-            try:
-                has_disk_cfg = 'printer.cfg' in mk.list_config_files()
-            except Exception:
-                has_disk_cfg = False
-            if has_disk_cfg:
-                disk_raw_cfg, disk_settings = restart_config_and_settings(mk)
-                why, _d_layout, _d_grp = groups.generic_manifest_topology_mismatch(
-                    manifest,
-                    disk_settings,
-                    disk_raw_cfg,
+        if not why:
+            disk_raw_cfg, disk_settings = require_generic_disk_config(
+                mk, action='CHOPPER_ANALYZE APPLY=1'
+            )
+            why, _d_layout, _d_grp = groups.generic_manifest_topology_mismatch(
+                manifest,
+                disk_settings,
+                disk_raw_cfg,
+            )
+            if not why:
+                why = _generic_live_vs_disk_mismatch(
+                    manifest, settings, raw_cfg, disk_settings, disk_raw_cfg
                 )
-                if not why:
-                    why = _generic_live_vs_disk_mismatch(
-                        manifest, settings, raw_cfg, disk_settings, disk_raw_cfg
-                    )
         if why:
             raise SystemExit(why)
         tmc_steppers = [d.tmc_command_stepper or '' for d in grp.drivers]
@@ -2618,9 +2678,19 @@ def run_save(mk, items: 'list[tuple[dict, tmc.Chopper]]', extruder_state: 'dict 
     if any(not _is_generic_manifest(m) for m, _ in items) and groups.is_generic_cartesian(settings):
         raise SystemExit('cannot save classic A/B dataset onto a generic_cartesian printer')
     live_guard = (mk.guard_status() if (has_gen and hasattr(mk, 'guard_status')) else None)
+    writes = register_writes(items, extruder_state)
     disk_raw_cfg, disk = ({}, None)
+    init_files: 'dict[str, str] | None' = None
+    init_moves: 'tuple[dict, list[str]] | None' = None
     if has_gen:
-        disk_raw_cfg, disk = restart_config_and_settings(mk)
+        require_generic_disk_config(mk, action='CHOPPER_SAVE')
+        sel_moves, sel_migration = _select_migration_copies(mk, writes)
+        init_files = active_config_files(mk, sel_moves) if sel_moves else active_config_files(mk)
+        if not init_files or 'printer.cfg' not in init_files:
+            raise SystemExit('could not read printer.cfg via Moonraker')
+        init_moves = (sel_moves, sel_migration)
+        disk_raw_cfg = raw_config_of_files(init_files)
+        disk = {sec.lower(): opts for sec, opts in disk_raw_cfg.items()}
     if checked:
         if has_gen:
             checked.check(
@@ -2671,14 +2741,16 @@ def run_save(mk, items: 'list[tuple[dict, tmc.Chopper]]', extruder_state: 'dict 
                            fields=extruder_state['fields'], autotune=extruder_state.get('autotune'))
         if why:
             raise SystemExit(why)
-    writes = register_writes(items, extruder_state)
     warnings = verify_save.warnings_for(items, checked, mk=mk)
     if extruder_state:
         if checked:
             raise SystemExit(review.STALE)
         checked = review.ExtruderSave(extruder_state)
         checked.check(settings)
-    _persist(mk, writes, 'the new registers', warnings + list(lines), checked)
+    _persist(
+        mk, writes, 'the new registers', warnings + list(lines), checked,
+        initial_files=init_files, initial_moves=init_moves,
+    )
 
 
 def current_writes(items):
@@ -3224,22 +3296,52 @@ def run_restore_config(args) -> int:
         return history.restore_current(mk, token)
     if undo_all:
         return history.restore_all(mk, token)
-    moves, _, _ = old_copies(mk)
+    moves, migration, _ = old_copies(mk)
     files = active_config_files(mk, moves) if moves else active_config_files(mk)
-    try:
-        loaded_now = mk.settings()
-    except Exception:
-        loaded_now = {}
-    disk_now = file_settings(list(files), files.__getitem__) if files else {}
-    is_gen = groups.is_generic_cartesian(
-        loaded_now if isinstance(loaded_now, dict) and loaded_now else disk_now
-    )
+    live_raw_cfg, loaded_now = live_config_and_settings(mk)
+    disk_raw_cfg = raw_config_of_files(files) if files else {}
+    disk_now = {sec.lower(): opts for sec, opts in disk_raw_cfg.items()}
+    live_is_gen = bool(isinstance(loaded_now, dict) and loaded_now and groups.is_generic_cartesian(loaded_now))
+    disk_is_gen = bool(disk_now and groups.is_generic_cartesian(disk_now))
+    is_gen = live_is_gen or disk_is_gen
     if not is_gen:
+        if not loaded_now and not disk_now and getattr(args, 'carriage', None):
+            raise SystemExit(
+                'Cannot verify running Klipper settings or on-disk printer.cfg via Moonraker '
+                'before CHOPPER_RESTORE DEFAULTS=1. Check Klipper and Moonraker, then retry.'
+            )
         groups.refuse_classic_generic_flags(
             loaded_now if isinstance(loaded_now, dict) and loaded_now else disk_now,
             args,
         )
     else:
+        if not files or 'printer.cfg' not in files:
+            raise SystemExit(
+                'Cannot verify on-disk printer.cfg via Moonraker before CHOPPER_RESTORE DEFAULTS=1. '
+                'Check Moonraker and printer.cfg, then retry.'
+            )
+        if not isinstance(loaded_now, dict) or not loaded_now:
+            raise SystemExit(
+                'Cannot verify running Klipper settings via Moonraker before '
+                'CHOPPER_RESTORE DEFAULTS=1. Check Klipper and Moonraker, then retry.'
+            )
+        if live_is_gen != disk_is_gen:
+            raise SystemExit(
+                'Loaded Klipper kinematics differs from on-disk config files. '
+                'Restart Klipper or fix printer.cfg before running CHOPPER_RESTORE DEFAULTS=1. '
+                'No files changed.'
+            )
+        live_bindings = groups.config_bindings_snapshot(loaded_now, live_raw_cfg)
+        disk_bindings = groups.config_bindings_snapshot(disk_now, disk_raw_cfg)
+        if not live_raw_cfg:
+            live_bindings = _strip_raw_hardware_from_bindings(live_bindings)
+            disk_bindings = _strip_raw_hardware_from_bindings(disk_bindings)
+        if live_bindings != disk_bindings:
+            raise SystemExit(
+                'On-disk carriage, stepper, or driver pin bindings differ from the running '
+                'Klipper configuration. Restart Klipper or fix the config before running '
+                'CHOPPER_RESTORE DEFAULTS=1. No files changed.'
+            )
         if args.motor and any(m in ('A', 'B') for m in args.motor):
             raise groups.GenericCartesianMotionBlocked(
                 'drop MOTOR=%s on generic_cartesian: X/Y carriages use CARRIAGE=<name> '
@@ -3297,6 +3399,8 @@ def run_restore_config(args) -> int:
             'the Klipper default registers',
             restored=sections,
             log_line=log_line,
+            initial_files=dict(files),
+            initial_moves=(moves, migration),
         )
         return 0
     motors = args.motor or 'ABE'
@@ -3792,7 +3896,7 @@ def _run_generic_save_latest(args, mk: Moonraker, loaded: dict,
     live_guard = mk.guard_status() if hasattr(mk, 'guard_status') else None
     stale = old_copies(mk, True)[2]
     settings = settings_without(loaded, stale)
-    disk_raw_cfg, disk_settings = restart_config_and_settings(mk)
+    disk_raw_cfg, disk_settings = require_generic_disk_config(mk, action='CHOPPER_SAVE')
     lines: 'list[str]' = []
 
     if not carriage:
