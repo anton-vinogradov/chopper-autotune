@@ -3333,6 +3333,24 @@ def refuse_other_motion(stored: dict, run: dict):
             % (stored['accel_chip'], run['accel_chip'])
         )
     if is_generic_ds:
+        stored_url = groups.normalize_moonraker_url(stored.get('moonraker_url'))
+        run_url = groups.normalize_moonraker_url(run.get('moonraker_url'))
+        if stored_url != run_url:
+            raise groups.GenericCartesianMotionBlocked(
+                'start a new dataset (no DATASET=) or pass matching URL=: dataset was '
+                'measured on Moonraker %s, this run uses %s'
+                % (groups.redact_moonraker_url(stored_url), groups.redact_moonraker_url(run_url))
+            )
+        if not groups.is_complete_generic_hardware_binding(stored):
+            raise groups.GenericCartesianMotionBlocked(
+                'start a new dataset (no DATASET=): dataset lacks a complete '
+                'generic_cartesian hardware binding'
+            )
+        if not groups.is_complete_generic_hardware_binding(run):
+            raise groups.GenericCartesianMotionBlocked(
+                'start a new dataset (no DATASET=): current run lacks a complete '
+                'generic_cartesian hardware binding'
+            )
         for gkey in (
             'motion',
             'group_key',
@@ -3344,6 +3362,8 @@ def refuse_other_motion(stored: dict, run: dict):
             'tmc_sections',
             'tmc_steppers',
             'kin_coeffs',
+            'hardware_binding',
+            'raw_hardware_binding',
             'vector',
             'axis_safe_range',
             'accel_chip',
@@ -3787,9 +3807,12 @@ def hear_and_save(settings: dict, ds: Dataset, mk) -> 'list[str]':
     from . import review
     from .cli import command_line
     if manifest.get('carriage'):
+        from . import groups
+        rec_url = groups.normalize_moonraker_url(manifest.get('moonraker_url'))
+        url_kw = {'url': rec_url} if rec_url != groups.DEFAULT_MOONRAKER_URL else {}
         advice = [
             'To hear the registers this run found, set them live: '
-            + command_line('analyze', carriage=manifest['carriage'], apply=True),
+            + command_line('analyze', carriage=manifest['carriage'], apply=True, **url_kw),
         ]
         if review.compared(manifest):
             line = review.result_line(
@@ -3802,7 +3825,7 @@ def hear_and_save(settings: dict, ds: Dataset, mk) -> 'list[str]':
             advice.append(
                 'Your registers were not compared in paired final rounds; '
                 'inspect the measurements with '
-                + command_line('analyze', carriage=manifest['carriage'])
+                + command_line('analyze', carriage=manifest['carriage'], **url_kw)
             )
         return advice
     # without MOTOR= ANALYZE takes the newest run of any motor
@@ -3843,10 +3866,22 @@ def run_motors(manifests: 'list[dict]') -> str:
     return ''.join(motor_label(manifest['stepper'].rsplit('_', 1)[-1]) for manifest in manifests)
 
 
-def save_command(manifests: 'list[dict]', review: 'str | None' = None) -> str:
+def save_command(manifests: 'list[dict]', review: 'str | None' = None,
+                 *, url: 'str | None' = None) -> str:
+    from . import groups
     from .cli import command_line
     if manifests and manifests[0].get('carriage'):
-        return command_line('save', carriage=run_motors(manifests), review=review)
+        eff_url = url
+        if eff_url is None:
+            urls = {groups.normalize_moonraker_url(m.get('moonraker_url')) for m in manifests}
+            if len(urls) == 1:
+                only_url = next(iter(urls))
+                if only_url != groups.DEFAULT_MOONRAKER_URL:
+                    eff_url = only_url
+        kw: dict = {'carriage': run_motors(manifests), 'review': review}
+        if eff_url and groups.normalize_moonraker_url(eff_url) != groups.DEFAULT_MOONRAKER_URL:
+            kw['url'] = groups.normalize_moonraker_url(eff_url)
+        return command_line('save', **kw)
     return command_line('save', motor=run_motors(manifests), review=review)
 
 

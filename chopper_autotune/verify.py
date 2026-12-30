@@ -197,6 +197,12 @@ def _pending_generic(hw, settings, *, url: str = _DEFAULT_MOONRAKER_URL):
         analyze.require_winner_data(dataset.Dataset.open(path), run)
         items.append((run, combo))
     review.confirm(record['id'], record['motors'], items)
+    for item_run, _item_combo in items:
+        url_why = groups.generic_moonraker_url_mismatch(
+            item_run, url, action='CHOPPER_VERIFY'
+        )
+        if url_why:
+            raise groups.GenericCartesianMotionBlocked(url_why)
     run, candidate = items[record['group_keys'].index(hw.group_key)]
     source = run.get('verification')
     if not source or source.get('incomplete'):
@@ -221,12 +227,8 @@ def _pending_generic(hw, settings, *, url: str = _DEFAULT_MOONRAKER_URL):
     )
     if mismatch:
         raise SystemExit('Motor or carriage topology changed since Tune (%s).' % mismatch)
-    effective_url = (
-        url
-        if (isinstance(url, str) and url.strip() and url.strip() != _DEFAULT_MOONRAKER_URL)
-        else (run.get('moonraker_url') or url or _DEFAULT_MOONRAKER_URL)
-    )
-    mk_probe = _make_moonraker(str(effective_url))
+    selected_url = groups.normalize_moonraker_url(url)
+    mk_probe = _make_moonraker(selected_url)
     disk_raw_cfg, disk_settings = analyze.require_generic_disk_config(
         mk_probe, action='CHOPPER_VERIFY'
     )
@@ -385,6 +387,11 @@ def _plan(hw, settings, args):
             center=list(hw.center), limit=limit, socket=str(hw.kl.path),
             klipper_pid=hw.kl.info().get('process_id'),
         )
+        norm_plan_url = groups.normalize_moonraker_url(
+            getattr(args, 'url', _DEFAULT_MOONRAKER_URL)
+        )
+        if norm_plan_url != groups.DEFAULT_MOONRAKER_URL:
+            plan['moonraker_url'] = norm_plan_url
         return plan, original, candidate, motion
 
     motion = collect.ForceMove(hw.kl, hw)
@@ -768,7 +775,10 @@ def run_verify(args):
             print(line)
             screen.tell(line)
         print(result['verdict'])
-        public = {key: value for key, value in plan.items() if key not in ('socket', 'klipper_pid')}
+        public = {
+            key: value for key, value in plan.items()
+            if key not in ('socket', 'klipper_pid', 'moonraker_url')
+        }
         dataset.save_json(report, dict(public, mode='verify', **result, records=records,
                                        created=collect.now(), id=args.review))
         print('Report saved to %s' % report if report.exists() else 'Could not save verification.json')

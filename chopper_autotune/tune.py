@@ -37,6 +37,8 @@ def sub_args(args, argv: 'list[str]'):
     argv.append('--yes')
     if getattr(args, 'chip', None) is not None:
         argv += ['--chip', args.chip]
+    if getattr(args, 'url', None) is not None:
+        argv += ['--url', args.url]
     if args.accel is not None:
         argv += ['--accel', str(args.accel)]
     if args.raw is not None:
@@ -487,8 +489,9 @@ def _run_generic_tune_targets(
             )
             if need_chip and run.get('accel_chip'):
                 verify_kw['chip'] = run['accel_chip']
-            if getattr(args, 'url', 'http://127.0.0.1:7125') != 'http://127.0.0.1:7125':
-                verify_kw['url'] = args.url
+            norm_url = groups.normalize_moonraker_url(getattr(args, 'url', None))
+            if norm_url != groups.DEFAULT_MOONRAKER_URL:
+                verify_kw['url'] = norm_url
             previews.append('Other peaks on carriage %s (%s mm/s) — preview check before saving: %s'
                             % (run['carriage'], ', '.join(extra),
                                command_line('verify', **verify_kw)))

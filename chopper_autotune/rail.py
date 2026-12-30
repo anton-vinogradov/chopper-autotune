@@ -1398,11 +1398,9 @@ class GenericCarriageMove(RailMove):
         self._reply_lost = False
         self._lost_reason = ''
         self.preserve_review = bool(getattr(args, 'preserve_review', False))
-        raw_url = getattr(args, 'url', None)
+        norm_url = groups.normalize_moonraker_url(getattr(args, 'url', None))
         self._moonraker_url = (
-            str(raw_url).strip()
-            if isinstance(raw_url, str) and raw_url.strip() and raw_url.strip() != 'http://127.0.0.1:7125'
-            else None
+            norm_url if norm_url != groups.DEFAULT_MOONRAKER_URL else None
         )
         self._preflight_done = False
         self._expected_hex = self.plan_ctx.expected_xy_hex

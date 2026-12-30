@@ -174,10 +174,14 @@ def next_steps_for(plan: dict, issues: list, unfinished: set,
     carriage = plan.get('carriage')
     motor = plan.get('motor')
     if carriage:
+        from . import groups
         subject = 'carriage ' + str(carriage)
         base_kw = {'carriage': str(carriage)}
         if plan.get('need_chip') and plan.get('sensor'):
             base_kw['chip'] = str(plan['sensor'])
+        plan_url = groups.normalize_moonraker_url(plan.get('moonraker_url'))
+        if plan_url != groups.DEFAULT_MOONRAKER_URL:
+            base_kw['url'] = plan_url
         keep_hint = '(printer.cfg is unchanged).'
     else:
         if motor not in ('A', 'B'):

@@ -2437,12 +2437,21 @@ def shares_enable(settings: dict, stepper: str) -> bool:
 
 
 def run_apply(mk, driver_name: str, steppers: 'list[str]', chopper: tmc.Chopper, *,
-              manifest: 'dict | None' = None):
+              manifest: 'dict | None' = None,
+              selected_url: 'str | None' = None):
     """Set a combo live (SET_TMC_FIELD), not persisted, into every driver of the motor's rail.
     The motors go on first, in a request of their own (see collect.wake_stepper): toff
     written to a motor Klipper counts as off energizes it, and Klipper's own enable would
     then put its config toff back."""
     from .collect import _quote_stepper_arg, _tmc_cmd_stepper, refuse_if_printing
+    if manifest and _is_generic_manifest(manifest):
+        eff_url = selected_url if selected_url is not None else getattr(mk, 'url', None)
+        if eff_url is not None or manifest.get('moonraker_url') is not None:
+            url_why = groups.generic_moonraker_url_mismatch(
+                manifest, eff_url, action='CHOPPER_ANALYZE APPLY=1'
+            )
+            if url_why:
+                raise groups.GenericCartesianMotionBlocked(url_why)
     refuse_if_printing(mk, 'not touching the drivers')
     tmc_sections: 'list[str] | None' = None
     guard_expected_hex: 'str | None' = None
@@ -2576,8 +2585,9 @@ def applied_line(mk, manifest: dict, dataset: str, chopper: tmc.Chopper, args) -
                 'registers Klipper loaded from its config. After you save them, CHOPPER_DEMO '
                 'plays them' % runs)
     if is_gen:
-        return '%s. %s. Save manually with CHOPPER_SAVE CARRIAGE=%s REVIEW=<code>' % (
-            line, hear, manifest.get('carriage') or '<name>'
+        from .collect import save_command
+        return '%s. %s. Save manually with %s' % (
+            line, hear, save_command([manifest], '<code>')
         )
     return '%s. %s. To save them: %s' % (line, hear, command_line(
         'analyze', args, dataset_opt=dataset, axis=None, apply=False, save=True))
@@ -2662,12 +2672,24 @@ def register_writes(items, extruder_state):
 
 def run_save(mk, items: 'list[tuple[dict, tmc.Chopper]]', extruder_state: 'dict | None' = None,
              lines: 'list[str]' = (), checked: review.ReviewedSave | None = None,
-             *, datasets: 'dict[int, Dataset] | None' = None):
+             *, datasets: 'dict[int, Dataset] | None' = None,
+             selected_url: 'str | None' = None):
     """Persist chopper winners into the Klipper config, each into every section of the
     rail its dataset measured, one restart for the batch; the extruder's stored winner
     (see extruder.save_winner_state) rides along. lines: what the console gets before the
     write (see _persist)."""
     has_gen = any(_is_generic_manifest(m) for m, _ in items)
+    if has_gen:
+        eff_url = selected_url if selected_url is not None else getattr(mk, 'url', None)
+        for gen_man, _ in items:
+            if not _is_generic_manifest(gen_man):
+                continue
+            if eff_url is not None or gen_man.get('moonraker_url') is not None:
+                url_why = groups.generic_moonraker_url_mismatch(
+                    gen_man, eff_url, action='CHOPPER_SAVE'
+                )
+                if url_why:
+                    raise groups.GenericCartesianMotionBlocked(url_why)
     if has_gen and hasattr(mk, 'config_and_settings'):
         live_raw_cfg, settings = mk.config_and_settings()
     else:
@@ -3282,20 +3304,31 @@ def run_restore_config(args) -> int:
     BACKUP=1 undoes the last save, CURRENT=1 undoes the latest run_current save
     and ALL=1 previews the entire series."""
     from . import history
-    mk = Moonraker(args.url)
     undo_all = getattr(args, 'all', False)
     undo_current = getattr(args, 'current', False)
     token = getattr(args, 'review', None)
     parameters.check_restore(args)
+    if (undo_all or undo_current) and token is not None:
+        saved_plan = load_json(history.preview_path())
+        if isinstance(saved_plan, dict):
+            plan_url = groups.normalize_moonraker_url(saved_plan.get('moonraker_url'))
+            sel_url = groups.normalize_moonraker_url(getattr(args, 'url', None))
+            if plan_url != sel_url:
+                raise groups.GenericCartesianMotionBlocked(
+                    'restore preview was prepared on Moonraker %s, not %s; '
+                    'pass matching URL= or run CHOPPER_RESTORE again without REVIEW='
+                    % (groups.redact_moonraker_url(plan_url), groups.redact_moonraker_url(sel_url))
+                )
+    mk = Moonraker(args.url)
     from .collect import refuse_if_printing
     refuse_if_printing(mk, 'not touching the config')
     restore_times()  # Check the previous record before changing any config file.
     if args.backup:
         return restore_backup(mk, args.whole_files, token)
     if undo_current:
-        return history.restore_current(mk, token)
+        return history.restore_current(mk, token, selected_url=getattr(args, 'url', None))
     if undo_all:
-        return history.restore_all(mk, token)
+        return history.restore_all(mk, token, selected_url=getattr(args, 'url', None))
     moves, migration, _ = old_copies(mk)
     files = active_config_files(mk, moves) if moves else active_config_files(mk)
     live_raw_cfg, loaded_now = live_config_and_settings(mk)
@@ -3726,6 +3759,11 @@ def carriage_choice(
     from .tune import winner_of
     target = 'carriage ' + carriage_name
     for path, manifest in carriage_runs(carriage_name):
+        url_why = groups.generic_moonraker_url_mismatch(
+            manifest, getattr(args, 'url', None), action='CHOPPER_SAVE'
+        )
+        if url_why:
+            return '%s: %s' % (target, url_why), None, True
         winner = manifest.get('winner')
         if validation_incomplete(manifest):
             return '%s: %s' % (target, validation_advice(path, manifest)), None, True
@@ -3814,6 +3852,9 @@ def carriage_choice(
         tune_kw = {'carriage': carriage_name}
         if manifest.get('need_chip') and manifest.get('sensor'):
             tune_kw['chip'] = str(manifest['sensor'])
+        norm_url = groups.normalize_moonraker_url(manifest.get('moonraker_url'))
+        if norm_url != groups.DEFAULT_MOONRAKER_URL:
+            tune_kw['url'] = norm_url
         return (
             save_line(target, combo, 'run ' + path.name, bool(args.dry_run or preview),
                       command_line('tune', **tune_kw), sections_label),
@@ -4015,11 +4056,16 @@ def _run_generic_save_latest(args, mk: Moonraker, loaded: dict,
         ready_carriages = ','.join(str(m['carriage']) for m, _ in items)
         ready_set = {str(m.get('carriage')) for m, _ in items}
         skipped = [cname for cname in requested_names if cname not in ready_set]
+        norm_url = groups.normalize_moonraker_url(getattr(args, 'url', None))
         tell(mk, lines)
         raise SystemExit(
             'Nothing saved: no unsaved tuning result for %s. Preview and confirm only the '
-            'ready carriage%s with CHOPPER_SAVE CARRIAGE=%s'
-            % (', '.join(skipped), 's' if len(items) > 1 else '', ready_carriages)
+            'ready carriage%s with %s'
+            % (
+                ', '.join(skipped),
+                's' if len(items) > 1 else '',
+                save_command([m for m, _ in items], url=norm_url),
+            )
         )
 
     if args.dry_run:
@@ -4094,8 +4140,23 @@ def _run_generic_save_latest(args, mk: Moonraker, loaded: dict,
         require_live_guard=True,
     )
     checked.check(disk_settings, raw_config=disk_raw_cfg)
-    run_save(mk, items, None, lines, checked)
+    run_save(mk, items, None, lines, checked, selected_url=getattr(args, 'url', None))
     return 0
+
+
+def _preflight_generic_carriage_url_check(carriage: str, selected_url: 'str | None') -> None:
+    """Reject a mismatched Moonraker URL on CARRIAGE= save before contacting another printer."""
+    for raw_name in carriage.split(','):
+        cname = raw_name.strip()
+        if not cname:
+            continue
+        _path, man = next(carriage_runs(cname), (None, None))
+        if isinstance(man, dict) and _is_generic_manifest(man):
+            why = groups.generic_moonraker_url_mismatch(
+                man, selected_url, action='CHOPPER_SAVE'
+            )
+            if why:
+                raise groups.GenericCartesianMotionBlocked(why)
 
 
 def run_save_latest(args, motors: 'str | None' = None, runs: 'list[Path] | None' = None,
@@ -4111,6 +4172,8 @@ def run_save_latest(args, motors: 'str | None' = None, runs: 'list[Path] | None'
         raise SystemExit('use either CARRIAGE= (generic_cartesian) or MOTOR= (classic A/B), not both')
     lines = []
     parameters.check_save(motors or carriage, token)
+    if carriage:
+        _preflight_generic_carriage_url_check(carriage, getattr(args, 'url', None))
     mk = Moonraker(args.url)
     loaded = mk.settings()
     groups.refuse_classic_generic_flags(loaded, args)
@@ -4537,18 +4600,49 @@ def run_analyze(args) -> int:
     if axis and carriage:
         raise SystemExit('use either CARRIAGE= (generic_cartesian) or MOTOR= (classic A/B), not both')
     live_loaded = None
-    if (carriage or chip) and (args.apply or args.save):
-        live_loaded = Moonraker(args.url).settings()
-        groups.refuse_classic_generic_flags(live_loaded, args)
-        if groups.is_generic_cartesian(live_loaded) and args.save:
+    if (carriage or chip) and args.save and not args.dataset:
+        # Check whether the printer is classic (refusing CARRIAGE=/CHIP=) or generic (refusing SAVE=1).
+        has_any_generic = any(
+            isinstance(m, dict) and _is_generic_manifest(m)
+            for p in dataset_dirs()
+            for m in (Dataset(p).search_manifest(),)
+        )
+        if has_any_generic and carriage:
             raise groups.GenericCartesianMotionBlocked(
                 'drop SAVE=1 on generic_cartesian: one-step CHOPPER_ANALYZE SAVE=1 is '
-                'disabled; save manually with CHOPPER_SAVE CARRIAGE=<name> REVIEW=<code>'
+                'disabled; save manually with CHOPPER_SAVE CARRIAGE=%s REVIEW=<code>'
+                % carriage
             )
-    dataset = args.dataset or latest_dataset(axis=axis, carriage=carriage)
+    try:
+        dataset = args.dataset or latest_dataset(axis=axis, carriage=carriage)
+    except SystemExit:
+        if (carriage or chip) and (args.apply or args.save):
+            live_loaded = Moonraker(args.url).settings()
+            groups.refuse_classic_generic_flags(live_loaded, args)
+            if groups.is_generic_cartesian(live_loaded) and args.save:
+                raise groups.GenericCartesianMotionBlocked(
+                    'drop SAVE=1 on generic_cartesian: one-step CHOPPER_ANALYZE SAVE=1 is '
+                    'disabled; save manually with CHOPPER_SAVE CARRIAGE=<name> REVIEW=<code>'
+                ) from None
+        raise
     ds = Dataset.open(dataset)
     manifest = ds.manifest()
     is_gen_ds = _is_generic_manifest(manifest)
+    if is_gen_ds and args.apply and not args.save:
+        url_why = groups.generic_moonraker_url_mismatch(
+            manifest, getattr(args, 'url', None), action='CHOPPER_ANALYZE APPLY=1'
+        )
+        if url_why:
+            raise groups.GenericCartesianMotionBlocked(url_why)
+    if (carriage or chip) and (args.apply or args.save) and live_loaded is None:
+        if is_gen_ds and args.save:
+            raise groups.GenericCartesianMotionBlocked(
+                'drop SAVE=1 on generic_cartesian: one-step CHOPPER_ANALYZE SAVE=1 is '
+                'disabled; save manually with CHOPPER_SAVE CARRIAGE=%s REVIEW=<code>'
+                % (manifest.get('carriage') or '<name>')
+            )
+        live_loaded = Moonraker(args.url).settings()
+        groups.refuse_classic_generic_flags(live_loaded, args)
     if carriage:
         if not is_gen_ds:
             raise groups.ClassicGenericFlagsRefused(
@@ -4708,7 +4802,10 @@ def run_analyze(args) -> int:
                        sections=manifest_tmc_sections(manifest) if is_gen_ds else None))
     if args.apply and not args.save:
         mk = Moonraker(args.url)
-        run_apply(mk, driver.name, steppers, best['chopper'], manifest=manifest)
+        run_apply(
+            mk, driver.name, steppers, best['chopper'],
+            manifest=manifest, selected_url=getattr(args, 'url', None),
+        )
         # APPLY runs detached: the console sees nothing else of it
         tell(mk, [applied_line(mk, manifest, dataset, best['chopper'], args)])
         from . import summary

@@ -1359,11 +1359,18 @@ def test_generic_verify_and_apply_fail_closed_when_moonraker_config_listing_unav
         'tune', 'CARRIAGE=xc', 'CHIP=adxl345', f'URL={custom_url}',
         'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2', 'TPFD=4', 'NO_RAW=1',
     ]) == 0
-    capsys.readouterr()
+    tune_out = capsys.readouterr().out
+    assert f'URL={custom_url}' in tune_out
 
-    # Verify preview without explicit URL= inherits custom_url from Tune's manifest (never 7125).
-    assert cli.main(['verify', 'CARRIAGE=xc', 'CHIP=adxl345']) == 0
-    ver_code = re.search(r'REVIEW=([0-9a-f]{16})', capsys.readouterr().out).group(1)
+    # Verify without URL= refuses before contacting :7125 (no silent URL redirection from manifest).
+    with pytest.raises(SystemExit, match=r'measured on Moonraker .*18125'):
+        cli.main(['verify', 'CARRIAGE=xc', 'CHIP=adxl345'])
+
+    # Verify with matching URL= connects only to custom_url (never 7125) and includes URL= in preview command.
+    assert cli.main(['verify', 'CARRIAGE=xc', 'CHIP=adxl345', f'URL={custom_url}']) == 0
+    ver_preview_out = capsys.readouterr().out
+    assert f'URL={custom_url}' in ver_preview_out
+    ver_code = re.search(r'REVIEW=([0-9a-f]{16})', ver_preview_out).group(1)
     assert seen_urls and all(u == custom_url for u in seen_urls)
 
     # Swap cs_pin X <-> Z on disk after preview, then make list_config_files fail / empty / omit printer.cfg.
@@ -1383,7 +1390,7 @@ def test_generic_verify_and_apply_fail_closed_when_moonraker_config_listing_unav
     for bad_listing in (raise_mr_error, lambda: [], lambda: ['other.cfg']):
         monkeypatch.setattr(mk, 'list_config_files', bad_listing)
         with pytest.raises(SystemExit, match=r'Cannot verify on-disk printer\.cfg via Moonraker'):
-            cli.main(['verify', 'CARRIAGE=xc', 'CHIP=adxl345', f'REVIEW={ver_code}'])
+            cli.main(['verify', 'CARRIAGE=xc', 'CHIP=adxl345', f'URL={custom_url}', f'REVIEW={ver_code}'])
         with pytest.raises(SystemExit, match=r'Cannot verify on-disk printer\.cfg via Moonraker'):
             cli.main(['analyze', 'CARRIAGE=xc', 'APPLY=1', 'NO_HTML=1', f'URL={custom_url}'])
         assert len(mk.front.head_moves) == moves_before
@@ -1663,3 +1670,459 @@ def test_gear_ratio_on_z_or_x_passes_verify_apply_save_when_unchanged_and_blocks
     assert cli.main(['restore', 'BACKUP=1']) == 0
     assert mk.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 3
     assert mk.front.chips['tmc5160 stepper motor_z'].chopper()['toff'] == 6
+
+
+def test_generic_collect_and_find_speed_resume_block_cs_pin_or_incomplete_binding_and_pass_healthy_resume(
+        tmp_path, monkeypatch):
+    from chopper_autotune import jobs
+    source = _require_master_source()
+    monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0.0)
+    home = tmp_path / 'chopper-autotune'
+    _bind_results_home(monkeypatch, home)
+
+    cfg_pc1 = _edit_cfg(
+        _vostok9_single_sensor_guard_cfg(),
+        updates={
+            'tmc5160 stepper motor_x': {'cs_pin': 'PC1'},
+            'tmc5160 stepper motor_z': {'cs_pin': 'PC6', 'driver_TOFF': '6'},
+        },
+    )
+    mk = klipper_front.FrontMoonraker(source, cfg_pc1)
+    mk.front.mount_sensor('adxl345', ('xc', 'ylc'))
+    _bind_front(monkeypatch, mk)
+    _two_peak_shake(mk, second_peak_worse_on_toff4=False)
+
+    orig_measure_move = collect.measure_move
+
+    # 1. Start Collect on PC1 and stop after 2 moves so dataset is partially populated.
+    moves_done = {'n': 0}
+
+    def stop_collect_early(*a, **kw):
+        res = orig_measure_move(*a, **kw)
+        moves_done['n'] += 1
+        if moves_done['n'] >= 2:
+            jobs.mark_stopped()
+            raise SystemExit(143)
+        return res
+
+    monkeypatch.setattr(collect, 'measure_move', stop_collect_early)
+    with pytest.raises(SystemExit) as stop_exc:
+        cli.main([
+            'collect', 'CARRIAGE=xc', 'CHIP=adxl345', 'SPEED=45', 'SEARCH=grid',
+            'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2', 'TPFD=4',
+            'VALIDATE=1', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+        ])
+    assert stop_exc.value.code == 143
+    monkeypatch.setattr(collect, 'measure_move', orig_measure_move)
+
+    collect_ds = analyze.dataset_dirs()[-1]
+    jsonl_before = (collect_ds / 'measurements.jsonl').read_bytes()
+    man_before = (collect_ds / 'manifest.json').read_bytes()
+
+    # Swap cs_pin X <-> Z and restart simulator: resuming Collect DATASET= must refuse with 0 G-code!
+    cfg_pc6 = _edit_cfg(
+        cfg_pc1,
+        updates={
+            'tmc5160 stepper motor_x': {'cs_pin': 'PC6'},
+            'tmc5160 stepper motor_z': {'cs_pin': 'PC1', 'driver_TOFF': '6'},
+        },
+    )
+    mk.files['printer.cfg'] = cfg_pc6
+    mk.gcode('RESTART')
+    mk.front.mount_sensor('adxl345', ('xc', 'ylc'))
+    _two_peak_shake(mk, second_peak_worse_on_toff4=False)
+    mk.front.scripts.clear()
+
+    with pytest.raises(SystemExit, match=r'start a new dataset.*hardware_binding'):
+        cli.main([
+            'collect', 'CARRIAGE=xc', 'CHIP=adxl345', 'SPEED=45', 'SEARCH=grid',
+            'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2', 'TPFD=4',
+            'VALIDATE=1', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+            f'DATASET={collect_ds}',
+        ])
+    assert mk.front.scripts == []
+    assert (collect_ds / 'measurements.jsonl').read_bytes() == jsonl_before
+    assert (collect_ds / 'manifest.json').read_bytes() == man_before
+
+    # Restore PC1, test incomplete manifest missing hardware_binding -> also refused with 0 G-code!
+    mk.files['printer.cfg'] = cfg_pc1
+    mk.gcode('RESTART')
+    mk.front.mount_sensor('adxl345', ('xc', 'ylc'))
+    _two_peak_shake(mk, second_peak_worse_on_toff4=False)
+    stripped_man = json.loads(man_before.decode('utf-8'))
+    stripped_man.pop('hardware_binding', None)
+    (collect_ds / 'manifest.json').write_text(json.dumps(stripped_man, indent=2), encoding='utf-8')
+    mk.front.scripts.clear()
+    with pytest.raises(SystemExit, match=r'start a new dataset.*hardware binding'):
+        cli.main([
+            'collect', 'CARRIAGE=xc', 'CHIP=adxl345', 'SPEED=45', 'SEARCH=grid',
+            'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2', 'TPFD=4',
+            'VALIDATE=1', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+            f'DATASET={collect_ds}',
+        ])
+    assert mk.front.scripts == []
+    assert (collect_ds / 'measurements.jsonl').read_bytes() == jsonl_before
+
+    # Restore valid manifest on PC1 -> positive Collect resume finishes and saves cleanly!
+    (collect_ds / 'manifest.json').write_bytes(man_before)
+    assert cli.main([
+        'collect', 'CARRIAGE=xc', 'CHIP=adxl345', 'SPEED=45', 'SEARCH=grid',
+        'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2', 'TPFD=4',
+        'VALIDATE=1', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+        f'DATASET={collect_ds}',
+    ]) == 0
+    assert len((collect_ds / 'measurements.jsonl').read_bytes()) > len(jsonl_before)
+    col_tok = json.loads((home / 'review.json').read_text())['id']
+    assert cli.main(['save', 'CARRIAGE=xc', f'REVIEW={col_tok}']) == 0
+    assert mk.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 4
+    assert cli.main(['restore', 'BACKUP=1']) == 0
+    mk.front.mount_sensor('adxl345', ('xc', 'ylc'))
+    _two_peak_shake(mk, second_peak_worse_on_toff4=False)
+
+    # 2. Same check for Find Speed resume!
+    from chopper_autotune import find_speed
+    orig_scan_move = find_speed.measure_move
+    scan_moves = {'n': 0}
+
+    def stop_scan_early(*a, **kw):
+        res = orig_scan_move(*a, **kw)
+        scan_moves['n'] += 1
+        if scan_moves['n'] >= 2:
+            jobs.mark_stopped()
+            raise SystemExit(143)
+        return res
+
+    monkeypatch.setattr(find_speed, 'measure_move', stop_scan_early)
+    with pytest.raises(SystemExit) as scan_stop:
+        cli.main([
+            'find-speed', 'CARRIAGE=xc', 'CHIP=adxl345',
+            'MIN_SPEED=40', 'MAX_SPEED=50', 'STEP=5', 'MEASURE_TIME=0.45', 'YES=1',
+        ])
+    assert scan_stop.value.code == 143
+    monkeypatch.setattr(find_speed, 'measure_move', orig_scan_move)
+
+    scan_ds = sorted((home / 'datasets').glob('*_speed_*'))[-1]
+    scan_jsonl_before = (scan_ds / 'measurements.jsonl').read_bytes()
+
+    mk.files['printer.cfg'] = cfg_pc6
+    mk.gcode('RESTART')
+    mk.front.mount_sensor('adxl345', ('xc', 'ylc'))
+    mk.front.scripts.clear()
+    with pytest.raises(SystemExit, match=r'start a new dataset.*hardware_binding'):
+        cli.main([
+            'find-speed', 'CARRIAGE=xc', 'CHIP=adxl345',
+            'MIN_SPEED=40', 'MAX_SPEED=50', 'STEP=5', 'MEASURE_TIME=0.45', 'YES=1',
+            f'DATASET={scan_ds}',
+        ])
+    assert mk.front.scripts == []
+    assert (scan_ds / 'measurements.jsonl').read_bytes() == scan_jsonl_before
+
+    mk.files['printer.cfg'] = cfg_pc1
+    mk.gcode('RESTART')
+    mk.front.mount_sensor('adxl345', ('xc', 'ylc'))
+    _two_peak_shake(mk, second_peak_worse_on_toff4=False)
+    assert cli.main([
+        'find-speed', 'CARRIAGE=xc', 'CHIP=adxl345',
+        'MIN_SPEED=40', 'MAX_SPEED=50', 'STEP=5', 'MEASURE_TIME=0.45', 'YES=1',
+        f'DATASET={scan_ds}',
+    ]) == 0
+
+
+def test_classic_collect_resume_still_accepts_legacy_manifest_without_hardware_binding(
+        tmp_path, monkeypatch):
+    from chopper_autotune import jobs
+    source = _require_master_source()
+    monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0.0)
+    home = tmp_path / 'chopper-autotune'
+    _bind_results_home(monkeypatch, home)
+
+    classic_cfg = """
+[printer]
+kinematics: cartesian
+max_velocity: 300
+max_accel: 5000
+
+[stepper_x]
+step_pin: PF13
+dir_pin: PF12
+enable_pin: !PF14
+microsteps: 16
+rotation_distance: 40
+endstop_pin: PG6
+position_endstop: 0
+position_max: 250
+
+[tmc2209 stepper_x]
+uart_pin: PC4
+run_current: 0.8
+
+[stepper_y]
+step_pin: PG0
+dir_pin: PG1
+enable_pin: !PF15
+microsteps: 16
+rotation_distance: 40
+endstop_pin: PG9
+position_endstop: 0
+position_max: 250
+
+[tmc2209 stepper_y]
+uart_pin: PD11
+run_current: 0.8
+
+[stepper_z]
+step_pin: PF11
+dir_pin: PG3
+enable_pin: !PG5
+microsteps: 16
+rotation_distance: 8
+endstop_pin: PG10
+position_endstop: 0
+position_max: 250
+
+[adxl345]
+cs_pin: PA15
+
+[resonance_tester]
+accel_chip: adxl345
+probe_points: 125, 125, 20
+
+[force_move]
+enable_force_move: True
+"""
+    mk_classic = klipper_front.FrontMoonraker(source, classic_cfg)
+    _bind_front(monkeypatch, mk_classic)
+    orig_measure_move = collect.measure_move
+    classic_moves = {'n': 0}
+
+    def stop_classic_early(*a, **kw):
+        res = orig_measure_move(*a, **kw)
+        classic_moves['n'] += 1
+        if classic_moves['n'] >= 2:
+            jobs.mark_stopped()
+            raise SystemExit(143)
+        return res
+
+    monkeypatch.setattr(collect, 'measure_move', stop_classic_early)
+    with pytest.raises(SystemExit):
+        cli.main([
+            'collect', 'MOTOR=A', 'SPEED=45', 'SEARCH=grid',
+            'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=0',
+            'VALIDATE=0', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+        ])
+    monkeypatch.setattr(collect, 'measure_move', orig_measure_move)
+    classic_ds = analyze.dataset_dirs()[-1]
+    c_man = json.loads((classic_ds / 'manifest.json').read_text(encoding='utf-8'))
+    assert 'hardware_binding' not in c_man
+    assert cli.main([
+        'collect', 'MOTOR=A', 'SPEED=45', 'SEARCH=grid',
+        'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=0',
+        'VALIDATE=0', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+        f'DATASET={classic_ds}',
+    ]) == 0
+
+
+def test_generic_custom_moonraker_url_isolates_two_printers_and_keeps_public_reports_secret_free(
+        tmp_path, monkeypatch, capsys):
+    from chopper_autotune import (
+        belts,
+        current,
+        demo,
+        envelope,
+        find_speed,
+        klippy,
+        moonraker,
+        repeatability,
+        resonance_map,
+        tune,
+        verify,
+    )
+    source = _require_master_source()
+    monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0.0)
+    fake_home = tmp_path / 'owner_home'
+    fake_home.mkdir()
+    monkeypatch.setenv('HOME', str(fake_home))
+    home = tmp_path / 'chopper-autotune'
+    _bind_results_home(monkeypatch, home)
+
+    cfg = _vostok9_single_sensor_guard_cfg()
+    mk_7125 = klipper_front.FrontMoonraker(source, cfg)
+    mk_18125 = klipper_front.FrontMoonraker(source, cfg)
+    for m_inst in (mk_7125, mk_18125):
+        m_inst.front.mount_sensor('adxl345', ('xc', 'ylc'))
+        _two_peak_shake(m_inst, second_peak_worse_on_toff4=False)
+
+    custom_url = 'http://admin:SecretToken42@127.0.0.1:18125'
+    default_url = 'http://127.0.0.1:7125'
+    foreign_url = 'http://127.0.0.1:19125'
+
+    def route_moonraker(url, timeout=600.0):
+        u = str(url).rstrip('/')
+        if u == default_url:
+            return mk_7125
+        if u == custom_url:
+            return mk_18125
+        raise AssertionError(f'unexpected Moonraker contact at {url}')
+
+    def route_klippy(path, *a, **kw):
+        target_mk = mk_18125 if path == '<front-18125>' else mk_7125
+        return SimpleNamespace(connect=target_mk.front.connect)
+
+    monkeypatch.setattr(analyze, 'Moonraker', route_moonraker)
+    monkeypatch.setattr(moonraker, 'Moonraker', route_moonraker)
+    for mod in (klippy, tune, collect, current, envelope, find_speed,
+                resonance_map, demo, belts, verify, repeatability, extruder):
+        if hasattr(mod, 'Klippy'):
+            monkeypatch.setattr(mod, 'Klippy', route_klippy)
+        if hasattr(mod, 'find_socket'):
+            monkeypatch.setattr(mod, 'find_socket', lambda explicit=None: explicit or '<front-7125>')
+        if hasattr(mod, 'Moonraker'):
+            monkeypatch.setattr(mod, 'Moonraker', route_moonraker)
+
+    # 1. Tune xc on mk_18125 with custom_url: printed Verify and Save commands carry custom_url!
+    assert cli.main([
+        'tune', 'CARRIAGE=xc', 'CHIP=adxl345',
+        'SOCKET=<front-18125>', f'URL={custom_url}',
+        'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2', 'TPFD=4', 'NO_RAW=1',
+    ]) == 0
+    tune_out = capsys.readouterr().out
+    verify_hint = next(
+        line.split('preview check before saving: ', 1)[1].strip()
+        for line in tune_out.splitlines()
+        if 'preview check before saving: CHOPPER_VERIFY' in line
+    )
+    save_hint = next(
+        line.split('To save: ', 1)[1].strip()
+        for line in tune_out.splitlines()
+        if 'To save: CHOPPER_SAVE' in line
+    )
+    console_save_hint = next(
+        line.split('to save: ', 1)[1].strip()
+        for line in mk_18125.front.console
+        if 'to save: CHOPPER_SAVE' in line
+    )
+    assert save_hint == console_save_hint
+    assert f'URL={custom_url}' in verify_hint
+    assert f'URL={custom_url}' in save_hint
+    tune_tok = re.search(r'REVIEW=([0-9a-f]{16})', save_hint).group(1)
+
+    mk_7125.front.scripts.clear()
+
+    # 2. Omitting URL= (default :7125) OR passing foreign_url refuses Save, Verify, Apply, and Resume
+    # without touching mk_7125 and without leaking SecretToken42 in error messages!
+    tune_ds = analyze.dataset_dirs()[-1]
+    scan_ds = sorted((home / 'datasets').glob('*_speed_*'))[-1]
+    for bad_url_args in ([], [f'URL={foreign_url}']):
+        for cmd in (
+            ['save', 'CARRIAGE=xc', *bad_url_args],
+            ['save', 'CARRIAGE=xc', f'REVIEW={tune_tok}', *bad_url_args],
+            ['verify', 'CARRIAGE=xc', 'CHIP=adxl345', 'SOCKET=<front-18125>', *bad_url_args],
+            ['analyze', 'CARRIAGE=xc', 'APPLY=1', 'NO_HTML=1', *bad_url_args],
+            [
+                'collect', 'CARRIAGE=xc', 'CHIP=adxl345', 'SOCKET=<front-18125>',
+                'SPEED=45', 'SEARCH=descent', 'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2', 'TPFD=4',
+                'NO_RAW=1', 'YES=1', f'DATASET={tune_ds}', *bad_url_args,
+            ],
+            [
+                'find-speed', 'CARRIAGE=xc', 'CHIP=adxl345', 'SOCKET=<front-18125>',
+                'YES=1', f'DATASET={scan_ds}', *bad_url_args,
+            ],
+        ):
+            with pytest.raises(SystemExit, match=r'Moonraker .*18125') as mismatch_exc:
+                cli.main(cmd)
+            assert 'SecretToken42' not in str(mismatch_exc.value)
+            assert 'admin' not in str(mismatch_exc.value)
+
+    assert mk_7125.uploads == []
+    assert mk_7125.restarts == 0
+    assert mk_7125.front.scripts == []
+    assert mk_7125.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 3
+
+    # 3. Executing the exact printed Verify command (and its printed REVIEW= command), Apply, and the
+    # exact printed Save command operates strictly on mk_18125 and leaves mk_7125 untouched!
+    import shlex
+    verify_tokens = ['verify', 'SOCKET=<front-18125>', *shlex.split(verify_hint)[1:]]
+    assert cli.main(verify_tokens) == 0
+    ver_prev = capsys.readouterr().out
+    ver_run_line = next(
+        line.split('To start, run ', 1)[1].strip()
+        for line in ver_prev.splitlines()
+        if 'To start, run CHOPPER_VERIFY' in line
+    )
+    assert f'URL={custom_url}' in ver_run_line
+    assert cli.main(['verify', 'SOCKET=<front-18125>', *shlex.split(ver_run_line)[1:]]) == 0
+    capsys.readouterr()
+
+    assert cli.main(['analyze', 'CARRIAGE=xc', 'APPLY=1', f'URL={custom_url}']) == 0
+    assert mk_18125.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 4
+    assert mk_7125.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 3
+
+    assert cli.main(['save', *shlex.split(save_hint)[1:]]) == 0
+    assert mk_18125.restarts == 1
+    assert mk_18125.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 4
+    assert mk_7125.restarts == 0
+    assert mk_7125.uploads == []
+    assert mk_7125.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 3
+
+    # 4. Zero URL/host/port/secret leakage in check.py --report, verification.json, report.html, or summary.html!
+    capsys.readouterr()
+
+    def get(path):
+        if '?' not in path:
+            return {}
+        query = parse_qs(path.partition('?')[2])
+        return {'status': mk_18125.front.status({k: fields[0].split(',') for k, fields in query.items()
+                                                 if k != 'mcu'})}
+
+    monkeypatch.setattr(check_host, '_get', get)
+    check_main = runpy.run_path(str(CHECK_SCRIPT))['main']
+    monkeypatch.setitem(check_main.__globals__, 'RESULTS_HOME', home)
+    assert check_main(['--report', '--printer', '18']) == 0
+    check_captured = capsys.readouterr()
+    report_path, = fake_home.glob('chopper-check-18-*.json')
+
+    for blob in (
+        check_captured.out,
+        check_captured.err,
+        report_path.read_text(encoding='utf-8'),
+        (home / 'verification.json').read_text(encoding='utf-8'),
+        (home / 'summary.html').read_text(encoding='utf-8'),
+        (tune_ds / 'report.html').read_text(encoding='utf-8'),
+    ):
+        for secret in ('SecretToken42', '18125', 'admin@', 'moonraker_url'):
+            assert secret not in blob
+
+    # 5. Reverse direction: Tune ylc on default :7125 refuses Save/Verify/Apply with foreign custom_url!
+    assert cli.main([
+        'tune', 'CARRIAGE=ylc', 'CHIP=adxl345', 'SOCKET=<front-7125>',
+        'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2', 'TPFD=4', 'NO_RAW=1',
+    ]) == 0
+    default_save_tok = json.loads((home / 'review.json').read_text())['id']
+    capsys.readouterr()
+    with pytest.raises(SystemExit, match=r'Moonraker .*7125'):
+        cli.main(['save', 'CARRIAGE=ylc', f'REVIEW={default_save_tok}', f'URL={custom_url}'])
+    with pytest.raises(SystemExit, match=r'Moonraker .*7125'):
+        cli.main(['verify', 'CARRIAGE=ylc', 'CHIP=adxl345', 'SOCKET=<front-7125>', f'URL={custom_url}'])
+    with pytest.raises(SystemExit, match=r'Moonraker .*7125'):
+        cli.main(['analyze', 'CARRIAGE=ylc', 'APPLY=1', 'NO_HTML=1', f'URL={custom_url}'])
+    assert mk_18125.restarts == 1
+    assert cli.main(['save', 'CARRIAGE=ylc', f'REVIEW={default_save_tok}']) == 0
+    assert mk_7125.restarts == 1
+
+    # 6. CHOPPER_RESTORE ALL=1 on custom_url emits URL= in its REVIEW= hint and blocks wrong-URL confirmation!
+    assert cli.main(['restore', 'ALL=1', f'URL={custom_url}']) == 0
+    restore_prev_out = capsys.readouterr().out
+    restore_run_line = next(
+        line.split('To confirm, run ', 1)[1].strip()
+        for line in restore_prev_out.splitlines()
+        if 'To confirm, run CHOPPER_RESTORE' in line
+    )
+    assert f'URL={custom_url}' in restore_run_line
+    restore_tok = re.search(r'REVIEW=([0-9a-f]{16})', restore_run_line).group(1)
+    with pytest.raises(SystemExit, match=r'Moonraker .*18125'):
+        cli.main(['restore', 'ALL=1', f'REVIEW={restore_tok}'])
+    assert mk_7125.restarts == 1
+    assert cli.main(['restore', *shlex.split(restore_run_line)[1:]]) == 0
+    assert mk_18125.restarts == 2
+    assert mk_18125.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 3
+    assert mk_7125.front.chips['tmc5160 stepper motor_yl'].chopper()['toff'] == 4

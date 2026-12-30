@@ -11,6 +11,7 @@ from dataclasses import dataclass
 import math
 import re
 from typing import Any, Mapping, Sequence
+import urllib.parse
 
 from . import tmc
 from .klippy import ACCEL_SECTIONS, accel_command_chip
@@ -39,6 +40,132 @@ GUARD_COMMANDS = (
     'CHOPPER_GUARD_MOVE',
     'CHOPPER_GUARD_CLEAR_XY_HOMING',
 )
+DEFAULT_MOONRAKER_URL = 'http://127.0.0.1:7125'
+
+
+def normalize_moonraker_url(url: Any) -> str:
+    """Canonicalize a Moonraker base URL (defaulting None/empty to http://127.0.0.1:7125)."""
+    if not isinstance(url, str) or not url.strip():
+        return DEFAULT_MOONRAKER_URL
+    raw = url.strip().rstrip('/')
+    if not raw:
+        return DEFAULT_MOONRAKER_URL
+    try:
+        parts = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return raw
+    if not parts.scheme or not parts.hostname:
+        return raw
+    scheme = parts.scheme.lower()
+    host = parts.hostname.lower()
+    if ':' in host and not host.startswith('['):
+        host = '[%s]' % host
+    try:
+        port = parts.port
+    except ValueError:
+        return raw
+    if (scheme == 'http' and port == 80) or (scheme == 'https' and port == 443):
+        port = None
+    userinfo = ''
+    if parts.username is not None:
+        userinfo = urllib.parse.quote(urllib.parse.unquote(parts.username), safe='')
+        if parts.password is not None:
+            userinfo += ':' + urllib.parse.quote(urllib.parse.unquote(parts.password), safe='')
+        userinfo += '@'
+    netloc = '%s%s%s' % (userinfo, host, (':%d' % port) if port is not None else '')
+    path = parts.path.rstrip('/')
+    return urllib.parse.urlunsplit((scheme, netloc, path, parts.query, ''))
+
+
+def redact_moonraker_url(url: Any) -> str:
+    """Format a Moonraker URL without credentials or query tokens for diagnostics."""
+    norm = normalize_moonraker_url(url)
+    try:
+        parts = urllib.parse.urlsplit(norm)
+    except ValueError:
+        return '<custom-moonraker-url>'
+    if not parts.scheme or not parts.hostname:
+        return norm
+    host = parts.hostname.lower()
+    if ':' in host and not host.startswith('['):
+        host = '[%s]' % host
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    netloc = '%s%s' % (host, (':%d' % port) if port is not None else '')
+    return urllib.parse.urlunsplit((parts.scheme.lower(), netloc, parts.path.rstrip('/'), '', ''))
+
+
+def generic_moonraker_url_mismatch(
+        manifest: 'Mapping[str, Any]',
+        selected_url: Any,
+        *,
+        action: str) -> 'str | None':
+    """Verify caller-selected Moonraker URL matches the Moonraker URL of a generic_cartesian
+    dataset before touching any printer."""
+    if not isinstance(manifest, Mapping):
+        return None
+    if not (
+        manifest.get('kinematics') == 'generic_cartesian'
+        or manifest.get('motion') == 'generic_carriage'
+        or manifest.get('carriage')
+    ):
+        return None
+    rec_norm = normalize_moonraker_url(manifest.get('moonraker_url'))
+    sel_norm = normalize_moonraker_url(selected_url)
+    if rec_norm == sel_norm:
+        return None
+    carriage = str(manifest.get('carriage') or manifest.get('group_key') or '<name>')
+    rec_disp = redact_moonraker_url(rec_norm)
+    sel_disp = redact_moonraker_url(sel_norm)
+    if rec_norm != DEFAULT_MOONRAKER_URL:
+        hint = 'pass URL=%s to %s' % (rec_disp, action)
+    else:
+        hint = 'omit URL= (default %s) for %s' % (DEFAULT_MOONRAKER_URL, action)
+    return (
+        'dataset for carriage %s was measured on Moonraker %s, not %s; %s '
+        'or repeat CHOPPER_TUNE on %s'
+        % (carriage, rec_disp, sel_disp, hint, sel_disp)
+    )
+
+
+def is_complete_generic_hardware_binding(manifest: 'Mapping[str, Any]') -> bool:
+    """True when a generic_cartesian manifest carries full hardware_binding and
+    raw_hardware_binding dictionaries for all of its recorded carriages and steppers."""
+    if not isinstance(manifest, Mapping):
+        return False
+    rec_steppers = manifest.get('steppers')
+    rec_carriages = manifest.get('carriages')
+    hb = manifest.get('hardware_binding')
+    raw_hb = manifest.get('raw_hardware_binding')
+    if (not isinstance(rec_steppers, list) or not rec_steppers
+            or not all(isinstance(s, str) and s.strip() for s in rec_steppers)
+            or not isinstance(rec_carriages, list) or not rec_carriages
+            or not all(isinstance(c, str) and c.strip() for c in rec_carriages)
+            or not isinstance(hb, dict)
+            or not isinstance(raw_hb, dict)):
+        return False
+    carriages_map = hb.get('carriages')
+    drivers_map = hb.get('drivers')
+    if (not isinstance(carriages_map, dict) or not isinstance(drivers_map, dict)
+            or set(carriages_map) != set(rec_carriages)):
+        return False
+    want_driver_keys = {' '.join(s.strip().lower().split()) for s in rec_steppers}
+    if set(drivers_map) != want_driver_keys or set(raw_hb) != want_driver_keys:
+        return False
+    for c_entry in carriages_map.values():
+        if not isinstance(c_entry, dict) or not c_entry.get('kind'):
+            return False
+    for d_key in want_driver_keys:
+        d_entry = drivers_map.get(d_key)
+        if (not isinstance(d_entry, dict)
+                or not isinstance(d_entry.get('stepper'), dict)
+                or not d_entry['stepper']
+                or not isinstance(d_entry.get('tmc'), dict)
+                or not isinstance(raw_hb.get(d_key), dict)):
+            return False
+    return True
 
 
 def gear_factor(ratio) -> float:
@@ -2436,8 +2563,7 @@ def generic_manifest_topology_mismatch(
             or not isinstance(rec_carriages, list) or not rec_carriages
             or not isinstance(rec_peers, list)
             or not isinstance(rec_coeffs, dict)
-            or (rec_hw is not None and not isinstance(rec_hw, dict))
-            or (rec_raw_hw is not None and not isinstance(rec_raw_hw, dict))):
+            or not is_complete_generic_hardware_binding(manifest)):
         return (
             'incomplete generic_cartesian topology fingerprint in dataset for %s; %s'
             % (group_key or carriage, retry),

@@ -258,7 +258,11 @@ def changes(record, copies, files, *, loaded=None, live_raw_cfg=()):
     return edits, lines, rolled
 
 
-def restore_all(mk, token):
+def restore_all(mk, token, *, selected_url: 'str | None' = None):
+    from . import groups
+    norm_url = groups.normalize_moonraker_url(selected_url)
+    url_kw = {'url': norm_url} if norm_url != groups.DEFAULT_MOONRAKER_URL else {}
+    preview_cmd = command_line('restore', all=True, **url_kw) if url_kw else PREVIEW
     if token is None:
         preview_path().unlink(missing_ok=True)
     moves, _, _ = config.old_copies(mk)
@@ -278,17 +282,24 @@ def restore_all(mk, token):
     if not edits:
         lines.append('All recorded lines are already back to their original values.')
     lines.append('Klipper will restart once.' if restarting else 'Close this series without restarting.')
-    code = review.review_id(lines, [record, config.copies_digest(files)])
+    extra_bind = [norm_url] if url_kw else []
+    code = review.review_id(lines, [record, config.copies_digest(files), *extra_bind])
     plan = dict(lines=lines, id=code)
+    if url_kw:
+        plan['moonraker_url'] = norm_url
     if token is None:
         dataset.save_json(preview_path(), plan)
         if dataset.load_json(preview_path()) != plan:
             raise SystemExit('Cannot store the preview. Check space and permissions in %s.'
                              % dataset.RESULTS_HOME)
-        notify(mk, lines + ['To confirm, run %s REVIEW=%s' % (PREVIEW, code), 'Undo all ready'],
+        confirm_cmd = (
+            command_line('restore', all=True, review=code, **url_kw)
+            if url_kw else '%s REVIEW=%s' % (PREVIEW, code)
+        )
+        notify(mk, lines + ['To confirm, run ' + confirm_cmd, 'Undo all ready'],
                'Undo all ready')
         return 0
-    stale = 'This preview is out of date. Run %s again.' % PREVIEW
+    stale = 'This preview is out of date. Run %s again.' % preview_cmd
     if token != code:
         raise SystemExit(stale)
     refuse_if_printing(mk, 'not touching the config')
@@ -474,7 +485,11 @@ def _upload_current_edits(mk, originals: dict, edits: dict) -> list[str]:
     return written
 
 
-def restore_current(mk, token):
+def restore_current(mk, token, *, selected_url: 'str | None' = None):
+    from . import groups
+    norm_url = groups.normalize_moonraker_url(selected_url)
+    url_kw = {'url': norm_url} if norm_url != groups.DEFAULT_MOONRAKER_URL else {}
+    preview_cmd = command_line('restore', current=True, **url_kw) if url_kw else PREVIEW_CURRENT
     if token is None:
         try:
             preview_path().unlink(missing_ok=True)
@@ -496,7 +511,7 @@ def restore_current(mk, token):
     edits, lines, step_sections = current_changes(
         record, copies, files, loaded=live_loaded, live_raw_cfg=live_raw_cfg
     )
-    stale = 'This preview is out of date. Run %s again.' % PREVIEW_CURRENT
+    stale = 'This preview is out of date. Run %s again.' % preview_cmd
     if not edits:
         if token is not None:
             raise SystemExit(stale)
@@ -506,8 +521,11 @@ def restore_current(mk, token):
                'Current already back')
         return 0
 
-    code = review.review_id(['current', *lines], [record, config.copies_digest(files)])
+    extra_bind = [norm_url] if url_kw else []
+    code = review.review_id(['current', *lines], [record, config.copies_digest(files), *extra_bind])
     plan = dict(mode='current', lines=lines, id=code)
+    if url_kw:
+        plan['moonraker_url'] = norm_url
     if token is None:
         try:
             dataset.save_json(preview_path(), plan)
@@ -516,12 +534,16 @@ def restore_current(mk, token):
             raise SystemExit(
                 'Cannot store the preview in %s (%s). No config files changed. '
                 'Free disk space and run %s again.'
-                % (dataset.RESULTS_HOME, exc.strerror or exc, PREVIEW_CURRENT)
+                % (dataset.RESULTS_HOME, exc.strerror or exc, preview_cmd)
             ) from None
         if not stored:
             raise SystemExit('Cannot store the preview. Check space and permissions in %s.'
                              % dataset.RESULTS_HOME)
-        notify(mk, lines + ['To confirm, run %s REVIEW=%s' % (PREVIEW_CURRENT, code),
+        confirm_cmd = (
+            command_line('restore', current=True, review=code, **url_kw)
+            if url_kw else '%s REVIEW=%s' % (PREVIEW_CURRENT, code)
+        )
+        notify(mk, lines + ['To confirm, run ' + confirm_cmd,
                             'Restore current ready'],
                'Restore current ready')
         return 0

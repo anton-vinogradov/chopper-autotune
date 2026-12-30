@@ -476,6 +476,7 @@ def build_parser() -> argparse.ArgumentParser:
                                           'resonance speed to tune at')
     f.add_argument('--socket', default=None,
                    help='klippy unix socket path, default: auto-detect')
+    f.add_argument('--url', default='http://127.0.0.1:7125')
     f.add_argument('--csv', action='store_true',
                    help='fallback capture via ACCELEROMETER_MEASURE and its CSV instead of streaming')
     add_motor(f, False, 'motor a or b, one per run (a=stepper_x, b=stepper_y); x/y also accepted')
