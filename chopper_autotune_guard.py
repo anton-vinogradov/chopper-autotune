@@ -735,13 +735,53 @@ class ChopperAutotuneGuard:
         dc_mod = getattr(kin, 'dc_module', None)
         self._verify_idex_structural_safety(gcmd, dc_mod, axes)
 
+        before_homed = kin.get_status(0.).get('homed_axes', '')
+        se_obj = self.printer.lookup_object('stepper_enable', None)
+        before_steppers = (
+            dict(se_obj.get_status(0.).get('steppers', {}))
+            if se_obj is not None and hasattr(se_obj, 'get_status') else {}
+        )
+
         # Clear homing state on the requested axes first so a skipped/no-op homing
         # cannot leave stale coordinates marked homed.
         kin.clear_homing_state(axes)
         g28_line = 'G28 ' + ' '.join(ax.upper() for ax in axes)
         g28_params = {ax.upper(): '' for ax in axes}
         g28_cmd = self.gcode.create_gcode_command('G28', g28_line, g28_params)
-        expected_g28(g28_cmd)
+        try:
+            expected_g28(g28_cmd)
+        except self.printer.command_error as exc:
+            # Preserve Klipper's native PrinterHoming.cmd_G28 protection (stepper_enable.motor_off):
+            # never re-enable Z or retry G28 after a firmware homing failure.
+            after_homed = kin.get_status(0.).get('homed_axes', '')
+            after_steppers = (
+                dict(se_obj.get_status(0.).get('steppers', {}))
+                if se_obj is not None and hasattr(se_obj, 'get_status') else {}
+            )
+            all_off = bool(after_steppers) and not any(after_steppers.values())
+            z_steppers = {
+                ks.get_name() for ks in kin.kin_steppers
+                if len(ks.get_kin_coeffs()) >= 3
+                and _is_finite_number(ks.get_kin_coeffs()[2])
+                and abs(float(ks.get_kin_coeffs()[2])) > 1e-9
+            }
+            z_dropped = ('z' in before_homed and 'z' not in after_homed) or any(
+                before_steppers.get(st_name, False) and not after_steppers.get(st_name, False)
+                for st_name in z_steppers
+            )
+            if all_off:
+                raise gcmd.error(
+                    '%s (Klipper G28 failure disabled all motors and cleared homing; '
+                    'check Z position before continuing)'
+                    % (exc,)
+                )
+            if z_dropped:
+                raise gcmd.error(
+                    '%s (Klipper G28 failure dropped Z holding or homing; '
+                    'check Z position before continuing)'
+                    % (exc,)
+                )
+            raise
         toolhead.wait_moves()
         toolhead.flush_step_generation()
 

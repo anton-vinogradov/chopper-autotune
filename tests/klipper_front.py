@@ -44,10 +44,10 @@ STEPPER_PREFIXES = ('stepper_', 'extruder', 'manual_stepper ')
 # what a release's modules import by name: klippy/*.py, its packages, Kalico's klippy
 KLIPPY_NAMES = {'klippy', 'gcode', 'toolhead', 'mcu', 'chelper', 'stepper', 'mathutil',
                 'queuelogger', '_klipper_real_stepper', 'extras', 'kinematics'}
-# the extras built from the release's own module; any other one an object loads (homing,
-# statistics, verify_heater...) is a bare stand-in the tools never meet
+# the extras built from the release's own module; any other one an object loads
+# (statistics, verify_heater...) is a bare stand-in the tools never meet
 REAL_EXTRAS = {'gcode_move', 'display_status', 'stepper_enable', 'force_move', 'respond',
-               'heaters', 'chopper_autotune_guard', 'gcode_macro'}
+               'heaters', 'chopper_autotune_guard', 'gcode_macro', 'homing'}
 CLOCK = [0.]                # the seconds the tools slept (sleep()): Klipper's time ran on
 
 
@@ -515,8 +515,15 @@ class BulkHelper:
 
 class DangerOptions:
     """Kalico's danger_options at their defaults: times zero, switches off."""
+    _DEFAULTS = {
+        'homing_start_delay': 0.001,
+        'endstop_sample_time': 0.000015,
+        'endstop_sample_count': 4,
+    }
 
     def __getattr__(self, name):
+        if name in self._DEFAULTS:
+            return self._DEFAULTS[name]
         return 0. if name.endswith('time') else False
 
 
@@ -703,6 +710,29 @@ def release_modules(source: str, front):
                     sys.modules[name] = saved[name]
                 elif name.split('.')[0] in KLIPPY_NAMES:
                     del sys.modules[name]
+
+
+class _FallbackPrinterHoming:
+    """Fallback matching klippy/extras/homing.py PrinterHoming.cmd_G28 when an offline
+    cache directory does not have homing.py for that older/alternate pin."""
+
+    def __init__(self, printer):
+        self.printer = printer
+        printer.lookup_object('gcode').register_command('G28', self.cmd_G28)
+
+    def cmd_G28(self, gcmd):
+        axes = [pos for pos, axis in enumerate('XYZ') if gcmd.get(axis, None) is not None]
+        if not axes:
+            axes = [0, 1, 2]
+        homing_state = types.SimpleNamespace(get_axes=lambda: list(axes))
+        kin = self.printer.lookup_object('toolhead').get_kinematics()
+        try:
+            kin.home(homing_state)
+        except self.printer.command_error:
+            if self.printer.is_shutdown():
+                raise self.printer.command_error('Homing failed due to printer shutdown')
+            self.printer.lookup_object('stepper_enable').motor_off()
+            raise
 
 
 class Printer:
@@ -1013,16 +1043,18 @@ class Front:
             # as the release builds them from printer.cfg: display_status for [display_status]
             # or [display], respond for [respond] (Kalico: always)
             has = self.fileconfig.has_section
+            self.toolhead.get_kinematics().home = self._home_kinematics
+            has_real_homing = os.path.isfile(os.path.join(SRC, source, 'homing.py'))
             for name in ('gcode_move', 'stepper_enable', 'force_move') + (
+                    ('homing',) if has_real_homing else ()) + (
                     ('display_status',) if has('display_status') or has('display') else ()) + (
                     ('respond',) if has('respond') or source.startswith('kalico') else ()) + (
                     ('chopper_autotune_guard',) if has('chopper_autotune_guard') else ()):
                 printer.load_object(Config(self, name), name)
+            if not has_real_homing:
+                printer.objects['homing'] = _FallbackPrinterHoming(printer)
             printer.objects['force_move'].manual_move = self.manual_move
             self.calc_move_time = import_module('extras.force_move').calc_move_time
-            homing_obj = types.SimpleNamespace(cmd_G28=self.cmd_G28)
-            printer.objects['homing'] = homing_obj
-            self.gcode.register_command('G28', homing_obj.cmd_G28)
             for section in self.fileconfig.sections():
                 if section.split()[0] == 'gcode_macro' and ' ' in section:
                     macro_mod = import_module('extras.gcode_macro')
@@ -1211,11 +1243,10 @@ class Front:
                            'chips': {section: chip.chopper() for section, chip in self.chips.items()}})
         self.toolhead.dwell(2 * accel_t + cruise_t)
 
-    def cmd_G28(self, gcmd):
-        """Homing as the tools meet it: each axis named (all without one) on its
-        position_endstop, its steppers stepped, homed; the accel it runs on is the
-        toolhead's (homing.py's drip moves)."""
-        axes = [axis for axis in 'XYZ' if gcmd.get(axis, None) is not None] or list('XYZ')
+    def _home_kinematics(self, homing_state):
+        """Homing as PrinterHoming.cmd_G28 calls kin.home(homing_state): each requested
+        axis on its position_endstop, its steppers stepped, homed."""
+        axes = ['XYZ'[idx] for idx in homing_state.get_axes()] or list('XYZ')
         homing_entry = {
             'axes': ''.join(axes).lower(),
             'accel': self.toolhead.get_status(0.)['max_accel'],
@@ -1358,32 +1389,56 @@ class Front:
 
     def _flush_all_streams(self):
         now_t = self.toolhead.print_time
-        end_t = now_t + 0.1
+        dt = 1.0 / SAMPLE_HZ
         with self._stream_lock:
             sinks = list(self._stream_sinks.items())
-            active_sensors = list(dict.fromkeys(sink['sensor'] for _, sink in sinks))
-            batch_overflows = {}
-            for sensor in active_sensors:
+            sink_plan = []
+            emitting_sensors = []
+            for _sink_key, sink in sinks:
+                sensor = sink['sensor']
                 fault = self._sensor_faults.get(sensor) or {}
                 if fault.get('drop'):
-                    batch_overflows[sensor] = None
+                    sink_plan.append((sink, sensor, 'drop', None))
                     continue
+                if self.is_generic_cartesian:
+                    if sink.get('last_sample_t', -1.0) >= now_t:
+                        continue
+                    start_t = sink['sampled']
+                    if now_t <= start_t:
+                        count = 1
+                    else:
+                        count = int((now_t - start_t) * SAMPLE_HZ) + 1
+                        while start_t + (count - 1) / SAMPLE_HZ < now_t:
+                            count += 1
+                    sink_plan.append((sink, sensor, 'generic', count))
+                else:
+                    sink_plan.append((sink, sensor, 'classic', None))
+                if sensor not in emitting_sensors:
+                    emitting_sensors.append(sensor)
+            batch_overflows = {}
+            for sensor in emitting_sensors:
+                fault = self._sensor_faults.get(sensor) or {}
                 inc = max(0, int(fault.get('overflows') or 0))
                 total = self._sensor_overflow_totals.get(sensor, 0) + inc
                 self._sensor_overflow_totals[sensor] = total
                 batch_overflows[sensor] = total
-        for _sink_key, sink in sinks:
-            sensor = sink['sensor']
-            if batch_overflows.get(sensor) is None:
+        for sink, sensor, mode, count in sink_plan:
+            if mode == 'drop':
                 if now_t > sink['sampled']:
-                    sink['sampled'] = now_t
+                    skip = max(1, math.ceil((now_t - sink['sampled']) * SAMPLE_HZ - 1e-9))
+                    sink['sampled'] += skip * dt
                 continue
-            data = self.samples(sink['sampled'], end_t, sensor=sensor)
-            total_ovf = batch_overflows[sensor]
+            if mode == 'generic':
+                start_t = sink['sampled']
+                data = self.samples(start_t, start_t + (count + 0.5) * dt, sensor=sensor)[:count]
+            else:
+                data = self.samples(sink['sampled'], now_t + 0.1, sensor=sensor)
             if data:
-                sink['sampled'] = data[-1][0] + 1 / SAMPLE_HZ
+                sink['last_sample_t'] = data[-1][0]
+                sink['sampled'] = data[-1][0] + dt
                 sink['send'](dict(sink['template'],
-                                  params={'data': data, 'errors': 0, 'overflows': total_ovf}))
+                                  params={'data': data, 'errors': 0,
+                                          'overflows': batch_overflows[sensor]}))
 
     def serve(self, sock):
         lock = threading.Lock()
@@ -1479,6 +1534,7 @@ class Front:
                 self._stream_sinks[(conn_id, method, sensor_param)] = {
                     'template': dict(params['response_template']),
                     'sampled': self.toolhead.print_time,
+                    'last_sample_t': -1.0,
                     'sensor': canon,
                     'send': send,
                 }

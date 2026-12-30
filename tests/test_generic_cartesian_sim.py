@@ -4,6 +4,7 @@ from __future__ import annotations
 import configparser
 import contextlib
 import io
+import math
 import os
 import textwrap
 
@@ -17,7 +18,8 @@ MASTER_PIN = 'klipper-ce7002bedf37e938bb483572949f3703ac6476cb'
 
 def _require_master_source() -> str:
     src_dir = os.path.join(klipper_front.SRC, MASTER_PIN)
-    required = ('generic_cartesian.py', 'kinematic_stepper.py', 'idex_modes.py', 'mathutil.py')
+    required = ('generic_cartesian.py', 'kinematic_stepper.py', 'idex_modes.py',
+                'mathutil.py', 'homing.py')
     if all(os.path.isfile(os.path.join(src_dir, name)) for name in required):
         return MASTER_PIN
     msg = 'missing generic_cartesian Klipper sources in %s; run tests/fetch_klipper_sources.sh' % src_dir
@@ -1606,3 +1608,78 @@ def test_sim_generic_cartesian_without_sensors_rejects_unconfigured_accel_subscr
         kl_cl.subscribe_accel('adxl345')
         kl_cl.gcode('G4 P50')
         kl_cl.wait_for_sample(kl_cl.print_time())
+
+
+def test_real_printer_homing_endstop_failure_preserves_klipper_motor_off_and_reports_z_drop():
+    source = _require_master_source()
+    front = klipper_front.Front(source, _vostok9_with_guard())
+    expected = _vostok9_expected_xy()
+
+    homing_obj = front.printer.lookup_object('homing')
+    assert type(homing_obj).__name__ == 'PrinterHoming'
+
+    assert front.run('G28 Z') is None
+    assert front.status({'toolhead': ['homed_axes']})['toolhead']['homed_axes'] == 'z'
+    assert front.status({'stepper_enable': ['steppers']})['stepper_enable']['steppers']['stepper motor_z'] is True
+
+    kin = front.toolhead.get_kinematics()
+    attempts = []
+
+    def failing_home(_homing_state):
+        attempts.append(True)
+        raise front.printer.command_error('No trigger on x after full movement')
+
+    kin.home = failing_home
+    err = front.run('CHOPPER_GUARD_HOME TOKEN=h_fail AXES=xy EXPECTED=%s' % expected)
+    assert err is not None
+    assert 'No trigger on x after full movement' in err
+    assert 'all motors' in err.lower()
+    assert 'z' in err.lower()
+    assert len(attempts) == 1
+    # Klipper's native stepper_enable.motor_off() must remain untouched: Z is off and unhomed.
+    assert front.status({'toolhead': ['homed_axes']})['toolhead']['homed_axes'] == ''
+    steppers = front.status({'stepper_enable': ['steppers']})['stepper_enable']['steppers']
+    assert steppers['stepper motor_z'] is False
+    assert not any(steppers.values())
+    assert front.status({'chopper_autotune_guard': None})['chopper_autotune_guard']['last_token'] is None
+
+
+def test_sim_short_move_after_pause_streams_full_move_vibration_without_future_lookahead():
+    source = _require_master_source()
+    front = klipper_front.Front(source, VOSTOK9_CFG)
+
+    with contextlib.closing(front.connect()) as kl:
+        kl.subscribe_accel('adxl345')
+        kl.gcode('G28 X Y\nG4 P300\nM400')
+        t0 = kl.print_time()
+        kl.wait_for_sample(t0)
+        assert kl._samples[-1][0] <= t0 + 1.0 / klipper_front.SAMPLE_HZ + 1e-9
+
+        kl.gcode('G1 X-48 F3600\nM400')
+        t1 = kl.print_time()
+        assert 0.05 < (t1 - t0) < 0.09
+        kl.wait_for_sample(t1)
+
+        window = kl.samples_between(t0, t1)
+        assert len(window) >= 20
+        expected_mg = front.head_vibration(front.head_moves[-1], sensor='adxl345')
+        peak_xy = max(math.hypot(row[1], row[2]) for row in window)
+        assert expected_mg > 500.0
+        assert peak_xy >= 0.85 * expected_mg
+
+
+def test_sim_short_move_with_dropped_stream_fails_wait_for_sample_instead_of_using_future_buffer():
+    from chopper_autotune.klippy import KlippyError
+    source = _require_master_source()
+    front = klipper_front.Front(source, VOSTOK9_CFG)
+
+    with contextlib.closing(front.connect()) as kl:
+        kl.subscribe_accel('adxl345')
+        kl.gcode('G28 X Y\nG4 P300\nM400')
+        kl.wait_for_sample(kl.print_time())
+
+        front.inject_sensor_fault('adxl345', drop=True)
+        kl.gcode('G1 X-48 F3600\nM400')
+        t1 = kl.print_time()
+        with pytest.raises(KlippyError, match='accelerometer stream stalled'):
+            kl.wait_for_sample(t1, timeout=0.15)

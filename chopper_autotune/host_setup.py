@@ -273,8 +273,12 @@ def install_guard(directory, config, repo=REPO, *, enable_cfg=True):
         replace(guard_cfg, cfg_before, GUARD_CFG_BODY)
         return True
     if _is_our_guard_cfg(cfg_before):
-        guard_cfg.unlink()
-        print('Removed', guard_cfg)
+        if _user_references_guard_cfg(config, guard_cfg, config / MACROS):
+            print('Kept %s because another config may include it. Check includes before restarting.'
+                  % guard_cfg)
+        else:
+            guard_cfg.unlink()
+            print('Removed', guard_cfg)
     return False
 
 

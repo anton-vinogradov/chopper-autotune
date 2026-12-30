@@ -450,3 +450,22 @@ def test_uninstall_keeps_guard_when_explicitly_included_or_section_declared_by_u
     assert setup.setup('uninstall') is False
     assert not guard_cfg.exists()
     assert guard_mod.is_file()
+
+
+def test_reinstall_keeps_guard_cfg_and_returns_unsafe_when_explicit_include_meets_recursive_glob(
+        home, monkeypatch):
+    monkeypatch.setattr(setup, 'REPO', home / 'source')
+    cfg = home / 'printer_data/config'
+    guard_cfg = cfg / 'chopper-autotune/chopper_autotune_guard.cfg'
+
+    assert setup.setup('install') is True
+    assert guard_cfg.is_file()
+
+    (cfg / 'printer.cfg').write_text(
+        (cfg / 'printer.cfg').read_text()
+        + '\n[include chopper-autotune/chopper_autotune_guard.cfg]\n'
+    )
+    (cfg / 'disabled.cfg').write_text('[include extras/**/*.cfg]\n')
+
+    assert setup.setup('install') is False
+    assert guard_cfg.is_file()
