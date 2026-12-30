@@ -300,14 +300,16 @@ def test_sim_active_rail_tracks_idex_transform_and_refuses_generic_cartesian_vib
     assert front.run('SET_DUAL_CARRIAGE CARRIAGE=wc MODE=COPY') is None
     assert front.rail('x') == ['stepper motor_x', 'stepper motor_w']
 
-    # Pseudo-physics vibration synthesis is explicitly refused on generic_cartesian.
+    # FORCE_MOVE vibration synthesis remains refused on generic_cartesian; toolhead G1
+    # moves synthesize vibration per active carriage and sensor mount.
     assert front.run('SET_DUAL_CARRIAGE CARRIAGE=wc MODE=INACTIVE') is None
-    assert front.run('G1 X150 F1200\nM400') is None
+    assert front.run('G1 X150 F3600\nM400') is None
     assert front.head_moves
+    assert front.head_vibration(front.head_moves[-1]) > klipper_front.STANDSTILL_MG
+    samples = front.samples(0.0, front.toolhead.print_time + 0.1)
+    assert len(samples) > 10
     with pytest.raises(NotImplementedError, match='generic_cartesian'):
-        front.head_vibration(front.head_moves[-1])
-    with pytest.raises(NotImplementedError, match='generic_cartesian'):
-        front.samples(0.0, front.toolhead.print_time + 0.1)
+        front.vibration({'stepper': 'stepper motor_x', 'speed': 60.0, 'chips': {}})
 
 
 def test_simple_generic_cartesian_default_axis_carriages_on_sim():
@@ -708,3 +710,358 @@ def test_release_modules_restores_sys_modules_if_extra_import_fails(monkeypatch)
             pass
 
     assert set(klipper_front.sys.modules) == before_keys
+
+
+def _vostok9_with_guard(extra_cfg: str = '') -> str:
+    return '[chopper_autotune_guard]\n\n' + VOSTOK9_CFG + ('\n' + extra_cfg if extra_cfg else '')
+
+
+def _encode_guard_expected(spec: dict) -> str:
+    import json
+    return json.dumps(spec, sort_keys=True, separators=(',', ':')).encode('utf-8').hex()
+
+
+def _vostok9_expected_xy() -> str:
+    return _encode_guard_expected({
+        'stepper motor_x': {'carriages': ['xc'], 'coeffs': [1.0, 0.0, 0.0]},
+        'stepper motor_w': {'carriages': ['wc'], 'coeffs': [1.0, 0.0, 0.0]},
+        'stepper motor_yl': {'carriages': ['ylc'], 'coeffs': [0.0, 1.0, 0.0]},
+        'stepper motor_yr': {'carriages': ['yrc'], 'coeffs': [0.0, 1.0, 0.0]},
+    })
+
+
+def test_idex_rehome_after_wc_primary_restores_primary_carriage_xc():
+    source = _require_master_source()
+    front = klipper_front.Front(source, VOSTOK9_CFG)
+
+    assert front.run('G28 X Y') is None
+    assert front.run('SET_DUAL_CARRIAGE CARRIAGE=wc MODE=PRIMARY') is None
+    assert front.run('G1 X200 F6000\nM400') is None
+    assert front.rail('x') == ['stepper motor_w']
+
+    # Real idex_modes.DualCarriages.home restores primary_rails[0] (xc) to PRIMARY at its endstop.
+    assert front.run('G28 X') is None
+    status = front.status({'dual_carriage': None, 'toolhead': ['homed_axes', 'position']})
+    assert status['dual_carriage']['carriages'] == {
+        'carriage xc': 'PRIMARY',
+        'dual_carriage wc': 'INACTIVE',
+    }
+    assert front.rail('x') == ['stepper motor_x']
+    assert status['toolhead']['position'][0] == pytest.approx(-52.0)
+
+    # Toggling wc PRIMARY without G1 reads wc's tracked endstop park coordinate (352.0).
+    assert front.run('SET_DUAL_CARRIAGE CARRIAGE=wc MODE=PRIMARY') is None
+    assert front.status({'toolhead': ['position']})['toolhead']['position'][0] == pytest.approx(352.0)
+
+
+def test_idex_same_direction_homing_homes_outer_carriage_before_inner():
+    source = _require_master_source()
+    same_dir_cfg = _edit_cfg(VOSTOK9_CFG, updates={
+        'carriage xc': {'position_min': '0', 'position_endstop': '290', 'position_max': '300'},
+        'dual_carriage wc': {
+            'position_min': '50',
+            'position_endstop': '352',
+            'position_max': '352',
+            'safe_distance': '55',
+        },
+    })
+    front = klipper_front.Front(source, same_dir_cfg)
+
+    assert front.run('G28 X') is None
+    assert front.homings[-1]['rails']['x'] == ['wc', 'xc']
+    status = front.status({'dual_carriage': None, 'toolhead': ['position']})
+    assert status['dual_carriage']['carriages'] == {
+        'carriage xc': 'PRIMARY',
+        'dual_carriage wc': 'INACTIVE',
+    }
+    assert status['toolhead']['position'][0] == pytest.approx(290.0)
+    assert front.run('SET_DUAL_CARRIAGE CARRIAGE=wc MODE=PRIMARY') is None
+    assert front.status({'toolhead': ['position']})['toolhead']['position'][0] == pytest.approx(352.0)
+
+
+def test_guard_status_exposes_live_set_stepper_carriages_mutation_before_g28():
+    source = _require_master_source()
+    front = klipper_front.Front(source, _vostok9_with_guard())
+
+    assert front.run('SET_STEPPER_CARRIAGES STEPPER=motor_x CARRIAGES=2*xc') is None
+    setup_scripts = len(front.scripts)
+    with contextlib.closing(front.connect()) as kl:
+        resp = kl.request('objects/query', {
+            'objects': {
+                'configfile': ['config', 'settings'],
+                'chopper_autotune_guard': None,
+            },
+        })['status']
+    assert front.scripts[setup_scripts:] == []
+    assert resp['configfile']['settings']['stepper motor_x']['carriages'] == 'xc'
+    guard = resp['chopper_autotune_guard']
+    assert guard['version'] == 1
+    assert guard['generic_cartesian'] is True
+    assert guard['kin_steppers']['stepper motor_x']['coeffs'] == [2.0, 0.0, 0.0]
+
+
+def test_guard_home_blocks_mutated_x_coeff_before_xy_g28_even_for_y_workflow():
+    source = _require_master_source()
+    front = klipper_front.Front(source, _vostok9_with_guard())
+
+    assert front.run('SET_STEPPER_CARRIAGES STEPPER=motor_x CARRIAGES=2*xc') is None
+    err = front.run('CHOPPER_GUARD_HOME TOKEN=home-1 AXES=xy EXPECTED=%s' % _vostok9_expected_xy())
+    assert err is not None
+    assert 'stepper motor_x' in err and '2' in err
+    assert front.homings == []
+    assert front.status({'chopper_autotune_guard': None})['chopper_autotune_guard']['last_token'] is None
+
+
+def test_guard_move_blocks_midrun_set_stepper_carriages_with_zero_head_moves():
+    source = _require_master_source()
+    front = klipper_front.Front(source, _vostok9_with_guard())
+    expected = _vostok9_expected_xy()
+
+    assert front.run('CHOPPER_GUARD_HOME TOKEN=h1 AXES=xy EXPECTED=%s' % expected) is None
+    assert front.status({'chopper_autotune_guard': None})['chopper_autotune_guard']['last_token'] == 'h1'
+
+    assert front.run('SET_STEPPER_CARRIAGES STEPPER=motor_yl CARRIAGES=-ylc') is None
+    before_moves = len(front.head_moves)
+    err = front.run(
+        'CHOPPER_GUARD_MOVE TOKEN=m1 EXPECTED=%s CARRIAGE=ylc AXIS=y X=100 Y=150 F=3600 '
+        'BASE_X=0 BASE_Y=0 WAIT=1' % expected
+    )
+    assert err is not None
+    assert 'stepper motor_yl' in err
+    assert len(front.head_moves) == before_moves
+    assert front.status({'chopper_autotune_guard': None})['chopper_autotune_guard']['last_token'] == 'h1'
+
+
+def test_guard_move_blocks_g92_offset_g91_and_m220_speed_factor():
+    source = _require_master_source()
+    front = klipper_front.Front(source, _vostok9_with_guard())
+    expected = _vostok9_expected_xy()
+
+    assert front.run('CHOPPER_GUARD_HOME TOKEN=h1 AXES=xy EXPECTED=%s' % expected) is None
+    assert front.run(
+        'CHOPPER_GUARD_MOVE TOKEN=m0 EXPECTED=%s CARRIAGE=xc AXIS=x X=100 Y=150 F=3600 '
+        'BASE_X=0 BASE_Y=0 WAIT=1' % expected
+    ) is None
+    assert len(front.head_moves) == 1
+
+    # G92 shifts position - gcode_position while leaving homing_origin at 0.0.
+    assert front.run('G92 X0') is None
+    gm = front.status({'gcode_move': ['homing_origin', 'position', 'gcode_position']})['gcode_move']
+    assert gm['homing_origin'][0] == pytest.approx(0.0)
+    assert gm['position'][0] - gm['gcode_position'][0] == pytest.approx(100.0)
+    err_g92 = front.run(
+        'CHOPPER_GUARD_MOVE TOKEN=m1 EXPECTED=%s CARRIAGE=xc AXIS=x X=120 Y=150 F=3600 '
+        'BASE_X=0 BASE_Y=0 WAIT=1' % expected
+    )
+    assert err_g92 is not None and 'base' in err_g92.lower()
+    assert len(front.head_moves) == 1
+
+    # Reset G92 via G92 X100, then verify G91 relative mode and M220 speed_factor are caught.
+    assert front.run('G92 X100\nG91') is None
+    err_g91 = front.run(
+        'CHOPPER_GUARD_MOVE TOKEN=m2 EXPECTED=%s CARRIAGE=xc AXIS=x X=120 Y=150 F=3600 '
+        'BASE_X=0 BASE_Y=0 WAIT=1' % expected
+    )
+    assert err_g91 is not None and 'G90' in err_g91
+    assert len(front.head_moves) == 1
+
+    assert front.run('G90\nM220 S80') is None
+    err_m220 = front.run(
+        'CHOPPER_GUARD_MOVE TOKEN=m3 EXPECTED=%s CARRIAGE=xc AXIS=x X=120 Y=150 F=3600 '
+        'BASE_X=0 BASE_Y=0 WAIT=1' % expected
+    )
+    assert err_m220 is not None and 'speed_factor' in err_m220
+    assert len(front.head_moves) == 1
+
+
+def test_guard_move_enforces_idex_safe_distance_and_blocks_copy_mirror_or_zero_clearance():
+    source = _require_master_source()
+    front = klipper_front.Front(source, _vostok9_with_guard())
+    expected = _vostok9_expected_xy()
+
+    assert front.run('CHOPPER_GUARD_HOME TOKEN=h1 AXES=xy EXPECTED=%s' % expected) is None
+    # wc is parked at 352 with safe_distance=52 -> xc max safe coordinate is 300.0 even though
+    # xc.position_max is 302.0.
+    err_range = front.run(
+        'CHOPPER_GUARD_MOVE TOKEN=m_oob EXPECTED=%s CARRIAGE=xc AXIS=x X=301 Y=150 F=3600 '
+        'BASE_X=0 BASE_Y=0 WAIT=1' % expected
+    )
+    assert err_range is not None and 'range' in err_range.lower()
+    assert front.head_moves == []
+
+    # COPY mode on peer carriage must be rejected.
+    assert front.run('SET_DUAL_CARRIAGE CARRIAGE=wc MODE=COPY') is None
+    err_copy = front.run(
+        'CHOPPER_GUARD_MOVE TOKEN=m_copy EXPECTED=%s CARRIAGE=xc AXIS=x X=100 Y=150 F=3600 '
+        'BASE_X=0 BASE_Y=0 WAIT=1' % expected
+    )
+    assert err_copy is not None and 'COPY' in err_copy
+    assert front.head_moves == []
+
+    # Zero safe_distance disables collision checks in idex_modes.py -> guard must refuse.
+    zero_safe_cfg = _vostok9_with_guard()
+    zero_safe_cfg = _edit_cfg(zero_safe_cfg, updates={'dual_carriage wc': {'safe_distance': '0'}})
+    front_zero = klipper_front.Front(source, zero_safe_cfg)
+    assert front_zero.run('CHOPPER_GUARD_HOME TOKEN=hz AXES=xy EXPECTED=%s' % expected) is None
+    err_zero = front_zero.run(
+        'CHOPPER_GUARD_MOVE TOKEN=mz EXPECTED=%s CARRIAGE=xc AXIS=x X=100 Y=150 F=3600 '
+        'BASE_X=0 BASE_Y=0 WAIT=1' % expected
+    )
+    assert err_zero is not None and 'safe_distance' in err_zero
+    assert front_zero.head_moves == []
+
+    # Excessive safe_distance producing a zero-width (lo == hi) locked range in idex_modes.py
+    # must fail closed during CHOPPER_GUARD_HOME.
+    locked_cfg = _edit_cfg(_vostok9_with_guard(), updates={
+        'dual_carriage wc': {'safe_distance': '500'},
+    })
+    front_locked = klipper_front.Front(source, locked_cfg)
+    err_locked = front_locked.run(
+        'CHOPPER_GUARD_HOME TOKEN=hl AXES=xy EXPECTED=%s' % expected
+    )
+    assert err_locked is not None and 'zero-width' in err_locked
+    assert front_locked.status({'chopper_autotune_guard': None})['chopper_autotune_guard']['last_token'] is None
+
+
+def test_unknown_or_macro_intercepted_guard_move_executes_zero_g1():
+    source = _require_master_source()
+    # Without [chopper_autotune_guard], Klipper's cmd_default prints Unknown command,
+    # and because there is no trailing G1 line, zero moves execute.
+    front_missing = klipper_front.Front(source, VOSTOK9_CFG)
+    assert front_missing.run('G28 X Y') is None
+    assert front_missing.run(
+        'CHOPPER_GUARD_MOVE TOKEN=t1 EXPECTED=%s CARRIAGE=xc AXIS=x X=120 Y=150 F=3600 '
+        'BASE_X=0 BASE_Y=0 WAIT=1' % _vostok9_expected_xy()
+    ) is None
+    assert front_missing.head_moves == []
+    assert any('Unknown command:"CHOPPER_GUARD_MOVE"' in line for line in front_missing.console)
+
+    # With a user macro overriding CHOPPER_GUARD_MOVE (when guard module is unloaded),
+    # no G1 runs and chopper_autotune_guard status object is absent / unconfirmed.
+    hijacked_cfg = VOSTOK9_CFG + '\n[gcode_macro CHOPPER_GUARD_MOVE]\ngcode:\n    M118 hijacked\n'
+    front_hijack = klipper_front.Front(source, hijacked_cfg)
+    assert front_hijack.run('G28 X Y') is None
+    assert front_hijack.run(
+        'CHOPPER_GUARD_MOVE TOKEN=t2 EXPECTED=%s CARRIAGE=xc AXIS=x X=120 Y=150 F=3600 '
+        'BASE_X=0 BASE_Y=0 WAIT=1' % _vostok9_expected_xy()
+    ) is None
+    assert front_hijack.head_moves == []
+    assert 'chopper_autotune_guard' not in front_hijack.status({'chopper_autotune_guard': None})
+
+
+def test_guard_clear_xy_homing_preserves_z_homing_without_force_move():
+    source = _require_master_source()
+    front = klipper_front.Front(source, _vostok9_with_guard())
+    # VOSTOK9_CFG has no [force_move] enable_force_move: True -> SET_KINEMATIC_POSITION is absent.
+    cmds = front.status({'gcode': ['commands']})['gcode']['commands']
+    assert 'SET_KINEMATIC_POSITION' not in cmds
+    assert front.run('G28 X Y Z') is None
+    assert front.status({'toolhead': ['homed_axes']})['toolhead']['homed_axes'] == 'xyz'
+
+    assert front.run('CHOPPER_GUARD_CLEAR_XY_HOMING TOKEN=clr1') is None
+    status = front.status({'toolhead': ['homed_axes'], 'chopper_autotune_guard': None})
+    assert status['toolhead']['homed_axes'] == 'z'
+    assert status['chopper_autotune_guard']['last_token'] == 'clr1'
+
+
+def test_sim_snapshots_coefficients_per_move_across_xc_wc_xc_switches():
+    source = _require_master_source()
+    front = klipper_front.Front(source, VOSTOK9_CFG)
+    front.mount_sensor('adxl345', ('xc', 'ylc'))
+
+    assert front.run('G28 X Y') is None
+    # Move 1: xc active at 60 mm/s (F3600) with noisy toff=1 on motor_x.
+    assert front.run('SET_TMC_FIELD STEPPER=motor_x FIELD=toff VALUE=1') is None
+    assert front.run('SET_TMC_FIELD STEPPER=motor_w FIELD=toff VALUE=4') is None
+    assert front.run('G1 X120 F3600\nM400') is None
+    m1 = front.head_moves[-1]
+
+    # Move 2: switch to wc PRIMARY (sensor still on parked xc!) and move wc at 60 mm/s.
+    assert front.run('SET_DUAL_CARRIAGE CARRIAGE=wc MODE=PRIMARY') is None
+    assert front.run('G1 X200 F3600\nM400') is None
+    m2 = front.head_moves[-1]
+
+    # Move 3: switch back to xc PRIMARY, tune motor_x to quiet toff=4, hend=3, move xc at 60 mm/s.
+    assert front.run('SET_DUAL_CARRIAGE CARRIAGE=xc MODE=PRIMARY') is None
+    assert front.run('SET_TMC_FIELD STEPPER=motor_x FIELD=toff VALUE=4\n'
+                     'SET_TMC_FIELD STEPPER=motor_x FIELD=hend VALUE=3') is None
+    assert front.run('G1 X40 F3600\nM400') is None
+    m3 = front.head_moves[-1]
+
+    # Querying vibration retroactively after all 3 moves must use each move's own snapshot.
+    v1 = front.head_vibration(m1, sensor='adxl345')
+    v2 = front.head_vibration(m2, sensor='adxl345')
+    v3 = front.head_vibration(m3, sensor='adxl345')
+    assert v2 == pytest.approx(klipper_front.STANDSTILL_MG)
+    assert v1 > v3 > klipper_front.STANDSTILL_MG
+
+
+def test_sim_routes_two_independent_sensor_subscriptions_by_method_and_name():
+    source = _require_master_source()
+    dual_sensor_cfg = _edit_cfg(VOSTOK9_CFG, renames={'adxl345': 'adxl345 head_x'}, updates={
+        'lis2dw head_w': {'cs_pin': 'PA15'},
+        'resonance_tester': {'accel_chip': None, 'accel_chips': 'adxl345 head_x, lis2dw head_w'},
+    })
+    front = klipper_front.Front(source, dual_sensor_cfg)
+    front.mount_sensor('adxl345 head_x', ('xc', 'ylc'))
+    front.mount_sensor('lis2dw head_w', ('wc', 'ylc'))
+
+    with contextlib.closing(front.connect()) as kl_x, contextlib.closing(front.connect()) as kl_w:
+        kl_x.subscribe_accel('adxl345 head_x')
+        kl_w.subscribe_accel('lis2dw head_w')
+
+        kl_x.gcode('G28 X Y')
+        t0 = kl_x.print_time()
+        kl_x.gcode('G1 X120 F3600\nM400')
+        t1 = kl_x.print_time()
+        kl_x.wait_for_sample(t1)
+        kl_w.wait_for_sample(t1)
+
+        sx_on_xc = kl_x.samples_between(t0 + 0.2, t1 - 0.2)
+        sw_on_xc = kl_w.samples_between(t0 + 0.2, t1 - 0.2)
+        assert max(abs(row[1]) for row in sx_on_xc) > 200.0
+        assert max(abs(row[1]) for row in sw_on_xc) <= klipper_front.STANDSTILL_MG + 1e-6
+
+        kl_x.gcode('SET_DUAL_CARRIAGE CARRIAGE=wc MODE=PRIMARY')
+        t2 = kl_x.print_time()
+        kl_x.gcode('G1 X220 F3600\nM400')
+        t3 = kl_x.print_time()
+        kl_x.wait_for_sample(t3)
+        kl_w.wait_for_sample(t3)
+
+        sx_on_wc = kl_x.samples_between(t2 + 0.2, t3 - 0.2)
+        sw_on_wc = kl_w.samples_between(t2 + 0.2, t3 - 0.2)
+        assert max(abs(row[1]) for row in sx_on_wc) <= klipper_front.STANDSTILL_MG + 1e-6
+        assert max(abs(row[1]) for row in sw_on_wc) > 200.0
+
+
+def test_sim_models_frame_crosstalk_above_2x_standstill_and_fault_injection():
+    source = _require_master_source()
+    front = klipper_front.Front(source, VOSTOK9_CFG)
+    # 2% frame crosstalk from moving wc (640 mg at 60 mm/s on toff=4, hend=3) onto parked xc
+    # yields 12.8 mg = 2.56x the 5.0 mg standstill floor.
+    front.mount_sensor('adxl345', ('xc',), crosstalk=0.02)
+
+    assert front.run('G28 X Y') is None
+    assert front.run('SET_TMC_FIELD STEPPER=motor_w FIELD=toff VALUE=4\n'
+                     'SET_TMC_FIELD STEPPER=motor_w FIELD=hend VALUE=3') is None
+    assert front.run('SET_DUAL_CARRIAGE CARRIAGE=wc MODE=PRIMARY') is None
+    assert front.run('G1 X200 F3600\nM400') is None
+    parked_mg = front.head_vibration(front.head_moves[-1], sensor='adxl345')
+    assert parked_mg == pytest.approx(12.8)
+    assert parked_mg / klipper_front.STANDSTILL_MG == pytest.approx(2.56)
+
+    # Bad-data / overflow / stalled-stream fault injection per sensor.
+    with contextlib.closing(front.connect()) as kl:
+        kl.subscribe_accel('adxl345')
+        front.inject_sensor_fault('adxl345', overflows=3)
+        kl.gcode('G4 P50')
+        assert kl.overflows == 3
+
+        front.inject_sensor_fault('adxl345', non_finite=True)
+        t0 = kl.print_time()
+        kl.gcode('G4 P100')
+        t1 = kl.print_time()
+        kl.wait_for_sample(t1)
+        batch = kl.samples_between(t0, t1)
+        assert any(not (row[1] == row[1]) for row in batch)

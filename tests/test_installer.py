@@ -93,7 +93,7 @@ def host(tmp_path, monkeypatch):
 @pytest.fixture
 def local(host):
     host.repo.mkdir()
-    for name in ('chopper_autotune.cfg', 'gcode_shell_command.py'):
+    for name in ('chopper_autotune.cfg', 'gcode_shell_command.py', 'chopper_autotune_guard.py'):
         shutil.copyfile(ROOT / name, host.repo / name)
     return host
 

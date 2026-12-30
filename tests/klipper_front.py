@@ -31,9 +31,10 @@ import types
 from unittest import mock
 
 from chopper_autotune import tmc
-from chopper_autotune.klippy import Klippy
+from chopper_autotune.klippy import ACCEL_ENDPOINTS, ACCEL_SECTIONS, Klippy
 from chopper_autotune.moonraker import MoonrakerError
 
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = os.environ.get('KLIPPER_SRC_DIR') or os.path.join(os.path.dirname(__file__), '.klipper-src')
 SAMPLE_HZ = 400.0
 STANDSTILL_MG = 5.0
@@ -45,7 +46,8 @@ KLIPPY_NAMES = {'klippy', 'gcode', 'toolhead', 'mcu', 'chelper', 'stepper', 'mat
                 'queuelogger', '_klipper_real_stepper', 'extras', 'kinematics'}
 # the extras built from the release's own module; any other one an object loads (homing,
 # statistics, verify_heater...) is a bare stand-in the tools never meet
-REAL_EXTRAS = {'gcode_move', 'display_status', 'stepper_enable', 'force_move', 'respond', 'heaters'}
+REAL_EXTRAS = {'gcode_move', 'display_status', 'stepper_enable', 'force_move', 'respond',
+               'heaters', 'chopper_autotune_guard'}
 CLOCK = [0.]                # the seconds the tools slept (sleep()): Klipper's time ran on
 
 
@@ -620,6 +622,13 @@ def release_modules(source: str, front):
              'queuelogger': types.ModuleType(prefix + 'queuelogger'),
              'extras.bus': types.ModuleType(prefix + 'extras.bus'), 'extras.tmc_uart': tmc_uart,
              'extras.bulk_sensor': bulk_sensor}
+    guard_path = os.path.join(REPO_ROOT, 'chopper_autotune_guard.py')
+    if os.path.isfile(guard_path):
+        spec = importlib.util.spec_from_file_location(prefix + 'extras.chopper_autotune_guard',
+                                                      guard_path)
+        guard_mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(guard_mod)
+        stubs['extras.chopper_autotune_guard'] = guard_mod
     for kinematics in ('cartesian', 'corexy', 'hbot', 'corexz', 'limited_corexy',
                        'limited_cartesian', 'hybrid_corexy', 'hybrid_corexz'):
         stubs['kinematics.' + kinematics] = kinematics_stub
@@ -836,16 +845,71 @@ class Front:
         """How hard the head shakes, in mg, during a FORCE_MOVE: its motor alone."""
         if self.is_generic_cartesian:
             raise NotImplementedError(
-                'accelerometer vibration synthesis is not modeled for generic_cartesian')
+                'FORCE_MOVE accelerometer vibration synthesis is not modeled for generic_cartesian')
         return self.shake(move['speed'], self.chopper(move, move['stepper']))
 
-    def head_vibration(self, move: dict) -> float:
+    def _canonical_sensor(self, chip_section: 'str | None') -> 'str | None':
+        if chip_section is None:
+            return next(iter(self._sensor_endpoints.values()), None)
+        clean = chip_section.strip()
+        if clean in self._configured_sensors:
+            return clean
+        low = clean.lower()
+        for sec in self._configured_sensors:
+            if sec.lower() == low or sec.split()[-1] == clean or sec.split()[-1].lower() == low:
+                return sec
+        return clean
+
+    def _default_generic_sensor_carriages(self) -> 'set[str]':
+        kin = self.toolhead.get_kinematics()
+        return {c.get_name() for c in getattr(kin, 'primary_carriages', ())
+                if c.get_axis() in (0, 1)}
+
+    def mount_sensor(self, chip_section: str, carriages, *, crosstalk: float = 0.0):
+        """Bind an accelerometer section to the carriage short names that physically carry it."""
+        canon = self._canonical_sensor(chip_section)
+        self._sensor_mounts[canon] = ({str(c) for c in carriages}, float(crosstalk))
+
+    def inject_sensor_fault(self, chip_section: str, *, overflows: int = 0,
+                            flatline: bool = False, non_finite: bool = False,
+                            drop: bool = False):
+        """Configure deterministic stream faults for one accelerometer section."""
+        canon = self._canonical_sensor(chip_section)
+        self._sensor_faults[canon] = {
+            'overflows': int(overflows),
+            'flatline': bool(flatline),
+            'non_finite': bool(non_finite),
+            'drop': bool(drop),
+        }
+
+    def head_vibration(self, move: dict, sensor: 'str | None' = None) -> float:
         """How hard the head shakes, in mg, during a toolhead move: each X/Y rail whose
         belt runs, as its motors do on the average (a twin left on other registers
         shows); standstill noise when neither runs."""
         if self.is_generic_cartesian:
-            raise NotImplementedError(
-                'accelerometer vibration synthesis is not modeled for generic_cartesian')
+            canon = self._canonical_sensor(sensor)
+            mounted, crosstalk = self._sensor_mounts.get(
+                canon, (self._default_generic_sensor_carriages(), 0.0))
+            stepper_speeds = move.get('stepper_speeds') or {}
+            mount_map = move.get('stepper_mount_carriages') or {}
+            kin_coeffs = move.get('kin_coeffs') or {}
+            mounted_shakes = []
+            other_shakes = []
+            for st_name, spd in stepper_speeds.items():
+                if spd <= 0.:
+                    continue
+                coeffs = kin_coeffs.get(st_name, (0., 0., 0.))
+                if not (coeffs[0] or coeffs[1]):
+                    continue
+                shk = self.shake(spd, self.chopper(move, st_name))
+                if set(mount_map.get(st_name, ())) & mounted:
+                    mounted_shakes.append(shk)
+                else:
+                    other_shakes.append(shk)
+            direct_mg = (sum(mounted_shakes) / len(mounted_shakes)) if mounted_shakes else 0.0
+            other_mg = (sum(other_shakes) / len(other_shakes)) if other_shakes else 0.0
+            total = direct_mg + crosstalk * other_mg
+            return total if total > STANDSTILL_MG else STANDSTILL_MG
         mg = 0.
         for axis in 'xy':
             motors = self.rail(axis)
@@ -854,23 +918,39 @@ class Front:
                           for motor in motors) / len(motors)
         return mg or STANDSTILL_MG
 
-    def samples(self, start: float, end: float) -> list:
+    def samples(self, start: float, end: float, sensor: 'str | None' = None) -> list:
         """The accelerometer's samples over [start, end): standstill noise, a move shaking
         the head as hard as vibration() or head_vibration() says."""
-        if self.is_generic_cartesian:
-            raise NotImplementedError(
-                'accelerometer vibration synthesis is not modeled for generic_cartesian')
+        canon = self._canonical_sensor(sensor)
+        fault = self._sensor_faults.get(canon) or {}
+        if fault.get('drop'):
+            return []
+        count = int((end - start) * SAMPLE_HZ)
+        if fault.get('flatline'):
+            return [[start + i / SAMPLE_HZ, 0., 0., 980.] for i in range(count)]
+        if fault.get('non_finite'):
+            return [[start + i / SAMPLE_HZ, float('nan') if i == 0 else 0., 0., 980.]
+                    for i in range(count)]
         out = []
         moves = [(move['window'], self.vibration(move)) for move in self.moves
                  if move['window'][1] > start and move['window'][0] < end]
-        moves += [(move['window'], self.head_vibration(move)) for move in self.head_moves
+        moves += [(move['window'], self.head_vibration(move, sensor=canon))
+                  for move in self.head_moves
                   if move['window'][1] > start and move['window'][0] < end]
-        count = int((end - start) * SAMPLE_HZ)
         for i in range(count):
             t = start + i / SAMPLE_HZ
             mg = next((mg for (low, high), mg in moves if low <= t <= high), STANDSTILL_MG)
             out.append([t, mg * math.sin(i * 0.7), mg * math.cos(i * 1.3), 980.])
         return out
+
+    def _consume_sensor_overflows(self, sensor: 'str | None') -> int:
+        canon = self._canonical_sensor(sensor)
+        fault = self._sensor_faults.get(canon)
+        if not fault or not fault.get('overflows'):
+            return 0
+        count = int(fault['overflows'])
+        fault['overflows'] = 0
+        return count
 
     @staticmethod
     def sources() -> 'list[str | None]':
@@ -878,6 +958,24 @@ class Front:
         found = sorted(name for name in os.listdir(SRC) if os.path.isfile(
             os.path.join(SRC, name, 'stepper_enable.py'))) if os.path.isdir(SRC) else []
         return found or [None]
+
+    def _index_configured_sensors(self):
+        self._configured_sensors = []
+        self._sensor_endpoints = {}
+        for section in self.fileconfig.sections():
+            parts = section.split()
+            if not parts:
+                continue
+            head = parts[0].lower()
+            if head in ACCEL_SECTIONS:
+                endpoint = ACCEL_ENDPOINTS.get(head, '%s/dump_%s' % (head, head))
+                sensor_param = parts[-1]
+                self._configured_sensors.append(section)
+                self._sensor_endpoints[(endpoint, sensor_param)] = section
+            elif head == 'beacon' and (len(parts) == 1 or (len(parts) == 3 and parts[1].lower() == 'sensor')):
+                sensor_param = None if len(parts) == 1 else parts[-1]
+                self._configured_sensors.append(section)
+                self._sensor_endpoints[('beacon/dump_accel', sensor_param)] = section
 
     def __init__(self, source: str, printer_cfg: str):
         self.source = source
@@ -890,6 +988,11 @@ class Front:
         self.homings = []
         self.steppers, self.sensors = {}, []
         self.crashes, self.scripts, self.listeners = [], [], []
+        self._sensor_mounts = {}
+        self._sensor_faults = {}
+        self._stream_lock = threading.Lock()
+        self._stream_sinks = {}
+        self._index_configured_sensors()
         with release_modules(source, self) as import_module:
             self.import_module = import_module
             gcode = import_module('gcode')
@@ -911,7 +1014,8 @@ class Front:
             has = self.fileconfig.has_section
             for name in ('gcode_move', 'stepper_enable', 'force_move') + (
                     ('display_status',) if has('display_status') or has('display') else ()) + (
-                    ('respond',) if has('respond') or source.startswith('kalico') else ()):
+                    ('respond',) if has('respond') or source.startswith('kalico') else ()) + (
+                    ('chopper_autotune_guard',) if has('chopper_autotune_guard') else ()):
                 printer.load_object(Config(self, name), name)
             printer.objects['force_move'].manual_move = self.manual_move
             self.calc_move_time = import_module('extras.force_move').calc_move_time
@@ -1035,16 +1139,56 @@ class Front:
         end_v = cruise_v - accel * decel_t
         distance = ((start_v + cruise_v) * accel_t / 2 + cruise_v * cruise_t
                     + (cruise_v + end_v) * decel_t / 2)
-        turned = self.turned([r * distance for r in direction])
-        self.head_moves.append({
-            'start': start, 'end': tuple(s + r * distance for s, r in zip(start, direction)),
+        disp_vec = [r * distance for r in direction]
+        vel_vec = [r * cruise_v for r in direction]
+        turned = self.turned(disp_vec)
+        record = {
+            'start': start, 'end': tuple(s + d for s, d in zip(start, disp_vec)),
             'speed': cruise_v, 'accel': accel,
             'belts': {axis: speed if axis in turned else 0.
-                      for axis, speed in self.belts([r * cruise_v for r in direction]).items()},
+                      for axis, speed in self.belts(vel_vec).items()},
             'window': (print_time, print_time + accel_t + cruise_t + decel_t),
             'cruise': (print_time + accel_t, print_time + accel_t + cruise_t),
             'cruise_ratio': self.toolhead.get_status(0.)['minimum_cruise_ratio'],
-            'chips': {section: chip.chopper() for section, chip in self.chips.items()}})
+            'chips': {section: chip.chopper() for section, chip in self.chips.items()},
+        }
+        if self.is_generic_cartesian:
+            kin = self.toolhead.get_kinematics()
+            matr, _ = kin._get_kinematics_coeffs()
+            root_rails_set = set(kin.carriages.values())
+            kin_coeffs = {}
+            stepper_carriages = {}
+            stepper_mount_carriages = {}
+            stepper_speeds = {}
+            stepped_any = False
+            for ks, row in zip(kin.kin_steppers, matr):
+                st_name = ks.get_name()
+                f_row = tuple(float(c) for c in row)
+                kin_coeffs[st_name] = f_row
+                raw_cs = tuple(c.get_name() for c in ks.get_carriages())
+                stepper_carriages[st_name] = raw_cs
+                mount_cs = set(raw_cs)
+                for c_obj in ks.get_carriages():
+                    if c_obj not in root_rails_set and hasattr(c_obj, 'primary_carriage'):
+                        mount_cs.add(c_obj.primary_carriage.get_name())
+                stepper_mount_carriages[st_name] = tuple(sorted(mount_cs))
+                step_dist = ks.get_stepper().get_step_dist()
+                travel_mm = abs(sum(c * d for c, d in zip(f_row, disp_vec)))
+                if travel_mm >= step_dist:
+                    stepper_speeds[st_name] = abs(sum(c * v for c, v in zip(f_row, vel_vec)))
+                    ks.get_stepper().step(print_time)
+                    stepped_any = True
+                else:
+                    stepper_speeds[st_name] = 0.0
+            if stepped_any:
+                self.printer.reactor.run_callbacks()
+            # Re-snapshot chips after any step-enable callback ran.
+            record['chips'] = {section: chip.chopper() for section, chip in self.chips.items()}
+            record['kin_coeffs'] = kin_coeffs
+            record['stepper_carriages'] = stepper_carriages
+            record['stepper_mount_carriages'] = stepper_mount_carriages
+            record['stepper_speeds'] = stepper_speeds
+        self.head_moves.append(record)
 
     def manual_move(self, stepper, dist, speed, accel=0.):
         """force_move's own manual_move stepped the motor through the step generation;
@@ -1065,36 +1209,79 @@ class Front:
         position_endstop, its steppers stepped, homed; the accel it runs on is the
         toolhead's (homing.py's drip moves)."""
         axes = [axis for axis in 'XYZ' if gcmd.get(axis, None) is not None] or list('XYZ')
-        self.homings.append({'axes': ''.join(axes).lower(),
-                             'accel': self.toolhead.get_status(0.)['max_accel'],
-                             'cruise_ratio': self.toolhead.get_status(0.)['minimum_cruise_ratio'],
-                             'chips': {section: chip.chopper() for section, chip in self.chips.items()}})
-        position = self.toolhead.get_position()
+        homing_entry = {
+            'axes': ''.join(axes).lower(),
+            'accel': self.toolhead.get_status(0.)['max_accel'],
+            'cruise_ratio': self.toolhead.get_status(0.)['minimum_cruise_ratio'],
+            'chips': {section: chip.chopper() for section, chip in self.chips.items()},
+        }
+        self.homings.append(homing_entry)
         if self.is_generic_cartesian:
             kin = self.toolhead.get_kinematics()
+            kin._check_kinematics(self.printer.command_error)
+            dc_mod = getattr(kin, 'dc_module', None)
+            homed_rails = {}
             for axis in axes:
                 idx = 'XYZ'.index(axis)
-                active_c = next((c for c in kin.carriages.values()
-                                 if c.get_axis() == idx and c.is_active()), None)
-                if active_c is not None:
-                    position[idx] = active_c.get_rail().position_endstop
-                for c_ax in kin.carriages.values():
-                    if c_ax.get_axis() == idx:
-                        for st in c_ax.get_rail().get_steppers():
-                            st.step(self.toolhead.print_time)
-                if getattr(kin, 'dc_module', None) is not None:
-                    for dc in kin.dc_module.dc_rails.values():
-                        if dc.axis == idx and not dc.is_active():
-                            dc.offset = dc.rail.position_endstop
-                            dc.apply_transform()
+                ax_low = axis.lower()
+                if dc_mod is not None and idx in dc_mod.get_axes():
+                    homing_rails = [r for r in dc_mod.primary_rails if r.axis == idx]
+                    order_names = []
+                    for dc_rail in homing_rails:
+                        dcs = [dc for dc in dc_mod.dc_rails.values()
+                               if dc_rail.rail in (dc.rail, dc.dual_rail)]
+                        if (len(dcs) > 1
+                                and (dc_mod.get_dc_order(dcs[0], dcs[1]) > 0)
+                                != dcs[0].rail.get_homing_info().positive_dir):
+                            dcs.reverse()
+                        for dc in dcs:
+                            order_names.append(dc.rail.get_name(short=True))
+                            dc_mod.toggle_active_dc_rail(dc)
+                            for st in dc.rail.get_steppers():
+                                st.step(self.toolhead.print_time)
+                            pos = self.toolhead.get_position()
+                            pos[idx] = dc.rail.get_homing_info().position_endstop
+                            self.homing = True
+                            try:
+                                self.toolhead.set_position(pos, homing_axes=ax_low)
+                            finally:
+                                self.homing = False
+                            self.printer.send_event(
+                                'homing:home_rails_end',
+                                types.SimpleNamespace(get_axes=lambda ax=idx: [ax]),
+                                [dc.rail],
+                            )
+                    dc_mod.activate_dc_mode(homing_rails[0], 'PRIMARY')
+                    homed_rails[ax_low] = order_names
+                else:
+                    primary_c = next(c for c in kin.primary_carriages if c.get_axis() == idx)
+                    for st in primary_c.get_rail().get_steppers():
+                        st.step(self.toolhead.print_time)
+                    pos = self.toolhead.get_position()
+                    pos[idx] = primary_c.get_rail().get_homing_info().position_endstop
+                    self.homing = True
+                    try:
+                        self.toolhead.set_position(pos, homing_axes=ax_low)
+                    finally:
+                        self.homing = False
+                    self.printer.send_event(
+                        'homing:home_rails_end',
+                        types.SimpleNamespace(get_axes=lambda ax=idx: [ax]),
+                        [primary_c.get_rail()],
+                    )
+                    homed_rails[ax_low] = [primary_c.get_name()]
             self.printer.reactor.run_callbacks()
-        else:
-            for axis in axes:
-                position['XYZ'.index(axis)] = self.fileconfig.getfloat(
-                    'stepper_' + axis.lower(), 'position_endstop',
-                    fallback=self.fileconfig.getfloat('stepper_' + axis.lower(), 'position_min', fallback=0.))
-            self.step({rail for axis in axes
-                       for rail in self.turned([float(axis == name) for name in 'XYZ'])})
+            homing_entry['rails'] = homed_rails
+            homing_entry['chips'] = {section: chip.chopper()
+                                     for section, chip in self.chips.items()}
+            return
+        position = self.toolhead.get_position()
+        for axis in axes:
+            position['XYZ'.index(axis)] = self.fileconfig.getfloat(
+                'stepper_' + axis.lower(), 'position_endstop',
+                fallback=self.fileconfig.getfloat('stepper_' + axis.lower(), 'position_min', fallback=0.))
+        self.step({rail for axis in axes
+                   for rail in self.turned([float(axis == name) for name in 'XYZ'])})
         self.homing = True
         try:
             self.toolhead.set_position(position, homing_axes=''.join(axis.lower() for axis in axes))
@@ -1162,10 +1349,24 @@ class Front:
         threading.Thread(target=self.serve, args=(server,), daemon=True).start()
         return Klippy('<front>', timeout=10.0).connect(sock=client)
 
+    def _flush_all_streams(self):
+        end_t = self.toolhead.print_time + 0.1
+        with self._stream_lock:
+            sinks = list(self._stream_sinks.items())
+        for sink_key, sink in sinks:
+            sensor = sink['sensor']
+            data = self.samples(sink['sampled'], end_t, sensor=sensor)
+            overflows = self._consume_sensor_overflows(sensor)
+            if data or overflows:
+                if data:
+                    sink['sampled'] = data[-1][0] + 1 / SAMPLE_HZ
+                sink['send'](dict(sink['template'],
+                                  params={'data': data, 'overflows': overflows}))
+
     def serve(self, sock):
         lock = threading.Lock()
-        output, subscriptions, streams = [], {}, {}
-        sampled = [0.]
+        conn_id = object()
+        output, subscriptions = [], {}
 
         def send(message):
             with lock:
@@ -1180,11 +1381,14 @@ class Front:
         self.listeners.append(listener)
         try:
             with sock:
-                self.serve_requests(sock, send, output, subscriptions, streams, sampled)
+                self.serve_requests(sock, conn_id, send, output, subscriptions)
         finally:
             self.listeners.remove(listener)
+            with self._stream_lock:
+                for key in [k for k in self._stream_sinks if k[0] is conn_id]:
+                    del self._stream_sinks[key]
 
-    def serve_requests(self, sock, send, output, subscriptions, streams, sampled):
+    def serve_requests(self, sock, conn_id, send, output, subscriptions):
         buffer = b''
         while True:
             try:
@@ -1198,8 +1402,7 @@ class Front:
                 raw, buffer = buffer.split(b'\x03', 1)
                 request = json.loads(raw)
                 try:
-                    result, error = self.answer(request, send, output, subscriptions, streams,
-                                                sampled)
+                    result, error = self.answer(request, conn_id, send, output, subscriptions)
                 except Exception as why:            # a bug of this stand-in, not Klipper's answer
                     self.crashes.append(why)
                     result, error = {}, 'stand-in failed: %r' % why
@@ -1208,7 +1411,7 @@ class Front:
                 else:
                     send({'id': request['id'], 'error': {'error': 'WebRequestError', 'message': error}})
 
-    def answer(self, request, send, output, subscriptions, streams, sampled):
+    def answer(self, request, conn_id, send, output, subscriptions):
         """(result, error) of one API request."""
         method, params = request['method'], request.get('params', {})
         result, error = {}, None
@@ -1218,12 +1421,7 @@ class Front:
             for template in subscriptions.values():
                 send(dict(template, params={'eventtime': 0., 'status': self.status(
                     template['objects'])}))
-            if streams:
-                data = self.samples(sampled[0], self.toolhead.print_time + 0.1)
-                if data:
-                    sampled[0] = data[-1][0] + 1 / SAMPLE_HZ
-                    for template in streams.values():
-                        send(dict(template, params={'data': data, 'overflows': 0}))
+            self._flush_all_streams()
         elif method == 'gcode/subscribe_output':
             output.append(params['response_template'])
         elif method in ('objects/query', 'objects/subscribe'):
@@ -1241,8 +1439,20 @@ class Front:
                       'klipper_path': os.path.join(SRC, self.source),
                       'process_id': os.getpid(), 'software_version': self.source}
         elif '/dump_' in method:                    # an accelerometer's stream
-            sampled[0] = self.toolhead.print_time
-            streams[method + str(params.get('sensor'))] = params['response_template']
+            sensor_param = params.get('sensor')
+            if self._sensor_endpoints:
+                canon = self._sensor_endpoints.get((method, sensor_param))
+                if canon is None:
+                    return {}, "Unknown sensor '%s' for %s" % (sensor_param, method)
+            else:
+                canon = sensor_param
+            with self._stream_lock:
+                self._stream_sinks[(conn_id, method, sensor_param)] = {
+                    'template': dict(params['response_template']),
+                    'sampled': self.toolhead.print_time,
+                    'sensor': canon,
+                    'send': send,
+                }
             result = {'header': ['time', 'x_acceleration', 'y_acceleration',
                                  'z_acceleration']}
         else:

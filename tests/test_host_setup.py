@@ -18,7 +18,7 @@ def home(tmp_path, monkeypatch):
     for folder in ('chopper_autotune', 'klipperscreen', '.venv'):
         (repo / folder).mkdir(parents=True)
     for name in ('chopper_autotune/host_setup.py', 'klipperscreen/chopper.py', setup.MACROS,
-                 'gcode_shell_command.py'):
+                 'gcode_shell_command.py', 'chopper_autotune_guard.py'):
         shutil.copyfile(setup.REPO / name, repo / name)
     (tmp_path / 'chopper-autotune').symlink_to(repo)
     (tmp_path / 'kalico/klippy/extras').mkdir(parents=True)
@@ -355,3 +355,61 @@ def test_custom_moonraker_warning_does_not_echo_user_values(home):
     notice = run(home, 'install')
     assert 'Check option: private_option' in notice
     assert 'secret_value' not in notice and 'continuation_value' not in notice
+
+
+def test_install_and_uninstall_manage_guard_module_and_narrow_guard_config(home):
+    cfg = home / 'printer_data/config'
+    guard_mod = home / 'kalico/klippy/extras/chopper_autotune_guard.py'
+    guard_cfg = cfg / 'chopper-autotune/chopper_autotune_guard.cfg'
+
+    run(home, 'install')
+    assert guard_mod.is_file()
+    assert guard_mod.read_bytes() == (setup.REPO / 'chopper_autotune_guard.py').read_bytes()
+    assert guard_cfg.is_file()
+    assert '[chopper_autotune_guard]' in guard_cfg.read_text()
+
+    run(home, 'uninstall')
+    assert not guard_mod.exists()
+    assert not guard_cfg.exists()
+    assert 'WARNING' not in run(home, 'uninstall')
+
+
+def test_install_and_uninstall_preserve_foreign_guard_module_and_foreign_guard_cfg(home):
+    cfg = home / 'printer_data/config'
+    guard_mod = home / 'kalico/klippy/extras/chopper_autotune_guard.py'
+    guard_cfg = cfg / 'chopper-autotune/chopper_autotune_guard.cfg'
+    guard_mod.write_text('# foreign guard extra\n')
+
+    out_mod = run(home, 'install')
+    assert 'diff -u' in out_mod
+    assert guard_mod.read_text() == '# foreign guard extra\n'
+    # Without our guard module installed, guard.cfg must not be created (Klipper must still start).
+    assert not guard_cfg.exists()
+
+    run(home, 'uninstall')
+    assert guard_mod.read_text() == '# foreign guard extra\n'
+
+    # Foreign guard_cfg file is never overwritten on install or deleted on uninstall.
+    guard_mod.unlink()
+    guard_cfg.parent.mkdir(parents=True, exist_ok=True)
+    guard_cfg.write_text('[gcode_macro USER_NOTE]\ngcode:\n    M118 keep\n')
+    out_cfg = run(home, 'install')
+    assert 'chopper_autotune_guard.cfg' in out_cfg
+    assert guard_cfg.read_text() == '[gcode_macro USER_NOTE]\ngcode:\n    M118 keep\n'
+    run(home, 'uninstall')
+    assert guard_cfg.read_text() == '[gcode_macro USER_NOTE]\ngcode:\n    M118 keep\n'
+
+
+def test_uninstall_removes_guard_via_linked_klippy_when_both_firmwares_exist(home, monkeypatch):
+    (home / 'klipper/klippy/extras').mkdir(parents=True)
+    monkeypatch.setenv('KLIPPY_DIR', str(home / 'kalico/klippy'))
+    run(home, 'install')
+    guard_mod = home / 'kalico/klippy/extras/chopper_autotune_guard.py'
+    guard_cfg = home / 'printer_data/config/chopper-autotune/chopper_autotune_guard.cfg'
+    assert guard_mod.is_file() and guard_cfg.is_file()
+
+    # Uninstall without KLIPPY_DIR still resolves the active firmware via .venv/chopper-klippy.
+    monkeypatch.delenv('KLIPPY_DIR')
+    run(home, 'uninstall')
+    assert not guard_mod.exists()
+    assert not guard_cfg.exists()

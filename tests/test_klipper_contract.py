@@ -1509,6 +1509,10 @@ MACRO_LINES = [
      ['MOTOR=B', 'SPEED=98', 'REVIEW=0123456789abcdef']),
     # a backslash before a quote, and a ';' inside the quotes
     (r"""CHOPPER_ANALYZE HTML='a\\"b;c\\\\d'""", [r'HTML=a\\"b;c\\\\d']),
+    ('CHOPPER_TUNE CARRIAGE=wc CHIP="adxl345 ToolHead_W" DRY_RUN=1',
+     ['CARRIAGE=wc', 'CHIP=adxl345 ToolHead_W', 'DRY_RUN=1']),
+    ("CHOPPER_TUNE CARRIAGE=xc,ylc CHIP='lis2dw Bed_Sensor_Y' DRY_RUN=1 ; idex",
+     ['CARRIAGE=xc,ylc', 'CHIP=lis2dw Bed_Sensor_Y', 'DRY_RUN=1']),
     ('CHOPPER_STATUS', []),
 ]
 
@@ -1810,3 +1814,44 @@ def test_a_rail_dry_run_reads_the_per_axis_limits_the_run_will_get(name, options
     settings = {'printer': dict(config.settings, kinematics=name, max_velocity=400.0, max_accel=5000.0)}
     assert rail.config_limits(settings, name) == axis_limits(KinematicsKl(dispatch), name)
 
+
+@pytest.mark.parametrize('source', fetched('configfile.py'))
+def test_klipper_and_kalico_load_macros_without_guard_and_ignore_guard_backups(source, tmp_path,
+                                                                               monkeypatch):
+    require(source)
+    # Verify chopper_autotune.cfg includes only the project's narrow guard wildcard.
+    with open(CFG, encoding='utf-8') as f:
+        raw_macros = f.read()
+    assert '[include chopper-autotune/chopper_autotune_guard.cf?]' in raw_macros
+
+    # Simulate git pull / rollback without install.sh: guard.cfg does not exist, while backup
+    # files sit in chopper-autotune/. Klipper/Kalico must load cleanly and ignore backups.
+    guard_dir = tmp_path / 'chopper-autotune'
+    guard_dir.mkdir()
+    for stray in ('guard-backup.cfg', 'chopper_autotune_guard-backup.cfg',
+                  'chopper_autotune_guard.chopper-backup.cfg', 'chopper_autotune_guard.cfg.bak'):
+        (guard_dir / stray).write_text('[broken_backup_section]\ninvalid = 1\n')
+
+    main_path = printer_cfg(tmp_path, '[printer]\nkinematics: corexy\n')
+    fc_without = read_main_config(source, main_path, monkeypatch)
+    assert not fc_without.has_section('chopper_autotune_guard')
+    assert not fc_without.has_section('broken_backup_section')
+
+    # Once install.sh creates chopper_autotune_guard.cfg, real configfile.py loads it while
+    # still ignoring adjacent backup files.
+    (guard_dir / 'chopper_autotune_guard.cfg').write_text('[chopper_autotune_guard]\n')
+    fc_with = read_main_config(source, main_path, monkeypatch)
+    assert fc_with.has_section('chopper_autotune_guard')
+    assert not fc_with.has_section('broken_backup_section')
+
+
+@pytest.mark.parametrize('source', fetched('delayed_gcode.py'))
+def test_self_check_detects_macro_hijacking_chopper_guard_command(source, tmp_path):
+    require(source)
+    other = tmp_path / 'other.cfg'
+    other.write_text('[gcode_macro CHOPPER_GUARD_MOVE]\ngcode:\n    M118 noop\n')
+    dispatch, console = macro_printer(source, str(other))
+    dispatch.printer.reactor.fire_timers()
+    errors = [message for message in console if message.startswith('!!')]
+    assert len(errors) == 1
+    assert 'CHOPPER_GUARD_MOVE' in errors[0]
