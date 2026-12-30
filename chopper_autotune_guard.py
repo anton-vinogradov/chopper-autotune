@@ -19,6 +19,7 @@ CHECK_ALLOWED_PARAMS = frozenset({
     'AXES',
     'REQUIRE_HOMED',
     'EXPECTED',
+    'TMC_EXPECT',
     'CARRIAGE',
     'AXIS',
     'PEER_POS',
@@ -68,6 +69,10 @@ _SENTINEL = object()
 
 
 def encode_expected_steppers(spec):
+    return json.dumps(spec, sort_keys=True, separators=(',', ':')).encode('utf-8').hex()
+
+
+def encode_tmc_expect(spec):
     return json.dumps(spec, sort_keys=True, separators=(',', ':')).encode('utf-8').hex()
 
 
@@ -1122,6 +1127,85 @@ class ChopperAutotuneGuard:
                     % (idx, f_tr, f_th)
                 )
 
+    @classmethod
+    def _decode_tmc_expect(cls, gcmd):
+        raw_hex = gcmd.get('TMC_EXPECT', '').strip()
+        if not raw_hex:
+            return None
+        try:
+            decoded = json.loads(bytes.fromhex(raw_hex).decode('utf-8'))
+        except Exception as exc:
+            raise gcmd.error('Malformed TMC_EXPECT payload: %s' % (exc,))
+        if not isinstance(decoded, dict) or not decoded:
+            raise gcmd.error('TMC_EXPECT payload must be a non-empty TMC section mapping')
+        cleaned = {}
+        for tmc_sec, fields_map in decoded.items():
+            if (not isinstance(tmc_sec, str) or not tmc_sec.strip()
+                    or not isinstance(fields_map, dict) or not fields_map):
+                raise gcmd.error('Invalid TMC section entry in TMC_EXPECT')
+            fmap = {}
+            for field_name, val in fields_map.items():
+                if not isinstance(field_name, str) or not field_name or type(val) is not int:
+                    raise gcmd.error(
+                        'Invalid field %r=%r for [%s] in TMC_EXPECT' % (field_name, val, tmc_sec)
+                    )
+                fmap[field_name] = int(val)
+            cleaned[tmc_sec] = fmap
+        return cleaned
+
+    def _verify_tmc_fields(self, gcmd, expected_tmc):
+        for tmc_sec in sorted(expected_tmc):
+            fields_map = expected_tmc[tmc_sec]
+            tmc_obj = self.printer.lookup_object(tmc_sec, None)
+            if tmc_obj is None:
+                raise gcmd.error(
+                    "expected TMC object '[%s]' is missing from running Klipper" % (tmc_sec,)
+                )
+            mcu_tmc = getattr(tmc_obj, 'mcu_tmc', None)
+            fields_helper = getattr(tmc_obj, 'fields', None)
+            if fields_helper is None and mcu_tmc is not None and hasattr(mcu_tmc, 'get_fields'):
+                fields_helper = mcu_tmc.get_fields()
+            if mcu_tmc is None or fields_helper is None:
+                raise gcmd.error(
+                    "TMC object '[%s]' does not expose live register fields" % (tmc_sec,)
+                )
+            cmdhelper = getattr(getattr(tmc_obj, 'get_status', None), '__self__', None)
+            read_regs = getattr(cmdhelper, 'read_registers', None)
+            if read_regs is None:
+                read_regs = ('CHOPCONF',)
+            read_tr = getattr(cmdhelper, 'read_translate', None)
+            reg_cache = {}
+            for field_name in sorted(fields_map):
+                want = fields_map[field_name]
+                reg_name = fields_helper.lookup_register(field_name)
+                if reg_name is None:
+                    raise gcmd.error("[%s] unknown TMC field '%s'" % (tmc_sec, field_name))
+                if reg_name not in reg_cache:
+                    if reg_name in read_regs:
+                        try:
+                            raw_val = mcu_tmc.get_register(reg_name)
+                        except Exception as exc:
+                            raise gcmd.error(
+                                "[%s] failed reading %s from driver: %s" % (tmc_sec, reg_name, exc)
+                            )
+                        eff_reg = reg_name
+                        if callable(read_tr):
+                            eff_reg, raw_val = read_tr(reg_name, raw_val)
+                        reg_cache[reg_name] = (eff_reg, raw_val)
+                    elif reg_name in getattr(fields_helper, 'registers', {}):
+                        reg_cache[reg_name] = (reg_name, fields_helper.registers[reg_name])
+                    else:
+                        raise gcmd.error(
+                            "[%s] register %s is unavailable for readback" % (tmc_sec, reg_name)
+                        )
+                eff_reg, raw_val = reg_cache[reg_name]
+                actual = fields_helper.get_field(field_name, raw_val, eff_reg)
+                if type(actual) is not int or int(actual) != int(want):
+                    raise gcmd.error(
+                        "[%s] live field '%s' is %r != expected %r"
+                        % (tmc_sec, field_name, actual, want)
+                    )
+
     def cmd_CHOPPER_GUARD_CHECK(self, gcmd):
         self._require_intact_commands(gcmd)
         self._require_allowed_params(gcmd, 'CHOPPER_GUARD_CHECK', CHECK_ALLOWED_PARAMS)
@@ -1129,6 +1213,7 @@ class ChopperAutotuneGuard:
         axes = self._parse_axes(gcmd, 'AXES', 'xy')
         req_homed = self._parse_axes(gcmd, 'REQUIRE_HOMED', '', allow_empty=True)
         expected = self._decode_expected(gcmd)
+        tmc_expect = self._decode_tmc_expect(gcmd)
         toolhead, kin = self._require_generic_kin(gcmd)
         dc_ok, dc_reason = self._dual_carriage_integrity(kin)
         if not dc_ok:
@@ -1142,6 +1227,8 @@ class ChopperAutotuneGuard:
         self._verify_kinematics(gcmd, kin, expected, axes)
         dc_mod = getattr(kin, 'dc_module', None)
         self._verify_idex_structural_safety(gcmd, dc_mod, axes)
+        if tmc_expect is not None:
+            self._verify_tmc_fields(gcmd, tmc_expect)
         if req_homed:
             homed = kin.get_status(0.).get('homed_axes', '')
             missing = [ax.upper() for ax in req_homed if ax not in homed]

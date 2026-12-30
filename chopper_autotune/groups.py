@@ -1896,7 +1896,7 @@ def refuse_classic_generic_flags(settings: 'dict | None', args) -> None:
 
 def generic_cartesian_xy_refusal(command: str = 'tune') -> str:
     macro = 'CHOPPER_' + command.upper().replace('-', '_')
-    if command in ('tune', 'collect', 'find-speed', 'demo'):
+    if command in ('tune', 'collect', 'find-speed', 'demo', 'verify'):
         return (
             '%s on generic_cartesian requires explicit CARRIAGE=<name> '
             '(plus CHIP=<sensor> on multi-carriage axes). '
@@ -2000,6 +2000,270 @@ def expected_xy_steppers_spec(layout: KinematicsLayout) -> 'dict[str, dict]':
 def encode_expected_xy_steppers(spec: 'Mapping[str, Any]') -> str:
     import json
     return json.dumps(dict(spec), sort_keys=True, separators=(',', ':')).encode('utf-8').hex()
+
+
+def encode_tmc_expect_payload(spec: 'Mapping[str, Any]') -> str:
+    import json
+    return json.dumps(dict(spec), sort_keys=True, separators=(',', ':')).encode('utf-8').hex()
+
+
+def generic_manifest_topology_mismatch(
+        manifest: dict,
+        settings: dict,
+        raw_config: 'Sequence[str] | Mapping[str, Any]' = (),
+        *,
+        live_guard: 'dict | None' = None,
+        require_live_guard: bool = False
+) -> 'tuple[str | None, KinematicsLayout | None, DriveGroup | None]':
+    """Verify the full DriveGroup topology fingerprint of a generic_cartesian dataset
+    against a config view (live settings or on-disk files) and optional live guard state."""
+    carriage = str(manifest.get('carriage') or '<name>')
+    group_key = manifest.get('group_key')
+    retry = 'repeat CHOPPER_TUNE CARRIAGE=%s' % carriage
+    if not is_generic_cartesian(settings):
+        kin = str(((settings or {}).get('printer') or {}).get('kinematics') or 'classic')
+        return (
+            'cannot use generic_cartesian dataset for %s on %s kinematics'
+            % (group_key or carriage, kin),
+            None,
+            None,
+        )
+    rec_steppers = manifest.get('steppers')
+    rec_tmc_secs = manifest.get('tmc_sections')
+    rec_tmc_cmds = manifest.get('tmc_steppers')
+    rec_carriages = manifest.get('carriages')
+    rec_peers = manifest.get('peer_carriages')
+    rec_kind = manifest.get('group_kind')
+    rec_axis = manifest.get('axis')
+    rec_driver = manifest.get('driver')
+    rec_coeffs = manifest.get('kin_coeffs')
+    if (not isinstance(group_key, str) or not group_key
+            or not isinstance(manifest.get('carriage'), str) or not manifest['carriage']
+            or manifest.get('motion') != 'generic_carriage'
+            or rec_axis not in ('x', 'y')
+            or rec_kind not in ('single', 'coupled_rail', 'idex_primary', 'idex_dual')
+            or not isinstance(rec_driver, str) or rec_driver not in tmc.DRIVERS
+            or not isinstance(rec_steppers, list) or not rec_steppers
+            or not isinstance(rec_tmc_secs, list) or len(rec_tmc_secs) != len(rec_steppers)
+            or not isinstance(rec_tmc_cmds, list) or len(rec_tmc_cmds) != len(rec_steppers)
+            or not isinstance(rec_carriages, list) or not rec_carriages
+            or not isinstance(rec_peers, list)
+            or not isinstance(rec_coeffs, dict)):
+        return (
+            'incomplete generic_cartesian topology fingerprint in dataset for %s; %s'
+            % (group_key or carriage, retry),
+            None,
+            None,
+        )
+
+    has_raw = bool(_raw_section_names(raw_config))
+    layout = inspect_kinematics(settings, raw_config)
+    if has_raw and not layout.exact_case_known:
+        return (
+            'cannot confirm exact section-name case for %s; %s' % (group_key, retry),
+            layout,
+            None,
+        )
+    if layout.config_errors:
+        return (
+            'generic_cartesian configuration errors prevent using %s (%s); %s'
+            % (group_key, '; '.join(layout.config_errors), retry),
+            layout,
+            None,
+        )
+    grp = next((g for g in layout.xy_groups if g.group_key == group_key), None)
+    if grp is None:
+        return (
+            'carriage group %s is missing from X/Y generic_cartesian config; %s'
+            % (group_key, retry),
+            layout,
+            None,
+        )
+    if grp.config_issues:
+        return (
+            'carriage group %s has configuration issues (%s); %s'
+            % (group_key, '; '.join(grp.config_issues), retry),
+            layout,
+            grp,
+        )
+    if (grp.root_carriage != manifest['carriage']
+            or list(grp.carriages) != rec_carriages
+            or list(grp.peer_carriages) != rec_peers
+            or grp.kind != rec_kind
+            or list(grp.axes) != [rec_axis]):
+        return (
+            'carriage topology changed for %s (carriages/peers/axis mismatch); %s'
+            % (group_key, retry),
+            layout,
+            grp,
+        )
+
+    cur_steppers = [d.stepper_section for d in grp.drivers]
+    cur_tmc_secs = [d.tmc_section or '' for d in grp.drivers]
+    cur_tmc_cmds = [d.tmc_command_stepper or '' for d in grp.drivers]
+    if has_raw:
+        steppers_ok = cur_steppers == rec_steppers
+        tmc_secs_ok = cur_tmc_secs == rec_tmc_secs
+        tmc_cmds_ok = cur_tmc_cmds == rec_tmc_cmds
+    else:
+        steppers_ok = [s.lower() for s in cur_steppers] == [str(s).lower() for s in rec_steppers]
+        tmc_secs_ok = [s.lower() for s in cur_tmc_secs] == [str(s).lower() for s in rec_tmc_secs]
+        tmc_cmds_ok = [s.lower() for s in cur_tmc_cmds] == [str(s).lower() for s in rec_tmc_cmds]
+    if not steppers_ok:
+        return (
+            'stepper binding changed for %s (dataset measured %s, config now has %s); %s'
+            % (group_key, ', '.join(map(str, rec_steppers)), ', '.join(cur_steppers), retry),
+            layout,
+            grp,
+        )
+    if (not tmc_secs_ok or not tmc_cmds_ok
+            or any(not d.supported_driver or d.driver_model != rec_driver for d in grp.drivers)):
+        return (
+            'TMC driver sections changed for %s; %s' % (group_key, retry),
+            layout,
+            grp,
+        )
+
+    rec_coeffs_low = {str(k).lower(): v for k, v in rec_coeffs.items()}
+    for drv in grp.drivers:
+        want_terms = (
+            rec_coeffs.get(drv.stepper_section)
+            if has_raw else rec_coeffs_low.get(drv.stepper_key)
+        )
+        if not isinstance(want_terms, list) or len(want_terms) != len(drv.kin_coeffs):
+            return (
+                'kinematic coefficients changed on [%s] for %s; %s'
+                % (drv.stepper_section, group_key, retry),
+                layout,
+                grp,
+            )
+        for (cur_c, cur_v), pair in zip(drv.kin_coeffs, want_terms):
+            if (not isinstance(pair, (list, tuple)) or len(pair) != 2
+                    or (cur_c != pair[0] if has_raw else cur_c.lower() != str(pair[0]).lower())
+                    or _finite_float(pair[1]) is None
+                    or abs(float(cur_v) - float(pair[1])) > 1e-9):
+                return (
+                    'kinematic coefficients changed on [%s] for %s; %s'
+                    % (drv.stepper_section, group_key, retry),
+                    layout,
+                    grp,
+                )
+
+    own_step_low = {str(s).lower() for s in rec_steppers}
+    own_tmc_low = {str(s).lower() for s in rec_tmc_secs}
+    for other in (*layout.xy_groups, *layout.z_groups):
+        if other.group_key == group_key:
+            continue
+        for odrv in other.drivers:
+            if (odrv.stepper_key in own_step_low
+                    or (odrv.tmc_section and odrv.tmc_section.lower() in own_tmc_low)):
+                return (
+                    'stepper [%s] from %s is also attached to %s; %s'
+                    % (odrv.stepper_section, group_key, other.group_key, retry),
+                    layout,
+                    grp,
+                )
+
+    if require_live_guard or live_guard is not None:
+        if (not isinstance(live_guard, dict)
+                or live_guard.get('version') != 1
+                or not live_guard.get('generic_cartesian')):
+            return (
+                'chopper_autotune_guard is not loaded in Klipper on generic_cartesian; '
+                'run ~/chopper-autotune/install.sh and restart the klipper service',
+                layout,
+                grp,
+            )
+        if not live_guard.get('commands_intact') or live_guard.get('hijacked_commands'):
+            return (
+                'CHOPPER_GUARD commands are overridden or missing on generic_cartesian (%s)'
+                % ', '.join(live_guard.get('hijacked_commands') or ('check macro conflicts',)),
+                layout,
+                grp,
+            )
+        if live_guard.get('tmc_intact') is False:
+            return (
+                'refusing generic_cartesian driver operation because TMC/stepper command is '
+                'overridden: %s'
+                % (live_guard.get('tmc_reason') or 'SET_TMC_FIELD/DUMP_TMC/SET_STEPPER_ENABLE overridden'),
+                layout,
+                grp,
+            )
+        if live_guard.get('modal_intact') is False:
+            return (
+                'refusing generic_cartesian operation because a modal/limit command is '
+                'overridden: %s'
+                % (live_guard.get('modal_reason') or 'modal/limit command overridden'),
+                layout,
+                grp,
+            )
+        if live_guard.get('dc_intact') is False:
+            return (
+                'refusing generic_cartesian operation because SET_DUAL_CARRIAGE is overridden: %s'
+                % (live_guard.get('dc_reason') or 'SET_DUAL_CARRIAGE overridden'),
+                layout,
+                grp,
+            )
+        if live_guard.get('non_finite'):
+            return (
+                'non-finite runtime kinematics values reported on generic_cartesian: %s'
+                % ', '.join(str(x) for x in live_guard['non_finite']),
+                layout,
+                grp,
+            )
+        try:
+            exp_spec = expected_xy_steppers_spec(layout)
+        except GenericCartesianMotionBlocked as exc:
+            return str(exc), layout, grp
+        live_kin = live_guard.get('kin_steppers')
+        if not isinstance(live_kin, dict):
+            return 'chopper_autotune_guard did not report live kin_steppers', layout, grp
+        for st_name, exp in sorted(exp_spec.items()):
+            live_entry = live_kin.get(st_name)
+            if not isinstance(live_entry, dict):
+                return (
+                    "expected stepper '%s' is missing from live generic_cartesian kinematics"
+                    % st_name,
+                    layout,
+                    grp,
+                )
+            if live_entry.get('carriages') != exp['carriages']:
+                return (
+                    "live stepper '%s' controls carriages %r != config %r on generic_cartesian "
+                    '(SET_STEPPER_CARRIAGES modified runtime kinematics; restart Klipper)'
+                    % (st_name, live_entry.get('carriages'), exp['carriages']),
+                    layout,
+                    grp,
+                )
+            live_coeffs = live_entry.get('coeffs')
+            if (not isinstance(live_coeffs, list) or len(live_coeffs) != 3
+                    or not all(
+                        _finite_float(a) is not None and abs(float(a) - float(b)) <= 1e-9
+                        for a, b in zip(live_coeffs, exp['coeffs'])
+                    )):
+                return (
+                    "live stepper '%s' has coefficients %r != config %r on generic_cartesian "
+                    '(SET_STEPPER_CARRIAGES modified runtime kinematics; restart Klipper)'
+                    % (st_name, live_coeffs, exp['coeffs']),
+                    layout,
+                    grp,
+                )
+        for st_name, live_entry in sorted(live_kin.items()):
+            if st_name in exp_spec or not isinstance(live_entry, dict):
+                continue
+            coeffs = live_entry.get('coeffs') or ()
+            for ax_idx, ax_name in ((0, 'X'), (1, 'Y')):
+                if ax_idx < len(coeffs):
+                    c_val = _finite_float(coeffs[ax_idx])
+                    if c_val is None or abs(c_val) > 1e-9:
+                        return (
+                            "unexpected stepper '%s' has non-zero %s coefficient %r on "
+                            'generic_cartesian (SET_STEPPER_CARRIAGES coupled it into X/Y)'
+                            % (st_name, ax_name, coeffs[ax_idx]),
+                            layout,
+                            grp,
+                        )
+    return None, layout, grp
 
 
 def _rail_positive_dir(settings: dict, bounds: TravelBounds) -> bool:

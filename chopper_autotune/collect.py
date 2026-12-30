@@ -136,6 +136,14 @@ def _tmc_cmd_stepper(stepper: str, tmc_stepper: str = '') -> str:
     return tmc_stepper or (stepper.split()[-1] if ' ' in stepper else stepper)
 
 
+def _drive_tmc_stepper(drive) -> str:
+    return getattr(drive, 'tmc_stepper', None) or _tmc_cmd_stepper(drive.stepper)
+
+
+def _drive_tmc_section(drive) -> str:
+    return getattr(drive, 'tmc_section', None) or ('tmc%s %s' % (drive.driver.name, drive.stepper))
+
+
 def resolve_accel_chip(settings: dict, axis: str, sections=lambda: ()) -> str:
     """The chip [resonance_tester] names, in Kalico's order: a single accel_chips entry,
     the per-axis chip of a two-chip setup, accel_chip. Else the single accelerometer
@@ -249,7 +257,7 @@ def refuse_live_changes(kl: Klippy, hw: Hardware):
             continue
         config = tmc.baseline_chopper(drive.baseline, default=drive.driver.default)
         live = require_chopper_before_motion(
-            kl, drive.stepper, config, tmc_stepper=drive.tmc_stepper
+            kl, drive.stepper, config, tmc_stepper=_drive_tmc_stepper(drive)
         )
         changes = ['%s=%d (loaded %s=%d)' % (name.upper(), live[name], name.upper(), value)
                    for name, value in config.fields().items() if live[name] != value]
@@ -274,7 +282,7 @@ def _read_managed_tpfd_before_motion(kl: Klippy, hw: Hardware, space: tmc.Space)
             continue
         config = tmc.baseline_chopper(drive.baseline, default=drive.driver.default)
         live = require_chopper_before_motion(
-            kl, drive.stepper, config, tmc_stepper=drive.tmc_stepper
+            kl, drive.stepper, config, tmc_stepper=_drive_tmc_stepper(drive)
         )
         drive.baseline = dict(drive.baseline, tpfd=live['tpfd'])
 
@@ -307,9 +315,9 @@ def resolve_autotune_baseline(kl: Klippy, hw: Hardware, restores: bool = True):
     if hw.autotune is None:
         return
     if restores:
-        hw.baseline = managed_registers(kl, hw.stepper, hw.driver, tmc_stepper=hw.tmc_stepper)
+        hw.baseline = managed_registers(kl, hw.stepper, hw.driver, tmc_stepper=_drive_tmc_stepper(hw))
     else:
-        live = live_chopper(kl, hw.stepper, hw.driver, tmc_stepper=hw.tmc_stepper)
+        live = live_chopper(kl, hw.stepper, hw.driver, tmc_stepper=_drive_tmc_stepper(hw))
         if live is not None:
             print('%s: klipper_tmc_autotune registers %s' % (hw.stepper, live))
         return live
@@ -332,7 +340,7 @@ def resolve_stealth(kl: Klippy, hw: Hardware):
     the config, when unreadable."""
     if not hw.driver.spreadcycle_switch:
         return
-    live = live_stealth(kl, hw.stepper, hw.driver, tmc_stepper=hw.tmc_stepper)
+    live = live_stealth(kl, hw.stepper, hw.driver, tmc_stepper=_drive_tmc_stepper(hw))
     if hw.autotune is not None and live is not None:
         # autotune sets the mode at every start, whatever stealthchop_threshold says: the
         # live read is what to put back, not a mode a killed run left behind
@@ -1221,7 +1229,7 @@ def set_rail_fields(kl: Klippy, hw: Hardware, fields: dict):
     """The same registers into every driver of the rail, in one script: SET_TMC_FIELD
     writes at the toolhead's last move time, so all of them switch at one instant. A
     rail's re-home puts them back after (rail.RailMove)."""
-    kl.gcode('\n'.join(tmc.set_fields_script(drive.tmc_stepper, fields) for drive in hw.rail))
+    kl.gcode('\n'.join(tmc.set_fields_script(_drive_tmc_stepper(drive), fields) for drive in hw.rail))
     hw.candidate = dict(fields)
     for drive in hw.rail:
         drive.candidate = dict(fields)
@@ -1232,7 +1240,7 @@ def set_rail_fields(kl: Klippy, hw: Hardware, fields: dict):
     if getattr(hw, 'carriage', '') and all(drive.settled for drive in hw.rail):
         for drive in hw.rail:
             live = live_chopper(
-                kl, drive.stepper, drive.driver, tmc_stepper=drive.tmc_stepper
+                kl, drive.stepper, drive.driver, tmc_stepper=_drive_tmc_stepper(drive)
             )
             if live != drive._active_chopper:
                 raise RegistersStuck(
@@ -1757,7 +1765,7 @@ def _run_restore(steps, home, after, resync, before_home, flying, *,
 
 def confirm_home_registers(kl: Klippy, hw: Hardware):
     original = tmc.baseline_chopper(hw.baseline, default=hw.driver.default).fields()
-    if live_chopper(kl, hw.stepper, hw.driver, tmc_stepper=hw.tmc_stepper) != original:
+    if live_chopper(kl, hw.stepper, hw.driver, tmc_stepper=_drive_tmc_stepper(hw)) != original:
         raise GantryUnhomed('Cannot confirm the original registers on %s. Check DUMP_TMC before homing.'
                             % hw.stepper)
 
@@ -1804,7 +1812,7 @@ def restore_drivers(kl: Klippy, drives, *limits, after=(), resync: str = '',
             baseline_fields = tmc.baseline_chopper(
                 drive.baseline, default=drive.driver.default).fields()
             trial_fields = expected_trial_chopper(drive)
-            live = live_chopper(kl, drive.stepper, drive.driver, tmc_stepper=drive.tmc_stepper)
+            live = live_chopper(kl, drive.stepper, drive.driver, tmc_stepper=_drive_tmc_stepper(drive))
             if live is None:
                 skipped_notes.append('%s (could not read live CHOPCONF)' % drive.stepper)
             elif live == trial_fields:
@@ -2037,9 +2045,9 @@ def enter_spreadcycle(kl: Klippy, hw: Hardware, restores: bool = True):
     if hw.stealth:
         field, force, _ = hw.stealth
         print('stealthChop is active: forcing spreadCycle for the test')
-        kl.gcode(tmc.set_fields_script(hw.tmc_stepper, {field: force}))
+        kl.gcode(tmc.set_fields_script(_drive_tmc_stepper(hw), {field: force}))
         if getattr(hw, 'carriage', '') and live_stealth(
-                kl, hw.stepper, hw.driver, tmc_stepper=hw.tmc_stepper) is not False:
+                kl, hw.stepper, hw.driver, tmc_stepper=_drive_tmc_stepper(hw)) is not False:
             raise RegistersStuck(
                 'Cannot confirm spreadCycle mode on %s. Check SET_TMC_FIELD and DUMP_TMC.'
                 % hw.stepper
@@ -2058,7 +2066,7 @@ def restore_chopper(kl: Klippy, hw: Hardware):
     """Put back the registers the driver ran before the run (see resolve_autotune_baseline)."""
     if not untouched_autotune(hw):
         fields = tmc.baseline_chopper(hw.baseline, default=hw.driver.default).fields()
-        kl.gcode(tmc.set_fields_script(hw.tmc_stepper, fields))
+        kl.gcode(tmc.set_fields_script(_drive_tmc_stepper(hw), fields))
 
 
 def exit_spreadcycle(kl: Klippy, hw: Hardware):
@@ -2066,9 +2074,9 @@ def exit_spreadcycle(kl: Klippy, hw: Hardware):
         return
     if hw.stealth:
         field, _, restore = hw.stealth
-        kl.gcode(tmc.set_fields_script(hw.tmc_stepper, {field: restore}))
+        kl.gcode(tmc.set_fields_script(_drive_tmc_stepper(hw), {field: restore}))
     if (hw.settled and hw.driver.spreadcycle_switch
-            and live_stealth(kl, hw.stepper, hw.driver, tmc_stepper=hw.tmc_stepper) != bool(hw.stealth)):
+            and live_stealth(kl, hw.stepper, hw.driver, tmc_stepper=_drive_tmc_stepper(hw)) != bool(hw.stealth)):
         raise GantryUnhomed('Cannot confirm the original driver mode on %s. Check DUMP_TMC before homing.'
                             % hw.stepper)
 
@@ -2945,7 +2953,9 @@ def report_winner(hw: Hardware, ds: Dataset, args, screen: Screen, top: int,
         from .review import report_directions
         result['final_rounds'] = report_directions(rounds, speeds, chosen, current, stock, best,
                                                   custom)
-    if getattr(args, 'for_tune', False):
+    if getattr(args, 'for_tune', False) or (
+        getattr(hw, 'carriage', '') and args.validate and len(speeds) == 1
+    ):
         from .review import comparison, tune_ranges
         comparison_data = comparison(rounds, chosen, current, stock)
         if rounds and result['final_rounds']['references']:
@@ -2957,8 +2967,9 @@ def report_winner(hw: Hardware, ds: Dataset, args, screen: Screen, top: int,
     ds.update_manifest(**result)
     if 'tune_comparison' in result and not result['tune_comparison']['current']:
         print('\nNo comparison with your registers. Keep your settings.')
-        screen.final('Motor %s: your registers were not compared. Keep your settings.' % hw.motor,
-                     lcd_short(hw.motor, 'not compared'))
+        who = ('Carriage ' + hw.carriage) if getattr(hw, 'carriage', '') else ('Motor ' + hw.motor)
+        screen.final('%s: your registers were not compared. Keep your settings.' % who,
+                     lcd_short(hw.carriage or hw.motor, 'not compared'))
         return entry
     if hw.autotune is not None:
         # what to do about it the command says once, at its end (what_next, the tune's summary)
@@ -3545,7 +3556,7 @@ def _verify_post_wake_fixed_tpfd(kl: Klippy, hw: Hardware) -> 'dict[str, int]':
         configured = (drive.baseline or {}).get('tpfd', drive.driver.default.tpfd)
         if drive.autotune is None and drive.settled:
             live = live_chopper(
-                kl, drive.stepper, drive.driver, tmc_stepper=drive.tmc_stepper
+                kl, drive.stepper, drive.driver, tmc_stepper=_drive_tmc_stepper(drive)
             )
             if live is None:
                 raise RunStopped('Check DUMP_TMC on %s. Cannot confirm fixed TPFD after '
@@ -3770,14 +3781,27 @@ def hear_and_save(settings: dict, ds: Dataset, mk) -> 'list[str]':
         return []
     if not manifest.get('winner'):
         return [unconfirmed_advice(ds.root)]
+    from . import review
     from .cli import command_line
     if manifest.get('carriage'):
-        return [
+        advice = [
             'To hear the registers this run found, set them live: '
             + command_line('analyze', carriage=manifest['carriage'], apply=True),
-            'To review and get a manual save code for this run: '
-            + command_line('analyze', carriage=manifest['carriage']),
         ]
+        if review.compared(manifest):
+            line = review.result_line(
+                manifest, 'Carriage ' + manifest['carriage'],
+                autotune_manages(settings, manifest),
+            )
+            token = review.publish([line], [manifest], generic=True)
+            advice.append('To save the registers this run found: ' + save_command([manifest], token))
+        else:
+            advice.append(
+                'Your registers were not compared in paired final rounds; '
+                'inspect the measurements with '
+                + command_line('analyze', carriage=manifest['carriage'])
+            )
+        return advice
     # without MOTOR= ANALYZE takes the newest run of any motor
     return ['To hear the registers this run found, set them live: '
             + command_line('analyze', axis=manifest['axis'], apply=True),

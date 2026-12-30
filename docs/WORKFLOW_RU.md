@@ -59,7 +59,7 @@
 
 ## С сенсорного экрана — KlipperScreen
 
-Если установлен [KlipperScreen](https://github.com/KlipperScreen/KlipperScreen), `install.sh` добавляет кнопку **Chopper** в меню **More**. Если после обновления панель при нажатии Tune, Current или Extruder всё ещё предлагает сохранить настройки и перезапустить Klipper, отмените запуск. Перезапустите KlipperScreen, чтобы он загрузил новую панель.
+Если установлен [KlipperScreen](https://github.com/KlipperScreen/KlipperScreen), `install.sh` добавляет кнопку **Chopper** в меню **More**. Если после обновления панель при нажатии Tune, Current или Extruder всё ещё предлагает сохранить настройки и перезапустить Klipper, отмените запуск. Перезапустите KlipperScreen, чтобы он загрузил новую панель. На принтерах с `generic_cartesian` панель показывает загруженные регистры драйверов X/Y и экструдера, выполняет **Extruder** / **Save E**, **Restore** и **Stop**, а в **Results** выводит итоги **Last Tune**, **Verify** и готовую консольную команду `CHOPPER_SAVE CARRIAGE=… REVIEW=…`; кнопки движения X/Y подсказывают консольные команды с `CARRIAGE=` ([подробнее](SETUP_RU.md#generic_cartesian-и-idex)).
 
 ### Подбор и проверка до сохранения
 

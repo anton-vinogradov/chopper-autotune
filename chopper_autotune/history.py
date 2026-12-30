@@ -16,6 +16,16 @@ from .collect import PrinterBusy, refuse_if_printing
 PREVIEW = 'CHOPPER_RESTORE ALL=1'
 PREVIEW_CURRENT = 'CHOPPER_RESTORE CURRENT=1'
 GUARD_CFG_NAME = 'chopper-autotune/chopper_autotune_guard.cfg'
+_CLASSIC_LAYOUT_ENTRY_RE = re.compile(r'^(?:tmc\w+ )?(?:stepper_[xy]\d*|extruder)$')
+_LAYOUT_SECTION_RE = re.compile(
+    r'^\[('
+    r'(?:tmc\w+ )?(?:stepper_[xy]\d*|extruder)'
+    r'|(?:carriage|dual_carriage|extra_carriage)(?:\s+[^\]#;\s]+)?'
+    r'|stepper\s+[^\]#;\s]+'
+    r'|tmc\w+\s+stepper\s+[^\]#;\s]+'
+    r')\]\s*(?:[#;].*)?$',
+    re.MULTILINE,
+)
 
 
 def _is_stock_guard_cfg(text: str) -> bool:
@@ -26,11 +36,26 @@ def _is_stock_guard_cfg(text: str) -> bool:
     return [line for line in active if line] == ['[chopper_autotune_guard]']
 
 
-def _comparable_step_layout(step_layout: dict, files: dict) -> dict:
+def _comparable_layouts(step_layout: dict, current_layout: dict, files: dict,
+                        step_sections=()) -> 'tuple[dict, dict]':
     guard_text = files.get(GUARD_CFG_NAME)
+    norm_step = step_layout
     if (guard_text is None or _is_stock_guard_cfg(guard_text)) and step_layout.get(GUARD_CFG_NAME) == []:
-        return {k: v for k, v in step_layout.items() if k != GUARD_CFG_NAME}
-    return step_layout
+        norm_step = {k: v for k, v in step_layout.items() if k != GUARD_CFG_NAME}
+    norm_cur = current_layout
+    # A Phase-1 extruder save recorded before generic_cartesian layout tracking only
+    # captured [extruder] / [tmc* extruder] in its layout snapshot.
+    if (step_sections
+            and all(str(s).lower().endswith(' extruder') for s in step_sections)
+            and all(_CLASSIC_LAYOUT_ENTRY_RE.fullmatch(e)
+                    for vals in norm_step.values() for e in vals)
+            and any(not _CLASSIC_LAYOUT_ENTRY_RE.fullmatch(e)
+                    for vals in norm_cur.values() for e in vals)):
+        norm_cur = {
+            name: [e for e in vals if _CLASSIC_LAYOUT_ENTRY_RE.fullmatch(e)]
+            for name, vals in norm_cur.items()
+        }
+    return norm_step, norm_cur
 
 
 def _clear_stale_plans():
@@ -64,10 +89,9 @@ def already_restored(mk, record):
 
 
 def layout(files):
-    """Include the rail's other motors and their files, even if a save touched only one."""
+    """Include the rail's other motors, carriages, and files, even if a save touched only one."""
     return {
-        name: sorted(re.findall(r'^\[((?:tmc\w+ )?(?:stepper_[xy]\d*|extruder))\]',
-                                text, re.MULTILINE))
+        name: sorted(m.group(1) for m in _LAYOUT_SECTION_RE.finditer(text))
         for name, text in files.items()
         if not (name == GUARD_CFG_NAME and _is_stock_guard_cfg(text))
     }
@@ -162,7 +186,11 @@ def changes(record, copies, files):
     first, last, saved_at = {}, {}, {}
     conflicts = set()
     for item in steps:
-        if ('layout' in item and _comparable_step_layout(item['layout'], files) != current
+        norm_step, norm_cur = (
+            _comparable_layouts(item['layout'], current, files, item.get('sections') or ())
+            if 'layout' in item else ({}, current)
+        )
+        if ('layout' in item and norm_step != norm_cur
                 or 'rails' in item and item['rails'] != affected_rails(current, item['sections'])):
             raise SystemExit('Config files or motor sections changed since the save. Check %s '
                              'before restoring. No files changed.'
@@ -258,7 +286,7 @@ def restore_all(mk, token):
             write_record(mk, record, 'restoring')
             config.upload_edits(mk, files, edits)
         if sections:
-            config._record_restore(sections)
+            config._record_restore(sections, files=files)
         write_record(mk, record, 'closed')
         print('Closed the series. Restored files: %s' % (', '.join(edits) or 'none'))
         if restarting:
@@ -296,7 +324,11 @@ def current_changes(record, copies, files):
     all_sections = sorted({s for row in steps for s in row['sections']})
     target = None
     for item in steps:
-        if ('layout' in item and _comparable_step_layout(item['layout'], files) != current
+        norm_step, norm_cur = (
+            _comparable_layouts(item['layout'], current, files, item.get('sections') or ())
+            if 'layout' in item else ({}, current)
+        )
+        if ('layout' in item and norm_step != norm_cur
                 or 'rails' in item and item['rails'] != affected_rails(current, item['sections'])):
             raise SystemExit('Config files or motor sections changed since the save. Check %s '
                              'before restoring. No files changed.' % ', '.join(all_sections))

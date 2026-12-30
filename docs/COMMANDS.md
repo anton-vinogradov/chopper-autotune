@@ -65,7 +65,9 @@ If a motor has no clear peak, tuning skips it and continues with the next motor.
 
 | parameter | default | meaning |
 |---|---|---|
-| `MOTOR` | `AB` | `A`, `B`, or `AB` = both (A = `stepper_x`, B = `stepper_y`), the second seeded with the first one's winner; `x`/`y`/`xy` also accepted |
+| `MOTOR` | `AB` | classic kinematics: `A`, `B`, or `AB` = both (A = `stepper_x`, B = `stepper_y`), the second seeded with the first one's winner; `x`/`y`/`xy` also accepted |
+| `CARRIAGE` | — | `generic_cartesian` only: explicit carriage name (or `xc,ylc` across distinct X/Y axes); `MOTOR=A` and `MOTOR=B` are rejected |
+| `CHIP` | auto | `generic_cartesian` only: accelerometer section name (required on multi-carriage axes, e.g. `CHIP="adxl345 Tool0"`) |
 | `SPEED` | auto | skip the resonance scan and tune at this speed, mm/s. Needs `MOTOR=A` or `MOTOR=B`, since each motor has its own resonance speed |
 | `SAVE` | `0` | `1` requests automatic saving. If all changes pass the checks above, Tune backs up the config, writes the changes and restarts Klipper |
 | `ALLOW_AUTOTUNE` | `0` | `1` runs an inspection measurement on a motor managed by `klipper_tmc_autotune` without saving; incompatible with `SAVE=1` |
@@ -81,7 +83,7 @@ If a motor has no clear peak, tuning skips it and continues with the next motor.
 | `NO_RAW` | `1` | raw samples are off by default (`RECOMPUTE=1` unavailable); set `0` to record `raw.sqlite3` on both the speed scan and register search |
 | `DRY_RUN` | `0` | print the plan, its ranges and the ETA, do not move anything |
 
-**`generic_cartesian` and IDEX (`DRY_RUN=1`).** On a recognized `generic_cartesian` setup, `CHOPPER_TUNE DRY_RUN=1` maps carriages, coupled rails and `[stepper …]` drivers without moving or sending G-code. For each group it shows configured carriages, motors, TMC sections, travel bounds and, when available, the current `dual_carriage` mode. It also lists data missing from static config, such as sensor mounting per IDEX carriage, and why motion is blocked. Without `DRY_RUN=1`, `CHOPPER_TUNE` and other X/Y motion commands stop before moving and keep pending `CHOPPER_EXTRUDER` results intact.
+**`generic_cartesian` and IDEX (`CARRIAGE=`).** On `generic_cartesian` ([setup guide](SETUP.md#generic_cartesian-and-idex)), `CHOPPER_TUNE DRY_RUN=1` without `CARRIAGE=` maps every carriage group, coupled rail, `[tmcXXXX stepper …]` section, travel range and sensor without moving or sending G-code. To preview or run X/Y motion across `CHOPPER_TUNE`, `CHOPPER_FIND_SPEED`, `CHOPPER_COLLECT`, `CHOPPER_VERIFY`, `CHOPPER_DEMO`, `CHOPPER_ANALYZE`, `CHOPPER_SAVE` and `CHOPPER_RESTORE DEFAULTS=1`, select the carriage explicitly with `CARRIAGE=<name>` (for example `CARRIAGE=xc,ylc` in `Tune` or `Save`, plus `CHIP=<sensor>` on multi-carriage axes; `MOTOR=A` and `MOTOR=B` are rejected, and `CSV=1` is not used). Automatic `SAVE=1` (`CHOPPER_TUNE SAVE=1` and `CHOPPER_ANALYZE SAVE=1`) and `WHOLE_FILES=` replacement are disabled on `generic_cartesian`: review results, run `CHOPPER_VERIFY CARRIAGE=<name>`, and confirm writes manually with `CHOPPER_SAVE CARRIAGE=<name> REVIEW=<code>`. In `CHOPPER_ANALYZE CARRIAGE=<name> APPLY=1`, `chopper_autotune_guard` verifies live `CHOPCONF` fields on every member driver of a coupled rail and rolls every driver back to baseline if any write disagrees. `CHOPPER_CLEAN` protects the latest save-eligible dataset of each carriage group independently.
 
 **Disk space and raw samples.** Before moving, Tune, Collect, Find Speed and Map check free bytes and inodes across target partitions. With `MOTOR=AB`, Tune checks the combined budget of both motors upfront. Writes repeat the check during the run because other host processes can consume free space. New `CHOPPER_TUNE` runs default to `NO_RAW=1` and warn before motion that `RECOMPUTE=1` will be unavailable. The tool never disables an explicit `NO_RAW=0` silently; if space is short, it stops before motion.
 
@@ -105,7 +107,9 @@ Open `report.html` in the scan folder shown in `find-speed.log`. It lists the tu
 
 | parameter | default | meaning |
 |---|---|---|
-| `MOTOR` | `A` | motor to scan, one per run: `a`/`b` (a = `stepper_x`, b = `stepper_y`); `x`/`y` also accepted |
+| `MOTOR` | `A` | classic kinematics: motor to scan, one per run: `a`/`b` (a = `stepper_x`, b = `stepper_y`); `x`/`y` also accepted |
+| `CARRIAGE` | — | `generic_cartesian` only: single X/Y carriage to scan (for example `CARRIAGE=xc`) |
+| `CHIP` | auto | `generic_cartesian` only: accelerometer section mounted on `CARRIAGE` (required on multi-carriage axes) |
 | `MIN_SPEED` / `MAX_SPEED` | `20` / `120` | scan range, mm/s |
 | `STEP` | `2` | speed increment, mm/s |
 | `ITERATIONS` | `1` | repeats per speed |
@@ -130,7 +134,9 @@ After a successful search with a new result to save, the console and `collect.lo
 | parameter | default | meaning |
 |---|---|---|
 | `SPEED` | required | resonance speed, mm/s (or a `lo:hi` range) |
-| `MOTOR` | `A` | motor to tune, one per run: `a`/`b` (a = `stepper_x`, b = `stepper_y`); `x`/`y` also accepted |
+| `MOTOR` | `A` | classic kinematics: motor to tune, one per run: `a`/`b` (a = `stepper_x`, b = `stepper_y`); `x`/`y` also accepted |
+| `CARRIAGE` | — | `generic_cartesian` only: single X/Y carriage to measure (for example `CARRIAGE=ylc`) |
+| `CHIP` | auto | `generic_cartesian` only: accelerometer section mounted on `CARRIAGE` (required on multi-carriage axes) |
 | `SEARCH` | `grid` | `grid` = full sweep (hours), `descent` = multi-start coordinate descent (minutes) |
 | `TBL` / `TOFF` / `HSTRT` / `HEND` | `1:3` / `1:8` / `0:7` / `0:15` | register ranges (`lo:hi` or a single value), as in `CHOPPER_TUNE` |
 | `TPFD` | off | TPFD range, TMC2240/5160 only |
@@ -164,7 +170,9 @@ Read the selection at the top first. Rank 1 can differ from the final choice bec
 | parameter | default | meaning |
 |---|---|---|
 | `DATASET` | latest | dataset directory to analyze |
-| `MOTOR` | any | `a`/`b`: the newest run of this motor, the same run `CHOPPER_SAVE` takes. With a `DATASET` of another motor the command refuses |
+| `MOTOR` | any | classic kinematics: `a`/`b`, the newest run of this motor, the same run `CHOPPER_SAVE` takes. With a `DATASET` of another motor the command refuses |
+| `CARRIAGE` | any | `generic_cartesian` only: newest run of this X/Y carriage (`CARRIAGE=xc`); rejected if `CHIP=` is passed on classic kinematics |
+| `CHIP` | — | rejected on classic kinematics; accepted only as a compatibility check on `generic_cartesian` |
 | `TOP` | `15` | rows in the console table |
 | `AUDIBLE_KHZ` / `AUDIBLE_WEIGHT` / `SKIP_AUDIBLE` | as collected | the audible limit, its penalty, and skipping instead, as in `CHOPPER_TUNE`; by default the dataset is ranked the way its run ranked it, and `SKIP_AUDIBLE=0` lifts the run's skip |
 | `RECOMPUTE` | `0` | recalculate vibration from raw samples and count clicks over the entire capture, including acceleration and braking |
@@ -177,7 +185,7 @@ Read the selection at the top first. Rank 1 can differ from the final choice bec
 
 Before saving, check whether Tune helped at other speeds. In [#180](https://github.com/anton-vinogradov/chopper-autotune/issues/180), tuning at 98–99 mm/s reduced vibration there but increased it by nearly 60% at 25 mm/s.
 
-1. Check the unsaved `CHOPPER_TUNE` result. If it says `unchanged`, Tune kept your registers. You can skip Verify for that motor without repeating Tune. If Tune compared a different winner with your settings, enter `CHOPPER_VERIFY MOTOR=A` for motor A. For motor B, use `MOTOR=B`.
+1. Check the unsaved `CHOPPER_TUNE` result. If it says `unchanged`, Tune kept your registers. You can skip Verify for that motor without repeating Tune. If Tune compared a different winner with your settings, enter `CHOPPER_VERIFY MOTOR=A` for motor A (`MOTOR=B` for motor B), or pass `CARRIAGE=<name>` on `generic_cartesian` (adding `CHIP=<sensor>` on multi-carriage axes).
 2. **While the printer is stationary**, check the registers, speeds and move count. The plan includes the tuning speed and peaks from this motor's Tune scan, including weak peaks. An `uncertain` peak lies near the scan edge, looks like a single spike or lacks support in one or both directions.
 3. If a speed you care about is missing, preview again with `CHOPPER_VERIFY MOTOR=A SPEEDS=25,50`, for example. In `SPEEDS`, list whole **motor speeds** in mm/s within the scan range. On CoreXY, motor speed matches toolhead speed along X or Y. It can differ on diagonals. If you specified `SPEED` in Tune, there was no scan. Add at least one other speed.
 4. Check that the sensor mount is unchanged, the printer is idle, the bed is clear and the nozzle has clearance. **Copy the entire command with `REVIEW` to start motion.** The code works once for this plan. Use `DRY_RUN=1` to preview without issuing a code.
@@ -236,7 +244,7 @@ After each complete round, the console shows the mean vibration on DEFAULTS and 
 
 The show of both motors gives one result for both motors together, not the gain of each motor. After that result, the console names `CHOPPER_DEMO MOTOR=A` and `CHOPPER_DEMO MOTOR=B`, with the other parameters of the show. Each plays only its motor and measures the gain of that motor.
 
-By default `MOTOR=AB` plays both motors together, using the last tuning speed of each motor when available. Omit `SPEED` for this show. Set a belt speed only with `MOTOR=A` or `MOTOR=B`. Only [Map](#chopper_map) accepts `PRINT_SPEED`.
+By default `MOTOR=AB` plays both motors together, using the last tuning speed of each motor when available. Omit `SPEED` for this show. Set a belt speed only with `MOTOR=A` or `MOTOR=B`. On `generic_cartesian`, pass `CARRIAGE=<name>` for one X/Y carriage (with `CHIP=<sensor>` when `REPORT=1` measures on a multi-carriage axis); `MOTOR=A` and `MOTOR=B` are rejected. Only [Map](#chopper_map) accepts `PRINT_SPEED`.
 
 The audible show uses `ROUNDS=4` and `REPEATS=4` per setting in each round. The **Show** button requests `ROUNDS=2 REPEATS=2`. `TRIM` excludes a fraction of each end of the sample window for both joint and single-motor shows. DEFAULTS means the baseline you chose with `DEFAULT` or, if omitted, Klipper defaults. TUNED normally means the loaded registers. Demo does not select an unsaved Tune candidate.
 
@@ -269,7 +277,7 @@ The show of both motors refuses only when the config gives both motors the same 
 - **If Save reports `Verify A did not finish` or `Verify B did not finish`, it blocks the write.** Check `verify.log`, the driver settings and available disk space. Follow the [recovery steps](#chopper_verify) before repeating the check at the listed speeds.
 - [Automatic saving in Tune](#chopper_tune) checks both directions at one speed. It never starts Verify on its own.
 
-**`CHOPPER_SAVE` without parameters previews A, B and E.** It leaves the files untouched and Klipper running. If a macro uses this command to save, add `MOTOR`. Use `CHOPPER_SAVE MOTOR=AB` for both gantry motors, `MOTOR=E` for the extruder or `MOTOR=ABE` to include all three. For one gantry motor, use `MOTOR=A` or `MOTOR=B`. With `REVIEW`, always include the matching `MOTOR`.
+**`CHOPPER_SAVE` without parameters previews A, B and E** (or every `generic_cartesian` X/Y carriage and `E`). It leaves the files untouched and Klipper running. If a macro uses this command to save, add `MOTOR` on classic kinematics: use `CHOPPER_SAVE MOTOR=AB` for both gantry motors, `MOTOR=E` for the extruder or `MOTOR=ABE` to include all three (for one gantry motor, `MOTOR=A` or `MOTOR=B`). With `REVIEW`, always include the matching `MOTOR` or, on `generic_cartesian`, `CARRIAGE=<name>` (for example `CHOPPER_SAVE CARRIAGE=xc,ylc REVIEW=<code>`; `CHOPPER_SAVE CARRIAGE=<name>` without `REVIEW=` previews and prints the required `REVIEW=` command without editing files, and `MOTOR=E` saves `[extruder]`).
 
 **Without `REVIEW`**, the command selects the latest **registers** for each requested motor when you run it. An interrupted run can leave an older result selected. Check the run names with `DRY_RUN=1` before writing. To save a current from a measurement, include `REVIEW`.
 
@@ -301,7 +309,7 @@ If Save cannot identify a run because its `manifest.json` is missing or damaged,
 
 ## CHOPPER_RESTORE
 
-**`DEFAULTS=1`** resets chopper registers in tuned TMC sections and keeps `run_current`. Use `MOTOR=A`, `B`, `E` or a combination such as `AB`. Without `MOTOR` the command covers all three. On an axis with multiple motors it resets all drivers on that axis. Defaults are `2/3/5/0` for TMC2208/2209, `2/3/5/2` with TPFD 4 for TMC2240/5160, `1/4/0/7` for TMC2130 and `2/4/3/3` for TMC2660.
+**`DEFAULTS=1`** resets chopper registers in tuned TMC sections and keeps `run_current`. Use `MOTOR=A`, `B`, `E` or a combination such as `AB` on classic kinematics; on `generic_cartesian`, use `CARRIAGE=<name>` (such as `CARRIAGE=xc,ylc`) for X/Y carriages, `MOTOR=E` for the extruder, or omit both to reset all tuned X/Y carriages and `E` while leaving Z-axis `[tmcXXXX stepper …]` sections untouched (`WHOLE_FILES=` is disabled on `generic_cartesian`). Without `MOTOR` or `CARRIAGE` the command covers all supported tuned sections. On an axis with multiple motors it resets all drivers on that axis. Defaults are `2/3/5/0` for TMC2208/2209, `2/3/5/2` with TPFD 4 for TMC2240/5160, `1/4/0/7` for TMC2130 and `2/4/3/3` for TMC2660.
 
 **`BACKUP=1`** undoes only the last save. It restores the previous `driver_*` and `run_current` lines and removes any it added. Other lines and `SAVE_CONFIG` calibrations stay in place. If the original values are already back, Klipper keeps running. Repeating Backup never undoes an earlier save.
 
@@ -467,7 +475,7 @@ Request a stop before config writing starts. The reply `stop requested.` cancels
 
 Works right after installation, even before the first measurement. Without `DATASET=`, it checks the directory lock on `~/printer_data/config/chopper-autotune` and reports free bytes and inodes. It reads loaded settings from Moonraker without sending G-code; `URL=` overrides `http://127.0.0.1:7125`. The output shows kinematics, configured TMC drivers, one-option-per-line `[autotune_tmc …]` carry-over blocks and sensor config presence. It prints the `ACCELEROMETER_QUERY CHIP=…` command for each selected sensor so you can verify live readings separately. Before any measurement exists, the command prints `Saved runs: none yet` and exits cleanly.
 
-On `generic_cartesian`, `CHOPPER_STATUS` lists `[tmcXXXX stepper …]` sections and groups recognized carriages, coupled rails, bounds and sensors. When `dual_carriage` status is available, the summary also shows current IDEX modes such as `PRIMARY`, `COPY` or `MIRROR`. Chopper does not move X/Y on these printers or accept `MOTOR=motor_x`. Run `CHOPPER_TUNE DRY_RUN=1` to inspect missing runtime data and motion blockers per group. If the extruder uses a supported TMC driver, preview it without heating via `CHOPPER_EXTRUDER DRY_RUN=1`.
+On `generic_cartesian`, `CHOPPER_STATUS` lists `[tmcXXXX stepper …]` sections and groups recognized carriages, coupled rails, bounds and sensors. When `dual_carriage` status is available, the summary also shows current IDEX modes such as `PRIMARY`, `COPY` or `MIRROR`. Run `CHOPPER_TUNE DRY_RUN=1` to inspect per-group readiness, or pass `CARRIAGE=<name>` (plus `CHIP=<sensor>` on multi-carriage axes) to preview and tune individual X/Y carriages; `MOTOR=A` and `MOTOR=B` are not accepted. If `[extruder]` uses a supported TMC driver, preview it without heating via `CHOPPER_EXTRUDER DRY_RUN=1`.
 
 When saved runs exist or `DATASET=` names a run folder, `CHOPPER_STATUS` shows measurement counts and pace. With `DATASET=`, the command stays offline. Register searches with multiple starts or rechecks have an estimated move count. Once the count reaches that estimate, `CHOPPER_STATUS` stops showing time remaining. Wait for the result in the log.
 

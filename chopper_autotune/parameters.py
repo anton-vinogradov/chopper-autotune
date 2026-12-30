@@ -217,16 +217,23 @@ def check_restore(args):
     undo_all = getattr(args, 'all', False)
     undo_current = getattr(args, 'current', False)
     token = getattr(args, 'review', None)
+    carriage = getattr(args, 'carriage', None)
     if sum((args.defaults, args.backup, undo_all, undo_current)) != 1:
         raise SystemExit('pick one: DEFAULTS=1 (stock chopper registers), BACKUP=1 (last save), '
                          'CURRENT=1 (latest run_current save) or ALL=1 (preview the series)')
     if token is not None and not (undo_all or undo_current or args.backup):
         raise SystemExit('REVIEW requires ALL=1, CURRENT=1 or BACKUP=1')
-    if undo_all and args.motor:
-        raise SystemExit('leave MOTOR out: ALL=1 covers every motor in the series')
-    if undo_current and args.motor:
-        raise SystemExit('leave MOTOR out: CURRENT=1 restores every motor from the latest '
-                         'run_current save')
+    if undo_all and (args.motor or carriage):
+        flag = 'CARRIAGE' if carriage else 'MOTOR'
+        raise SystemExit('leave %s out: ALL=1 covers every motor in the series' % flag)
+    if undo_current and (args.motor or carriage):
+        flag = 'CARRIAGE' if carriage else 'MOTOR'
+        raise SystemExit('leave %s out: CURRENT=1 restores every motor from the latest '
+                         'run_current save' % flag)
+    if args.backup and carriage:
+        raise SystemExit('leave CARRIAGE out: BACKUP=1 puts back the whole last save. '
+                         'To reset only CARRIAGE=%s to Klipper\'s default registers: '
+                         'CHOPPER_RESTORE DEFAULTS=1 CARRIAGE=%s' % (carriage, carriage))
     if args.backup and args.motor:
         raise SystemExit('leave MOTOR out: BACKUP=1 puts back the whole last save, every motor '
                          'in it. To set only %s to Klipper\'s default registers: CHOPPER_RESTORE '

@@ -664,6 +664,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help='with --defaults: the motors to reset, a, b, e (the extruder) or several, '
                          'e.g. ab; default all three. On an axis with two or more motors, a or b '
                          'resets every driver of the axis')
+    rs.add_argument('--carriage', type=_carriage_list, default=None,
+                    help='with --defaults on generic_cartesian: X/Y carriage(s) to reset, '
+                         'e.g. xc or xc,ylc')
     rs.add_argument('--backup', action='store_true',
                     help='undo the last recorded changes to driver_* and run_current. If the '
                          'record is missing, preview whole-file recovery without writing')

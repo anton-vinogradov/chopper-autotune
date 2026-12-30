@@ -335,6 +335,9 @@ def written(path: Path) -> float:
 STANDARD_RUN_RE = re.compile(
     r'([0-9]{8}_[0-9]{6})_(?:(speed|map|demo)_)?([xy])(?:_([2-9]|[1-9][0-9]+))?'
 )
+GENERIC_RUN_RE = re.compile(
+    r'([0-9]{8}_[0-9]{6})_(?:(speed|map|demo)_)?([A-Za-z0-9_.-]+?)(?:_([2-9]|[1-9][0-9]+))?'
+)
 
 
 def standard_run_parts(name: str) -> 'tuple[str, str | None, str, int] | None':
@@ -344,6 +347,17 @@ def standard_run_parts(name: str) -> 'tuple[str, str | None, str, int] | None':
         return None
     prefix, mode, axis, suffix = match.groups()
     return prefix, mode, axis, int(suffix or 1)
+
+
+def generic_run_parts(name: str) -> 'tuple[str, str | None, str, int] | None':
+    """Parse `<YYYYMMDD_HHMMSS>_[speed_|map_|demo_]<carriage_slug>[_<n>=2..]` into its parts."""
+    if STANDARD_RUN_RE.fullmatch(name):
+        return None
+    match = GENERIC_RUN_RE.fullmatch(name)
+    if not match:
+        return None
+    prefix, mode, slug, suffix = match.groups()
+    return prefix, mode, slug, int(suffix or 1)
 
 
 def dataset_name_key(name: str) -> 'tuple[str, int]':

@@ -1553,15 +1553,28 @@ class Front:
 
 
 class FrontMoonraker:
-    """Moonraker in front of a Front: the files API on its printer.cfg (no includes) and
-    the tool's files beside it, G-code to the printer, and a RESTART that builds the
-    printer again from the printer.cfg uploaded, the release's TMC modules reading the
-    saved driver_* lines."""
+    """Moonraker in front of a Front: the files API on its printer.cfg (and any included
+    config files) and the tool's files beside it, G-code to the printer, and a RESTART that
+    builds the printer again from the active config files uploaded."""
 
-    def __init__(self, source: str, printer_cfg: str):
-        self.source, self.files = source, {'printer.cfg': printer_cfg}
-        self.front = Front(source, printer_cfg)
+    def __init__(self, source: str, printer_cfg: str,
+                 extra_files: 'dict[str, str] | None' = None):
+        self.source = source
+        self.files = {'printer.cfg': printer_cfg}
+        if extra_files:
+            self.files.update(extra_files)
+        self.front = Front(source, self._combined_cfg())
         self.uploads, self.restarts = [], 0
+
+    def _combined_cfg(self) -> str:
+        from chopper_autotune import analyze
+        non_backup = [n for n in self.files if not analyze.is_backup(n)
+                      and n != analyze.LAST_SAVE
+                      and not n.startswith('chopper-autotune/originals/')]
+        if non_backup == ['printer.cfg'] and '[include ' not in self.files['printer.cfg']:
+            return self.files['printer.cfg']
+        chunks = analyze.resolve_config_chunks(list(self.files), self.files.__getitem__)
+        return '\n'.join(text for _name, text in chunks if text)
 
     def settings(self) -> dict:
         return self.front.status({'configfile': ['settings']})['configfile']['settings']
@@ -1572,6 +1585,9 @@ class FrontMoonraker:
 
     def dual_carriage_status(self) -> 'dict | None':
         return self.front.status({'dual_carriage': None}).get('dual_carriage')
+
+    def guard_status(self) -> 'dict | None':
+        return self.front.status({'chopper_autotune_guard': None}).get('chopper_autotune_guard')
 
     def accepted_commands(self) -> 'set[str]':
         return set(self.front.status({'gcode': ['commands']})['gcode']['commands'])
@@ -1595,7 +1611,7 @@ class FrontMoonraker:
     def gcode(self, script: str):
         if script.strip() == 'RESTART':
             self.restarts += 1
-            self.front = Front(self.source, self.files['printer.cfg'])
+            self.front = Front(self.source, self._combined_cfg())
             return
         error = self.front.run(script)
         if error is not None:

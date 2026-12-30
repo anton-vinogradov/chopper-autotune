@@ -13,7 +13,8 @@ if __name__ == '__main__':
 
 from chopper_autotune import (__version__, check_host, check_results, repeatability_report,
                               repeats, tmc, verification_report)
-from chopper_autotune.dataset import RESULTS_HOME, standard_run_parts, valid_move, written
+from chopper_autotune.dataset import (RESULTS_HOME, generic_run_parts, standard_run_parts,
+                                      valid_move, written)
 
 
 def tool_version(root=Path(__file__).resolve().parent):
@@ -47,9 +48,54 @@ def latest_runs(directory):
                 candidate = (stamp, prefix, order, path)
                 if key not in latest or candidate > latest[key]:
                     latest[key] = candidate
+                continue
+            gparts = generic_run_parts(path.name)
+            if gparts is not None:
+                prefix, mode, slug, order = gparts
+                group_key = None
+                try:
+                    manifest = check_results.read_manifest(path)
+                except ValueError:
+                    if ((path / 'manifest.json').exists()
+                            or (path / 'measurements.jsonl').exists()):
+                        group_key = 'generic:' + slug
+                else:
+                    if (manifest.get('kinematics') == 'generic_cartesian'
+                            or manifest.get('motion') == 'generic_carriage'
+                            or isinstance(manifest.get('carriage'), str)):
+                        raw_gk = manifest.get('group_key')
+                        group_key = (
+                            raw_gk if isinstance(raw_gk, str) and raw_gk
+                            else ('carriage:' + slug)
+                        )
+                if group_key is None:
+                    continue
+                key = (mode, group_key)
+                try:
+                    stamp = path.lstat().st_mtime if path.is_symlink() else written(path)
+                except OSError:
+                    stamp = path.lstat().st_mtime
+                candidate = (stamp, prefix, order, path)
+                if key not in latest or candidate > latest[key]:
+                    latest[key] = candidate
     except FileNotFoundError:
         return []
     return [path for *_, path in sorted(latest.values())]
+
+
+def _public_reading_label(path: Path) -> str:
+    """Describe a run path on stdout without exposing custom carriage slugs or host paths."""
+    if path.name in ('verification.json', 'repeatability.json'):
+        return path.name
+    if standard_run_parts(path.name) is not None:
+        return 'datasets/' + path.name
+    gparts = generic_run_parts(path.name)
+    if gparts is not None:
+        prefix, mode, _slug, order = gparts
+        mid = (mode + '_') if mode else ''
+        tail = ('_%d' % order) if order > 1 else ''
+        return 'datasets/%s_%s<carriage>%s' % (prefix, mid, tail)
+    return '<dataset>'
 
 
 def show_host(host):
@@ -237,7 +283,7 @@ def main(argv=None):
     if not paths:
         print('No saved runs found. This is normal before the first measurement.')
     for path in paths:
-        print('Reading', path)
+        print('Reading', _public_reading_label(path))
         try:
             runs = read_runs(path, args.repeatability_history)
         except ValueError as exc:

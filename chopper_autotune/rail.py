@@ -16,15 +16,15 @@ from . import review, tmc
 from .groups import KINEMATICS, RUNNING_OPTIONS, STEP_OPTIONS, step_option
 from .collect import (DriverTooHot, ForceMove, GantryUnhomed, Hardware, PrinterBusy,
                       RegistersStuck, RunStopped, Screen, ShortStreamError, ThermalGuard,
-                      _SigtermHold, _is_stop, _log_restore, _motors_free_to_touch, autotune_goal,
-                      capture_stream, check_force_move_xy, confirm_home_registers, driver_of,
-                      exit_spreadcycle, expected_trial_chopper, finalize_thermal_stop, gear_factor,
-                      home_xy, live_chopper, live_stealth, motion_started, motor_label,
-                      rail_steppers, rail_twins, refuse_after_shutdown, refuse_blind_z_hop,
-                      refuse_if_printing, release_gantry, release_gantry_if_idle,
-                      restore_chopper, restore_drivers, run_restore, set_rail_fields,
-                      travel_for, untouched_autotune, validate_generic_stream_window,
-                      xy_driver_sections)
+                      _SigtermHold, _drive_tmc_section, _drive_tmc_stepper, _is_stop, _log_restore,
+                      _motors_free_to_touch, autotune_goal, capture_stream, check_force_move_xy,
+                      confirm_home_registers, driver_of, exit_spreadcycle, expected_trial_chopper,
+                      finalize_thermal_stop, gear_factor, home_xy, live_chopper, live_stealth,
+                      motion_started, motor_label, rail_steppers, rail_twins,
+                      refuse_after_shutdown, refuse_blind_z_hop, refuse_if_printing,
+                      release_gantry, release_gantry_if_idle, restore_chopper, restore_drivers,
+                      run_restore, set_rail_fields, travel_for, untouched_autotune,
+                      validate_generic_stream_window, xy_driver_sections)
 from .parameters import MIN_STEADY_SAMPLES
 from .current import (accel_along, axis_limits, belt_cap, config_limits, free_strokes, live_limits,
                       motion_restores, shaper_freqs, stress_vector, untouched_limits_taken,
@@ -340,9 +340,9 @@ class RailMove:
                       'unlike' % (rail.motor, '; '.join(differ)))
             homing = {
                 drive.stepper: (
-                    self.settings.get(drive.tmc_section)
-                    if drive.tmc_section in self.settings
-                    else self.settings[drive.tmc_section.lower()]
+                    self.settings.get(_drive_tmc_section(drive))
+                    if _drive_tmc_section(drive) in self.settings
+                    else self.settings[_drive_tmc_section(drive).lower()]
                 ).get('home_current')
                 for drive in rail.rail
             }
@@ -361,7 +361,7 @@ class RailMove:
     def describe(self, drive: Hardware) -> str:
         """One driver as the run finds it in the config."""
         from .analyze import shares_enable
-        sec_key = drive.tmc_section or ('tmc%s %s' % (drive.driver.name, drive.stepper))
+        sec_key = _drive_tmc_section(drive)
         section = (
             self.settings.get(sec_key)
             if sec_key in self.settings
@@ -382,9 +382,9 @@ class RailMove:
         """What the drivers of the rail run unlike beside the registers the run sets."""
         sections = {
             drive.stepper: (
-                self.settings.get(drive.tmc_section)
-                if drive.tmc_section in self.settings
-                else self.settings[drive.tmc_section.lower()]
+                self.settings.get(_drive_tmc_section(drive))
+                if _drive_tmc_section(drive) in self.settings
+                else self.settings[_drive_tmc_section(drive).lower()]
             )
             for drive in rail.rail
         }
@@ -743,7 +743,7 @@ class RailMove:
             for drive in self.drives:
                 if drive.stealth:
                     field, force, _ = drive.stealth
-                    kl.gcode(tmc.set_fields_script(drive.tmc_stepper, {field: force}))
+                    kl.gcode(tmc.set_fields_script(_drive_tmc_stepper(drive), {field: force}))
                     drive._dirty = True
             for rail in self.rails:
                 if rail.candidate:
@@ -840,10 +840,10 @@ class RailMove:
         baseline_fields = tmc.baseline_chopper(
             drive.baseline, default=drive.driver.default).fields()
         trial_fields = expected_trial_chopper(drive)
-        live = live_chopper(self.kl, drive.stepper, drive.driver, tmc_stepper=drive.tmc_stepper)
+        live = live_chopper(self.kl, drive.stepper, drive.driver, tmc_stepper=_drive_tmc_stepper(drive))
         if live is None:
             return 'uncertain', 'could not confirm live CHOPCONF on %s' % drive.stepper
-        st = (live_stealth(self.kl, drive.stepper, drive.driver, tmc_stepper=drive.tmc_stepper)
+        st = (live_stealth(self.kl, drive.stepper, drive.driver, tmc_stepper=_drive_tmc_stepper(drive))
               if drive.driver.spreadcycle_switch else False)
         if drive.driver.spreadcycle_switch and st is None and drive.stealth:
             return 'uncertain', 'could not confirm live driver mode on %s' % drive.stepper

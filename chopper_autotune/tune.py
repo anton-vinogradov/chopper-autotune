@@ -488,7 +488,7 @@ def _run_generic_tune_targets(
             previews.append('Other peaks on carriage %s (%s mm/s) — preview check before saving: %s'
                             % (run['carriage'], ', '.join(extra),
                                command_line('verify', **verify_kw)))
-    token = review.publish(lines, changed, unchanged)
+    token = review.publish(lines, changed, unchanged, generic=True)
     instruction = ''
     tail = 'your registers stay'
     if changed:

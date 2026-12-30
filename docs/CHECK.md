@@ -13,7 +13,7 @@ The check reads settings and saved measurements. It sends no G-code, moves no mo
 ## Before the first measurement
 
 - `No saved runs found` is normal on a new setup.
-- Check the kinematics, drivers for `stepper_x` and `stepper_y`, microsteps, interpolation and current. `Accelerometer configured: True` means the configuration mentions a sensor. [Check its mounting and readings separately](../README.md#prerequisites).
+- Check the kinematics, drivers for `stepper_x` and `stepper_y` (or anonymized `generic_x_stepper_1`, `generic_y_stepper_1`, … on `generic_cartesian`, so custom carriage, folder and `[stepper <name>]` identifiers never enter terminal output or `--report` JSON), microsteps, interpolation and current. `Accelerometer configured: True` means the configuration mentions a sensor. [Check its mounting and readings separately](../README.md#prerequisites).
 - `unknown` means the information is unavailable. For `No X/Y settings available`, check Klipper status in Mainsail or Fluidd and local Moonraker access. The script only makes GET requests to `127.0.0.1:7125`. A different port or required authentication can prevent access. Keep authentication enabled. You can still check saved runs.
 
 When you use `--report`, the JSON field `host.warnings` lists codes for these two terminal warnings.

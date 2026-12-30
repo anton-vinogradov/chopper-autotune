@@ -155,7 +155,17 @@ def public_run(run):
         original = check_results._registers(run['original'], driver)
         candidate = check_results._registers(run['candidate'], driver)
         speeds, records = run['speeds'], run['records']
-        if (run['mode'] != 'verify' or run['motor'] not in ('A', 'B') or driver.name == '2660'
+        is_gen = run.get('kinematics') == 'generic_cartesian'
+        if is_gen:
+            axis = run.get('axis')
+            if axis not in ('x', 'y') or not isinstance(run.get('motor'), str):
+                raise ValueError
+            public_motor = 'A' if axis == 'x' else 'B'
+        else:
+            if run['motor'] not in ('A', 'B'):
+                raise ValueError
+            public_motor = run['motor']
+        if (run['mode'] != 'verify' or driver.name == '2660'
                 or original == candidate or driver.has_tpfd != (original.tpfd is not None)
                 or driver.has_tpfd != (candidate.tpfd is not None)
                 or not isinstance(speeds, list) or not 2 <= len(speeds) <= check_results.MAX_SPEEDS
@@ -168,8 +178,12 @@ def public_run(run):
         raise ValueError('Invalid or unreadable verification.json') from None
 
     report = summarize(records, speeds, original, candidate)
-    report.update(mode='verify', motor=run['motor'], driver=driver.name, speeds=speeds,
+    report.update(mode='verify', motor=public_motor, driver=driver.name, speeds=speeds,
                   original=original.fields(), candidate=candidate.fields())
+    if is_gen:
+        report['kinematics'] = 'generic_cartesian'
+        if run.get('group_kind') in check_results.ALLOWED_GENERIC_KINDS:
+            report['group_kind'] = run['group_kind']
     settings = run.get('motor_settings')
     if isinstance(settings, dict):
         report['motor_settings'] = check_host.motor_values(

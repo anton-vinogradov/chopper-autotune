@@ -82,6 +82,14 @@ class Moonraker:
         dc = (result.get('status') or {}).get('dual_carriage')
         return dc if isinstance(dc, dict) else None
 
+    def guard_status(self) -> 'dict | None':
+        try:
+            result = self._request('GET', '/printer/objects/query?chopper_autotune_guard')
+        except MoonrakerError:
+            return None
+        guard = (result.get('status') or {}).get('chopper_autotune_guard')
+        return guard if isinstance(guard, dict) else None
+
     def accepted_commands(self) -> 'set[str] | None':
         """As collect.accepted_commands, through Moonraker."""
         try:

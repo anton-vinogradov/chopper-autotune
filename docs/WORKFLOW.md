@@ -59,7 +59,7 @@ If a config write stops before `RESTART` or disk space runs out while writing `s
 
 ## From the touchscreen — KlipperScreen
 
-With [KlipperScreen](https://github.com/KlipperScreen/KlipperScreen) installed, `install.sh` adds **More → Chopper**. After an update, cancel if Tune, Current or Extruder still offers to save and restart Klipper. Restart KlipperScreen to load the updated panel.
+With [KlipperScreen](https://github.com/KlipperScreen/KlipperScreen) installed, `install.sh` adds **More → Chopper**. After an update, cancel if Tune, Current or Extruder still offers to save and restart Klipper. Restart KlipperScreen to load the updated panel. On `generic_cartesian` printers, the panel displays loaded X/Y and extruder registers, runs **Extruder** / **Save E**, **Restore** and **Stop**, and shows **Last Tune** and **Verify** summaries with the manual console `CHOPPER_SAVE CARRIAGE=… REVIEW=…` command in **Results**, while X/Y motion buttons point to the console `CARRIAGE=` commands ([details](SETUP.md#generic_cartesian-and-idex)).
 
 ### Tune and check before saving
 

@@ -5,7 +5,7 @@ import os
 import re
 from urllib.parse import quote, urlencode
 
-from . import tmc
+from . import groups, tmc
 from .klippy import ACCEL_SECTIONS
 
 UNKNOWN = 'unknown'
@@ -84,7 +84,7 @@ def motor_values(steps, interpolate, run_current):
     }
 
 
-def _motor(stepper, driver, settings, config, status):
+def _motor(stepper, driver, settings, config, status, *, public_name=None):
     section = driver + ' ' + stepper
     loaded = _mapping(settings.get(section))
     steps = _mapping(settings.get(stepper)).get('microsteps')
@@ -114,7 +114,7 @@ def _motor(stepper, driver, settings, config, status):
     comparable = type(interpolate) is bool or any(values[field] != UNKNOWN for field in defaults)
     autotune = 'autotune_tmc ' + stepper in settings
     entry = {
-        'stepper': stepper, 'driver': driver, 'settings': values, 'explicit': explicit,
+        'stepper': public_name or stepper, 'driver': driver, 'settings': values, 'explicit': explicit,
         'autotune_tmc': autotune,
         'different_from_tuner_defaults': differences if comparable else UNKNOWN,
         'status_run_current': _current(_mapping(status.get(section)).get('run_current')),
@@ -136,7 +136,7 @@ def _config_sections(config):
     return sections
 
 
-def _accelerometers(settings, report):
+def _accelerometers(settings, report, *, kinematics=None):
     sensors = [name for name in settings if name.partition(' ')[0] in ACCEL_SECTIONS]
     models = {name.partition(' ')[0] for name in sensors}
     if not isinstance(settings.get('printer'), dict):
@@ -149,7 +149,8 @@ def _accelerometers(settings, report):
 
     chips = [chip.strip() for chip in option('accel_chips').split(',') if chip.strip()]
     # With several Kalico sensors, a leftover accel_chip does not select one.
-    if not option('accel_chip_x') and (
+    # generic_cartesian selects each carriage's sensor explicitly with CHIP=<sensor>.
+    if kinematics != 'generic_cartesian' and not option('accel_chip_x') and (
             len(chips) > 1 or not chips and not option('accel_chip') and len(sensors) > 1):
         report('ambiguous_accelerometer',
                'Several accelerometers. Select the sensor for each motor with '
@@ -177,18 +178,42 @@ def snapshot(warn=None) -> dict:
     settings = _mapping(configfile.get('settings'))
     config = _config_sections(_mapping(configfile.get('config')))
     kinematics = _mapping(settings.get('printer')).get('kinematics')
-    accel, models = _accelerometers(settings, report)
+    accel, models = _accelerometers(settings, report, kinematics=kinematics)
 
-    motors = {}
+    motors = []
     query = {}
-    for stepper in sorted(settings):
-        if not re.fullmatch(r'stepper_[xy](?:[1-9][0-9]?)?', stepper):
-            continue
-        driver = next(('tmc' + model for model in tmc.DRIVERS
-                       if 'tmc' + model + ' ' + stepper in settings), UNKNOWN)
-        motors[stepper] = driver
-        if driver != UNKNOWN:
-            query[driver + ' ' + stepper] = 'run_current'
+    if kinematics == 'generic_cartesian':
+        layout = groups.inspect_kinematics(settings)
+        axis_counts = {'x': 0, 'y': 0}
+        seen_steppers = set()
+        for grp in layout.xy_groups:
+            ax = grp.axes[0] if len(grp.axes) == 1 and grp.axes[0] in ('x', 'y') else None
+            if ax is None:
+                continue
+            for drv in grp.drivers:
+                stepper = drv.stepper_key
+                if stepper in seen_steppers or not re.fullmatch(r'stepper [a-zA-Z0-9_.-]{1,48}', stepper):
+                    continue
+                seen_steppers.add(stepper)
+                axis_counts[ax] += 1
+                pub = 'generic_%s_stepper_%d' % (ax, axis_counts[ax])
+                driver = ('tmc' + drv.driver_model) if (drv.supported_driver and drv.driver_model) else UNKNOWN
+                motors.append((stepper, driver, pub, grp.kind))
+                if driver != UNKNOWN:
+                    query[driver + ' ' + stepper] = 'run_current'
+                if len(motors) >= 16:
+                    break
+            if len(motors) >= 16:
+                break
+    else:
+        for stepper in sorted(settings):
+            if not re.fullmatch(r'stepper_[xy](?:[1-9][0-9]?)?', stepper):
+                continue
+            driver = next(('tmc' + model for model in tmc.DRIVERS
+                           if 'tmc' + model + ' ' + stepper in settings), UNKNOWN)
+            motors.append((stepper, driver, None, None))
+            if driver != UNKNOWN:
+                query[driver + ' ' + stepper] = 'run_current'
     mcus = [name for name in sorted(settings) if re.fullmatch(r'mcu [a-zA-Z0-9_-]{1,32}', name)][:16]
     query.update(dict.fromkeys(mcus, 'mcu_version'))
     if query:
@@ -197,6 +222,12 @@ def snapshot(warn=None) -> dict:
     versions = [_version(_mapping(status.get(name)).get('mcu_version')) for name in ['mcu', *mcus]]
     if kinematics in KINEMATICS and kinematics.endswith('corexz'):
         report('unsupported_corexz', '%s is not supported. The X motors also move Z.' % kinematics)
+    motor_entries = []
+    for stepper, driver, pub, g_kind in motors:
+        entry = _motor(stepper, driver, settings, config, status, public_name=pub)
+        if g_kind in ('single', 'coupled_rail', 'idex_primary', 'idex_dual'):
+            entry['group_kind'] = g_kind
+        motor_entries.append(entry)
     return {
         'os': _os_info(), 'moonraker': moonraker, 'firmware': firmware,
         'mcu_versions': versions,
@@ -204,6 +235,5 @@ def snapshot(warn=None) -> dict:
         'accelerometer_configured': accel,
         'accelerometer_models': models,
         'warnings': warnings,
-        'motors': [_motor(stepper, driver, settings, config, status)
-                   for stepper, driver in motors.items()] or UNKNOWN,
+        'motors': motor_entries or UNKNOWN,
     }
