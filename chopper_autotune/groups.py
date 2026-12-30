@@ -35,6 +35,7 @@ _PREVIEW_BLOCKER = (
 GUARD_COMMANDS = (
     'CHOPPER_GUARD_CHECK',
     'CHOPPER_GUARD_HOME',
+    'CHOPPER_GUARD_ACTIVATE_CARRIAGE',
     'CHOPPER_GUARD_MOVE',
     'CHOPPER_GUARD_CLEAR_XY_HOMING',
 )
@@ -2122,6 +2123,16 @@ def verify_guard_pre_motion(settings: dict, layout: KinematicsLayout,
             'refusing generic_cartesian motion because G28 is not Klipper native homing: %s'
             % (guard.get('g28_reason') or 'G28 overridden')
         )
+    if guard.get('dc_intact') is False:
+        raise GenericCartesianMotionBlocked(
+            'refusing generic_cartesian motion because SET_DUAL_CARRIAGE is overridden: %s'
+            % (guard.get('dc_reason') or 'SET_DUAL_CARRIAGE overridden')
+        )
+    if guard.get('active_transforms'):
+        raise GenericCartesianMotionBlocked(
+            'clear active coordinate transform (%s) before generic_cartesian motion'
+            % ', '.join(str(t) for t in guard['active_transforms'])
+        )
     if guard.get('non_finite'):
         raise GenericCartesianMotionBlocked(
             'non-finite runtime kinematics values reported on generic_cartesian: %s'
@@ -2208,6 +2219,14 @@ def verify_guard_pre_motion(settings: dict, layout: KinematicsLayout,
 
     gm = live_status.get('gcode_move')
     if isinstance(gm, dict):
+        sf = _finite_float(gm.get('speed_factor'))
+        if sf is None or abs(sf - 1.0) > 1e-6:
+            pct = (sf * 100.0) if sf is not None else 0.0
+            raise GenericCartesianMotionBlocked(
+                'reset speed factor to 100%% (M220 S100) before generic_cartesian motion '
+                '(now %.4g%%; Chopper does not overwrite your M220)'
+                % pct
+            )
         origin = gm.get('homing_origin')
         pos = gm.get('position')
         gpos = gm.get('gcode_position')
@@ -2309,8 +2328,9 @@ def resolve_generic_cartesian_targets(
         )
     if is_motor_explicit(args):
         raise GenericCartesianMotionBlocked(
-            'drop MOTOR= on generic_cartesian: select a carriage explicitly with '
-            'CARRIAGE=<name> (preview groups with CHOPPER_TUNE DRY_RUN=1 or CHOPPER_STATUS)'
+            'drop MOTOR= on generic_cartesian: even a single-carriage axis requires explicit '
+            'CARRIAGE=<name> (not MOTOR=A or MOTOR=B); preview groups with '
+            'CHOPPER_TUNE DRY_RUN=1 or CHOPPER_STATUS'
         )
 
     raw_config, live_status = query_generic_runtime_context(kl)
@@ -2446,11 +2466,21 @@ def resolve_generic_cartesian_targets(
             )
         axis_range, peer_name, peer_end = _compute_safe_group_range(settings, layout, grp)
         chip_sec = resolve_generic_sensor(settings, raw_config, grp, explicit_chip)
-        kin_scale = abs(sum(float(val) for _, val in grp.drivers[0].kin_coeffs))
+        driver_scales = [
+            abs(sum(float(val) for _, val in d.kin_coeffs))
+            for d in grp.drivers
+        ]
+        kin_scale = driver_scales[0]
         if not (math.isfinite(kin_scale) and kin_scale > 0.0):
             raise GenericCartesianMotionBlocked(
                 'CARRIAGE=%s has invalid kinematic scale %r on generic_cartesian'
                 % (grp.root_carriage, kin_scale)
+            )
+        if any(not math.isfinite(s) or abs(s - kin_scale) > 1e-9 for s in driver_scales[1:]):
+            raise GenericCartesianMotionBlocked(
+                'CARRIAGE=%s has mismatched kinematic scales %r across coupled drivers on '
+                'generic_cartesian'
+                % (grp.root_carriage, driver_scales)
             )
         targets.append(GenericMotionTarget(
             group=grp,
@@ -2668,24 +2698,59 @@ def format_generic_cartesian_dry_run_lines(
         config_sections: 'Sequence[str] | Mapping[str, Any]' = (),
         *,
         requested_axis: str = 'xy',
-        save_requested: bool = False) -> 'list[str]':
+        motor_explicit: bool = False,
+        save_requested: bool = False,
+        chip_requested: 'str | None' = None) -> 'list[str]':
     """Format the full read-only CHOPPER_TUNE DRY_RUN=1 diagnostic plan on generic_cartesian."""
-    case_map, _conflicts, _has_cfg, _exact = _build_case_map(config_sections)
+    case_map, _conflicts, has_cfg, _exact = _build_case_map(config_sections)
     lines = [
         '=== generic_cartesian preview (read-only: no motion, no G-code) ===',
-        'Select a carriage with CARRIAGE=<name> (plus CHIP=<sensor> on multi-carriage axes) '
-        'to preview or run X/Y motion.',
+        'Select a carriage explicitly with CARRIAGE=<name> (plus CHIP=<sensor> on '
+        'multi-carriage axes) to preview or run X/Y motion; MOTOR=A and MOTOR=B are not '
+        'used on generic_cartesian, even on a single-carriage Y axis.',
     ]
     if requested_axis in ('x', 'y'):
         lines.append(
-            'Note: MOTOR=%s addresses classic stepper_%s and cannot select among '
-            'generic_cartesian carriages without guessing. Showing all groups below.'
-            % (motor_label(requested_axis), requested_axis)
+            'Note: MOTOR=%s is ignored in this overview: MOTOR=%s addresses classic '
+            'stepper_%s, whereas generic_cartesian always requires explicit CARRIAGE=<name> '
+            '(even for an unambiguous single-group axis). Showing all groups below.'
+            % (motor_label(requested_axis), motor_label(requested_axis), requested_axis)
         )
+    elif motor_explicit:
+        lines.append(
+            'Note: MOTOR=AB is ignored in this overview: MOTOR= addresses classic '
+            'stepper_x/stepper_y, whereas generic_cartesian always requires explicit '
+            'CARRIAGE=<name>. Showing all groups below.'
+        )
+    if chip_requested is not None:
+        norm_chip = ' '.join(chip_requested.strip().split())
+        shown_chip = ('"%s"' % chip_requested) if ' ' in chip_requested else chip_requested
+        if not _is_explicit_accel_target(settings, norm_chip):
+            lines.append(
+                'Note: CHIP=%s is ignored without CARRIAGE=<name> (and [%s] is not a '
+                'configured accelerometer section). Pass CARRIAGE=<name> with a valid CHIP= '
+                'to preview one carriage. Showing all groups below.'
+                % (shown_chip, norm_chip)
+            )
+        elif has_cfg and case_map.get(norm_chip.lower(), norm_chip) != norm_chip:
+            exact_chip = case_map[norm_chip.lower()]
+            lines.append(
+                'Note: CHIP=%s is ignored without CARRIAGE=<name> (and its exact section '
+                'case in printer.cfg is [%s]). Pass CARRIAGE=<name> alongside CHIP= to '
+                'preview that carriage. Showing all groups below.'
+                % (shown_chip, exact_chip)
+            )
+        else:
+            lines.append(
+                'Note: CHIP=%s is ignored in this overview because no CARRIAGE=<name> was '
+                'given; pass CARRIAGE=<name> alongside CHIP=%s to preview that carriage. '
+                'Showing all groups below.'
+                % (shown_chip, shown_chip)
+            )
     if save_requested:
         lines.append(
-            'Note: automatic SAVE=1 is disabled on generic_cartesian; review and confirm '
-            'saves manually with CHOPPER_SAVE CARRIAGE=<name> REVIEW=<code>.'
+            'Note: SAVE=1 is ignored: automatic SAVE=1 is disabled on generic_cartesian; '
+            'review and confirm saves manually with CHOPPER_SAVE CARRIAGE=<name> REVIEW=<code>.'
         )
     if not layout.exact_case_known:
         lines.append(

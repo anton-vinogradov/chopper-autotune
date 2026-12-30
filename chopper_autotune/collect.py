@@ -3141,13 +3141,60 @@ def motion_text(manifest: dict) -> str:
 def refuse_other_motion(stored: dict, run: dict):
     """A dataset resumes only on the exact motor or rail it measured, moved the way it moved
     them: mixing two motors into one dataset could save untested registers onto the first."""
+    from . import groups
+
+    is_generic_ds = (
+        stored.get('motion') == 'generic_carriage'
+        or run.get('motion') == 'generic_carriage'
+        or stored.get('group_key') is not None
+        or run.get('group_key') is not None
+    )
+    exc_cls = groups.GenericCartesianMotionBlocked if is_generic_ds else SystemExit
     if (stored.get('group_key') or run.get('group_key')) and stored.get('group_key') != run.get('group_key'):
-        raise SystemExit(
+        raise exc_cls(
             'start a new dataset (no DATASET=): dataset is for %s, this run is for %s; '
             'use SEED_FROM= to start another carriage from that dataset'
             % (stored.get('group_key') or stored.get('axis'),
                run.get('group_key') or run.get('axis'))
         )
+    if (stored.get('kinematics') is not None
+            and run.get('kinematics') is not None
+            and stored['kinematics'] != run['kinematics']):
+        raise exc_cls(
+            'start a new dataset (no DATASET=): dataset used kinematics %s, this run uses %s'
+            % (stored['kinematics'], run['kinematics'])
+        )
+    if (stored.get('accel_chip') is not None
+            and run.get('accel_chip') is not None
+            and stored['accel_chip'] != run['accel_chip']):
+        raise exc_cls(
+            'start a new dataset (no DATASET=): dataset measured with accelerometer %s, '
+            'this run selected %s'
+            % (stored['accel_chip'], run['accel_chip'])
+        )
+    if is_generic_ds:
+        for gkey in (
+            'motion',
+            'group_key',
+            'carriage',
+            'carriages',
+            'peer_carriages',
+            'group_kind',
+            'steppers',
+            'tmc_sections',
+            'tmc_steppers',
+            'kin_coeffs',
+            'vector',
+            'axis_safe_range',
+            'accel_chip',
+            'kinematics',
+        ):
+            if stored.get(gkey) != run.get(gkey):
+                raise groups.GenericCartesianMotionBlocked(
+                    'start a new dataset (no DATASET=): dataset %s (%r) does not match '
+                    'current generic_cartesian binding (%r)'
+                    % (gkey, stored.get(gkey), run.get(gkey))
+                )
     if 'stepper' in stored and 'stepper' in run:
         if (stored.get('motion'), measured_steppers(stored)) != (run.get('motion'), measured_steppers(run)):
             hint = ('; use SEED_FROM= to start another motor from that dataset'
@@ -3505,15 +3552,27 @@ def run_collect(args) -> int:
             generic_plan = groups.resolve_generic_cartesian_targets(
                 kl, loaded_settings, args, command='collect', allow_multiple=False
             )
-        if not args.dry_run:
-            from .review import invalidate
-            invalidate()
-            invalidated_review = True
-        code, root = (
-            collect(kl, args, settings=loaded_settings, generic_plan=generic_plan)
-            if generic_plan is not None
-            else collect(kl, args, settings=loaded_settings)
-        )
+
+            def _invalidate_generic():
+                nonlocal invalidated_review
+                if not args.dry_run and not invalidated_review:
+                    from .review import invalidate
+                    invalidate()
+                    invalidated_review = True
+
+            code, root = collect(
+                kl,
+                args,
+                settings=loaded_settings,
+                generic_plan=generic_plan,
+                on_before_mutate=_invalidate_generic,
+            )
+        else:
+            if not args.dry_run:
+                from .review import invalidate
+                invalidate()
+                invalidated_review = True
+            code, root = collect(kl, args, settings=loaded_settings)
         if root and not code:
             what_next(kl, Dataset.open(root), Moonraker(args.url))
         completed = bool(root) and code == 0
@@ -3641,7 +3700,8 @@ def extra_moves_on_resume(ds: Dataset, args, plan, done: set, space: tmc.Space,
 
 def collect(kl: Klippy, args, popup: bool = True, *,
             settings: 'dict | None' = None,
-            generic_plan=None) -> 'tuple[int, str | None]':
+            generic_plan=None,
+            on_before_mutate=None) -> 'tuple[int, str | None]':
     from . import groups
     parameters.check_collect(args)
     args.source = 'csv' if args.csv else 'stream'
@@ -3744,26 +3804,41 @@ def collect(kl: Klippy, args, popup: bool = True, *,
             measure_time=args.measure_time),
     ]
     if args.dataset and (Path(args.dataset) / 'manifest.json').exists():
-        early_saved = Dataset.open(args.dataset).manifest()
+        early_ds = Dataset.open(args.dataset)
+        early_saved = early_ds.manifest()
         if early_saved.get('mode') in NON_TUNING_MODES:
             raise SystemExit('refusing to resume a scan or demo as a register search. '
                              'Please start a new dataset without DATASET=')
-        refuse_other_motion(
+        early_run = {
+            'group_key': hw.group_key if hw.carriage else None,
+            'axis': args.axis,
+            'driver': hw.driver.name,
+            'stepper': hw.stepper,
+            'accel_chip': hw.accel_chip,
+            'kinematics': hw.kinematics,
+            'baseline_registers': hw.baseline,
+            **space.manifest_fields(),
+            **motion.manifest_fields(),
+        }
+        check_resume(
             early_saved,
-            {
-                'group_key': hw.group_key if hw.carriage else None,
-                'axis': args.axis,
-                'driver': hw.driver.name,
-                'stepper': hw.stepper,
-                **motion.manifest_fields(),
-            },
+            speeds,
+            accel,
+            args.measure_time,
+            autotune_tag(hw.driver.name, hw.autotune),
+            early_run,
+            has_moves=bool(early_ds.moves()),
         )
+        check_motor_settings(early_saved, settings)
+        check_dataset_tpfd_records(early_ds, space, hw.driver)
     if args.dry_run:
         require_storage(storage_targets, dry_run=True, prior_motion=prior_motion)
         return 0, None
     if not confirmed(args):
         return 1, None
     require_storage(storage_targets, prior_motion=prior_motion)
+    if callable(on_before_mutate):
+        on_before_mutate()
 
     refuse_if_printing(kl)
     refuse_live_changes(kl, hw)

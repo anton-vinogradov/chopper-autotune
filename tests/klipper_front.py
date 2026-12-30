@@ -968,7 +968,7 @@ class Front:
         if fault.get('flatline'):
             return [[start + i / SAMPLE_HZ, 0., 0., 980.] for i in range(count)]
         if fault.get('non_finite'):
-            return [[start + i / SAMPLE_HZ, float('nan') if i == 0 else 0., 0., 980.]
+            return [[start + i / SAMPLE_HZ, float('nan') if i % 16 == 0 else 0., 0., 980.]
                     for i in range(count)]
         out = []
         moves = [(move['window'], self.vibration(move)) for move in self.moves

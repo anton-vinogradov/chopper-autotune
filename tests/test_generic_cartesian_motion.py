@@ -220,9 +220,11 @@ def test_find_speed_and_collect_on_xc_wc_and_coupled_ylc_preserve_addressing_and
         'MIN_SPEED=50', 'MAX_SPEED=70', 'STEP=10', 'MEASURE_TIME=0.45', 'YES=1',
     ]) == 0
     out_scan = capsys.readouterr().out
-    assert 'IDEX axis X carriage xc: Klipper-tracked post-G28 coordinate -52.000 mm (via PRIMARY switch, no G1)' in out_scan
-    assert 'IDEX axis X carriage wc: Klipper-tracked post-G28 coordinate 352.000 mm (via PRIMARY switch, no G1)' in out_scan
+    assert 'IDEX axis X carriage xc: Klipper-tracked post-G28 coordinate -52.000 mm (via guarded PRIMARY switch, no G1)' in out_scan
+    assert 'IDEX axis X carriage wc: Klipper-tracked post-G28 coordinate 352.000 mm (via guarded PRIMARY switch, no G1)' in out_scan
     assert 'CHIP="adxl345 Tool0"' in out_scan
+    assert not any('SET_DUAL_CARRIAGE' in script for script in mk.front.scripts)
+    assert any('CHOPPER_GUARD_ACTIVATE_CARRIAGE' in script for script in mk.front.scripts)
 
     # Verify zero raw G1 moves were sent — every toolhead move ran via CHOPPER_GUARD_MOVE on X only.
     assert not any(
@@ -648,3 +650,374 @@ def test_long_custom_carriage_names_fit_16_column_lcd_display(tmp_path, monkeypa
         'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2:3', 'TPFD=4',
     ]) == 0
     capsys.readouterr()
+
+
+def test_collect_preserves_g91_relative_mode_and_modal_feedrate_on_success_and_error(
+        tmp_path, monkeypatch, capsys):
+    source = _require_master_source()
+    monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0.0)
+    home = tmp_path / 'chopper-autotune'
+    _bind_results_home(monkeypatch, home)
+
+    mk = klipper_front.FrontMoonraker(source, _vostok9_single_sensor_guard_cfg())
+    mk.front.mount_sensor('adxl345', ('xc', 'ylc'))
+    assert mk.front.run('G28 Z\nG1 Z20 F500\nM204 S3200\nG91\nM400') is None
+    _bind_front(monkeypatch, mk)
+
+    # 1. Normal completion restores G91, modal F500, and M204 S3200.
+    assert cli.main([
+        'collect', 'CARRIAGE=ylc', 'CHIP=adxl345',
+        'SPEED=60', 'SEARCH=grid', 'TBL=2', 'TOFF=4', 'HSTRT=5', 'HEND=3',
+        'VALIDATE=0', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+    ]) == 0
+    capsys.readouterr()
+
+    gm_after = mk.front.status({
+        'gcode_move': ['absolute_coordinates', 'speed'],
+        'toolhead': ['max_accel', 'position'],
+    })
+    assert gm_after['gcode_move']['absolute_coordinates'] is False
+    assert gm_after['gcode_move']['speed'] == pytest.approx(500.0)
+    assert gm_after['toolhead']['max_accel'] == pytest.approx(3200.0)
+
+    # Next relative move without F uses G91 and modal F500 (500/60 = 8.3333 mm/s).
+    before_n = len(mk.front.head_moves)
+    assert mk.front.run('G1 Z-2\nM400') is None
+    rel_move = mk.front.head_moves[before_n]
+    assert rel_move['end'][2] == pytest.approx(18.0)
+    assert rel_move['speed'] == pytest.approx(500.0 / 60.0, rel=1e-4)
+
+    # 2. Error exit during prepare/probe also restores G91, modal F500, and M204 S3200.
+    mk.front.inject_sensor_fault('adxl345', flatline=True)
+    with pytest.raises(SystemExit, match='flatlined'):
+        cli.main([
+            'collect', 'CARRIAGE=ylc', 'CHIP=adxl345',
+            'SPEED=60', 'SEARCH=grid', 'TBL=2', 'TOFF=4', 'HSTRT=5', 'HEND=3',
+            'VALIDATE=0', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+        ])
+    capsys.readouterr()
+
+    gm_err = mk.front.status({
+        'gcode_move': ['absolute_coordinates', 'speed'],
+        'toolhead': ['max_accel', 'position'],
+    })
+    assert gm_err['gcode_move']['absolute_coordinates'] is False
+    assert gm_err['gcode_move']['speed'] == pytest.approx(500.0)
+    assert gm_err['toolhead']['max_accel'] == pytest.approx(3200.0)
+    before_err_n = len(mk.front.head_moves)
+    assert mk.front.run('G1 Z-1\nM400') is None
+    assert mk.front.head_moves[before_err_n]['end'][2] == pytest.approx(17.0)
+    assert mk.front.head_moves[before_err_n]['speed'] == pytest.approx(500.0 / 60.0, rel=1e-4)
+
+
+def test_hijacked_set_dual_carriage_macro_is_refused_before_homing_and_never_executes(
+        tmp_path, monkeypatch):
+    source = _require_master_source()
+    monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0.0)
+    seeded_home = tmp_path / 'seeded-home'
+    before = _seed_results_home(seeded_home)
+    _bind_results_home(monkeypatch, seeded_home)
+
+    hijack_cfg = (
+        _vostok9_two_sensors_guard_cfg()
+        + '\n[gcode_macro SET_DUAL_CARRIAGE]\n'
+        'rename_existing: _ORIG_DC\n'
+        'gcode:\n'
+        '  G1 Z10 F1800\n'
+        '  _ORIG_DC {rawparams}\n'
+    )
+    mk = klipper_front.FrontMoonraker(source, hijack_cfg)
+    mk.front.mount_sensor('adxl345 Tool0', ('xc', 'ylc'))
+    assert mk.front.run('G28 Z\nG1 Z20 F600\nM400') is None
+    mk.front.scripts.clear()
+    mk.front.head_moves.clear()
+    mk.front.homings.clear()
+    _bind_front(monkeypatch, mk)
+
+    for argv in (
+        [
+            'collect', 'CARRIAGE=ylc', 'CHIP=adxl345 Tool0',
+            'SPEED=60', 'SEARCH=grid', 'TBL=2', 'TOFF=4', 'HSTRT=5', 'HEND=3',
+            'VALIDATE=0', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+        ],
+        [
+            'find-speed', 'CARRIAGE=xc', 'CHIP=adxl345 Tool0',
+            'MIN_SPEED=50', 'MAX_SPEED=60', 'STEP=10', 'MEASURE_TIME=0.45', 'YES=1',
+        ],
+    ):
+        with pytest.raises(SystemExit, match='SET_DUAL_CARRIAGE'):
+            cli.main(argv)
+
+    assert mk.front.scripts == []
+    assert mk.front.head_moves == []
+    assert mk.front.homings == []
+    assert mk.front.status({'toolhead': ['position']})['toolhead']['position'][2] == pytest.approx(20.0)
+    assert _snapshot_tree(seeded_home) == before
+
+
+def test_holding_loss_right_before_closing_guard_home_aborts_without_g28_and_returns_nonzero(
+        tmp_path, monkeypatch):
+    source = _require_master_source()
+    monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0.0)
+    home = tmp_path / 'chopper-autotune'
+    _seed_results_home(home)
+    _bind_results_home(monkeypatch, home)
+
+    mk = klipper_front.FrontMoonraker(source, _vostok9_single_sensor_guard_cfg())
+    mk.front.mount_sensor('adxl345', ('xc', 'ylc'))
+    assert mk.front.run('G28 Z\nG1 Z20 F600\nM400') is None
+    mk.front.homings.clear()
+    _bind_front(monkeypatch, mk)
+
+    orig_run = mk.front.run
+    home_calls = {'count': 0}
+
+    def intercept_second_guard_home(script):
+        if 'CHOPPER_GUARD_HOME' in script:
+            home_calls['count'] += 1
+            if home_calls['count'] == 2:
+                orig_run(
+                    'SET_STEPPER_ENABLE STEPPER="stepper motor_w" ENABLE=0\n'
+                    'SET_STEPPER_ENABLE STEPPER="stepper motor_w" ENABLE=1'
+                )
+        return orig_run(script)
+
+    monkeypatch.setattr(mk.front, 'run', intercept_second_guard_home)
+
+    with pytest.raises(collect.GantryUnhomed, match='continuous holding lost'):
+        cli.main([
+            'collect', 'CARRIAGE=ylc', 'CHIP=adxl345',
+            'SPEED=60', 'SEARCH=grid', 'TBL=2', 'TOFF=4', 'HSTRT=5', 'HEND=3',
+            'VALIDATE=0', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+        ])
+
+    assert home_calls['count'] == 2
+    # Only the initial G28 XY ran; the closing G28 was blocked inside CHOPPER_GUARD_HOME!
+    assert len(mk.front.homings) == 1
+    assert not (home / 'review.json').exists()
+    assert mk.front.status({'toolhead': ['homed_axes']})['toolhead']['homed_axes'] == 'z'
+
+
+def test_scaled_carriage_kinematics_enforce_motor_speed_caps_and_head_accel_limits_in_trapq(
+        tmp_path, monkeypatch, capsys):
+    source = _require_master_source()
+    monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0.0)
+    home = tmp_path / 'chopper-autotune'
+    _bind_results_home(monkeypatch, home)
+
+    # 1. carriages: 0.5*xc with max_velocity=100 caps motor speed at 50 mm/s.
+    half_cfg = _edit_cfg(
+        _vostok9_single_sensor_guard_cfg(),
+        updates={
+            'printer': {'max_velocity': '100', 'max_accel': '10000'},
+            'stepper motor_x': {'carriages': '0.5*xc'},
+        },
+    )
+    mk_half = klipper_front.FrontMoonraker(source, half_cfg)
+    mk_half.front.mount_sensor('adxl345', ('xc', 'ylc'))
+    _bind_front(monkeypatch, mk_half)
+
+    for argv in (
+        [
+            'collect', 'CARRIAGE=xc', 'CHIP=adxl345',
+            'SPEED=60', 'SEARCH=grid', 'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2',
+            'VALIDATE=0', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+        ],
+        ['find-speed', 'CARRIAGE=xc', 'CHIP=adxl345', 'YES=1'],
+        ['tune', 'CARRIAGE=xc', 'CHIP=adxl345'],
+    ):
+        with pytest.raises(SystemExit, match='max_velocity.*50'):
+            cli.main(argv)
+    assert mk_half.front.scripts == []
+
+    # Valid SPEED=40 (head 80 mm/s <= 100) and Find Speed 20..40 match trapq motor speeds.
+    assert cli.main([
+        'find-speed', 'CARRIAGE=xc', 'CHIP=adxl345',
+        'MIN_SPEED=20', 'MAX_SPEED=40', 'STEP=20', 'MEASURE_TIME=0.45', 'YES=1',
+    ]) == 0
+    assert cli.main([
+        'tune', 'CARRIAGE=xc', 'CHIP=adxl345', 'SPEED=40',
+        'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2:3', 'TPFD=4',
+    ]) == 0
+    capsys.readouterr()
+    assert all(m['speed'] <= 100.0 + 1e-6 for m in mk_half.front.head_moves)
+    assert all(m['accel'] <= 10000.0 + 1e-6 for m in mk_half.front.head_moves)
+    assert any(
+        abs(m['stepper_speeds']['stepper motor_x'] - 40.0) < 1e-3
+        and abs(m['speed'] - 80.0) < 1e-3
+        for m in mk_half.front.head_moves
+    )
+
+    # 2. carriages: 2*xc with max_velocity=100 allows motor SPEED=120 (head 60 mm/s <= 100).
+    double_cfg = _edit_cfg(
+        _vostok9_single_sensor_guard_cfg(),
+        updates={
+            'printer': {'max_velocity': '100', 'max_accel': '10000'},
+            'stepper motor_x': {'carriages': '2*xc'},
+        },
+    )
+    mk_dbl = klipper_front.FrontMoonraker(source, double_cfg)
+    mk_dbl.front.mount_sensor('adxl345', ('xc', 'ylc'))
+    _bind_front(monkeypatch, mk_dbl)
+    assert cli.main([
+        'collect', 'CARRIAGE=xc', 'CHIP=adxl345',
+        'SPEED=120', 'SEARCH=grid', 'TBL=2', 'TOFF=4', 'HSTRT=5', 'HEND=3',
+        'VALIDATE=0', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+    ]) == 0
+    capsys.readouterr()
+    assert all(m['speed'] <= 100.0 + 1e-6 for m in mk_dbl.front.head_moves)
+    assert any(
+        abs(m['stepper_speeds']['stepper motor_x'] - 120.0) < 1e-3
+        and abs(m['speed'] - 60.0) < 1e-3
+        for m in mk_dbl.front.head_moves
+    )
+
+    # 3. carriages: 0.05*xc, max_velocity=500, max_accel=10000, SPEED=15:
+    # M204 never exceeds configured max_accel (10000), probe succeeds, and trapq motor speed is 15.0.
+    fine_cfg = _edit_cfg(
+        _vostok9_single_sensor_guard_cfg(),
+        updates={
+            'printer': {'max_velocity': '500', 'max_accel': '10000'},
+            'stepper motor_x': {'carriages': '0.05*xc'},
+        },
+    )
+    mk_fine = klipper_front.FrontMoonraker(source, fine_cfg)
+    mk_fine.front.mount_sensor('adxl345', ('xc', 'ylc'))
+    _bind_front(monkeypatch, mk_fine)
+
+    with pytest.raises(SystemExit, match='ACCEL=.*max_accel'):
+        cli.main([
+            'collect', 'CARRIAGE=xc', 'CHIP=adxl345',
+            'SPEED=15', 'ACCEL=1000', 'SEARCH=grid', 'TBL=2', 'TOFF=4', 'HSTRT=5', 'HEND=3',
+            'VALIDATE=0', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+        ])
+    assert mk_fine.front.scripts == []
+
+    assert cli.main([
+        'collect', 'CARRIAGE=xc', 'CHIP=adxl345',
+        'SPEED=15', 'SEARCH=grid', 'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2',
+        'VALIDATE=0', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+    ]) == 0
+    capsys.readouterr()
+    assert all(m['accel'] <= 10000.0 + 1e-6 for m in mk_fine.front.head_moves)
+    assert all(m['speed'] <= 500.0 + 1e-6 for m in mk_fine.front.head_moves)
+    assert any(
+        abs(m['stepper_speeds']['stepper motor_x'] - 15.0) < 1e-3
+        and abs(m['speed'] - 300.0) < 1e-3
+        for m in mk_fine.front.head_moves
+    )
+
+
+def test_dataset_resume_refuses_different_chip_or_kinematic_scale_before_gcode_or_file_edits(
+        tmp_path, monkeypatch, capsys):
+    source = _require_master_source()
+    monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0.0)
+    monkeypatch.delenv('CHOPPER_SYNC', raising=False)
+    home = tmp_path / 'chopper-autotune'
+    _bind_results_home(monkeypatch, home)
+
+    mk = klipper_front.FrontMoonraker(source, _vostok9_two_sensors_guard_cfg())
+    mk.front.mount_sensor('adxl345 Tool0', ('xc', 'ylc'))
+    mk.front.mount_sensor('adxl345 Tool1', ('wc',), crosstalk=0.25)
+    _bind_front(monkeypatch, mk)
+
+    ds_collect = home / 'datasets' / 'manual_xc_collect'
+    ds_scan = home / 'datasets' / 'manual_xc_scan'
+    assert cli.main([
+        'collect', 'CARRIAGE=xc', 'CHIP=adxl345 Tool0', f'DATASET={ds_collect}',
+        'SPEED=60', 'SEARCH=grid', 'TBL=2', 'TOFF=3', 'HSTRT=5', 'HEND=2',
+        'VALIDATE=0', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+    ]) == 0
+    assert cli.main([
+        'find-speed', 'CARRIAGE=xc', 'CHIP=adxl345 Tool0', f'DATASET={ds_scan}',
+        'MIN_SPEED=50', 'MAX_SPEED=60', 'STEP=10', 'MEASURE_TIME=0.45', 'YES=1',
+    ]) == 0
+    capsys.readouterr()
+
+    # Seed an extruder review and snapshot all files before attempting invalid resumes.
+    (home / 'review.json').write_text(
+        json.dumps({'id': '0123456789abcdef', 'kind': 'extruder', 'lines': ['Extruder tuned']}),
+        encoding='utf-8',
+    )
+    snap_before = _snapshot_tree(home)
+    mk.front.scripts.clear()
+
+    # 1. Different CHIP= on same CARRIAGE=xc is refused before G-code or file changes.
+    for argv in (
+        [
+            'collect', 'CARRIAGE=xc', 'CHIP=adxl345 Tool1', f'DATASET={ds_collect}',
+            'SPEED=60', 'SEARCH=grid', 'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2',
+            'VALIDATE=0', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+        ],
+        [
+            'find-speed', 'CARRIAGE=xc', 'CHIP=adxl345 Tool1', f'DATASET={ds_scan}',
+            'MIN_SPEED=50', 'MAX_SPEED=60', 'STEP=10', 'MEASURE_TIME=0.45', 'YES=1',
+        ],
+    ):
+        with pytest.raises(SystemExit, match='adxl345 Tool0.*adxl345 Tool1'):
+            cli.main(argv)
+    assert mk.front.scripts == []
+    assert _snapshot_tree(home) == snap_before
+
+    # 2. Changed kinematic binding (0.5*xc under the same carriage:xc key) is refused too.
+    scaled_cfg = _edit_cfg(
+        _vostok9_two_sensors_guard_cfg(),
+        updates={'stepper motor_x': {'carriages': '0.5*xc'}},
+    )
+    mk_scaled = klipper_front.FrontMoonraker(source, scaled_cfg)
+    mk_scaled.front.mount_sensor('adxl345 Tool0', ('xc', 'ylc'))
+    _bind_front(monkeypatch, mk_scaled)
+    for argv in (
+        [
+            'collect', 'CARRIAGE=xc', 'CHIP=adxl345 Tool0', f'DATASET={ds_collect}',
+            'SPEED=60', 'SEARCH=grid', 'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2',
+            'VALIDATE=0', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+        ],
+        [
+            'find-speed', 'CARRIAGE=xc', 'CHIP=adxl345 Tool0', f'DATASET={ds_scan}',
+            'MIN_SPEED=50', 'MAX_SPEED=60', 'STEP=10', 'MEASURE_TIME=0.45', 'YES=1',
+        ],
+    ):
+        with pytest.raises(SystemExit, match='kin_coeffs|vector|start a new dataset'):
+            cli.main(argv)
+    assert mk_scaled.front.scripts == []
+    assert _snapshot_tree(home) == snap_before
+
+
+def test_m220_speed_factor_refuses_pre_motion_preserving_m220_and_review_and_dry_run_explains_ignored_flags(
+        tmp_path, monkeypatch, capsys):
+    source = _require_master_source()
+    seeded_home = tmp_path / 'seeded-home'
+    before = _seed_results_home(seeded_home)
+    _bind_results_home(monkeypatch, seeded_home)
+
+    mk = klipper_front.FrontMoonraker(source, _vostok9_two_sensors_guard_cfg())
+    assert mk.front.run('M220 S80') is None
+    mk.front.scripts.clear()
+    _bind_front(monkeypatch, mk)
+
+    with pytest.raises(SystemExit, match='M220 S100'):
+        cli.main(['tune', 'CARRIAGE=xc', 'CHIP=adxl345 Tool0', 'SPEED=60'])
+
+    assert mk.front.scripts == []
+    assert mk.front.homings == []
+    assert mk.front.status({'gcode_move': ['speed_factor']})['gcode_move']['speed_factor'] == pytest.approx(0.8)
+    assert _snapshot_tree(seeded_home) == before
+
+    # CHOPPER_TUNE DRY_RUN=1 without CARRIAGE= keeps the full overview while explaining
+    # why CHIP=, MOTOR= (including MOTOR=AB and single-group MOTOR=B), and SAVE=1 are ignored.
+    assert cli.main([
+        'tune', 'DRY_RUN=1', 'MOTOR=AB', 'CHIP=adxl345 Tool0', 'SAVE=1',
+    ]) == 0
+    out_ab = capsys.readouterr().out
+    assert '=== generic_cartesian preview' in out_ab
+    assert 'MOTOR=AB' in out_ab
+    assert 'CHIP="adxl345 Tool0"' in out_ab or 'adxl345 Tool0' in out_ab
+    assert 'SAVE=1' in out_ab
+
+    assert cli.main(['tune', 'DRY_RUN=1', 'MOTOR=B']) == 0
+    out_b = capsys.readouterr().out
+    assert 'MOTOR=B' in out_b
+    assert 'CARRIAGE=' in out_b
+    assert mk.front.scripts == []
+    assert _snapshot_tree(seeded_home) == before

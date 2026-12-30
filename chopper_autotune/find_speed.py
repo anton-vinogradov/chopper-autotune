@@ -201,6 +201,7 @@ def run_find_speed(args) -> int:
     from . import groups
     completed = False
     blocked_kinematics = False
+    args._scan_mutated = False
     kl = Klippy(find_socket(args.socket)).connect()
     try:
         code, peak, loudest = scan(kl, args)
@@ -227,7 +228,8 @@ def run_find_speed(args) -> int:
         from . import summary
         kl_cfg = summary.kl_settings(kl)
         kl.close()
-        if not args.dry_run and not blocked_kinematics:
+        if not args.dry_run and not blocked_kinematics and (
+                completed or getattr(args, '_scan_mutated', False)):
             summary.refresh_safely(kl_cfg, settings_source='live',
                                    only_if_home_exists=not completed)
 
@@ -421,6 +423,7 @@ def scan(kl: Klippy, args, popup: bool = True, *,
     if not args.dataset and (root / 'manifest.json').exists():
         raise SystemExit('a scan already exists here. Retry in a new dataset')
     try:
+        args._scan_mutated = True
         ds = Dataset.create(root, dict(manifest, klippy_socket=kl.path))
         ds._mandatory_reserve_bytes = max(ds._mandatory_reserve_bytes,
                                           HTML_REPORT_BYTES + STATE_RESERVE_BYTES)

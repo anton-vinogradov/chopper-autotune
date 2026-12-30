@@ -10,6 +10,7 @@ VALID_AXES = ('x', 'y')
 GUARD_COMMANDS = (
     'CHOPPER_GUARD_CHECK',
     'CHOPPER_GUARD_HOME',
+    'CHOPPER_GUARD_ACTIVATE_CARRIAGE',
     'CHOPPER_GUARD_MOVE',
     'CHOPPER_GUARD_CLEAR_XY_HOMING',
 )
@@ -30,6 +31,12 @@ HOME_ALLOWED_PARAMS = frozenset({
     'TOKEN',
     'AXES',
     'EXPECTED',
+    'REQUIRE_HOLDING',
+})
+ACTIVATE_ALLOWED_PARAMS = frozenset({
+    'TOKEN',
+    'EXPECTED',
+    'CARRIAGE',
 })
 MOVE_ALLOWED_PARAMS = frozenset({
     'TOKEN',
@@ -88,6 +95,18 @@ class ChopperAutotuneGuard:
         self._trusted_holding = set()
         self._lost_holding = set()
         self._watched_enable_lines = set()
+        self._configured_max_velocity = None
+        self._configured_max_accel = None
+        try:
+            psec = config.getsection('printer')
+            mv = psec.getfloat('max_velocity', None)
+            ma = psec.getfloat('max_accel', None)
+            if _is_finite_number(mv) and mv > 0.:
+                self._configured_max_velocity = float(mv)
+            if _is_finite_number(ma) and ma > 0.:
+                self._configured_max_accel = float(ma)
+        except Exception:
+            pass
         registrations = (
             (
                 'CHOPPER_GUARD_CHECK',
@@ -98,6 +117,11 @@ class ChopperAutotuneGuard:
                 'CHOPPER_GUARD_HOME',
                 self.cmd_CHOPPER_GUARD_HOME,
                 'Verify live generic_cartesian coefficients around G28 homing',
+            ),
+            (
+                'CHOPPER_GUARD_ACTIVATE_CARRIAGE',
+                self.cmd_CHOPPER_GUARD_ACTIVATE_CARRIAGE,
+                'Activate an IDEX dual_carriage rail in PRIMARY mode without executing macros or G1',
             ),
             (
                 'CHOPPER_GUARD_MOVE',
@@ -289,6 +313,85 @@ class ChopperAutotuneGuard:
             return False, None, 'active G28 handler was replaced'
         return True, expected_g28, ''
 
+    @staticmethod
+    def _handler_matches(registered, expected):
+        if registered == expected:
+            return True
+        for cell in getattr(registered, '__closure__', None) or ():
+            try:
+                if cell.cell_contents == expected:
+                    return True
+            except ValueError:
+                continue
+        return False
+
+    def _dual_carriage_integrity(self, kin):
+        for name, _obj in self.printer.lookup_objects():
+            if not isinstance(name, str):
+                continue
+            low = ' '.join(name.strip().lower().split())
+            if low == 'gcode_macro set_dual_carriage':
+                return False, 'SET_DUAL_CARRIAGE is overridden by [%s]' % (name,)
+        dc_mod = getattr(kin, 'dc_module', None) if kin is not None else None
+        if dc_mod is None:
+            return True, ''
+        expected_dc = getattr(dc_mod, 'cmd_SET_DUAL_CARRIAGE', None)
+        if not callable(expected_dc):
+            return False, 'Klipper dual_carriage cmd_SET_DUAL_CARRIAGE is unavailable'
+        ready_map = getattr(self.gcode, 'ready_gcode_handlers', None)
+        if (isinstance(ready_map, dict)
+                and not self._handler_matches(ready_map.get('SET_DUAL_CARRIAGE'), expected_dc)):
+            return False, 'SET_DUAL_CARRIAGE handler in ready_gcode_handlers was replaced'
+        active_map = getattr(self.gcode, 'gcode_handlers', None)
+        if (isinstance(active_map, dict) and active_map
+                and getattr(self.gcode, 'is_printer_ready', True)
+                and not self._handler_matches(active_map.get('SET_DUAL_CARRIAGE'), expected_dc)):
+            return False, 'active SET_DUAL_CARRIAGE handler was replaced'
+        return True, ''
+
+    def _active_blocking_transforms(self, toolhead):
+        problems = []
+        bt = self.printer.lookup_object('bed_tilt', None)
+        if bt is not None:
+            for attr in ('x_adjust', 'y_adjust', 'z_adjust'):
+                raw_v = getattr(bt, attr, 0.0)
+                v = 0.0 if raw_v is None else raw_v
+                if not _is_finite_number(v) or abs(float(v)) > 1e-12:
+                    problems.append('bed_tilt')
+                    break
+        sk = self.printer.lookup_object('skew_correction', None)
+        if sk is not None:
+            has_skew = getattr(sk, 'skew', None) is not None
+            for attr in ('xy_factor', 'xz_factor', 'yz_factor'):
+                raw_f = getattr(sk, attr, 0.0)
+                f = 0.0 if raw_f is None else raw_f
+                if not _is_finite_number(f) or abs(float(f)) > 1e-12:
+                    has_skew = True
+            if has_skew:
+                problems.append('skew_correction')
+        gm = self.printer.lookup_object('gcode_move', None)
+        bm = self.printer.lookup_object('bed_mesh', None)
+        if gm is not None and toolhead is not None:
+            seen = set()
+            cur = getattr(gm, 'move_transform', None)
+            while cur is not None and cur is not toolhead:
+                if id(cur) in seen:
+                    problems.append('cyclic_move_transform')
+                    break
+                seen.add(id(cur))
+                cls_name = type(cur).__name__
+                inst_dict = getattr(cur, '__dict__', {})
+                if cur is bm and cls_name == 'BedMesh' and 'move' not in inst_dict:
+                    cur = getattr(cur, 'next_transform', None) or getattr(cur, 'toolhead', None)
+                elif cur is sk and cls_name == 'SkewCorrection' and 'move' not in inst_dict:
+                    cur = getattr(cur, 'next_transform', None)
+                elif cur is bt and cls_name == 'BedTilt' and 'move' not in inst_dict:
+                    cur = getattr(cur, 'next_transform', None)
+                else:
+                    problems.append(cls_name)
+                    break
+        return problems
+
     def _require_intact_commands(self, gcmd):
         ok, hijacked = self._command_integrity()
         if not ok:
@@ -302,6 +405,8 @@ class ChopperAutotuneGuard:
         is_gc = self._is_generic_cartesian(kin)
         cmds_ok, hijacked = self._command_integrity()
         g28_ok, _g28_fn, g28_reason = self._g28_integrity()
+        dc_ok, dc_reason = self._dual_carriage_integrity(kin)
+        active_transforms = self._active_blocking_transforms(toolhead) if is_gc else []
         holding_ok, holding_trusted, holding_lost, holding_problems = (
             self._holding_summary(kin, 'xy') if is_gc else (False, [], [], [])
         )
@@ -362,6 +467,9 @@ class ChopperAutotuneGuard:
             'hijacked_commands': hijacked,
             'g28_intact': g28_ok,
             'g28_reason': g28_reason,
+            'dc_intact': dc_ok,
+            'dc_reason': dc_reason,
+            'active_transforms': active_transforms,
             'holding_ok': holding_ok,
             'holding_trusted': holding_trusted,
             'holding_lost': holding_lost,
@@ -817,6 +925,9 @@ class ChopperAutotuneGuard:
         req_homed = self._parse_axes(gcmd, 'REQUIRE_HOMED', '', allow_empty=True)
         expected = self._decode_expected(gcmd)
         toolhead, kin = self._require_generic_kin(gcmd)
+        dc_ok, dc_reason = self._dual_carriage_integrity(kin)
+        if not dc_ok:
+            raise gcmd.error('refusing guarded check: %s' % (dc_reason,))
         self._verify_kinematics(gcmd, kin, expected, axes)
         dc_mod = getattr(kin, 'dc_module', None)
         self._verify_idex_structural_safety(gcmd, dc_mod, axes)
@@ -852,14 +963,20 @@ class ChopperAutotuneGuard:
         self._require_allowed_params(gcmd, 'CHOPPER_GUARD_HOME', HOME_ALLOWED_PARAMS)
         token = self._require_token(gcmd)
         axes = self._parse_axes(gcmd, 'AXES', 'xy')
+        req_holding = bool(gcmd.get_int('REQUIRE_HOLDING', 0, minval=0, maxval=1))
         expected = self._decode_expected(gcmd)
         toolhead, kin = self._require_generic_kin(gcmd)
         g28_ok, expected_g28, g28_reason = self._g28_integrity()
         if not g28_ok:
             raise gcmd.error('refusing guarded G28: %s' % (g28_reason,))
+        dc_ok, dc_reason = self._dual_carriage_integrity(kin)
+        if not dc_ok:
+            raise gcmd.error('refusing guarded G28: %s' % (dc_reason,))
         self._verify_kinematics(gcmd, kin, expected, axes)
         dc_mod = getattr(kin, 'dc_module', None)
         self._verify_idex_structural_safety(gcmd, dc_mod, axes)
+        if req_holding:
+            self._verify_continuous_xy_holding(gcmd, kin, axes)
 
         before_homed = kin.get_status(0.).get('homed_axes', '')
         se_obj = self.printer.lookup_object('stepper_enable', None)
@@ -964,6 +1081,69 @@ class ChopperAutotuneGuard:
         self.last_token = token
         self.last_op = 'home'
 
+    def cmd_CHOPPER_GUARD_ACTIVATE_CARRIAGE(self, gcmd):
+        self._require_intact_commands(gcmd)
+        self._require_allowed_params(
+            gcmd, 'CHOPPER_GUARD_ACTIVATE_CARRIAGE', ACTIVATE_ALLOWED_PARAMS
+        )
+        token = self._require_token(gcmd)
+        expected = self._decode_expected(gcmd)
+        carriage = gcmd.get('CARRIAGE', '').strip()
+        if not carriage:
+            raise gcmd.error('CHOPPER_GUARD_ACTIVATE_CARRIAGE requires CARRIAGE=')
+        toolhead, kin = self._require_generic_kin(gcmd)
+        dc_ok, dc_reason = self._dual_carriage_integrity(kin)
+        if not dc_ok:
+            raise gcmd.error('refusing carriage activation: %s' % (dc_reason,))
+        self._verify_kinematics(gcmd, kin, expected, 'xy')
+        homed = kin.get_status(0.).get('homed_axes', '')
+        if 'x' not in homed or 'y' not in homed:
+            raise gcmd.error(
+                'X and Y must both be homed before carriage activation (homed=%r)' % (homed,)
+            )
+        self._verify_continuous_xy_holding(gcmd, kin, 'xy')
+        dc_mod = getattr(kin, 'dc_module', None)
+        if dc_mod is None or carriage not in dc_mod.dc_rails:
+            raise gcmd.error(
+                "carriage '%s' is not a dual_carriage rail on generic_cartesian" % (carriage,)
+            )
+        self._verify_idex_structural_safety(gcmd, dc_mod, 'xy')
+        target_dc = dc_mod.dc_rails[carriage]
+        if target_dc.axis not in (0, 1):
+            raise gcmd.error(
+                "carriage '%s' is on axis %s (only X/Y supported)"
+                % (carriage, 'XYZ'[target_dc.axis])
+            )
+        dc_mod.activate_dc_mode(target_dc, 'PRIMARY')
+        toolhead.flush_step_generation()
+        self._verify_continuous_xy_holding(gcmd, kin, 'xy')
+        p_scale = self._require_finite(gcmd, target_dc.scale, "carriage '%s' scale" % (carriage,))
+        p_offset = self._require_finite(
+            gcmd, target_dc.offset, "carriage '%s' offset" % (carriage,)
+        )
+        if (target_dc.mode != 'PRIMARY'
+                or not (abs(p_scale - 1.0) <= 1e-9)
+                or not (abs(p_offset) <= 1e-5)):
+            raise gcmd.error(
+                "carriage '%s' did not enter clean PRIMARY mode (mode=%s, scale=%g, offset=%g)"
+                % (carriage, target_dc.mode, p_scale, p_offset)
+            )
+        for peer_name, peer_dc in dc_mod.dc_rails.items():
+            if peer_dc is not target_dc and peer_dc.axis == target_dc.axis:
+                peer_scale = self._require_finite(
+                    gcmd, peer_dc.scale, "carriage '%s' scale" % (peer_name,)
+                )
+                if peer_dc.mode != 'INACTIVE' or not (abs(peer_scale) <= 1e-9):
+                    raise gcmd.error(
+                        "peer carriage '%s' is not INACTIVE after activating '%s' (mode=%s)"
+                        % (peer_name, carriage, peer_dc.mode)
+                    )
+        cur_pos = toolhead.get_position()
+        for idx, coord in enumerate(cur_pos[:4]):
+            self._require_finite(gcmd, coord, 'post-activate toolhead.position[%d]' % (idx,))
+        self.last_token = token
+        self.last_op = 'activate_carriage'
+
     def cmd_CHOPPER_GUARD_MOVE(self, gcmd):
         self._require_intact_commands(gcmd)
         token = self._require_token(gcmd)
@@ -998,6 +1178,16 @@ class ChopperAutotuneGuard:
         }
 
         toolhead, kin = self._require_generic_kin(gcmd)
+        dc_ok, dc_reason = self._dual_carriage_integrity(kin)
+        if not dc_ok:
+            raise gcmd.error('refusing guarded move: %s' % (dc_reason,))
+        max_v, max_a = toolhead.get_max_velocity()
+        if (self._configured_max_accel is not None
+                and max_a > self._configured_max_accel * (1.0 + 1e-6)):
+            raise gcmd.error(
+                'toolhead max_accel %g exceeds configured [printer] max_accel %g'
+                % (max_a, self._configured_max_accel)
+            )
         self._verify_kinematics(gcmd, kin, expected, 'xy')
         homed = kin.get_status(0.).get('homed_axes', '')
         if 'x' not in homed or 'y' not in homed:
@@ -1072,9 +1262,14 @@ class ChopperAutotuneGuard:
         move_speed = self._require_finite(gcmd, feed * float(gm.speed_factor), 'move_speed')
         if not (move_speed > 0.):
             raise gcmd.error('computed move speed must be positive')
+        if (self._configured_max_velocity is not None
+                and move_speed > self._configured_max_velocity * (1.0 + 1e-6)):
+            raise gcmd.error(
+                'requested head velocity %g exceeds configured [printer] max_velocity %g'
+                % (move_speed, self._configured_max_velocity)
+            )
         newpos = list(cur_th)
         newpos[axis_idx] = target_phys
-        gm.speed = move_speed
         gm.last_position = list(newpos)
         toolhead.move(newpos, move_speed)
         if wait:

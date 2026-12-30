@@ -270,7 +270,7 @@ def _read_generic_cartesian_context(kl: Klippy) -> 'tuple[dict, dict]':
 
 
 def _run_generic_tune_targets(
-        kl: Klippy, args, settings: dict, plan_ctx
+        kl: Klippy, args, settings: dict, plan_ctx, *, on_before_mutate=None
 ) -> 'tuple[int, list, list[str], str, list[str]]':
     """Execute dry-run or live Tune sequentially across resolved generic_cartesian targets."""
     refuse_rail_run(kl, args.csv, args.dry_run)
@@ -315,6 +315,8 @@ def _run_generic_tune_targets(
             refuse_live_changes(kl, hw)
 
     _check_generic_tune_storage(kl, args, settings, plan_ctx)
+    if not args.dry_run and callable(on_before_mutate):
+        on_before_mutate()
     raw_notice = (
         'Raw sample storage: on (NO_RAW=0) for both the speed scan and register search.'
         if args.raw else
@@ -473,22 +475,30 @@ def run_tune(args) -> int:
         groups.refuse_classic_generic_flags(settings, args)
         if groups.is_generic_cartesian(settings):
             if args.dry_run and not getattr(args, 'carriage', None):
+                from .cli import is_motor_explicit
                 raw_config, live_status = _read_generic_cartesian_context(kl)
                 layout = groups.inspect_kinematics(settings, raw_config, live_status=live_status)
                 for line in groups.format_generic_cartesian_dry_run_lines(
                         layout, settings, raw_config,
-                        requested_axis=args.axis, save_requested=bool(args.save)):
+                        requested_axis=args.axis,
+                        motor_explicit=is_motor_explicit(args),
+                        save_requested=bool(args.save),
+                        chip_requested=getattr(args, 'chip', None)):
                     print(line)
                 finished_try = True
                 return 0
             plan_ctx = groups.resolve_generic_cartesian_targets(
                 kl, settings, args, command='tune', allow_multiple=True
             )
-            if not args.dry_run:
-                review.invalidate()
-                invalidated_review = True
+
+            def _invalidate_generic():
+                nonlocal invalidated_review
+                if not args.dry_run and not invalidated_review:
+                    review.invalidate()
+                    invalidated_review = True
+
             exit_code, winners, unpeaked, instruction, lines = _run_generic_tune_targets(
-                kl, args, settings, plan_ctx
+                kl, args, settings, plan_ctx, on_before_mutate=_invalidate_generic
             )
             if exit_code:
                 return exit_code
