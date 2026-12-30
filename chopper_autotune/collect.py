@@ -504,9 +504,9 @@ def motors_off_but_z(kl: Klippy, cycle: bool = False) -> str:
             raw_secs = kl.config_sections() if hasattr(kl, 'config_sections') else ()
             case_map = {s.lower(): s for s in raw_secs if isinstance(s, str)}
             names = [
-                case_map.get(name, name.split(' ', 1)[1] if name.startswith('extruder_stepper ') else name)
+                case_map.get(name, name)
                 for name in settings
-                if name in generic_low or name == 'extruder' or name.startswith('extruder_stepper ')
+                if name in generic_low
             ]
         else:
             names = [name.split(' ', 1)[1] if name.startswith('extruder_stepper ') else name
@@ -516,7 +516,7 @@ def motors_off_but_z(kl: Klippy, cycle: bool = False) -> str:
     lines = []
     for name in names:
         is_gantry = (name.lower() in generic_low) if is_gc else (name in gantry)
-        if is_gantry or name.lower().startswith('extruder') or (not is_gc and name == 'dual_carriage'):
+        if is_gantry or (not is_gc and (name.lower().startswith('extruder') or name == 'dual_carriage')):
             for state in (1, 0) if cycle and is_gantry else (0,):
                 lines.append('SET_STEPPER_ENABLE STEPPER="%s" ENABLE=%d' % (name, state))
     return '\n'.join(lines)
@@ -1602,10 +1602,11 @@ def _run_restore(steps, home, after, resync, before_home, flying, *,
     thermal_release_err = ''
     if home is not None:
         home_kl = getattr(home, '__chopper_kl__', None) if callable(home) else home
-        skip_release = (
-            callable(getattr(home, '__chopper_skip_release__', None))
-            and home.__chopper_skip_release__()
-        )
+
+        def _skip_release() -> bool:
+            fn = getattr(home, '__chopper_skip_release__', None)
+            return bool(callable(fn) and fn())
+
         # A concurrent print rules out both homing and disabling its motors.
         if before_home is not None:
             try:
@@ -1640,7 +1641,7 @@ def _run_restore(steps, home, after, resync, before_home, flying, *,
                     _log_restore('restore step failed: %s' % busy_failure)
         should_finalize_hot = finalize_hot() if callable(finalize_hot) else bool(finalize_hot)
         if emergency_hot:
-            if not busy and should_finalize_hot and home_kl is not None and not skip_release:
+            if not busy and should_finalize_hot and home_kl is not None and not _skip_release():
                 try:
                     release_gantry(home_kl, cycle=True)
                 except PrinterBusy as busy_exc:
@@ -1676,7 +1677,7 @@ def _run_restore(steps, home, after, resync, before_home, flying, *,
                     error = GantryUnhomed('home X and Y again: the final homing failed (%s)%s'
                                           % (' '.join(str(home_failures[0]).split()), resync))
         release_kl = home_kl
-        if (release_kl is not None and not skip_release
+        if (release_kl is not None and not _skip_release()
                 and not emergency_hot and not busy
                 and (failures or error or isinstance(flying, GantryUnhomed))):
             attempt(lambda: release_gantry_if_idle(release_kl, cycle=True))
@@ -3342,7 +3343,8 @@ def refuse_other_motion(stored: dict, run: dict):
                          % (stored['driver'], run['driver']))
 
 
-def _check_tpfd_resume(stored: dict, run: dict, *, has_moves: bool = False):
+def _check_tpfd_resume(stored: dict, run: dict, *, has_moves: bool = False,
+                       managed_steppers: 'set[str] | None' = None):
     driver_name = run.get('driver') or stored.get('driver')
     driver = tmc.DRIVERS.get(driver_name) if isinstance(driver_name, str) else None
     if driver is None or not driver.has_tpfd:
@@ -3375,12 +3377,17 @@ def _check_tpfd_resume(stored: dict, run: dict, *, has_moves: bool = False):
     if (stored.get('autotune') or run.get('autotune')) and not isinstance(stored.get('rail_tpfd'), dict):
         raise SystemExit('refusing to resume: dataset does not record live fixed TPFD under '
                          'klipper_tmc_autotune; start a new dataset without DATASET=')
+    managed_skip = set(managed_steppers or ())
     recorded = confirmed if isinstance(confirmed, dict) else stored.get('rail_tpfd')
     if isinstance(recorded, dict) and isinstance(run.get('rail_tpfd'), dict):
-        if recorded != run['rail_tpfd']:
+        rec_cmp = {k: v for k, v in recorded.items() if k not in managed_skip}
+        run_cmp = {k: v for k, v in run['rail_tpfd'].items() if k not in managed_skip}
+        if rec_cmp != run_cmp:
             raise SystemExit('refusing to resume: fixed driver TPFD changed (%s vs %s); '
                              'start a new dataset without DATASET='
                              % (recorded, run['rail_tpfd']))
+        return
+    if managed_skip:
         return
     old_base = stored.get('baseline_registers')
     new_base = run.get('baseline_registers')
@@ -3625,7 +3632,8 @@ def resolve_resumed_validation_finalist(ds: Dataset, previous: dict, hw: Hardwar
 
 def check_resume(manifest: dict, speeds: 'list[int]', accel: float, measure_time: float,
                  autotune: 'str | None' = None, run: 'dict | None' = None, *,
-                 has_moves: bool = False):
+                 has_moves: bool = False,
+                 pending_managed_tpfd: 'set[str] | None' = None):
     """A resumed run must measure under the same physical conditions as the recorded one,
     or the aggregate would silently mix incomparable magnitudes under one combo key: the
     same drivers moved the same way (refuse_other_motion), and klipper_tmc_autotune's
@@ -3636,7 +3644,9 @@ def check_resume(manifest: dict, speeds: 'list[int]', accel: float, measure_time
                          'Please start a new dataset without DATASET=')
     if run is not None:
         refuse_other_motion(manifest, run)
-        _check_tpfd_resume(manifest, run, has_moves=has_moves)
+        _check_tpfd_resume(
+            manifest, run, has_moves=has_moves, managed_steppers=pending_managed_tpfd
+        )
     mismatched = [
         '%s: dataset %s vs current %s' % (key, stored, current)
         for key, stored, current in (('speeds', manifest.get('speeds'), speeds),
@@ -3961,6 +3971,10 @@ def collect(kl: Klippy, args, popup: bool = True, *,
             **space.manifest_fields(),
             **motion.manifest_fields(),
         }
+        pending_managed = (
+            {d.stepper for d in hw.rail if d.autotune is not None}
+            if hw.driver.has_tpfd and space.tpfd is None else None
+        )
         check_resume(
             early_saved,
             speeds,
@@ -3969,6 +3983,7 @@ def collect(kl: Klippy, args, popup: bool = True, *,
             autotune_tag(hw.driver.name, hw.autotune),
             early_run,
             has_moves=bool(early_ds.moves()),
+            pending_managed_tpfd=pending_managed,
         )
         check_motor_settings(early_saved, settings)
         check_dataset_tpfd_records(early_ds, space, hw.driver)
@@ -3978,12 +3993,35 @@ def collect(kl: Klippy, args, popup: bool = True, *,
     if not confirmed(args):
         return 1, None
     require_storage(storage_targets, prior_motion=prior_motion)
-    if callable(on_before_mutate):
-        on_before_mutate()
 
     refuse_if_printing(kl)
     refuse_live_changes(kl, hw)
     _read_managed_tpfd_before_motion(kl, hw, space)
+    if args.dataset and (Path(args.dataset) / 'manifest.json').exists():
+        live_ds = Dataset.open(args.dataset)
+        live_saved = live_ds.manifest()
+        live_run = {
+            'group_key': hw.group_key if hw.carriage else None,
+            'axis': args.axis,
+            'driver': hw.driver.name,
+            'stepper': hw.stepper,
+            'accel_chip': hw.accel_chip,
+            'kinematics': hw.kinematics,
+            'baseline_registers': hw.baseline,
+            **space.manifest_fields(),
+            **motion.manifest_fields(),
+        }
+        check_resume(
+            live_saved,
+            speeds,
+            accel,
+            args.measure_time,
+            autotune_tag(hw.driver.name, hw.autotune),
+            live_run,
+            has_moves=bool(live_ds.moves()),
+        )
+    if callable(on_before_mutate):
+        on_before_mutate()
     on_ready = getattr(args, '_on_motion_ready', None)
     if callable(on_ready):
         on_ready()

@@ -105,11 +105,14 @@ def run_demo(args) -> int:
     from argparse import Namespace
     from . import groups
     blocked_kinematics = False
+    is_generic = False
+    generic_mutated = False
     kl = Klippy(find_socket(args.socket)).connect()
     try:
         settings = kl.settings()
         groups.refuse_classic_generic_flags(settings, args)
         if groups.is_generic_cartesian(settings):
+            is_generic = True
             plan_ctx = groups.resolve_generic_cartesian_targets(
                 kl, settings, args, command='demo', allow_multiple=True
             )
@@ -148,6 +151,9 @@ def run_demo(args) -> int:
                     print('carriage %s skipped: %s' % (target.carriage, skip))
                     skipped.append(skip)
                     worst = max(worst, 2)
+                finally:
+                    if getattr(per_carr, '_demo_mutated', False):
+                        generic_mutated = True
             if len(skipped) == len(plan_ctx.targets):
                 raise skipped[0]
             return worst
@@ -188,7 +194,7 @@ def run_demo(args) -> int:
         from . import summary
         kl_cfg = summary.kl_settings(kl)
         kl.close()
-        if not args.dry_run and not blocked_kinematics:
+        if not args.dry_run and not blocked_kinematics and (not is_generic or generic_mutated):
             summary.refresh_safely(kl_cfg, settings_source='live',
                                    only_if_home_exists=True)
 
@@ -687,6 +693,7 @@ def demo(kl: Klippy, args, *, generic_plan=None) -> int:
         else:
             print('No previous run to reuse a speed from; scanning for resonance first')
             from .find_speed import scan
+            args._demo_mutated = True
             code, speed, loudest = (
                 scan(
                     kl,
@@ -742,6 +749,7 @@ def demo(kl: Klippy, args, *, generic_plan=None) -> int:
         return 0
 
     refuse_if_printing(kl)
+    args._demo_mutated = True
     kl.subscribe_accel(hw.accel_chip)
     root = default_dataset_root(
         '%s_demo_%s' % (datetime.now().strftime('%Y%m%d_%H%M%S'), _dataset_slug(hw, args.axis))

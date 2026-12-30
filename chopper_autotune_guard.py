@@ -32,6 +32,8 @@ HOME_ALLOWED_PARAMS = frozenset({
     'AXES',
     'EXPECTED',
     'REQUIRE_HOLDING',
+    'ACCEL',
+    'SET_G90',
 })
 ACTIVATE_ALLOWED_PARAMS = frozenset({
     'TOKEN',
@@ -47,6 +49,7 @@ MOVE_ALLOWED_PARAMS = frozenset({
     'Y',
     'F',
     'ACCEL',
+    'SET_ACCEL',
     'CHECK_MCR',
     'BASE_X',
     'BASE_Y',
@@ -420,6 +423,131 @@ class ChopperAutotuneGuard:
                     return False, '%s handler in %s was replaced' % (mux_cmd, label)
         return True, ''
 
+    @staticmethod
+    def _unwrap_registered_methods(reg_fn):
+        if not callable(reg_fn):
+            return []
+        candidates = [reg_fn]
+        for cell in getattr(reg_fn, '__closure__', None) or ():
+            try:
+                inner = cell.cell_contents
+            except ValueError:
+                continue
+            if callable(inner):
+                candidates.append(inner)
+        return candidates
+
+    def _modal_commands_integrity(self):
+        protected = (
+            'g0', 'g1', 'g4', 'g90', 'g91', 'm204', 'm220', 'm400',
+            'set_velocity_limit', 'bed_mesh_clear', 'bed_mesh_profile', 'set_input_shaper',
+        )
+        for name, _obj in self.printer.lookup_objects():
+            if not isinstance(name, str):
+                continue
+            low = ' '.join(name.strip().lower().split())
+            for cmd_low in protected:
+                if low == 'gcode_macro ' + cmd_low:
+                    return False, '%s is overridden by [%s]' % (cmd_low.upper(), name)
+
+        gm = self.printer.lookup_object('gcode_move', None)
+        toolhead, _kin = self._toolhead_and_kin()
+        bm = self.printer.lookup_object('bed_mesh', None)
+        ish = self.printer.lookup_object('input_shaper', None)
+        ready_map = getattr(self.gcode, 'ready_gcode_handlers', None)
+        active_map = getattr(self.gcode, 'gcode_handlers', None)
+        is_ready = bool(getattr(self.gcode, 'is_printer_ready', True))
+
+        def is_th_owner(owner):
+            return toolhead is not None and (
+                owner is toolhead or getattr(owner, 'toolhead', None) is toolhead
+            )
+
+        checks = []
+        if gm is not None and hasattr(gm, 'cmd_G90'):
+            checks.extend((
+                ('G0', lambda s: s is gm, 'cmd_G1', True),
+                ('G1', lambda s: s is gm, 'cmd_G1', True),
+                ('G90', lambda s: s is gm, 'cmd_G90', True),
+                ('G91', lambda s: s is gm, 'cmd_G91', True),
+                ('M220', lambda s: s is gm, 'cmd_M220', True),
+            ))
+        if toolhead is not None and gm is not None and hasattr(gm, 'cmd_G90'):
+            checks.extend((
+                ('G4', is_th_owner, 'cmd_G4', True),
+                ('M204', is_th_owner, 'cmd_M204', True),
+                ('M400', is_th_owner, 'cmd_M400', True),
+                ('SET_VELOCITY_LIMIT', is_th_owner, 'cmd_SET_VELOCITY_LIMIT', True),
+            ))
+        if bm is not None and hasattr(bm, 'cmd_BED_MESH_CLEAR'):
+            def is_bm_owner(owner, bm=bm):
+                return (
+                    owner is bm
+                    or owner is getattr(bm, 'pmgr', None)
+                    or getattr(owner, 'bedmesh', None) is bm
+                )
+
+            checks.extend((
+                ('BED_MESH_CLEAR', lambda s, bm=bm: s is bm, 'cmd_BED_MESH_CLEAR', True),
+                ('BED_MESH_PROFILE', is_bm_owner, 'cmd_BED_MESH_PROFILE', True),
+            ))
+        if ish is not None and hasattr(ish, 'cmd_SET_INPUT_SHAPER'):
+            checks.append(
+                ('SET_INPUT_SHAPER', lambda s, ish=ish: s is ish, 'cmd_SET_INPUT_SHAPER', False)
+            )
+
+        for cmd_name, owner_ok, meth_name, required in checks:
+            for label, table in (
+                ('ready_gcode_handlers', ready_map),
+                ('active gcode_handlers', active_map if is_ready else None),
+            ):
+                if not isinstance(table, dict) or not table:
+                    continue
+                if cmd_name not in table:
+                    if required:
+                        return False, '%s handler is missing from %s' % (cmd_name, label)
+                    continue
+                inners = self._unwrap_registered_methods(table.get(cmd_name))
+                if any(
+                    type(getattr(fn, '__self__', None)).__name__ == 'GCodeMacro'
+                    for fn in inners
+                ):
+                    return False, '%s handler in %s is a GCodeMacro' % (cmd_name, label)
+                if not any(
+                    getattr(fn, '__name__', '') == meth_name
+                    and owner_ok(getattr(fn, '__self__', None))
+                    for fn in inners
+                ):
+                    return False, '%s handler in %s was replaced' % (cmd_name, label)
+        return True, ''
+
+    def _apply_native_accel(self, gcmd, toolhead, target_accel):
+        if (self._configured_max_accel is not None
+                and target_accel > self._configured_max_accel * (1.0 + 1e-6)):
+            raise gcmd.error(
+                'requested acceleration %g exceeds configured [printer] max_accel %g'
+                % (target_accel, self._configured_max_accel)
+            )
+        ready_map = getattr(self.gcode, 'ready_gcode_handlers', None) or {}
+        m204_reg = ready_map.get('M204')
+        inners = self._unwrap_registered_methods(m204_reg)
+        native_m204 = next(
+            (
+                fn for fn in inners
+                if getattr(fn, '__name__', '') == 'cmd_M204'
+                and (
+                    getattr(fn, '__self__', None) is toolhead
+                    or getattr(getattr(fn, '__self__', None), 'toolhead', None) is toolhead
+                )
+            ),
+            None,
+        )
+        if native_m204 is None:
+            raise gcmd.error('native M204 handler is unavailable')
+        s_str = '%.6f' % (target_accel,)
+        m204_cmd = self.gcode.create_gcode_command('M204', 'M204 S' + s_str, {'S': s_str})
+        native_m204(m204_cmd)
+
     def _active_blocking_transforms(self, toolhead):
         problems = []
         bt = self.printer.lookup_object('bed_tilt', None)
@@ -478,6 +606,7 @@ class ChopperAutotuneGuard:
         g28_ok, _g28_fn, g28_reason = self._g28_integrity()
         dc_ok, dc_reason = self._dual_carriage_integrity(kin)
         tmc_ok, tmc_reason = self._driver_commands_integrity()
+        modal_ok, modal_reason = self._modal_commands_integrity()
         active_transforms = self._active_blocking_transforms(toolhead) if is_gc else []
         holding_ok, holding_trusted, holding_lost, holding_problems = (
             self._holding_summary(kin, 'xy') if is_gc else (False, [], [], [])
@@ -543,6 +672,8 @@ class ChopperAutotuneGuard:
             'dc_reason': dc_reason,
             'tmc_intact': tmc_ok,
             'tmc_reason': tmc_reason,
+            'modal_intact': modal_ok,
+            'modal_reason': modal_reason,
             'active_transforms': active_transforms,
             'holding_ok': holding_ok,
             'holding_trusted': holding_trusted,
@@ -1005,6 +1136,9 @@ class ChopperAutotuneGuard:
         tmc_ok, tmc_reason = self._driver_commands_integrity()
         if not tmc_ok:
             raise gcmd.error('refusing guarded check: %s' % (tmc_reason,))
+        modal_ok, modal_reason = self._modal_commands_integrity()
+        if not modal_ok:
+            raise gcmd.error('refusing guarded check: %s' % (modal_reason,))
         self._verify_kinematics(gcmd, kin, expected, axes)
         dc_mod = getattr(kin, 'dc_module', None)
         self._verify_idex_structural_safety(gcmd, dc_mod, axes)
@@ -1041,6 +1175,8 @@ class ChopperAutotuneGuard:
         token = self._require_token(gcmd)
         axes = self._parse_axes(gcmd, 'AXES', 'xy')
         req_holding = bool(gcmd.get_int('REQUIRE_HOLDING', 0, minval=0, maxval=1))
+        expected_accel = self._get_finite_float(gcmd, 'ACCEL', None, above=0.)
+        set_g90 = bool(gcmd.get_int('SET_G90', 0, minval=0, maxval=1))
         expected = self._decode_expected(gcmd)
         toolhead, kin = self._require_generic_kin(gcmd)
         g28_ok, expected_g28, g28_reason = self._g28_integrity()
@@ -1052,6 +1188,40 @@ class ChopperAutotuneGuard:
         tmc_ok, tmc_reason = self._driver_commands_integrity()
         if not tmc_ok:
             raise gcmd.error('refusing guarded G28: %s' % (tmc_reason,))
+        modal_ok, modal_reason = self._modal_commands_integrity()
+        if not modal_ok:
+            raise gcmd.error('refusing guarded G28: %s' % (modal_reason,))
+        if expected_accel is not None:
+            self._apply_native_accel(gcmd, toolhead, expected_accel)
+        raw_max_v, raw_max_a = toolhead.get_max_velocity()
+        max_v = self._require_finite(gcmd, raw_max_v, 'toolhead.max_velocity')
+        max_a = self._require_finite(gcmd, raw_max_a, 'toolhead.max_accel')
+        if not (max_v > 0.) or (
+            self._configured_max_velocity is not None
+            and max_v > self._configured_max_velocity * (1.0 + 1e-6)
+        ):
+            raise gcmd.error(
+                'live toolhead max_velocity %g exceeds configured [printer] max_velocity %s'
+                % (max_v, self._configured_max_velocity)
+            )
+        if not (max_a > 0.) or (
+            self._configured_max_accel is not None
+            and max_a > self._configured_max_accel * (1.0 + 1e-6)
+        ):
+            raise gcmd.error(
+                'live toolhead max_accel %g exceeds configured [printer] max_accel %s'
+                % (max_a, self._configured_max_accel)
+            )
+        if expected_accel is not None and not (
+            abs(max_a - expected_accel) <= max(1e-2, expected_accel * 1e-5)
+        ):
+            raise gcmd.error(
+                'live toolhead max_accel %g does not match expected %g before G28'
+                % (max_a, expected_accel)
+            )
+        if set_g90:
+            gm = self.printer.lookup_object('gcode_move')
+            gm.cmd_G90(self.gcode.create_gcode_command('G90', 'G90', {}))
         self._verify_kinematics(gcmd, kin, expected, axes)
         dc_mod = getattr(kin, 'dc_module', None)
         self._verify_idex_structural_safety(gcmd, dc_mod, axes)
@@ -1178,6 +1348,9 @@ class ChopperAutotuneGuard:
         tmc_ok, tmc_reason = self._driver_commands_integrity()
         if not tmc_ok:
             raise gcmd.error('refusing carriage activation: %s' % (tmc_reason,))
+        modal_ok, modal_reason = self._modal_commands_integrity()
+        if not modal_ok:
+            raise gcmd.error('refusing carriage activation: %s' % (modal_reason,))
         self._verify_kinematics(gcmd, kin, expected, 'xy')
         homed = kin.get_status(0.).get('homed_axes', '')
         if 'x' not in homed or 'y' not in homed:
@@ -1247,6 +1420,7 @@ class ChopperAutotuneGuard:
         target_coord = self._get_finite_float(gcmd, axis.upper())
         feed = self._get_finite_float(gcmd, 'F', above=0.)
         expected_accel = self._get_finite_float(gcmd, 'ACCEL', None, above=0.)
+        set_accel = bool(gcmd.get_int('SET_ACCEL', 0, minval=0, maxval=1))
         check_mcr = bool(gcmd.get_int('CHECK_MCR', 0, minval=0, maxval=1))
         base_x = self._get_finite_float(gcmd, 'BASE_X')
         base_y = self._get_finite_float(gcmd, 'BASE_Y')
@@ -1269,6 +1443,11 @@ class ChopperAutotuneGuard:
         tmc_ok, tmc_reason = self._driver_commands_integrity()
         if not tmc_ok:
             raise gcmd.error('refusing guarded move: %s' % (tmc_reason,))
+        modal_ok, modal_reason = self._modal_commands_integrity()
+        if not modal_ok:
+            raise gcmd.error('refusing guarded move: %s' % (modal_reason,))
+        if set_accel and expected_accel is not None:
+            self._apply_native_accel(gcmd, toolhead, expected_accel)
         raw_max_v, raw_max_a = toolhead.get_max_velocity()
         max_v = self._require_finite(gcmd, raw_max_v, 'toolhead.max_velocity')
         max_a = self._require_finite(gcmd, raw_max_a, 'toolhead.max_accel')

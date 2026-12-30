@@ -1926,7 +1926,13 @@ def query_generic_runtime_context(kl) -> 'tuple[dict, dict]':
                 'configfile': ['config'],
                 'dual_carriage': None,
                 'chopper_autotune_guard': None,
-                'toolhead': ['homed_axes', 'position'],
+                'toolhead': [
+                    'homed_axes',
+                    'position',
+                    'max_velocity',
+                    'max_accel',
+                    'minimum_cruise_ratio',
+                ],
                 'gcode_move': [
                     'homing_origin',
                     'position',
@@ -2133,6 +2139,37 @@ def verify_guard_pre_motion(settings: dict, layout: KinematicsLayout,
             'refusing generic_cartesian motion because TMC/stepper command is overridden: %s'
             % (guard.get('tmc_reason') or 'SET_TMC_FIELD/DUMP_TMC/SET_STEPPER_ENABLE overridden')
         )
+    if guard.get('modal_intact') is False:
+        raise GenericCartesianMotionBlocked(
+            'refusing generic_cartesian motion because a modal/limit/motion command is '
+            'overridden: %s'
+            % (guard.get('modal_reason') or 'modal/limit command overridden')
+        )
+    th_live = live_status.get('toolhead')
+    p_cfg = settings.get('printer') if isinstance(settings.get('printer'), dict) else {}
+    if isinstance(th_live, dict):
+        cfg_max_v = _finite_float(p_cfg.get('max_velocity'))
+        cfg_max_a = _finite_float(p_cfg.get('max_accel'))
+        if 'max_velocity' in th_live:
+            live_max_v = _finite_float(th_live.get('max_velocity'))
+            if live_max_v is None or not (live_max_v > 0.0) or (
+                cfg_max_v is not None and live_max_v > cfg_max_v * (1.0 + 1e-6)
+            ):
+                raise GenericCartesianMotionBlocked(
+                    'live toolhead max_velocity %r exceeds configured [printer] max_velocity %r '
+                    '(reset SET_VELOCITY_LIMIT before generic_cartesian motion)'
+                    % (th_live.get('max_velocity'), cfg_max_v)
+                )
+        if 'max_accel' in th_live:
+            live_max_a = _finite_float(th_live.get('max_accel'))
+            if live_max_a is None or not (live_max_a > 0.0) or (
+                cfg_max_a is not None and live_max_a > cfg_max_a * (1.0 + 1e-6)
+            ):
+                raise GenericCartesianMotionBlocked(
+                    'live toolhead max_accel %r exceeds configured [printer] max_accel %r '
+                    '(reset SET_VELOCITY_LIMIT ACCEL before generic_cartesian motion)'
+                    % (th_live.get('max_accel'), cfg_max_a)
+                )
     if guard.get('active_transforms'):
         raise GenericCartesianMotionBlocked(
             'clear active coordinate transform (%s) before generic_cartesian motion'

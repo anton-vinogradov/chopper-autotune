@@ -1600,15 +1600,17 @@ class GenericCarriageMove(RailMove):
         if (not guard.get('commands_intact')
                 or not guard.get('g28_intact')
                 or guard.get('dc_intact') is False
-                or guard.get('tmc_intact') is False):
+                or guard.get('tmc_intact') is False
+                or guard.get('modal_intact') is False):
             review.try_invalidate()
             raise GantryUnhomed(
-                'CHOPPER_GUARD, G28, SET_DUAL_CARRIAGE, or TMC handler changed at runtime (%s); '
+                'CHOPPER_GUARD, G28, SET_DUAL_CARRIAGE, TMC, or modal handler changed at runtime (%s); '
                 'stopping run'
                 % (
                     guard.get('g28_reason')
                     or guard.get('dc_reason')
                     or guard.get('tmc_reason')
+                    or guard.get('modal_reason')
                     or ', '.join(guard.get('hijacked_commands') or ())
                 )
             )
@@ -1664,17 +1666,37 @@ class GenericCarriageMove(RailMove):
                 % text
             ) from exc
 
-    def _run_guarded_home(self, *, require_holding: bool) -> dict:
+    def _guard_modal_intact(self) -> bool:
+        try:
+            bundle = self._query_guard_bundle()
+            guard = bundle.get('chopper_autotune_guard')
+            return isinstance(guard, dict) and guard.get('modal_intact') is not False
+        except BaseException as exc:
+            if _is_stop(exc):
+                raise
+            return False
+
+    def _run_guarded_home(self, *, require_holding: bool,
+                          set_accel: bool = True,
+                          set_g90: bool = True) -> dict:
         refuse_blind_z_hop(self.kl, self.settings)
         if hasattr(self.kl, 'is_printing'):
             refuse_if_printing(self.kl)
         tok = uuid4().hex
         self.kl._motion_started = True
-        try:
-            self.kl.gcode(
-                'M204 S%s\nCHOPPER_GUARD_HOME TOKEN=%s AXES=xy EXPECTED=%s REQUIRE_HOLDING=%d'
-                % (self.limits['max_accel'], tok, self._expected_hex, 1 if require_holding else 0)
+        cmd = (
+            'CHOPPER_GUARD_HOME TOKEN=%s AXES=xy EXPECTED=%s REQUIRE_HOLDING=%d SET_G90=%d'
+            % (
+                tok,
+                self._expected_hex,
+                1 if require_holding else 0,
+                1 if set_g90 else 0,
             )
+        )
+        if set_accel:
+            cmd += ' ACCEL=%.3f' % float(self.limits['max_accel'])
+        try:
+            self.kl.gcode(cmd)
         except BaseException as exc:
             self._inspect_home_failure(exc)
             raise
@@ -1797,6 +1819,7 @@ class GenericCarriageMove(RailMove):
         *,
         wait: bool,
         expected_head_accel: 'float | None' = None,
+        set_accel: bool = False,
         check_mcr: bool = False,
     ) -> 'tuple[str, str]':
         tok = uuid4().hex
@@ -1814,6 +1837,7 @@ class GenericCarriageMove(RailMove):
             '%s=%.3f' % (self.axis_name.upper(), coord),
             'F=%.3f' % feed_mm_min,
             'ACCEL=%.3f' % accel_val,
+            'SET_ACCEL=%d' % (1 if set_accel else 0),
             'CHECK_MCR=%d' % (1 if check_mcr else 0),
             'BASE_X=0',
             'BASE_Y=0',
@@ -1830,6 +1854,8 @@ class GenericCarriageMove(RailMove):
         return tok, ' '.join(parts)
 
     def _exec_guard_move(self, coord: float, feed_mm_min: float, *, set_accel: bool = True) -> None:
+        if self.guard is not None:
+            self.guard.check()
         self._check_guard_holding_before_action()
         check_force_move_xy(self.kl)
         if hasattr(self.kl, 'is_printing'):
@@ -1840,6 +1866,7 @@ class GenericCarriageMove(RailMove):
             feed_mm_min,
             wait=True,
             expected_head_accel=head_accel,
+            set_accel=set_accel,
             check_mcr=self._strokes_freed,
         )
         pair = [self._stationary_gcode_coord, self._stationary_gcode_coord]
@@ -1847,9 +1874,8 @@ class GenericCarriageMove(RailMove):
         target_xy = (round(pair[0], 3), round(pair[1], 3))
         self._clear_prepared_move()
         self.begin_move(target_xy)
-        prefix = ('M204 S%.3f\n' % (self.asked / self.k)) if set_accel else ''
         try:
-            self.kl.gcode(prefix + move_cmd)
+            self.kl.gcode(move_cmd)
         except BaseException as exc:
             self.abort_move(exc)
             if 'continuous holding lost' in str(exc):
@@ -1861,7 +1887,6 @@ class GenericCarriageMove(RailMove):
     def home(self):
         self._clear_prepared_move()
         self._record_home_changes()
-        self.kl.gcode('G90')
         req_hold = self._initial_homed
         home_bundle = self._run_guarded_home(require_holding=req_hold)
         self._initial_homed = True
@@ -1951,15 +1976,17 @@ class GenericCarriageMove(RailMove):
             probe_dur = 2.0 * math.sqrt(probe_carriage_mm / head_accel)
         probe_target = center_ax + probe_carriage_mm
 
+        if self.guard is not None:
+            self.guard.check()
         self._check_guard_holding_before_action()
         check_force_move_xy(self.kl)
-        self.kl.gcode('M204 S%.3f' % head_accel)
         ov_move = self.kl.overflows
         tok, move_cmd = self._build_guard_move_cmd(
             probe_target,
             head_speed * 60.0,
             wait=False,
             expected_head_accel=head_accel,
+            set_accel=True,
             check_mcr=self._strokes_freed,
         )
         pair = [self._stationary_gcode_coord, self._stationary_gcode_coord]
@@ -2079,11 +2106,23 @@ class GenericCarriageMove(RailMove):
             if hasattr(kl, 'is_printing'):
                 refuse_if_printing(kl)
             self.clear_mesh()
-            self.restores.extend(motion_restores(kl, limits))
+            for step_fn in motion_restores(kl, limits):
+                key = getattr(step_fn, '_applied_key', None)
+
+                def _guarded_step(fn=step_fn):
+                    if not self._guard_modal_intact():
+                        raise RunStopped('refusing to execute overridden modal/limit command during restore')
+                    fn()
+
+                if key:
+                    _guarded_step._applied_key = key
+                self.restores.append(_guarded_step)
             if prior_feed is not None:
                 feed_val = float(prior_feed)
 
                 def _restore_feed_if_changed(f=feed_val):
+                    if not self._guard_modal_intact():
+                        raise RunStopped('refusing to execute overridden G1 command during restore')
                     cur_f = _live_gcode_speed(kl)
                     if not (
                         cur_f is not None
@@ -2122,6 +2161,8 @@ class GenericCarriageMove(RailMove):
                 # Preserve Klipper's native motor_off() state (including Z off / xyz cleared):
                 # restore only host G-code limits / saved mesh name without enabling motors or homing.
                 run_restore(*self.restores, *self.reloads)
+            elif isinstance(exc, DriverTooHot) and motion_started(kl):
+                run_restore(*self.restores, home=self._closing_home_target(), after=self.reloads)
             elif motion_started(kl):
                 run_restore(*self.restores, *self.reloads, lambda: release_gantry_if_idle(kl))
             else:
@@ -2168,6 +2209,7 @@ class GenericCarriageMove(RailMove):
             speed / self.k * 60.0,
             wait=False,
             expected_head_accel=accel / self.k,
+            set_accel=True,
             check_mcr=self._strokes_freed,
         )
         self._prepared_xy = (round(end[0], 3), round(end[1], 3))
@@ -2247,7 +2289,7 @@ class GenericCarriageMove(RailMove):
             release_on_thermal_stop(self.kl, flying, cycle=True)
             return
         self._check_guard_holding_before_action()
-        self._run_guarded_home(require_holding=True)
+        self._run_guarded_home(require_holding=True, set_accel=False, set_g90=False)
 
     def _closing_home_target(self):
         def _target():

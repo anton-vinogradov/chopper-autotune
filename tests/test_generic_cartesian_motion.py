@@ -1509,3 +1509,362 @@ def test_classic_analyze_and_save_refuse_carriage_before_mutating_and_tune_verif
     out_gc = capsys.readouterr().out
     assert 'CHOPPER_VERIFY CARRIAGE=ylc' in out_gc
     assert 'CHIP="adxl345 Tool0"' in out_gc
+
+
+def test_firmware_g28_failure_on_initial_or_closing_home_never_touches_motors_after_motor_off(
+        tmp_path, monkeypatch):
+    source = _require_master_source()
+    monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0.0)
+    monkeypatch.delenv('CHOPPER_SYNC', raising=False)
+
+    # 1. Initial G28 failure: Klipper's cmd_G28 calls motor_off(); zero SET_STEPPER_ENABLE after it.
+    home_init = tmp_path / 'g28-init-home'
+    _bind_results_home(monkeypatch, home_init)
+    mk_init = klipper_front.FrontMoonraker(source, _vostok9_single_sensor_guard_cfg())
+    mk_init.front.mount_sensor('adxl345', ('xc', 'ylc'))
+    assert mk_init.front.run('G28 Z\nG1 Z20 F600\nSET_STEPPER_ENABLE STEPPER=extruder ENABLE=1') is None
+    _bind_front(monkeypatch, mk_init)
+
+    kin_init = mk_init.front.printer.lookup_object('toolhead').get_kinematics()
+    orig_home_init = kin_init.home
+    failed_init_idx = None
+
+    def fail_initial_xy_home(homing_state):
+        nonlocal failed_init_idx
+        if set(homing_state.get_axes()) & {0, 1}:
+            failed_init_idx = len(mk_init.front.scripts)
+            raise mk_init.front.printer.command_error('Simulated endstop timeout on initial G28')
+        return orig_home_init(homing_state)
+
+    monkeypatch.setattr(kin_init, 'home', fail_initial_xy_home)
+    with pytest.raises(collect.GantryUnhomed, match='leaving motors untouched.*check Z position'):
+        cli.main([
+            'collect', 'CARRIAGE=ylc', 'SPEED=60', 'SEARCH=grid',
+            'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2',
+            'VALIDATE=0', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+        ])
+    assert failed_init_idx is not None
+    after_init_fail = mk_init.front.scripts[failed_init_idx:]
+    assert not any('SET_STEPPER_ENABLE' in s for s in after_init_fail)
+    st_init = mk_init.front.status({'stepper_enable': ['steppers'], 'toolhead': ['homed_axes']})
+    assert not any(st_init['stepper_enable']['steppers'].values())
+    assert st_init['toolhead']['homed_axes'] == ''
+
+    # 2. Closing G28 failure: kin.home fails ONLY on the second (closing) XY G28.
+    home_close = tmp_path / 'g28-close-home'
+    _bind_results_home(monkeypatch, home_close)
+    mk_close = klipper_front.FrontMoonraker(source, _vostok9_single_sensor_guard_cfg())
+    mk_close.front.mount_sensor('adxl345', ('xc', 'ylc'))
+    assert mk_close.front.run('G28 Z\nG1 Z20 F600\nSET_STEPPER_ENABLE STEPPER=extruder ENABLE=1') is None
+    _bind_front(monkeypatch, mk_close)
+
+    kin_close = mk_close.front.printer.lookup_object('toolhead').get_kinematics()
+    orig_home_close = kin_close.home
+    xy_home_calls = 0
+    failed_close_idx = None
+
+    def fail_second_xy_home(homing_state):
+        nonlocal xy_home_calls, failed_close_idx
+        if set(homing_state.get_axes()) & {0, 1}:
+            xy_home_calls += 1
+            if xy_home_calls >= 2:
+                failed_close_idx = len(mk_close.front.scripts)
+                raise mk_close.front.printer.command_error('Simulated endstop fault on closing G28')
+        return orig_home_close(homing_state)
+
+    monkeypatch.setattr(kin_close, 'home', fail_second_xy_home)
+    with pytest.raises(collect.GantryUnhomed, match='leaving motors untouched.*check Z position'):
+        cli.main([
+            'collect', 'CARRIAGE=ylc', 'SPEED=60', 'SEARCH=grid',
+            'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2',
+            'VALIDATE=0', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+        ])
+    assert xy_home_calls == 2
+    assert failed_close_idx is not None
+    after_close_fail = mk_close.front.scripts[failed_close_idx:]
+    assert not any('SET_STEPPER_ENABLE' in s for s in after_close_fail)
+    st_close = mk_close.front.status({'stepper_enable': ['steppers'], 'toolhead': ['homed_axes']})
+    assert not any(st_close['stepper_enable']['steppers'].values())
+    assert st_close['toolhead']['homed_axes'] == ''
+
+
+def test_normal_or_thermal_generic_xy_stop_preserves_enabled_extruder_and_z(
+        tmp_path, monkeypatch):
+    source = _require_master_source()
+    monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0.0)
+    monkeypatch.delenv('CHOPPER_SYNC', raising=False)
+    home = tmp_path / 'preserve-e-home'
+    _bind_results_home(monkeypatch, home)
+
+    mk = klipper_front.FrontMoonraker(source, _vostok9_single_sensor_guard_cfg())
+    mk.front.mount_sensor('adxl345', ('xc', 'ylc'))
+    assert mk.front.run('G28 Z\nG1 Z20 F600\nSET_STEPPER_ENABLE STEPPER=extruder ENABLE=1') is None
+    mk.front.scripts.clear()
+    _bind_front(monkeypatch, mk)
+
+    orig_measure_move = collect.measure_move
+    measured = 0
+
+    def overheat_after_first_move(*args, **kwargs):
+        nonlocal measured
+        measured += 1
+        if measured == 2:
+            mk.front.chips['tmc5160 stepper motor_yl'].registers['DRV_STATUS'] = 1 << 26
+            klipper_front.sleep(1.1)
+            mk.front.printer.reactor.poll_drivers()
+        return orig_measure_move(*args, **kwargs)
+
+    monkeypatch.setattr(collect, 'measure_move', overheat_after_first_move)
+    with pytest.raises(collect.DriverTooHot):
+        cli.main([
+            'collect', 'CARRIAGE=ylc', 'SPEED=60', 'SEARCH=grid',
+            'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2',
+            'VALIDATE=0', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+        ])
+
+    st = mk.front.status({'stepper_enable': ['steppers'], 'toolhead': ['homed_axes']})
+    steppers = st['stepper_enable']['steppers']
+    for xy_name in ('stepper motor_x', 'stepper motor_w', 'stepper motor_yl', 'stepper motor_yr'):
+        assert steppers[xy_name] is False
+    assert steppers['stepper motor_z'] is True
+    assert steppers['extruder'] is True
+    assert st['toolhead']['homed_axes'] == 'z'
+    assert not any('extruder' in s and 'ENABLE=0' in s for s in mk.front.scripts)
+
+
+def test_thermal_otpw_after_home_or_probe_move_stops_before_centering_move(
+        tmp_path, monkeypatch):
+    source = _require_master_source()
+    monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0.0)
+    monkeypatch.delenv('CHOPPER_SYNC', raising=False)
+
+    # 1. otpw triggered immediately after CHOPPER_GUARD_HOME must stop BEFORE Y300 -> 150 centering.
+    home_a = tmp_path / 'otpw-after-home'
+    _bind_results_home(monkeypatch, home_a)
+    mk_a = klipper_front.FrontMoonraker(source, _vostok9_single_sensor_guard_cfg())
+    mk_a.front.mount_sensor('adxl345', ('xc', 'ylc'))
+    assert mk_a.front.run('G28 Z\nG1 Z20 F600') is None
+    mk_a.front.head_moves.clear()
+    _bind_front(monkeypatch, mk_a)
+
+    orig_run_a = mk_a.front.run
+
+    def heat_right_after_guard_home(script: str):
+        err = orig_run_a(script)
+        if err is None and 'CHOPPER_GUARD_HOME' in script:
+            mk_a.front.chips['tmc5160 stepper motor_yl'].registers['DRV_STATUS'] = 1 << 26
+            klipper_front.sleep(1.1)
+            mk_a.front.printer.reactor.poll_drivers()
+        return err
+
+    monkeypatch.setattr(mk_a.front, 'run', heat_right_after_guard_home)
+    with pytest.raises(collect.DriverTooHot, match='motor_yl'):
+        cli.main([
+            'collect', 'CARRIAGE=ylc', 'SPEED=60', 'SEARCH=grid',
+            'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2',
+            'VALIDATE=0', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+        ])
+    assert not any(abs(m['end'][1] - 150.0) < 1e-3 for m in mk_a.front.head_moves)
+    st_a = mk_a.front.status({'stepper_enable': ['steppers'], 'toolhead': ['homed_axes']})
+    for xy_name in ('stepper motor_x', 'stepper motor_w', 'stepper motor_yl', 'stepper motor_yr'):
+        assert st_a['stepper_enable']['steppers'][xy_name] is False
+    assert st_a['toolhead']['homed_axes'] == 'z'
+
+    # 2. otpw triggered immediately after first WAIT=0 probe move (Y150 -> 165) must stop
+    # BEFORE Y165 -> 150 return centering move.
+    home_b = tmp_path / 'otpw-after-probe'
+    _bind_results_home(monkeypatch, home_b)
+    mk_b = klipper_front.FrontMoonraker(source, _vostok9_single_sensor_guard_cfg())
+    mk_b.front.mount_sensor('adxl345', ('xc', 'ylc'))
+    assert mk_b.front.run('G28 Z\nG1 Z20 F600') is None
+    mk_b.front.head_moves.clear()
+    _bind_front(monkeypatch, mk_b)
+
+    orig_run_b = mk_b.front.run
+    heated_probe = False
+
+    def heat_right_after_first_wait0(script: str):
+        nonlocal heated_probe
+        err = orig_run_b(script)
+        if err is None and not heated_probe and 'CHOPPER_GUARD_MOVE' in script and 'WAIT=0' in script:
+            heated_probe = True
+            mk_b.front.chips['tmc5160 stepper motor_yl'].registers['DRV_STATUS'] = 1 << 26
+            klipper_front.sleep(1.1)
+            mk_b.front.printer.reactor.poll_drivers()
+        return err
+
+    monkeypatch.setattr(mk_b.front, 'run', heat_right_after_first_wait0)
+    with pytest.raises(collect.DriverTooHot, match='motor_yl'):
+        cli.main([
+            'collect', 'CARRIAGE=ylc', 'SPEED=60', 'SEARCH=grid',
+            'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2',
+            'VALIDATE=0', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+        ])
+    assert heated_probe is True
+    # Only the initial centering move (300 -> 150) and the probe move (150 -> 165) ran;
+    # the post-probe return move (165 -> 150) must NOT run!
+    y_moves = [(round(m['start'][1], 1), round(m['end'][1], 1)) for m in mk_b.front.head_moves]
+    assert (165.0, 150.0) not in y_moves
+    st_b = mk_b.front.status({'stepper_enable': ['steppers'], 'toolhead': ['homed_axes']})
+    for xy_name in ('stepper motor_x', 'stepper motor_w', 'stepper motor_yl', 'stepper motor_yr'):
+        assert st_b['stepper_enable']['steppers'][xy_name] is False
+    assert st_b['toolhead']['homed_axes'] == 'z'
+
+
+def test_overridden_m204_or_g90_and_inflated_set_velocity_limit_accel_refuse_before_homing_or_mutating_state(
+        tmp_path, monkeypatch):
+    source = _require_master_source()
+    monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0.0)
+    monkeypatch.delenv('CHOPPER_SYNC', raising=False)
+
+    # 1 & 2. [gcode_macro M204] with S50 or S20000 must refuse before homing and leave max_accel=10000.
+    for idx, forced_accel in enumerate((50, 20000)):
+        seeded = tmp_path / f'm204-{idx}'
+        before_tree = _seed_results_home(seeded)
+        _bind_results_home(monkeypatch, seeded)
+        cfg = (
+            _vostok9_single_sensor_guard_cfg()
+            + '\n[gcode_macro M204]\n'
+            + 'rename_existing: M204.1\n'
+            + 'gcode:\n'
+            + f'    M204.1 S{forced_accel}\n'
+        )
+        mk = klipper_front.FrontMoonraker(source, cfg)
+        mk.front.mount_sensor('adxl345', ('xc', 'ylc'))
+        _bind_front(monkeypatch, mk)
+        with pytest.raises(SystemExit, match='M204'):
+            cli.main([
+                'collect', 'CARRIAGE=ylc', 'SPEED=60', 'SEARCH=grid',
+                'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2',
+                'VALIDATE=0', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+            ])
+        assert mk.front.scripts == []
+        assert mk.front.status({'toolhead': ['max_accel']})['toolhead']['max_accel'] == 10000.0
+        assert _snapshot_tree(seeded) == before_tree
+
+    # 3. SET_VELOCITY_LIMIT ACCEL=20000 (> configured 10000) without macro must refuse before G28.
+    seeded_svl = tmp_path / 'svl-accel-20000'
+    before_svl = _seed_results_home(seeded_svl)
+    _bind_results_home(monkeypatch, seeded_svl)
+    mk_svl = klipper_front.FrontMoonraker(source, _vostok9_single_sensor_guard_cfg())
+    mk_svl.front.mount_sensor('adxl345', ('xc', 'ylc'))
+    assert mk_svl.front.run('SET_VELOCITY_LIMIT ACCEL=20000') is None
+    mk_svl.front.scripts.clear()
+    _bind_front(monkeypatch, mk_svl)
+    with pytest.raises(SystemExit, match='max_accel|SET_VELOCITY_LIMIT|20000'):
+        cli.main([
+            'collect', 'CARRIAGE=ylc', 'SPEED=60', 'SEARCH=grid',
+            'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2',
+            'VALIDATE=0', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+        ])
+    assert mk_svl.front.scripts == []
+    assert _snapshot_tree(seeded_svl) == before_svl
+
+    # 4. [gcode_macro G90] moving Z20 -> Z10 must refuse before G90/G28 so Z remains at 20.0.
+    seeded_g90 = tmp_path / 'g90-macro'
+    before_g90 = _seed_results_home(seeded_g90)
+    _bind_results_home(monkeypatch, seeded_g90)
+    g90_cfg = (
+        _vostok9_single_sensor_guard_cfg()
+        + '\n[gcode_macro G90]\n'
+        + 'rename_existing: G90.1\n'
+        + 'gcode:\n'
+        + '    G1 Z10 F1800\n'
+        + '    G90.1 {rawparams}\n'
+    )
+    mk_g90 = klipper_front.FrontMoonraker(source, g90_cfg)
+    mk_g90.front.mount_sensor('adxl345', ('xc', 'ylc'))
+    assert mk_g90.front.run('G28 Z\nG1 Z20 F600') is None
+    mk_g90.front.scripts.clear()
+    _bind_front(monkeypatch, mk_g90)
+    with pytest.raises(SystemExit, match='G90'):
+        cli.main([
+            'collect', 'CARRIAGE=ylc', 'SPEED=60', 'SEARCH=grid',
+            'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2',
+            'VALIDATE=0', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+        ])
+    assert mk_g90.front.scripts == []
+    assert mk_g90.front.status({'toolhead': ['position']})['toolhead']['position'][2] == pytest.approx(20.0)
+    assert _snapshot_tree(seeded_g90) == before_g90
+
+
+def test_classic_corexy_tmc5160_autotune_managed_tpfd_resumes_cleanly_on_expanded_range(
+        tmp_path, monkeypatch):
+    require(SOURCES[-1])
+    monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0.0)
+    monkeypatch.setenv('CHOPPER_SYNC', '1')
+    home = tmp_path / 'corexy-tpfd-resume'
+    _bind_results_home(monkeypatch, home)
+
+    base_5160 = printer_cfg(driver='5160')
+    cfg = (
+        _edit_cfg(base_5160, updates={'tmc5160 stepper_x': {'driver_TPFD': '4'}})
+        + '\n[autotune_tmc stepper_x]\nmotor: ldo-42sth48-2004ac\ntuning_goal: performance\n'
+    )
+    mk = klipper_front.FrontMoonraker(SOURCES[-1], cfg)
+    assert mk.front.run('SET_TMC_FIELD STEPPER=stepper_x FIELD=tpfd VALUE=6') is None
+    _bind_front(monkeypatch, mk)
+
+    ds_path = home / 'datasets' / 'corexy_5160_autotune'
+    assert cli.main([
+        'collect', 'MOTOR=A', f'DATASET={ds_path}', 'SPEED=60', 'SEARCH=grid',
+        'TBL=2', 'TOFF=3', 'HSTRT=5', 'HEND=2:3',
+        'VALIDATE=0', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+    ]) == 0
+    assert cli.main([
+        'collect', 'MOTOR=A', f'DATASET={ds_path}', 'SPEED=60', 'SEARCH=grid',
+        'TBL=2', 'TOFF=3', 'HSTRT=5', 'HEND=2:4',
+        'VALIDATE=0', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+    ]) == 0
+    # If the live managed TPFD actually changes (6 -> 7), resume still catches it cleanly.
+    assert mk.front.run('SET_TMC_FIELD STEPPER=stepper_x FIELD=tpfd VALUE=7') is None
+    with pytest.raises(SystemExit, match='fixed driver TPFD changed'):
+        cli.main([
+            'collect', 'MOTOR=A', f'DATASET={ds_path}', 'SPEED=60', 'SEARCH=grid',
+            'TBL=2', 'TOFF=3', 'HSTRT=5', 'HEND=2:4',
+            'VALIDATE=0', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+        ])
+
+
+def test_generic_temporary_registers_on_any_rail_member_refuse_before_invalidating_review_or_summary(
+        tmp_path, monkeypatch):
+    source = _require_master_source()
+    monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0.0)
+    monkeypatch.delenv('CHOPPER_SYNC', raising=False)
+
+    for member_mux in ('motor_yl', 'motor_yr'):
+        for cmd_argv, match_pat in (
+            (
+                ['tune', 'CARRIAGE=ylc', 'SPEED=55', 'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2:3'],
+                'Temporary registers.*TOFF=4',
+            ),
+            (
+                [
+                    'collect', 'CARRIAGE=ylc', 'SPEED=55', 'SEARCH=grid',
+                    'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2',
+                    'VALIDATE=0', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+                ],
+                'Temporary registers.*TOFF=4',
+            ),
+            (
+                ['find-speed', 'CARRIAGE=ylc', 'MIN_SPEED=50', 'MAX_SPEED=60', 'STEP=10'],
+                'Temporary registers.*TOFF=4',
+            ),
+            (
+                ['demo', 'CARRIAGE=ylc', 'SPEED=55'],
+                'save or drop the registers set live',
+            ),
+        ):
+            seeded = tmp_path / f'temp-regs-{member_mux}-{cmd_argv[0]}'
+            before_tree = _seed_results_home(seeded)
+            _bind_results_home(monkeypatch, seeded)
+            mk = klipper_front.FrontMoonraker(source, _vostok9_single_sensor_guard_cfg())
+            mk.front.mount_sensor('adxl345', ('xc', 'ylc'))
+            assert mk.front.run(f'SET_TMC_FIELD STEPPER={member_mux} FIELD=toff VALUE=4') is None
+            mk.front.head_moves.clear()
+            _bind_front(monkeypatch, mk)
+
+            with pytest.raises(SystemExit, match=match_pat):
+                cli.main(cmd_argv)
+            assert mk.front.head_moves == []
+            assert _snapshot_tree(seeded) == before_tree

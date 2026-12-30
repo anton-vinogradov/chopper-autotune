@@ -309,11 +309,6 @@ def _run_generic_tune_targets(
               'homes and moves immediately (clear the bed and stay with the printer): %s'
               % live_cmd)
 
-    if not args.dry_run and len(hws) > 1:
-        refuse_if_printing(kl)
-        for _target, _sub_plan, hw in hws[1:]:
-            refuse_live_changes(kl, hw)
-
     from . import groups
     from .collect import fit_measure_time
     from .find_speed import build_speed_plan
@@ -360,6 +355,8 @@ def _run_generic_tune_targets(
     _check_generic_tune_storage(kl, args, settings, plan_ctx)
     if not args.dry_run:
         refuse_if_printing(kl)
+        for _target, _sub_plan, hw in hws:
+            refuse_live_changes(kl, hw)
     if not args.dry_run and callable(on_before_mutate):
         on_before_mutate()
     raw_notice = (
