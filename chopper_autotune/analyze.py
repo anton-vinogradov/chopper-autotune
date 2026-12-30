@@ -64,6 +64,9 @@ def validation_advice(path: Path, manifest: dict) -> str:
     if manifest.get('cleanup_complete') is False:
         return ('run %s incomplete. Check the log and restore the driver settings before '
                 'homing or repeating the run' % path.name)
+    if _is_generic_manifest(manifest) and manifest.get('carriage'):
+        return ('validation incomplete for run %s. Check the measurements and repeat '
+                'CHOPPER_TUNE CARRIAGE=%s' % (path.name, manifest['carriage']))
     return ('validation incomplete for run %s. Check the measurements and repeat CHOPPER_TUNE MOTOR=%s'
             % (path.name, motor_label(manifest['axis'])))
 
@@ -95,14 +98,22 @@ def require_winner_data(ds: Dataset, manifest: dict, *, recompute: bool = False)
                              'Check the measurements and repeat the run.')
 
 
+def _is_generic_manifest(manifest: dict) -> bool:
+    return bool(
+        manifest.get('kinematics') == 'generic_cartesian'
+        or manifest.get('motion') == 'generic_carriage'
+        or manifest.get('carriage')
+    )
+
+
 def motor_runs(axis: str, runs: 'list[Path] | None' = None):
-    """The (path, manifest) of each tuning run of the motor on `axis` among runs (default:
-    all of them), newest first. A run stopped before its first measurement is skipped,
-    named in the log."""
+    """The (path, manifest) of each classic tuning run of the motor on `axis` among runs
+    (default: all of them), newest first. A run stopped before its first measurement is
+    skipped, named in the log."""
     from .collect import motor_label
     for path in reversed(dataset_dirs() if runs is None else runs):
         manifest = Dataset(path).search_manifest()
-        if not manifest or manifest['axis'] != axis:
+        if not manifest or _is_generic_manifest(manifest) or manifest['axis'] != axis:
             continue
         # A failed attempt must not silently select an older winner. A baseline alone
         # still means the search never started.
@@ -116,9 +127,42 @@ def motor_runs(axis: str, runs: 'list[Path] | None' = None):
         yield path, manifest
 
 
-def latest_dataset(bases=None, axis: 'str | None' = None) -> str:
-    """The run ANALYZE takes without DATASET=: the newest one, or with MOTOR= the newest
-    run of that motor, as CHOPPER_SAVE takes it."""
+def carriage_runs(carriage: str, runs: 'list[Path] | None' = None):
+    """The (path, manifest) of each generic_cartesian tuning run of `carriage`, newest first."""
+    for path in reversed(dataset_dirs() if runs is None else runs):
+        manifest = Dataset(path).search_manifest()
+        if not manifest or not _is_generic_manifest(manifest) or manifest.get('carriage') != carriage:
+            continue
+        include_failures = validation_incomplete(manifest)
+        if not manifest.get('winner') and not any(
+                r.get('kind') == 'move' and (r.get('status') == 'ok' or include_failures)
+                for r in Dataset(path).records()):
+            print('carriage %s: skipping run %s: it has no measurements'
+                  % (carriage, path.name))
+            continue
+        yield path, manifest
+
+
+def latest_dataset(bases=None, axis: 'str | None' = None,
+                   carriage: 'str | None' = None) -> str:
+    """The run ANALYZE takes without DATASET=: the newest one, or with MOTOR=/CARRIAGE= the
+    newest run of that motor or generic_cartesian carriage."""
+    if carriage:
+        dirs = dataset_dirs(bases)
+        for path, _ in carriage_runs(carriage, dirs):
+            return str(path)
+        manifests = [
+            m for p in dirs
+            for m in (Dataset(p).search_manifest(),)
+            if isinstance(m, dict)
+        ]
+        if manifests and not any(_is_generic_manifest(m) for m in manifests):
+            raise groups.ClassicGenericFlagsRefused(
+                'drop CARRIAGE=: saved runs use classic kinematics '
+                '(CARRIAGE= is for generic_cartesian only)'
+            )
+        raise SystemExit('tune carriage %s first: none of its tuning runs has measurements'
+                         % carriage)
     if axis:
         from .collect import motor_label
         for path, _ in motor_runs(axis, dataset_dirs(bases)):
@@ -182,6 +226,9 @@ def _recomputed_score(ds: Dataset, record: dict, manifest: dict, trim_fraction: 
             steady = window(data, low, high)
             if 0 < len(steady) < MIN_STEADY_SAMPLES:
                 raise ValueError('only %d samples in the steady window. Reduce TRIM' % len(steady))
+            if len(steady) and _is_generic_manifest(manifest):
+                from .collect import validate_generic_stream_window
+                validate_generic_stream_window(data, steady, low, high)
         elif record.get('source', manifest.get('capture')) == 'stream':
             raise ValueError('missing steady window for a streamed move')
         else:
@@ -2049,25 +2096,78 @@ def shares_enable(settings: dict, stepper: str) -> bool:
     )
 
 
-def run_apply(mk, driver_name: str, steppers: 'list[str]', chopper: tmc.Chopper):
+def run_apply(mk, driver_name: str, steppers: 'list[str]', chopper: tmc.Chopper, *,
+              manifest: 'dict | None' = None):
     """Set a combo live (SET_TMC_FIELD), not persisted, into every driver of the motor's rail.
     The motors go on first, in a request of their own (see collect.wake_stepper): toff
     written to a motor Klipper counts as off energizes it, and Klipper's own enable would
     then put its config toff back."""
-    from .collect import refuse_if_printing
+    from .collect import _quote_stepper_arg, _tmc_cmd_stepper, refuse_if_printing
     refuse_if_printing(mk, 'not touching the drivers')
     settings = mk.settings()
-    why = rail_mismatch(settings, steppers, driver_name)
-    if why:
-        raise SystemExit(why)
-    mk.gcode('\n'.join('SET_STEPPER_ENABLE STEPPER=%s ENABLE=1' % stepper for stepper in steppers))
-    apply_rail(mk, settings, steppers, chopper)
+    if manifest and _is_generic_manifest(manifest):
+        if not groups.is_generic_cartesian(settings):
+            kin = str((settings.get('printer') or {}).get('kinematics') or 'classic')
+            raise SystemExit(
+                'cannot apply generic_cartesian dataset onto %s kinematics' % kin
+            )
+        raw_cfg = mk.config_and_settings()[0] if hasattr(mk, 'config_and_settings') else ()
+        layout = groups.inspect_kinematics(settings, raw_cfg)
+        grp = next(
+            (g for g in layout.xy_groups if g.group_key == manifest.get('group_key')),
+            None,
+        )
+        if grp is None or [d.stepper_section for d in grp.drivers] != list(steppers):
+            raise SystemExit(
+                'printer config no longer matches %s (%s); repeat CHOPPER_TUNE CARRIAGE=%s'
+                % (
+                    manifest.get('group_key') or 'carriage',
+                    ', '.join(steppers),
+                    manifest.get('carriage') or '<name>',
+                )
+            )
+        if any(d.driver_model != driver_name or not d.tmc_command_stepper for d in grp.drivers):
+            raise SystemExit(
+                'TMC driver sections changed for %s; repeat CHOPPER_TUNE CARRIAGE=%s'
+                % (manifest.get('group_key'), manifest.get('carriage') or '<name>')
+            )
+        tmc_steppers = [d.tmc_command_stepper for d in grp.drivers]
+    else:
+        if manifest and groups.is_generic_cartesian(settings):
+            raise SystemExit(
+                'cannot apply classic dataset onto a generic_cartesian printer'
+            )
+        why = rail_mismatch(settings, steppers, driver_name)
+        if why:
+            raise SystemExit(why)
+        tmc_steppers = [_tmc_cmd_stepper(s) for s in steppers]
+    mk.gcode('\n'.join(
+        'SET_STEPPER_ENABLE STEPPER=%s ENABLE=1' % _quote_stepper_arg(stepper)
+        for stepper in steppers
+    ))
+    apply_rail(
+        mk,
+        settings,
+        steppers,
+        chopper,
+        tmc_steppers=tmc_steppers,
+        label=(
+            'carriage ' + str(manifest['carriage'])
+            if manifest and manifest.get('carriage') else None
+        ),
+    )
     for stepper in steppers:
         if not shares_enable(settings, stepper):
             continue
+        save_hint = (
+            'CHOPPER_SAVE CARRIAGE=%s REVIEW=<code> keeps the whole set'
+            % manifest['carriage']
+            if manifest and manifest.get('carriage')
+            else 'SAVE=1 keeps the whole set'
+        )
         warning = ('WARNING: %s has no enable pin of its own: at the next motors off and on '
                    'Klipper puts toff back to the config value and keeps the other applied '
-                   'registers; SAVE=1 keeps the whole set' % stepper)
+                   'registers; %s' % (stepper, save_hint))
         print(warning)
         # APPLY runs detached: the log alone is unseen. Not without [respond]: Klipper
         # answers an M118 it lacks with an 'Unknown command' line, KlipperScreen with an error
@@ -2087,8 +2187,14 @@ def applied_line(mk, manifest: dict, dataset: str, chopper: tmc.Chopper, args) -
     from .collect import autotune_manages, driver_config, motor_label
     settings = mk.settings()
     steppers = measured_steppers(manifest)
-    line = ('Motor %s: %s from run %s is set on %s'
-            % (motor_label(manifest['axis']), chopper.label(), Path(dataset).name,
+    is_gen = _is_generic_manifest(manifest)
+    subject = (
+        'Carriage %s' % manifest['carriage']
+        if is_gen and manifest.get('carriage')
+        else 'Motor %s' % motor_label(manifest['axis'])
+    )
+    line = ('%s: %s from run %s is set on %s'
+            % (subject, chopper.label(), Path(dataset).name,
                ' and '.join(steppers)))
     # klipper_tmc_autotune writes its own registers at every start, whatever printer.cfg says
     if manifest.get('autotune') or autotune_manages(settings, manifest):
@@ -2114,38 +2220,44 @@ def applied_line(mk, manifest: dict, dataset: str, chopper: tmc.Chopper, args) -
         hear = ('CHOPPER_DEMO refuses to start while %s. At its end, the demo would put back the '
                 'registers Klipper loaded from its config. After you save them, CHOPPER_DEMO '
                 'plays them' % runs)
+    if is_gen:
+        return '%s. %s. Save manually with CHOPPER_SAVE CARRIAGE=%s REVIEW=<code>' % (
+            line, hear, manifest.get('carriage') or '<name>'
+        )
     return '%s. %s. To save them: %s' % (line, hear, command_line(
         'analyze', args, dataset_opt=dataset, axis=None, apply=False, save=True))
 
 
-def apply_rail(mk, settings: dict, steppers: 'list[str]', chopper: tmc.Chopper):
+def apply_rail(mk, settings: dict, steppers: 'list[str]', chopper: tmc.Chopper, *,
+               tmc_steppers: 'list[str] | None' = None, label: 'str | None' = None):
     """Klipper stops a script at the first error. Even one driver can take only
     some fields. Recover the loaded values unless autotune owns the registers."""
-    from .collect import autotune_goal, driver_config, motor_label
+    from .collect import _tmc_cmd_stepper, autotune_goal, driver_config, motor_label
+    mux_names = tmc_steppers or [_tmc_cmd_stepper(s) for s in steppers]
     try:
-        mk.gcode('\n'.join(tmc.set_fields_script(stepper, chopper.fields())
-                            for stepper in steppers))
+        mk.gcode('\n'.join(tmc.set_fields_script(mux, chopper.fields())
+                            for mux in mux_names))
         return
     except MoonrakerError as failure:
         why = ' '.join(str(failure).split())
-    motor = motor_label(steppers[0].rsplit('_', 1)[-1])
+    target_name = label or ('motor ' + motor_label(steppers[0].rsplit('_', 1)[-1]))
     if any(autotune_goal(settings, stepper) is not None for stepper in steppers):
         stuck = list(steppers)
     else:
         stuck = []
-        for stepper in steppers:
-            own = driver_config(settings, stepper)
+        for stepper, mux in zip(steppers, mux_names):
+            own = driver_config(settings, stepper, tmc_stepper=mux)
             try:
-                mk.set_tmc_fields(stepper, dict(own['driver'].default.fields(), **own['baseline']))
+                mk.set_tmc_fields(mux, dict(own['driver'].default.fields(), **own['baseline']))
             except MoonrakerError:
                 stuck.append(stepper)
     # the action first: the display shows its first characters (failure_display)
     if stuck:
-        raise SystemExit('restart Klipper (RESTART): setting %s on motor %s failed (%s), and %s '
+        raise SystemExit('restart Klipper (RESTART): setting %s on %s failed (%s), and %s '
                          'could not be put back. Check the registers before moving'
-                         % (chopper.label(), motor, why, ', '.join(stuck)))
-    raise SystemExit('check the drivers of motor %s (DUMP_TMC): setting %s failed (%s), so each of '
-                     '%s is back on the registers of its config' % (motor, chopper.label(), why,
+                         % (chopper.label(), target_name, why, ', '.join(stuck)))
+    raise SystemExit('check the drivers of %s (DUMP_TMC): setting %s failed (%s), so each of '
+                     '%s is back on the registers of its config' % (target_name, chopper.label(), why,
                                                                     ', '.join(steppers)))
 
 
@@ -2166,6 +2278,11 @@ def run_save(mk, items: 'list[tuple[dict, tmc.Chopper]]', extruder_state: 'dict 
     (see extruder.save_winner_state) rides along. lines: what the console gets before the
     write (see _persist)."""
     settings = mk.settings()
+    if any(_is_generic_manifest(m) for m, _ in items) and not groups.is_generic_cartesian(settings):
+        kin = str((settings.get('printer') or {}).get('kinematics') or 'classic')
+        raise SystemExit('cannot save generic_cartesian dataset onto %s kinematics' % kin)
+    if any(not _is_generic_manifest(m) for m, _ in items) and groups.is_generic_cartesian(settings):
+        raise SystemExit('cannot save classic A/B dataset onto a generic_cartesian printer')
     if checked:
         checked.check(settings)
     disk = None
@@ -2805,17 +2922,21 @@ def run_save_latest(args, motors: 'str | None' = None, runs: 'list[Path] | None'
     passes its own, newer than any CHOPPER_RESTORE whatever the clock says.
     expected: the exact manifests that passed Tune's automatic save checks."""
     token = getattr(args, 'review', None)
+    carriage = getattr(args, 'carriage', None)
     motors = motors or args.motor
+    if carriage and motors:
+        raise SystemExit('use either CARRIAGE= (generic_cartesian) or MOTOR= (classic A/B), not both')
     lines = []
-    parameters.check_save(motors, token)
+    parameters.check_save(motors or carriage, token)
+    mk = Moonraker(args.url)
+    loaded = mk.settings()
+    groups.refuse_classic_generic_flags(loaded, args)
     if not motors:
         motors = 'ABE'
         args = copy.copy(args)
         args.dry_run = True
         lines.append('No MOTOR: preview only. To save the latest registers, use CHOPPER_SAVE '
                      'MOTOR=AB for the gantry or MOTOR=ABE to include the extruder.')
-    mk = Moonraker(args.url)
-    loaded = mk.settings()
     # Klipper read the old copies at its last start: each motor is weighed against the
     # config as Klipper reads it once they are gone
     if token is not None:
@@ -3216,15 +3337,68 @@ def run_status(args) -> int:
 
 
 def run_analyze(args) -> int:
+    from .collect import motor_label
     axis = getattr(args, 'axis', None)
-    dataset = args.dataset or latest_dataset(axis=axis)
+    carriage = getattr(args, 'carriage', None)
+    chip = getattr(args, 'chip', None)
+    if axis and carriage:
+        raise SystemExit('use either CARRIAGE= (generic_cartesian) or MOTOR= (classic A/B), not both')
+    live_loaded = None
+    if (carriage or chip) and (args.apply or args.save):
+        live_loaded = Moonraker(args.url).settings()
+        groups.refuse_classic_generic_flags(live_loaded, args)
+        if groups.is_generic_cartesian(live_loaded) and args.save:
+            raise groups.GenericCartesianMotionBlocked(
+                'drop SAVE=1 on generic_cartesian: one-step CHOPPER_ANALYZE SAVE=1 is '
+                'disabled; save manually with CHOPPER_SAVE CARRIAGE=<name> REVIEW=<code>'
+            )
+    dataset = args.dataset or latest_dataset(axis=axis, carriage=carriage)
     ds = Dataset.open(dataset)
     manifest = ds.manifest()
-    if axis and manifest.get('axis') != axis:
-        from .collect import motor_label
-        # the action first: the display shows its first characters (failure_display)
-        raise SystemExit('drop DATASET= or MOTOR=: %s is a run of motor %s, not of motor %s'
-                         % (dataset, motor_label(manifest.get('axis') or '?'), motor_label(axis)))
+    is_gen_ds = _is_generic_manifest(manifest)
+    if carriage:
+        if not is_gen_ds:
+            raise groups.ClassicGenericFlagsRefused(
+                'drop CARRIAGE=: %s is a %s run of motor %s (CARRIAGE= is for generic_cartesian only)'
+                % (
+                    dataset,
+                    manifest.get('kinematics') or 'classic',
+                    motor_label(manifest.get('axis') or '?'),
+                )
+            )
+        if manifest.get('carriage') != carriage:
+            raise SystemExit(
+                'drop DATASET= or CARRIAGE=: %s is a run of carriage %s, not of carriage %s'
+                % (dataset, manifest.get('carriage') or '?', carriage)
+            )
+    if axis:
+        if is_gen_ds:
+            raise SystemExit(
+                'drop MOTOR= (use CARRIAGE=%s): %s is a generic_cartesian run of carriage %s'
+                % (manifest.get('carriage') or '?', dataset, manifest.get('carriage') or '?')
+            )
+        if manifest.get('axis') != axis:
+            # the action first: the display shows its first characters (failure_display)
+            raise SystemExit('drop DATASET= or MOTOR=: %s is a run of motor %s, not of motor %s'
+                             % (dataset, motor_label(manifest.get('axis') or '?'), motor_label(axis)))
+    if is_gen_ds and args.save:
+        raise groups.GenericCartesianMotionBlocked(
+            'drop SAVE=1 on generic_cartesian: one-step CHOPPER_ANALYZE SAVE=1 is disabled; '
+            'save manually with CHOPPER_SAVE CARRIAGE=%s REVIEW=<code>'
+            % (manifest.get('carriage') or '<name>')
+        )
+    if live_loaded is not None:
+        if is_gen_ds and not groups.is_generic_cartesian(live_loaded):
+            kin = str((live_loaded.get('printer') or {}).get('kinematics') or 'classic')
+            raise SystemExit(
+                'cannot apply generic_cartesian dataset %s onto %s kinematics'
+                % (dataset, kin)
+            )
+        if not is_gen_ds and groups.is_generic_cartesian(live_loaded):
+            raise SystemExit(
+                'cannot apply or save classic dataset %s onto a generic_cartesian printer'
+                % dataset
+            )
     if not isinstance(manifest.get('driver'), str) or manifest['driver'] not in tmc.DRIVERS:
         raise SystemExit('Cannot identify the driver in %s. Check the dataset.' % ds.manifest_path)
     driver = tmc.DRIVERS[manifest['driver']]
@@ -3235,7 +3409,13 @@ def run_analyze(args) -> int:
     incomplete = validation_incomplete(manifest)
     if incomplete and not aggregates and any(row.get('kind') == 'move' for row in ds.records()):
         raise SystemExit(validation_advice(ds.root, manifest))
-    if not aggregates and not args.dataset and not axis:
+    if not aggregates and not args.dataset and not axis and not carriage:
+        if is_gen_ds:
+            raise SystemExit(
+                'add CARRIAGE=<name>: the newest run, %s, has no successful measurements. '
+                'With CARRIAGE=, CHOPPER_ANALYZE takes the newest run of that carriage '
+                'that has them' % Path(dataset).name
+            )
         # the action first: the display shows its first characters (failure_display)
         raise SystemExit('add MOTOR=A or MOTOR=B: the newest run, %s, has no successful '
                          'measurements. With MOTOR=, CHOPPER_ANALYZE takes the newest run of that '
@@ -3331,10 +3511,11 @@ def run_analyze(args) -> int:
         print('\nTune candidate. Checking Verify before saving.\n')
     else:
         print('\nRecommended for printer.cfg:\n')
-    print(rail_snippet(driver, steppers, best['chopper']))
+    print(rail_snippet(driver, steppers, best['chopper'],
+                       sections=manifest.get('tmc_sections') if is_gen_ds else None))
     if args.apply and not args.save:
         mk = Moonraker(args.url)
-        run_apply(mk, driver.name, steppers, best['chopper'])
+        run_apply(mk, driver.name, steppers, best['chopper'], manifest=manifest)
         # APPLY runs detached: the console sees nothing else of it
         tell(mk, [applied_line(mk, manifest, dataset, best['chopper'], args)])
         from . import summary

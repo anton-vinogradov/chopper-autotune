@@ -128,7 +128,7 @@ def run_demo(args) -> int:
             if args.speed is not None and len(plan_ctx.targets) > 1:
                 from .cli import command_line
                 first_c = plan_ctx.targets[0].carriage
-                raise SystemExit(
+                raise groups.GenericCartesianMotionBlocked(
                     'choose one carriage (e.g. CARRIAGE=%s) or leave SPEED out: each carriage '
                     'has its own resonance speed. To play only carriage %s at this speed: %s'
                     % (first_c, first_c, command_line('demo', args, carriage=first_c))
@@ -337,12 +337,13 @@ def refuse_set_live(kl: Klippy, hws: 'list[Hardware]'):
                      for (live, config), steppers in apart.items())
     has_generic = any(getattr(hw, 'carriage', '') for hw in hws)
     if has_generic:
+        c_only = next(iter(motors))
         review_step = (
             'run CHOPPER_ANALYZE with CARRIAGE= for each carriage and save manually with '
             'CHOPPER_SAVE CARRIAGE=... REVIEW=...'
             if len(motors) > 1 else
             'run CHOPPER_ANALYZE CARRIAGE=%s and save manually with CHOPPER_SAVE CARRIAGE=%s REVIEW=...'
-            % (next(iter(motors)), motors.pop())
+            % (c_only, c_only)
         )
         raise SystemExit(
             'save or drop the registers set live, then retry: %s. The demo plays the '
@@ -352,8 +353,8 @@ def refuse_set_live(kl: Klippy, hws: 'list[Hardware]'):
             % (runs, review_step)
         )
     # without MOTOR= that CHOPPER_ANALYZE takes the newest run of any motor
-    analyze = ('repeat for each motor the CHOPPER_ANALYZE that set its registers, with MOTOR= added'
-               if len(motors) > 1 else
+    analyze = ('repeat for each motor the CHOPPER_ANALYZE that set its registers, with MOTOR=A or '
+               'MOTOR=B added' if len(motors) > 1 else
                'repeat the CHOPPER_ANALYZE that set them, with MOTOR=%s added' % motors.pop())
     # the action first: the display shows its first characters (failure_display)
     raise SystemExit('save or drop the registers set live, then retry: %s. The demo plays the '
@@ -708,11 +709,21 @@ def demo(kl: Klippy, args, *, generic_plan=None) -> int:
         args.trim = 0.1
 
     accel = motion.accel(args.accel, speed, args.measure_time)
+    if carr and hasattr(motion, 'caps'):
+        try:
+            refuse_cut(motion.caps, speed, 'carriage ' + carr)
+        except SystemExit as exc:
+            raise groups.GenericCartesianMotionBlocked(exc.code) from None
     # a high resonance speed can push the default cruise past the axis (measured: the
     # re-tensioned rig moved motor B's resonance to ~100 mm/s and the demo refused) —
     # shrink the cruise like collect does instead of skipping the motor
-    cruise = fit_measure_time([int(speed)], accel, motion.limit, args.measure_time,
-                              keep_limit=bool(hw.twins or carr))
+    try:
+        cruise = fit_measure_time([int(speed)], accel, motion.limit, args.measure_time,
+                                  keep_limit=bool(hw.twins or carr))
+    except SystemExit as exc:
+        if carr:
+            raise groups.GenericCartesianMotionBlocked(exc.code) from None
+        raise
     if cruise < args.measure_time:
         print('Cruise %.2fs does not fit the axis at %d mm/s: shrinking to %.2fs'
               % (args.measure_time, speed, cruise))

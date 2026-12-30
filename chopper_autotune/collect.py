@@ -1229,6 +1229,17 @@ def set_rail_fields(kl: Klippy, hw: Hardware, fields: dict):
         expected.update({k: v for k, v in fields.items() if v is not None})
         drive._active_chopper = expected
         drive._dirty = True
+    if getattr(hw, 'carriage', '') and all(drive.settled for drive in hw.rail):
+        for drive in hw.rail:
+            live = live_chopper(
+                kl, drive.stepper, drive.driver, tmc_stepper=drive.tmc_stepper
+            )
+            if live != drive._active_chopper:
+                raise RegistersStuck(
+                    'Cannot confirm test registers on %s (expected %s, live %s). '
+                    'Check SET_TMC_FIELD and DUMP_TMC.'
+                    % (drive.stepper, drive._active_chopper, live)
+                )
 
 
 def build_plan(driver: tmc.Driver, space: tmc.Space, speeds: 'list[int]',
@@ -1590,22 +1601,29 @@ def _run_restore(steps, home, after, resync, before_home, flying, *,
     busy_err = ''
     thermal_release_err = ''
     if home is not None:
+        home_kl = getattr(home, '__chopper_kl__', None) if callable(home) else home
+        skip_release = (
+            callable(getattr(home, '__chopper_skip_release__', None))
+            and home.__chopper_skip_release__()
+        )
         # A concurrent print rules out both homing and disabling its motors.
         if before_home is not None:
             try:
-                before_home(home)
+                before_home(home_kl if home_kl is not None else home)
             except DriverTooHot as late_hot:
                 if not isinstance(flying, DriverTooHot):
                     flying = late_hot
                     detected_in_restore = late_hot
         emergency_hot = isinstance(flying, DriverTooHot)
         busy = orig_busy or isinstance(flying, PrinterBusy)
-        if not busy and hasattr(home, 'is_printing'):
+        if not busy and home_kl is not None and hasattr(home_kl, 'is_printing'):
             try:
-                if home.is_printing() is not False:
+                if home_kl.is_printing() is not False:
                     busy = True
                     if not emergency_hot:
-                        refuse_if_printing(home, 'final homing skipped; leaving the motors to the print')
+                        refuse_if_printing(
+                            home_kl, 'final homing skipped; leaving the motors to the print'
+                        )
             except PrinterBusy as busy_failure:
                 failures.append(busy_failure)
                 _log_restore('restore step failed: %s' % busy_failure)
@@ -1622,9 +1640,9 @@ def _run_restore(steps, home, after, resync, before_home, flying, *,
                     _log_restore('restore step failed: %s' % busy_failure)
         should_finalize_hot = finalize_hot() if callable(finalize_hot) else bool(finalize_hot)
         if emergency_hot:
-            if not busy and should_finalize_hot:
+            if not busy and should_finalize_hot and home_kl is not None and not skip_release:
                 try:
-                    release_gantry(home, cycle=True)
+                    release_gantry(home_kl, cycle=True)
                 except PrinterBusy as busy_exc:
                     busy = True
                     if 'cannot check print state' in str(busy_exc):
@@ -1657,8 +1675,7 @@ def _run_restore(steps, home, after, resync, before_home, flying, *,
                 else:
                     error = GantryUnhomed('home X and Y again: the final homing failed (%s)%s'
                                           % (' '.join(str(home_failures[0]).split()), resync))
-        release_kl = getattr(home, '__chopper_kl__', None) if callable(home) else home
-        skip_release = callable(getattr(home, '__chopper_skip_release__', None)) and home.__chopper_skip_release__()
+        release_kl = home_kl
         if (release_kl is not None and not skip_release
                 and not emergency_hot and not busy
                 and (failures or error or isinstance(flying, GantryUnhomed))):
@@ -1667,7 +1684,10 @@ def _run_restore(steps, home, after, resync, before_home, flying, *,
         attempt(step)
 
     if home is not None and isinstance(flying, DriverTooHot):
-        hot_kl = getattr(home, '__chopper_kl__', home)
+        hot_kl = (
+            (getattr(home, '__chopper_kl__', None) if callable(home) else home)
+            or home
+        )
         should_finalize_hot = finalize_hot() if callable(finalize_hot) else bool(finalize_hot)
         if not should_finalize_hot:
             if detected_in_restore is not None:
@@ -1754,8 +1774,9 @@ def restore_drivers(kl: Klippy, drives, *limits, after=(), resync: str = '',
         except DriverTooHot as hot_now:
             detected_hot = hot_now
             flying_override = hot_now
-        except BaseException:
-            pass
+        except BaseException as exc:
+            if _is_stop(exc):
+                raise
     if before_home is None and check_thermal is not None:
         before_home = lambda _kl: check_thermal()
     flying = flying_override if flying_override is not None else orig_flying
@@ -1763,7 +1784,9 @@ def restore_drivers(kl: Klippy, drives, *limits, after=(), resync: str = '',
     if not is_busy and hasattr(kl, 'is_printing'):
         try:
             is_busy = kl.is_printing() is not False
-        except BaseException:
+        except BaseException as exc:
+            if _is_stop(exc):
+                raise
             is_busy = True
     if is_busy:
         active = [drive for drive in drives if getattr(drive, '_dirty', False)]
@@ -2014,6 +2037,12 @@ def enter_spreadcycle(kl: Klippy, hw: Hardware, restores: bool = True):
         field, force, _ = hw.stealth
         print('stealthChop is active: forcing spreadCycle for the test')
         kl.gcode(tmc.set_fields_script(hw.tmc_stepper, {field: force}))
+        if getattr(hw, 'carriage', '') and live_stealth(
+                kl, hw.stepper, hw.driver, tmc_stepper=hw.tmc_stepper) is not False:
+            raise RegistersStuck(
+                'Cannot confirm spreadCycle mode on %s. Check SET_TMC_FIELD and DUMP_TMC.'
+                % hw.stepper
+            )
     return live
 
 
@@ -2045,6 +2074,95 @@ def exit_spreadcycle(kl: Klippy, hw: Hardware):
 
 class ShortStreamError(ValueError):
     """M400 finished, but too few accelerometer samples remained in the capture window."""
+
+
+GENERIC_STREAM_HZ_RANGE = (200.0, 20000.0)
+
+
+def validate_generic_stream_window(
+    data: np.ndarray,
+    sliced: np.ndarray,
+    steady_start: float,
+    steady_end: float,
+    *,
+    expected_hz: 'float | None' = None,
+) -> float:
+    """Reject gappy, truncated, rate-collapsed, or XYZ-frozen stream windows on generic_cartesian."""
+    if (data.ndim != 2 or data.shape[1] != 4
+            or len(data) < MIN_STEADY_SAMPLES
+            or not np.isfinite(data).all()):
+        raise ShortStreamError('malformed or non-finite accelerometer stream capture')
+    if (sliced.ndim != 2 or sliced.shape[1] != 4
+            or len(sliced) < MIN_STEADY_SAMPLES
+            or not np.isfinite(sliced).all()):
+        raise ShortStreamError('only %d valid samples in the steady window' % len(sliced))
+    dt_all = np.diff(data[:, 0])
+    dt_win = np.diff(sliced[:, 0])
+    if not (np.all(dt_all > 0.0) and np.all(dt_win > 0.0)):
+        raise ShortStreamError('non-monotonic timestamps in accelerometer stream capture')
+    dt_med = float(np.median(dt_all))
+    if not (dt_med > 0.0):
+        raise ShortStreamError('invalid accelerometer timestamp step')
+    fs_med = 1.0 / dt_med
+    if not (GENERIC_STREAM_HZ_RANGE[0] <= fs_med <= GENERIC_STREAM_HZ_RANGE[1]):
+        raise ShortStreamError(
+            'accelerometer sample rate %.1f Hz is outside %g..%g Hz'
+            % (fs_med, *GENERIC_STREAM_HZ_RANGE)
+        )
+    if expected_hz is not None and math.isfinite(expected_hz) and expected_hz > 0.0:
+        if not (0.70 * expected_hz <= fs_med <= 1.30 * expected_hz):
+            raise ShortStreamError(
+                'accelerometer sample rate shifted to %.1f Hz (expected ~%.1f Hz)'
+                % (fs_med, expected_hz)
+            )
+        fs_ref = float(expected_hz)
+    else:
+        fs_ref = fs_med
+
+    steady_dur = float(steady_end - steady_start)
+    if steady_dur > 0.0:
+        expected_n = steady_dur * fs_ref
+        min_req = max(MIN_STEADY_SAMPLES, int(math.ceil(0.80 * expected_n)))
+        if len(sliced) < min_req:
+            raise ShortStreamError(
+                'only %d of ~%.0f expected samples in the steady window (dropped packets)'
+                % (len(sliced), expected_n)
+            )
+        covered = float(sliced[-1, 0] - sliced[0, 0])
+        edge_slack = max(6.0 / fs_ref, 0.15 * steady_dur)
+        if covered + edge_slack < steady_dur:
+            raise ShortStreamError(
+                'steady window covers %.3fs of %.3fs expected span'
+                % (covered, steady_dur)
+            )
+    max_gap = float(np.max(dt_win))
+    if max_gap > 8.0 / fs_ref:
+        raise ShortStreamError(
+            'timestamp gap %.4fs exceeds 8 sample periods at %.0f Hz'
+            % (max_gap, fs_ref)
+        )
+
+    step_d = np.linalg.norm(np.diff(sliced[:, 1:4], axis=0), axis=1)
+    frozen_mask = step_d <= 1e-9
+    max_run = 0
+    cur_run = 0
+    for is_frozen in frozen_mask:
+        if is_frozen:
+            cur_run += 1
+            if cur_run > max_run:
+                max_run = cur_run
+        else:
+            cur_run = 0
+    frozen_share = float(np.mean(frozen_mask)) if len(frozen_mask) else 0.0
+    med_xyz = np.median(sliced[:, 1:4], axis=0)
+    pinned_share = float(np.mean(np.linalg.norm(sliced[:, 1:4] - med_xyz, axis=1) <= 1e-6))
+    if max_run >= 8 or frozen_share >= 0.20 or pinned_share >= 0.25:
+        raise ShortStreamError(
+            'frozen or stuck accelerometer XYZ samples in steady window '
+            '(max run %d, unchanged %.0f%%)'
+            % (max_run + 1, frozen_share * 100.0)
+        )
+    return fs_ref
 
 
 def _prepared_rail_move(kl: Klippy, script: str):
@@ -2234,6 +2352,7 @@ def measure_move(hw: Hardware, ds: Dataset, args, record: dict, speed: float, cr
     move_overflowed = False
     move_short = False
     for attempt in range(1, attempts + 1):
+        jobs.raise_if_stopped()
         try:
             check = getattr(getattr(motion, 'guard', None), 'check', None)
             if check is not None:
@@ -2259,6 +2378,17 @@ def measure_move(hw: Hardware, ds: Dataset, args, record: dict, speed: float, cr
                     if len(sliced) < MIN_STEADY_SAMPLES:
                         short_err = ShortStreamError(
                             'only %d samples in the steady window' % len(sliced))
+                    elif getattr(hw, 'carriage', '') or getattr(motion, 'carriage', ''):
+                        try:
+                            validate_generic_stream_window(
+                                data,
+                                sliced,
+                                steady[0],
+                                steady[1],
+                                expected_hz=getattr(motion, 'stream_hz', None),
+                            )
+                        except ShortStreamError as err:
+                            short_err = err
                 if (lost or short_err is not None) and not _rail_motion_confirmed(
                         hw, motion, travel, direction):
                     raise (short_err or ValueError(
@@ -3735,11 +3865,22 @@ def collect(kl: Klippy, args, popup: bool = True, *,
     refuse_nothing_to_try(hw.driver, space, hearing)
 
     speeds = list(args.speed.values())
+    if hw.carriage and hasattr(motion, 'caps'):
+        from .rail import refuse_cut
+        try:
+            refuse_cut(motion.caps, max(speeds), 'carriage ' + hw.carriage)
+        except SystemExit as exc:
+            raise groups.GenericCartesianMotionBlocked(exc.code) from None
     accel = motion.accel(args.accel, max(speeds), args.measure_time)
     limit = motion.limit
-    fitted = fit_measure_time(
-        speeds, accel, limit, args.measure_time, keep_limit=bool(hw.twins or hw.carriage)
-    )
+    try:
+        fitted = fit_measure_time(
+            speeds, accel, limit, args.measure_time, keep_limit=bool(hw.twins or hw.carriage)
+        )
+    except SystemExit as exc:
+        if hw.carriage:
+            raise groups.GenericCartesianMotionBlocked(exc.code) from None
+        raise
     if fitted < args.measure_time:
         print('Cruise %.2fs does not fit the axis at %d mm/s: shrinking to %.2fs '
               '(ranking is window-length invariant down to ~0.4s, measured)'

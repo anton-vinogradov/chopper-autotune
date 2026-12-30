@@ -314,7 +314,52 @@ def _run_generic_tune_targets(
         for _target, _sub_plan, hw in hws[1:]:
             refuse_live_changes(kl, hw)
 
+    from . import groups
+    from .collect import fit_measure_time
+    from .find_speed import build_speed_plan
+    from .rail import refuse_cut
+
+    for target, _sub_plan, hw in hws:
+        if args.speed is not None:
+            preview_search = collect_args(
+                args, target.axis, args.speed, None, carriage=target.carriage
+            )
+            preview_motion = motion_for(kl, hw, preview_search)
+            preview_accel = preview_motion.accel(
+                preview_search.accel, args.speed, preview_search.measure_time
+            )
+            try:
+                refuse_cut(preview_motion.caps, args.speed, 'carriage ' + target.carriage)
+                fit_measure_time(
+                    [args.speed],
+                    preview_accel,
+                    preview_motion.limit,
+                    preview_search.measure_time,
+                    keep_limit=True,
+                )
+            except SystemExit as exc:
+                raise groups.GenericCartesianMotionBlocked(exc.code) from None
+        else:
+            preview_sweep = scan_args(args, target.axis, carriage=target.carriage)
+            preview_motion = motion_for(kl, hw, preview_sweep)
+            preview_accel = preview_motion.accel(
+                preview_sweep.accel, preview_sweep.max_speed, preview_sweep.measure_time
+            )
+            try:
+                preview_plan = build_speed_plan(
+                    preview_sweep, preview_accel, preview_motion.limit
+                )
+                refuse_cut(
+                    preview_motion.caps,
+                    max(s for s, _ in preview_plan),
+                    'carriage ' + target.carriage,
+                )
+            except SystemExit as exc:
+                raise groups.GenericCartesianMotionBlocked(exc.code) from None
+
     _check_generic_tune_storage(kl, args, settings, plan_ctx)
+    if not args.dry_run:
+        refuse_if_printing(kl)
     if not args.dry_run and callable(on_before_mutate):
         on_before_mutate()
     raw_notice = (
@@ -422,13 +467,26 @@ def _run_generic_tune_targets(
         changed = checked = []
         unchanged = {}
 
+    target_by_key = {t.group.group_key: t for t, _sub, _hw in hws}
     previews = []
     for run in changed:
         sc = scans.get(run['group_key']) or {}
         extra = [str(p['speed']) for p in sc.get('checkpoints', ()) if p['speed'] != run['speeds'][0]]
         if extra:
             verify_kw = {'carriage': run['carriage']}
-            if run.get('peer_carriages') and run.get('accel_chip'):
+            tgt = target_by_key.get(run['group_key'])
+            need_chip = bool(
+                getattr(args, 'chip', None)
+                or run.get('peer_carriages')
+                or (
+                    tgt is not None
+                    and (
+                        tgt.group.sensor.status != 'config_only'
+                        or tgt.group.sensor.case_unconfirmed
+                    )
+                )
+            )
+            if need_chip and run.get('accel_chip'):
                 verify_kw['chip'] = run['accel_chip']
             previews.append('Other peaks on carriage %s (%s mm/s) — preview check before saving: %s'
                             % (run['carriage'], ', '.join(extra),

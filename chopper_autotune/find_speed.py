@@ -334,7 +334,12 @@ def scan(kl: Klippy, args, popup: bool = True, *,
 
     accel = motion.accel(args.accel, args.max_speed, args.measure_time)
     limit = motion.limit
-    plan = build_speed_plan(args, accel, limit)
+    try:
+        plan = build_speed_plan(args, accel, limit)
+    except SystemExit as exc:
+        if hw.carriage:
+            raise groups.GenericCartesianMotionBlocked(exc.code) from None
+        raise
     # how far a curve still rising at the top may extend the scan: as far as the travel
     # allows, and on a rail no faster than G1 runs (max_velocity cuts a move silently)
     ceiling = min(fit_max_speed(accel, limit, args.measure_time, args.step), motion.speed_cap)

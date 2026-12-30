@@ -2128,6 +2128,11 @@ def verify_guard_pre_motion(settings: dict, layout: KinematicsLayout,
             'refusing generic_cartesian motion because SET_DUAL_CARRIAGE is overridden: %s'
             % (guard.get('dc_reason') or 'SET_DUAL_CARRIAGE overridden')
         )
+    if guard.get('tmc_intact') is False:
+        raise GenericCartesianMotionBlocked(
+            'refusing generic_cartesian motion because TMC/stepper command is overridden: %s'
+            % (guard.get('tmc_reason') or 'SET_TMC_FIELD/DUMP_TMC/SET_STEPPER_ENABLE overridden')
+        )
     if guard.get('active_transforms'):
         raise GenericCartesianMotionBlocked(
             'clear active coordinate transform (%s) before generic_cartesian motion'

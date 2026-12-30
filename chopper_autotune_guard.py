@@ -46,6 +46,8 @@ MOVE_ALLOWED_PARAMS = frozenset({
     'X',
     'Y',
     'F',
+    'ACCEL',
+    'CHECK_MCR',
     'BASE_X',
     'BASE_Y',
     'SPEED_FACTOR',
@@ -349,6 +351,75 @@ class ChopperAutotuneGuard:
             return False, 'active SET_DUAL_CARRIAGE handler was replaced'
         return True, ''
 
+    def _is_native_mux_handler(self, mux_cmd, reg_fn):
+        if not callable(reg_fn):
+            return False
+        candidates = [reg_fn]
+        for cell in getattr(reg_fn, '__closure__', None) or ():
+            try:
+                inner = cell.cell_contents
+            except ValueError:
+                continue
+            if callable(inner):
+                candidates.append(inner)
+        for fn in candidates:
+            if type(getattr(fn, '__self__', None)).__name__ == 'GCodeMacro':
+                return False
+        mux_table = getattr(self.gcode, 'mux_commands', None)
+        if not isinstance(mux_table, dict):
+            return True
+        if mux_cmd not in mux_table:
+            return False
+        for fn in candidates:
+            code = getattr(fn, '__code__', None)
+            co_names = getattr(code, 'co_names', ()) or ()
+            if '_cmd_mux' not in co_names:
+                continue
+            cell_vals = []
+            for cell in getattr(fn, '__closure__', None) or ():
+                try:
+                    cell_vals.append(cell.cell_contents)
+                except ValueError:
+                    continue
+            if mux_cmd in cell_vals and any(v is self.gcode for v in cell_vals):
+                return True
+        return False
+
+    def _driver_commands_integrity(self):
+        protected = ('set_stepper_enable', 'set_tmc_field', 'dump_tmc')
+        for name, _obj in self.printer.lookup_objects():
+            if not isinstance(name, str):
+                continue
+            low = ' '.join(name.strip().lower().split())
+            for cmd_low in protected:
+                if low == 'gcode_macro ' + cmd_low:
+                    return False, '%s is overridden by [%s]' % (cmd_low.upper(), name)
+
+        ready_map = getattr(self.gcode, 'ready_gcode_handlers', None)
+        active_map = getattr(self.gcode, 'gcode_handlers', None)
+        is_ready = bool(getattr(self.gcode, 'is_printer_ready', True))
+        mux_table = getattr(self.gcode, 'mux_commands', None)
+
+        se = self.printer.lookup_object('stepper_enable', None)
+        expected_se = getattr(se, 'cmd_SET_STEPPER_ENABLE', None) if se is not None else None
+        if isinstance(mux_table, dict) and 'SET_STEPPER_ENABLE' in mux_table and callable(expected_se):
+            key, entries = mux_table['SET_STEPPER_ENABLE']
+            if key != 'STEPPER' or not isinstance(entries, dict) or any(
+                fn != expected_se for fn in entries.values()
+            ):
+                return False, 'SET_STEPPER_ENABLE mux_commands table was modified'
+
+        for mux_cmd in ('SET_STEPPER_ENABLE', 'SET_TMC_FIELD', 'DUMP_TMC'):
+            for label, table in (
+                ('ready_gcode_handlers', ready_map),
+                ('active gcode_handlers', active_map if is_ready else None),
+            ):
+                if not isinstance(table, dict) or not table or mux_cmd not in table:
+                    continue
+                if not self._is_native_mux_handler(mux_cmd, table.get(mux_cmd)):
+                    return False, '%s handler in %s was replaced' % (mux_cmd, label)
+        return True, ''
+
     def _active_blocking_transforms(self, toolhead):
         problems = []
         bt = self.printer.lookup_object('bed_tilt', None)
@@ -406,6 +477,7 @@ class ChopperAutotuneGuard:
         cmds_ok, hijacked = self._command_integrity()
         g28_ok, _g28_fn, g28_reason = self._g28_integrity()
         dc_ok, dc_reason = self._dual_carriage_integrity(kin)
+        tmc_ok, tmc_reason = self._driver_commands_integrity()
         active_transforms = self._active_blocking_transforms(toolhead) if is_gc else []
         holding_ok, holding_trusted, holding_lost, holding_problems = (
             self._holding_summary(kin, 'xy') if is_gc else (False, [], [], [])
@@ -469,6 +541,8 @@ class ChopperAutotuneGuard:
             'g28_reason': g28_reason,
             'dc_intact': dc_ok,
             'dc_reason': dc_reason,
+            'tmc_intact': tmc_ok,
+            'tmc_reason': tmc_reason,
             'active_transforms': active_transforms,
             'holding_ok': holding_ok,
             'holding_trusted': holding_trusted,
@@ -928,6 +1002,9 @@ class ChopperAutotuneGuard:
         dc_ok, dc_reason = self._dual_carriage_integrity(kin)
         if not dc_ok:
             raise gcmd.error('refusing guarded check: %s' % (dc_reason,))
+        tmc_ok, tmc_reason = self._driver_commands_integrity()
+        if not tmc_ok:
+            raise gcmd.error('refusing guarded check: %s' % (tmc_reason,))
         self._verify_kinematics(gcmd, kin, expected, axes)
         dc_mod = getattr(kin, 'dc_module', None)
         self._verify_idex_structural_safety(gcmd, dc_mod, axes)
@@ -972,6 +1049,9 @@ class ChopperAutotuneGuard:
         dc_ok, dc_reason = self._dual_carriage_integrity(kin)
         if not dc_ok:
             raise gcmd.error('refusing guarded G28: %s' % (dc_reason,))
+        tmc_ok, tmc_reason = self._driver_commands_integrity()
+        if not tmc_ok:
+            raise gcmd.error('refusing guarded G28: %s' % (tmc_reason,))
         self._verify_kinematics(gcmd, kin, expected, axes)
         dc_mod = getattr(kin, 'dc_module', None)
         self._verify_idex_structural_safety(gcmd, dc_mod, axes)
@@ -1095,6 +1175,9 @@ class ChopperAutotuneGuard:
         dc_ok, dc_reason = self._dual_carriage_integrity(kin)
         if not dc_ok:
             raise gcmd.error('refusing carriage activation: %s' % (dc_reason,))
+        tmc_ok, tmc_reason = self._driver_commands_integrity()
+        if not tmc_ok:
+            raise gcmd.error('refusing carriage activation: %s' % (tmc_reason,))
         self._verify_kinematics(gcmd, kin, expected, 'xy')
         homed = kin.get_status(0.).get('homed_axes', '')
         if 'x' not in homed or 'y' not in homed:
@@ -1163,6 +1246,8 @@ class ChopperAutotuneGuard:
             )
         target_coord = self._get_finite_float(gcmd, axis.upper())
         feed = self._get_finite_float(gcmd, 'F', above=0.)
+        expected_accel = self._get_finite_float(gcmd, 'ACCEL', None, above=0.)
+        check_mcr = bool(gcmd.get_int('CHECK_MCR', 0, minval=0, maxval=1))
         base_x = self._get_finite_float(gcmd, 'BASE_X')
         base_y = self._get_finite_float(gcmd, 'BASE_Y')
         expected_sf = self._get_finite_float(gcmd, 'SPEED_FACTOR', 1.0, above=0.)
@@ -1181,13 +1266,44 @@ class ChopperAutotuneGuard:
         dc_ok, dc_reason = self._dual_carriage_integrity(kin)
         if not dc_ok:
             raise gcmd.error('refusing guarded move: %s' % (dc_reason,))
-        max_v, max_a = toolhead.get_max_velocity()
+        tmc_ok, tmc_reason = self._driver_commands_integrity()
+        if not tmc_ok:
+            raise gcmd.error('refusing guarded move: %s' % (tmc_reason,))
+        raw_max_v, raw_max_a = toolhead.get_max_velocity()
+        max_v = self._require_finite(gcmd, raw_max_v, 'toolhead.max_velocity')
+        max_a = self._require_finite(gcmd, raw_max_a, 'toolhead.max_accel')
         if (self._configured_max_accel is not None
                 and max_a > self._configured_max_accel * (1.0 + 1e-6)):
             raise gcmd.error(
                 'toolhead max_accel %g exceeds configured [printer] max_accel %g'
                 % (max_a, self._configured_max_accel)
             )
+        if expected_accel is not None and not (
+                abs(max_a - expected_accel) <= max(1e-2, expected_accel * 1e-5)):
+            raise gcmd.error(
+                'live toolhead max_accel %g does not match expected %g '
+                '(M204 override or SET_VELOCITY_LIMIT active)'
+                % (max_a, expected_accel)
+            )
+        if check_mcr:
+            mcr = getattr(toolhead, 'min_cruise_ratio', _SENTINEL)
+            if mcr is not _SENTINEL and mcr is not None:
+                f_mcr = self._require_finite(gcmd, mcr, 'toolhead.min_cruise_ratio')
+                if abs(f_mcr) > 1e-6:
+                    raise gcmd.error(
+                        'live toolhead minimum_cruise_ratio %g is non-zero '
+                        '(SET_VELOCITY_LIMIT active)'
+                        % (f_mcr,)
+                    )
+            else:
+                mad = getattr(toolhead, 'max_accel_to_decel', _SENTINEL)
+                if mad is not _SENTINEL and mad is not None and expected_accel is not None:
+                    f_mad = self._require_finite(gcmd, mad, 'toolhead.max_accel_to_decel')
+                    if f_mad + max(1e-2, expected_accel * 1e-5) < expected_accel:
+                        raise gcmd.error(
+                            'live toolhead max_accel_to_decel %g caps acceleration below expected %g'
+                            % (f_mad, expected_accel)
+                        )
         self._verify_kinematics(gcmd, kin, expected, 'xy')
         homed = kin.get_status(0.).get('homed_axes', '')
         if 'x' not in homed or 'y' not in homed:
@@ -1262,6 +1378,12 @@ class ChopperAutotuneGuard:
         move_speed = self._require_finite(gcmd, feed * float(gm.speed_factor), 'move_speed')
         if not (move_speed > 0.):
             raise gcmd.error('computed move speed must be positive')
+        if move_speed > max_v * (1.0 + 1e-6):
+            raise gcmd.error(
+                'requested head velocity %g exceeds live toolhead max_velocity %g '
+                '(SET_VELOCITY_LIMIT active)'
+                % (move_speed, max_v)
+            )
         if (self._configured_max_velocity is not None
                 and move_speed > self._configured_max_velocity * (1.0 + 1e-6)):
             raise gcmd.error(

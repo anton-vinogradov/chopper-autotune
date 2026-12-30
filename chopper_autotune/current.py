@@ -296,10 +296,9 @@ def live_limits(kl: Klippy) -> dict:
     100%)."""
     status = kl.request('objects/query', {'objects': {
         'toolhead': ['max_velocity', 'max_accel', 'minimum_cruise_ratio'],
-        'gcode_move': ['speed_factor', 'speed', 'homing_origin', 'absolute_coordinates']}})['status']
+        'gcode_move': ['speed_factor', 'homing_origin', 'absolute_coordinates']}})['status']
     move = status['gcode_move']
     return dict(status['toolhead'], speed_factor=move['speed_factor'],
-                gcode_speed=move.get('speed'),
                 absolute_coordinates=move.get('absolute_coordinates', True),
                 xy_offset=move.get('homing_origin', (0., 0.))[:2])
 
