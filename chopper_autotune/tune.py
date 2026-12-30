@@ -37,6 +37,8 @@ def sub_args(args, argv: 'list[str]'):
     argv.append('--yes')
     if getattr(args, 'chip', None) is not None:
         argv += ['--chip', args.chip]
+    if getattr(args, 'socket', None) is not None:
+        argv += ['--socket', args.socket]
     if getattr(args, 'url', None) is not None:
         argv += ['--url', args.url]
     if args.accel is not None:
@@ -489,13 +491,19 @@ def _run_generic_tune_targets(
             )
             if need_chip and run.get('accel_chip'):
                 verify_kw['chip'] = run['accel_chip']
+            raw_sock = getattr(args, 'socket', None) or run.get('explicit_socket')
+            if isinstance(raw_sock, str) and raw_sock.strip():
+                verify_kw['socket'] = raw_sock.strip()
             norm_url = groups.normalize_moonraker_url(getattr(args, 'url', None))
             if norm_url != groups.DEFAULT_MOONRAKER_URL:
                 verify_kw['url'] = norm_url
             previews.append('Other peaks on carriage %s (%s mm/s) — preview check before saving: %s'
                             % (run['carriage'], ', '.join(extra),
                                command_line('verify', **verify_kw)))
-    token = review.publish(lines, changed, unchanged, generic=True)
+    token = review.publish(
+        lines, changed, unchanged, generic=True,
+        moonraker_url=getattr(args, 'url', None),
+    )
     instruction = ''
     tail = 'your registers stay'
     if changed:
@@ -536,6 +544,7 @@ def run_tune(args) -> int:
             raise
         groups.refuse_classic_generic_flags(settings, args)
         if groups.is_generic_cartesian(settings):
+            groups.reject_generic_moonraker_url_secrets(getattr(args, 'url', None))
             if args.dry_run and not getattr(args, 'carriage', None):
                 from .cli import is_motor_explicit
                 raw_config, live_status = _read_generic_cartesian_context(kl)
@@ -552,11 +561,18 @@ def run_tune(args) -> int:
             plan_ctx = groups.resolve_generic_cartesian_targets(
                 kl, settings, args, command='tune', allow_multiple=True
             )
+            if not args.dry_run:
+                groups.verify_generic_klippy_moonraker_match(
+                    kl,
+                    getattr(args, 'url', None),
+                    socket_arg=getattr(args, 'socket', None),
+                    caller_mk_cls=Moonraker,
+                )
 
             def _invalidate_generic():
                 nonlocal invalidated_review
                 if not args.dry_run and not invalidated_review:
-                    review.invalidate()
+                    review.invalidate(only_url=getattr(args, 'url', None))
                     invalidated_review = True
 
             exit_code, winners, unpeaked, instruction, lines = _run_generic_tune_targets(

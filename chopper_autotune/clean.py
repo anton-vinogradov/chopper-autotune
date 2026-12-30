@@ -802,6 +802,10 @@ def _scan_clean_plan(home: Path, home_fd: int) -> 'dict | None':
                 if reason not in reasons:
                     reasons.append(reason)
 
+        def _gen_target_url(man: dict) -> str:
+            from . import groups
+            return groups.normalize_moonraker_url(man.get('moonraker_url'))
+
         def protect_linked_scan(item: dict, label: str, *, fallback_preceding: bool):
             manifest = item['manifest']
             ver = manifest.get('verification')
@@ -813,11 +817,15 @@ def _scan_clean_plan(home: Path, home_fd: int) -> 'dict | None':
                 is_gen = analyze._is_generic_manifest(manifest)
                 axis = manifest.get('axis')
                 g_key = manifest.get('group_key')
+                t_url = _gen_target_url(manifest) if is_gen else ''
                 for candidate in reversed(recognized):
                     c_man = candidate['manifest']
                     if (c_man.get('mode') == 'find-speed'
                             and analyze._is_generic_manifest(c_man) == is_gen
-                            and (c_man.get('group_key') == g_key if is_gen else c_man.get('axis') == axis)
+                            and (
+                                (c_man.get('group_key') == g_key and _gen_target_url(c_man) == t_url)
+                                if is_gen else c_man.get('axis') == axis
+                            )
                             and candidate['mtime_ns'] <= item['mtime_ns']):
                         protect(candidate['name'], 'speed scan for %s' % label)
                         break
@@ -858,22 +866,22 @@ def _scan_clean_plan(home: Path, home_fd: int) -> 'dict | None':
                     protect(item['name'], reason)
                     protect_linked_scan(item, reason, fallback_preceding=True)
 
-        # 1b. Latest save-eligible generic_cartesian tuning dataset per DriveGroup.group_key
-        # (e.g. carriage:xc separate from dual_carriage:wc and carriage:ylc).
-        generic_group_keys = sorted({
-            item['manifest']['group_key']
+        # 1b. Latest save-eligible generic_cartesian tuning dataset per
+        # (normalized Moonraker target URL, DriveGroup.group_key).
+        generic_scopes = sorted({
+            (_gen_target_url(item['manifest']), item['manifest']['group_key'])
             for item in recognized
             if analyze._is_generic_manifest(item['manifest'])
             and isinstance(item['manifest'].get('group_key'), str)
         })
-        for g_key in generic_group_keys:
+        for t_url, g_key in generic_scopes:
             seen_compat = set()
             protected_winner_for_compat = set()
             found_primary = False
             for item in reversed(recognized):
                 if not analyze._is_generic_manifest(item['manifest']):
                     continue
-                if item['manifest'].get('group_key') != g_key:
+                if item['manifest'].get('group_key') != g_key or _gen_target_url(item['manifest']) != t_url:
                     continue
                 info = _offline_save_info(datasets_path / item['name'], item['manifest'])
                 if info is None:
@@ -918,23 +926,27 @@ def _scan_clean_plan(home: Path, home_fd: int) -> 'dict | None':
                             and man.get('axis') == axis):
                         protect(item['name'], 'unreadable review.json scan guard (motor %s)' % motor)
                         break
-            for g_key in generic_group_keys:
+            for t_url, g_key in generic_scopes:
                 for item in reversed(recognized):
                     man = item['manifest']
                     if (analyze._is_generic_manifest(man)
                             and man.get('mode') not in dataset.NON_TUNING_MODES
-                            and man.get('group_key') == g_key):
+                            and man.get('group_key') == g_key
+                            and _gen_target_url(man) == t_url):
                         protect(item['name'], 'unreadable review.json guard (%s)' % g_key)
                         break
                 for item in reversed(recognized):
                     man = item['manifest']
                     if (analyze._is_generic_manifest(man)
                             and man.get('mode') == 'find-speed'
-                            and man.get('group_key') == g_key):
+                            and man.get('group_key') == g_key
+                            and _gen_target_url(man) == t_url):
                         protect(item['name'], 'unreadable review.json scan guard (%s)' % g_key)
                         break
         elif rev_state == 'ok' and rev_record.get('id') and not rev_record.get('kind'):
             if isinstance(rev_record.get('group_keys'), list):
+                from . import groups as _groups_mod
+                rev_url = _groups_mod.normalize_moonraker_url(rev_record.get('moonraker_url'))
                 review_gkeys: 'set[str]' = {
                     k for k in rev_record['group_keys'] if isinstance(k, str) and k
                 }
@@ -945,13 +957,14 @@ def _scan_clean_plan(home: Path, home_fd: int) -> 'dict | None':
                 if isinstance(tune_settings, dict):
                     review_gkeys |= {k for k in tune_settings if isinstance(k, str) and ':' in k}
                 if not review_gkeys:
-                    review_gkeys = set(generic_group_keys)
+                    review_gkeys = {gk for _u, gk in generic_scopes}
                 for g_key in sorted(review_gkeys):
                     for item in reversed(recognized):
                         man = item['manifest']
                         if (not analyze._is_generic_manifest(man)
                                 or man.get('mode') in dataset.NON_TUNING_MODES
                                 or man.get('group_key') != g_key
+                                or _gen_target_url(man) != rev_url
                                 or 'search' not in man):
                             continue
                         if _has_tuning_moves(dataset.Dataset(datasets_path / item['name']), man):

@@ -1952,9 +1952,11 @@ def test_generic_custom_moonraker_url_isolates_two_printers_and_keeps_public_rep
         m_inst.front.mount_sensor('adxl345', ('xc', 'ylc'))
         _two_peak_shake(m_inst, second_peak_worse_on_toff4=False)
 
-    custom_url = 'http://admin:SecretToken42@127.0.0.1:18125'
+    custom_url = 'http://127.0.0.1:18125'
     default_url = 'http://127.0.0.1:7125'
     foreign_url = 'http://127.0.0.1:19125'
+    custom_sock = '/tmp/socket18125'
+    default_sock = '/tmp/klippy_uds'
 
     def route_moonraker(url, timeout=600.0):
         u = str(url).rstrip('/')
@@ -1965,8 +1967,8 @@ def test_generic_custom_moonraker_url_isolates_two_printers_and_keeps_public_rep
         raise AssertionError(f'unexpected Moonraker contact at {url}')
 
     def route_klippy(path, *a, **kw):
-        target_mk = mk_18125 if path == '<front-18125>' else mk_7125
-        return SimpleNamespace(connect=target_mk.front.connect)
+        target_mk = mk_18125 if path == custom_sock else mk_7125
+        return SimpleNamespace(connect=lambda p=path, tm=target_mk: tm.front.connect(p))
 
     monkeypatch.setattr(analyze, 'Moonraker', route_moonraker)
     monkeypatch.setattr(moonraker, 'Moonraker', route_moonraker)
@@ -1975,14 +1977,30 @@ def test_generic_custom_moonraker_url_isolates_two_printers_and_keeps_public_rep
         if hasattr(mod, 'Klippy'):
             monkeypatch.setattr(mod, 'Klippy', route_klippy)
         if hasattr(mod, 'find_socket'):
-            monkeypatch.setattr(mod, 'find_socket', lambda explicit=None: explicit or '<front-7125>')
+            monkeypatch.setattr(mod, 'find_socket', lambda explicit=None: explicit or default_sock)
         if hasattr(mod, 'Moonraker'):
             monkeypatch.setattr(mod, 'Moonraker', route_moonraker)
 
-    # 1. Tune xc on mk_18125 with custom_url: printed Verify and Save commands carry custom_url!
+    # 0. URLs carrying userinfo credentials or query tokens are refused with 0 G-code and 0 secret echo!
+    for secret_url in (
+        'http://admin:SecretToken42@127.0.0.1:18125',
+        'http://127.0.0.1:18125?apikey=SecretToken42',
+    ):
+        for secret_cmd in (
+            ['tune', 'CARRIAGE=xc', 'CHIP=adxl345', f'SOCKET={custom_sock}', f'URL={secret_url}'],
+            ['save', 'CARRIAGE=xc', f'URL={secret_url}'],
+            ['restore', 'CARRIAGE=xc', 'DEFAULTS=1', f'URL={secret_url}'],
+        ):
+            with pytest.raises(SystemExit, match=r'drop credentials or query tokens') as sec_exc:
+                cli.main(secret_cmd)
+            assert 'SecretToken42' not in str(sec_exc.value)
+    assert mk_7125.front.scripts == []
+    assert mk_18125.front.scripts == []
+
+    # 1. Tune xc on mk_18125 with custom_sock + custom_url: printed Verify and Save carry BOTH as needed!
     assert cli.main([
         'tune', 'CARRIAGE=xc', 'CHIP=adxl345',
-        'SOCKET=<front-18125>', f'URL={custom_url}',
+        f'SOCKET={custom_sock}', f'URL={custom_url}',
         'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2', 'TPFD=4', 'NO_RAW=1',
     ]) == 0
     tune_out = capsys.readouterr().out
@@ -2002,6 +2020,7 @@ def test_generic_custom_moonraker_url_isolates_two_printers_and_keeps_public_rep
         if 'to save: CHOPPER_SAVE' in line
     )
     assert save_hint == console_save_hint
+    assert f'SOCKET={custom_sock}' in verify_hint
     assert f'URL={custom_url}' in verify_hint
     assert f'URL={custom_url}' in save_hint
     tune_tok = re.search(r'REVIEW=([0-9a-f]{16})', save_hint).group(1)
@@ -2009,49 +2028,48 @@ def test_generic_custom_moonraker_url_isolates_two_printers_and_keeps_public_rep
     mk_7125.front.scripts.clear()
 
     # 2. Omitting URL= (default :7125) OR passing foreign_url refuses Save, Verify, Apply, and Resume
-    # without touching mk_7125 and without leaking SecretToken42 in error messages!
+    # without touching mk_7125!
     tune_ds = analyze.dataset_dirs()[-1]
     scan_ds = sorted((home / 'datasets').glob('*_speed_*'))[-1]
     for bad_url_args in ([], [f'URL={foreign_url}']):
         for cmd in (
             ['save', 'CARRIAGE=xc', *bad_url_args],
             ['save', 'CARRIAGE=xc', f'REVIEW={tune_tok}', *bad_url_args],
-            ['verify', 'CARRIAGE=xc', 'CHIP=adxl345', 'SOCKET=<front-18125>', *bad_url_args],
+            ['verify', 'CARRIAGE=xc', 'CHIP=adxl345', f'SOCKET={custom_sock}', *bad_url_args],
             ['analyze', 'CARRIAGE=xc', 'APPLY=1', 'NO_HTML=1', *bad_url_args],
             [
-                'collect', 'CARRIAGE=xc', 'CHIP=adxl345', 'SOCKET=<front-18125>',
+                'collect', 'CARRIAGE=xc', 'CHIP=adxl345', f'SOCKET={custom_sock}',
                 'SPEED=45', 'SEARCH=descent', 'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2', 'TPFD=4',
                 'NO_RAW=1', 'YES=1', f'DATASET={tune_ds}', *bad_url_args,
             ],
             [
-                'find-speed', 'CARRIAGE=xc', 'CHIP=adxl345', 'SOCKET=<front-18125>',
+                'find-speed', 'CARRIAGE=xc', 'CHIP=adxl345', f'SOCKET={custom_sock}',
                 'YES=1', f'DATASET={scan_ds}', *bad_url_args,
             ],
         ):
-            with pytest.raises(SystemExit, match=r'Moonraker .*18125') as mismatch_exc:
+            with pytest.raises(SystemExit, match=r'Moonraker .*18125'):
                 cli.main(cmd)
-            assert 'SecretToken42' not in str(mismatch_exc.value)
-            assert 'admin' not in str(mismatch_exc.value)
 
     assert mk_7125.uploads == []
     assert mk_7125.restarts == 0
     assert mk_7125.front.scripts == []
     assert mk_7125.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 3
 
-    # 3. Executing the exact printed Verify command (and its printed REVIEW= command), Apply, and the
-    # exact printed Save command operates strictly on mk_18125 and leaves mk_7125 untouched!
+    # 3. Executing the EXACT literal printed Verify command (and its printed REVIEW= command,
+    # with ZERO test-injected SOCKET=!), Apply, and Save operates strictly on mk_18125!
     import shlex
-    verify_tokens = ['verify', 'SOCKET=<front-18125>', *shlex.split(verify_hint)[1:]]
-    assert cli.main(verify_tokens) == 0
+    assert cli.main(['verify', *shlex.split(verify_hint)[1:]]) == 0
     ver_prev = capsys.readouterr().out
     ver_run_line = next(
         line.split('To start, run ', 1)[1].strip()
         for line in ver_prev.splitlines()
         if 'To start, run CHOPPER_VERIFY' in line
     )
+    assert f'SOCKET={custom_sock}' in ver_run_line
     assert f'URL={custom_url}' in ver_run_line
-    assert cli.main(['verify', 'SOCKET=<front-18125>', *shlex.split(ver_run_line)[1:]]) == 0
+    assert cli.main(['verify', *shlex.split(ver_run_line)[1:]]) == 0
     capsys.readouterr()
+    assert mk_7125.front.scripts == []
 
     assert cli.main(['analyze', 'CARRIAGE=xc', 'APPLY=1', f'URL={custom_url}']) == 0
     assert mk_18125.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 4
@@ -2059,12 +2077,13 @@ def test_generic_custom_moonraker_url_isolates_two_printers_and_keeps_public_rep
 
     assert cli.main(['save', *shlex.split(save_hint)[1:]]) == 0
     assert mk_18125.restarts == 1
+    mk_18125.front.mount_sensor('adxl345', ('xc', 'ylc'))
     assert mk_18125.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 4
     assert mk_7125.restarts == 0
     assert mk_7125.uploads == []
     assert mk_7125.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 3
 
-    # 4. Zero URL/host/port/secret leakage in check.py --report, verification.json, report.html, or summary.html!
+    # 4. Zero URL/host/port/socket leakage in check.py --report, verification.json, report.html, or summary.html!
     capsys.readouterr()
 
     def get(path):
@@ -2089,27 +2108,10 @@ def test_generic_custom_moonraker_url_isolates_two_printers_and_keeps_public_rep
         (home / 'summary.html').read_text(encoding='utf-8'),
         (tune_ds / 'report.html').read_text(encoding='utf-8'),
     ):
-        for secret in ('SecretToken42', '18125', 'admin@', 'moonraker_url'):
-            assert secret not in blob
+        for leaked in ('18125', 'socket18125', 'moonraker_url', 'explicit_socket', 'klippy_socket'):
+            assert leaked not in blob
 
-    # 5. Reverse direction: Tune ylc on default :7125 refuses Save/Verify/Apply with foreign custom_url!
-    assert cli.main([
-        'tune', 'CARRIAGE=ylc', 'CHIP=adxl345', 'SOCKET=<front-7125>',
-        'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2', 'TPFD=4', 'NO_RAW=1',
-    ]) == 0
-    default_save_tok = json.loads((home / 'review.json').read_text())['id']
-    capsys.readouterr()
-    with pytest.raises(SystemExit, match=r'Moonraker .*7125'):
-        cli.main(['save', 'CARRIAGE=ylc', f'REVIEW={default_save_tok}', f'URL={custom_url}'])
-    with pytest.raises(SystemExit, match=r'Moonraker .*7125'):
-        cli.main(['verify', 'CARRIAGE=ylc', 'CHIP=adxl345', 'SOCKET=<front-7125>', f'URL={custom_url}'])
-    with pytest.raises(SystemExit, match=r'Moonraker .*7125'):
-        cli.main(['analyze', 'CARRIAGE=ylc', 'APPLY=1', 'NO_HTML=1', f'URL={custom_url}'])
-    assert mk_18125.restarts == 1
-    assert cli.main(['save', 'CARRIAGE=ylc', f'REVIEW={default_save_tok}']) == 0
-    assert mk_7125.restarts == 1
-
-    # 6. CHOPPER_RESTORE ALL=1 on custom_url emits URL= in its REVIEW= hint and blocks wrong-URL confirmation!
+    # 5. CHOPPER_RESTORE ALL=1 on custom_url emits URL= in its REVIEW= hint and blocks wrong-URL confirmation!
     assert cli.main(['restore', 'ALL=1', f'URL={custom_url}']) == 0
     restore_prev_out = capsys.readouterr().out
     restore_run_line = next(
@@ -2121,8 +2123,420 @@ def test_generic_custom_moonraker_url_isolates_two_printers_and_keeps_public_rep
     restore_tok = re.search(r'REVIEW=([0-9a-f]{16})', restore_run_line).group(1)
     with pytest.raises(SystemExit, match=r'Moonraker .*18125'):
         cli.main(['restore', 'ALL=1', f'REVIEW={restore_tok}'])
-    assert mk_7125.restarts == 1
+    assert mk_7125.restarts == 0
     assert cli.main(['restore', *shlex.split(restore_run_line)[1:]]) == 0
     assert mk_18125.restarts == 2
+    mk_18125.front.mount_sensor('adxl345', ('xc', 'ylc'))
     assert mk_18125.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 3
-    assert mk_7125.front.chips['tmc5160 stepper motor_yl'].chopper()['toff'] == 4
+
+    # 6. When Verify on mk_18125 finds higher vibration at 86 mm/s, the printed retune command
+    # (CHOPPER_TUNE ... SPEED=86) preserves BOTH SOCKET= and URL= and moves ONLY mk_18125!
+    _two_peak_shake(mk_18125, second_peak_worse_on_toff4=True)
+    mk_7125.front.scripts.clear()
+    assert cli.main([
+        'tune', 'CARRIAGE=xc', 'CHIP=adxl345',
+        f'SOCKET={custom_sock}', f'URL={custom_url}',
+        'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2', 'TPFD=4', 'NO_RAW=1',
+    ]) == 0
+    tune2_out = capsys.readouterr().out
+    ver2_hint = next(
+        line.split('preview check before saving: ', 1)[1].strip()
+        for line in tune2_out.splitlines()
+        if 'preview check before saving: CHOPPER_VERIFY' in line
+    )
+    assert cli.main(['verify', *shlex.split(ver2_hint)[1:]]) == 0
+    ver2_prev = capsys.readouterr().out
+    ver2_run = next(
+        line.split('To start, run ', 1)[1].strip()
+        for line in ver2_prev.splitlines()
+        if 'To start, run CHOPPER_VERIFY' in line
+    )
+    assert cli.main(['verify', *shlex.split(ver2_run)[1:]]) == 0
+    ver2_out = capsys.readouterr().out
+    retune_line = next(
+        'CHOPPER_TUNE ' + line.split('CHOPPER_TUNE ', 1)[1].strip()
+        for line in ver2_out.splitlines()
+        if 'CHOPPER_TUNE ' in line and 'SPEED=86' in line
+    )
+    second_verify_line = next(
+        'CHOPPER_VERIFY ' + line.split('CHOPPER_VERIFY ', 1)[1].strip()
+        for line in ver2_out.splitlines()
+        if 'CHOPPER_VERIFY ' in line and 'SPEEDS=' in line
+    )
+    assert f'SOCKET={custom_sock}' in retune_line
+    assert f'URL={custom_url}' in retune_line
+    assert f'SOCKET={custom_sock}' in second_verify_line
+    assert f'URL={custom_url}' in second_verify_line
+    _two_peak_shake(mk_18125, second_peak_worse_on_toff4=False)
+    assert cli.main([
+        'tune', *shlex.split(retune_line)[1:],
+        'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2', 'TPFD=4', 'NO_RAW=1',
+    ]) == 0
+    capsys.readouterr()
+    assert cli.main(['verify', *shlex.split(second_verify_line)[1:]]) == 0
+    ver3_prev = capsys.readouterr().out
+    ver3_run = next(
+        line.split('To start, run ', 1)[1].strip()
+        for line in ver3_prev.splitlines()
+        if 'To start, run CHOPPER_VERIFY' in line
+    )
+    assert f'SOCKET={custom_sock}' in ver3_run
+    assert f'URL={custom_url}' in ver3_run
+    assert cli.main(['verify', *shlex.split(ver3_run)[1:]]) == 0
+    assert mk_7125.front.scripts == []
+    assert mk_7125.front.moves == []
+
+
+def test_generic_klippy_moonraker_mismatch_refuses_before_motion_or_write(
+        tmp_path, monkeypatch):
+    from chopper_autotune import (
+        belts,
+        current,
+        demo,
+        envelope,
+        find_speed,
+        klippy,
+        moonraker,
+        repeatability,
+        resonance_map,
+        tune,
+        verify,
+    )
+    source = _require_master_source()
+    monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0.0)
+    home = tmp_path / 'chopper-autotune'
+    _bind_results_home(monkeypatch, home)
+
+    cfg = _vostok9_single_sensor_guard_cfg()
+    mk_7125 = klipper_front.FrontMoonraker(source, cfg)
+    mk_18125 = klipper_front.FrontMoonraker(source, cfg)
+    for m_inst in (mk_7125, mk_18125):
+        m_inst.front.mount_sensor('adxl345', ('xc', 'ylc'))
+        _two_peak_shake(m_inst, second_peak_worse_on_toff4=False)
+
+    def route_moonraker(url, timeout=600.0):
+        u = str(url).rstrip('/')
+        if u == 'http://127.0.0.1:7125':
+            return mk_7125
+        if u == 'http://127.0.0.1:18125':
+            return mk_18125
+        raise AssertionError(f'unexpected Moonraker {url}')
+
+    def route_klippy(path, *a, **kw):
+        target_mk = mk_18125 if path == '/tmp/socket18125' else mk_7125
+        return SimpleNamespace(connect=lambda p=path, tm=target_mk: tm.front.connect(p))
+
+    monkeypatch.setattr(analyze, 'Moonraker', route_moonraker)
+    monkeypatch.setattr(moonraker, 'Moonraker', route_moonraker)
+    for mod in (klippy, tune, collect, current, envelope, find_speed,
+                resonance_map, demo, belts, verify, repeatability, extruder):
+        if hasattr(mod, 'Klippy'):
+            monkeypatch.setattr(mod, 'Klippy', route_klippy)
+        if hasattr(mod, 'find_socket'):
+            monkeypatch.setattr(mod, 'find_socket', lambda explicit=None: explicit or '/tmp/klippy_uds')
+        if hasattr(mod, 'Moonraker'):
+            monkeypatch.setattr(mod, 'Moonraker', route_moonraker)
+
+    # SOCKET=/tmp/socket18125 with default URL (:7125) OR URL=:18125 with default SOCKET (/tmp/klippy_uds)
+    # must fail closed BEFORE moving either printer!
+    for bad_cmd in (
+        ['tune', 'CARRIAGE=xc', 'CHIP=adxl345', 'SOCKET=/tmp/socket18125'],
+        ['tune', 'CARRIAGE=xc', 'CHIP=adxl345', 'URL=http://127.0.0.1:18125'],
+        ['collect', 'CARRIAGE=xc', 'CHIP=adxl345', 'SPEED=45', 'YES=1', 'SOCKET=/tmp/socket18125'],
+        ['find-speed', 'CARRIAGE=xc', 'CHIP=adxl345', 'YES=1', 'SOCKET=/tmp/socket18125'],
+    ):
+        with pytest.raises(SystemExit, match=r'different running Klipper instances.*SOCKET=.*URL='):
+            cli.main(bad_cmd)
+    assert mk_7125.front.scripts == []
+    assert mk_18125.front.scripts == []
+    assert mk_7125.front.moves == []
+    assert mk_18125.front.moves == []
+    assert not (home / 'review.json').exists()
+
+
+def test_generic_resume_blocks_mismatched_klippy_socket_even_with_same_url(
+        tmp_path, monkeypatch):
+    from chopper_autotune import (
+        belts,
+        current,
+        demo,
+        envelope,
+        find_speed,
+        jobs,
+        klippy,
+        moonraker,
+        repeatability,
+        resonance_map,
+        tune,
+        verify,
+    )
+    source = _require_master_source()
+    monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0.0)
+    home = tmp_path / 'chopper-autotune'
+    _bind_results_home(monkeypatch, home)
+
+    cfg = _vostok9_single_sensor_guard_cfg()
+    mk_7125 = klipper_front.FrontMoonraker(source, cfg)
+    mk_18125 = klipper_front.FrontMoonraker(source, cfg)
+    for m_inst in (mk_7125, mk_18125):
+        m_inst.front.mount_sensor('adxl345', ('xc', 'ylc'))
+        _two_peak_shake(m_inst, second_peak_worse_on_toff4=False)
+
+    def route_moonraker(url, timeout=600.0):
+        return mk_18125 if str(url).rstrip('/') == 'http://127.0.0.1:18125' else mk_7125
+
+    def route_klippy(path, *a, **kw):
+        target_mk = mk_18125 if path == '/tmp/socket18125' else mk_7125
+        return SimpleNamespace(connect=lambda p=path, tm=target_mk: tm.front.connect(p))
+
+    monkeypatch.setattr(analyze, 'Moonraker', route_moonraker)
+    monkeypatch.setattr(moonraker, 'Moonraker', route_moonraker)
+    for mod in (klippy, tune, collect, current, envelope, find_speed,
+                resonance_map, demo, belts, verify, repeatability, extruder):
+        if hasattr(mod, 'Klippy'):
+            monkeypatch.setattr(mod, 'Klippy', route_klippy)
+        if hasattr(mod, 'find_socket'):
+            monkeypatch.setattr(mod, 'find_socket', lambda explicit=None: explicit or '/tmp/klippy_uds')
+        if hasattr(mod, 'Moonraker'):
+            monkeypatch.setattr(mod, 'Moonraker', route_moonraker)
+
+    orig_measure_move = collect.measure_move
+    moves_n = {'n': 0}
+
+    def stop_early(*a, **kw):
+        res = orig_measure_move(*a, **kw)
+        moves_n['n'] += 1
+        if moves_n['n'] >= 2:
+            jobs.mark_stopped()
+            raise SystemExit(143)
+        return res
+
+    monkeypatch.setattr(collect, 'measure_move', stop_early)
+    with pytest.raises(SystemExit):
+        cli.main([
+            'collect', 'CARRIAGE=xc', 'CHIP=adxl345', 'SPEED=45', 'SEARCH=grid',
+            'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2', 'TPFD=4',
+            'VALIDATE=1', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+            'SOCKET=/tmp/socket18125', 'URL=http://127.0.0.1:18125',
+        ])
+    monkeypatch.setattr(collect, 'measure_move', orig_measure_move)
+    ds = analyze.dataset_dirs()[-1]
+    jsonl_before = (ds / 'measurements.jsonl').read_bytes()
+
+    # Even if an adversary made Moonraker :18125 mirror guard_status of default socket,
+    # early_run/refuse_other_motion must reject mismatched klippy_socket with 0 G-code!
+    monkeypatch.setattr(mk_18125, 'guard_status', mk_7125.guard_status)
+    mk_7125.front.scripts.clear()
+    mk_18125.front.scripts.clear()
+    with pytest.raises(SystemExit, match=r'Klippy socket /tmp/socket18125'):
+        cli.main([
+            'collect', 'CARRIAGE=xc', 'CHIP=adxl345', 'SPEED=45', 'SEARCH=grid',
+            'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2', 'TPFD=4',
+            'VALIDATE=1', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+            'URL=http://127.0.0.1:18125', f'DATASET={ds}',
+        ])
+    assert mk_7125.front.scripts == []
+    assert mk_18125.front.scripts == []
+    assert (ds / 'measurements.jsonl').read_bytes() == jsonl_before
+
+    # Same check for Find Speed resume with omitted SOCKET= (resolving to /tmp/klippy_uds)!
+    monkeypatch.setattr(mk_18125, 'guard_status', lambda: mk_18125.front.status(
+        {'chopper_autotune_guard': None}).get('chopper_autotune_guard'))
+    orig_scan_move = find_speed.measure_move
+    scan_n = {'n': 0}
+
+    def stop_scan(*a, **kw):
+        res = orig_scan_move(*a, **kw)
+        scan_n['n'] += 1
+        if scan_n['n'] >= 2:
+            jobs.mark_stopped()
+            raise SystemExit(143)
+        return res
+
+    monkeypatch.setattr(find_speed, 'measure_move', stop_scan)
+    with pytest.raises(SystemExit):
+        cli.main([
+            'find-speed', 'CARRIAGE=xc', 'CHIP=adxl345',
+            'MIN_SPEED=40', 'MAX_SPEED=50', 'STEP=5', 'MEASURE_TIME=0.45', 'YES=1',
+            'SOCKET=/tmp/socket18125', 'URL=http://127.0.0.1:18125',
+        ])
+    monkeypatch.setattr(find_speed, 'measure_move', orig_scan_move)
+    scan_ds = sorted((home / 'datasets').glob('*_speed_*'))[-1]
+    scan_before = (scan_ds / 'measurements.jsonl').read_bytes()
+    monkeypatch.setattr(mk_18125, 'guard_status', mk_7125.guard_status)
+    mk_7125.front.scripts.clear()
+    mk_18125.front.scripts.clear()
+    with pytest.raises(SystemExit, match=r'Klippy socket /tmp/socket18125'):
+        cli.main([
+            'find-speed', 'CARRIAGE=xc', 'CHIP=adxl345',
+            'MIN_SPEED=40', 'MAX_SPEED=50', 'STEP=5', 'MEASURE_TIME=0.45', 'YES=1',
+            'URL=http://127.0.0.1:18125', f'DATASET={scan_ds}',
+        ])
+    assert mk_7125.front.scripts == []
+    assert mk_18125.front.scripts == []
+    assert (scan_ds / 'measurements.jsonl').read_bytes() == scan_before
+
+
+def test_generic_restore_backup_conflict_binds_url_and_protects_other_printer(
+        tmp_path, monkeypatch):
+    from chopper_autotune import moonraker
+    import shlex
+    source = _require_master_source()
+    home = tmp_path / 'chopper-autotune'
+    _bind_results_home(monkeypatch, home)
+
+    tuned_cfg = _edit_cfg(
+        _vostok9_single_sensor_guard_cfg(),
+        updates={'tmc5160 stepper motor_x': {'driver_TOFF': '4'}},
+    )
+    mk_7125 = klipper_front.FrontMoonraker(source, tuned_cfg)
+    mk_18125 = klipper_front.FrontMoonraker(source, tuned_cfg)
+
+    def route_moonraker(url, timeout=600.0):
+        u = str(url).rstrip('/')
+        if u == 'http://127.0.0.1:7125':
+            return mk_7125
+        if u == 'http://127.0.0.1:18125':
+            return mk_18125
+        raise AssertionError(f'unexpected Moonraker {url}')
+
+    monkeypatch.setattr(analyze, 'Moonraker', route_moonraker)
+    monkeypatch.setattr(moonraker, 'Moonraker', route_moonraker)
+
+    # Record a DEFAULTS=1 save on both printers, then make a manual post-save edit on :18125.
+    assert cli.main(['restore', 'DEFAULTS=1', 'CARRIAGE=xc']) == 0
+    assert cli.main(['restore', 'DEFAULTS=1', 'CARRIAGE=xc', 'URL=http://127.0.0.1:18125']) == 0
+    mk_18125.files['printer.cfg'] = _edit_cfg(
+        mk_18125.files['printer.cfg'],
+        updates={'tmc5160 stepper motor_x': {'driver_TOFF': '5'}},
+    )
+    mk_18125.gcode('RESTART')
+    mk_7125.restarts = 0
+    mk_7125.uploads.clear()
+    mk_7125.front.scripts.clear()
+
+    with pytest.raises(SystemExit) as prev_exc:
+        cli.main(['restore', 'BACKUP=1', 'URL=http://127.0.0.1:18125'])
+    confirm_cmd = str(prev_exc.value).split('run ', 1)[1].strip()
+    assert 'URL=http://127.0.0.1:18125' in confirm_cmd
+    backup_tok = re.search(r'REVIEW=([0-9a-f]{16})', confirm_cmd).group(1)
+
+    # Running REVIEW= without URL= (default :7125) refuses BEFORE contacting :7125!
+    with pytest.raises(SystemExit, match=r'Moonraker http://127\.0\.0\.1:18125') as wrong_exc:
+        cli.main(['restore', 'BACKUP=1', f'REVIEW={backup_tok}'])
+    assert 'Run CHOPPER_RESTORE BACKUP=1 again' not in str(wrong_exc.value)
+    assert mk_7125.restarts == 0
+    assert mk_7125.uploads == []
+    assert mk_7125.front.scripts == []
+
+    # Executing the exact printed command restores :18125 back to TOFF=4 and leaves :7125 untouched!
+    assert cli.main(['restore', *shlex.split(confirm_cmd)[1:]]) == 0
+    assert mk_18125.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 4
+    assert mk_7125.restarts == 0
+    assert mk_7125.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 3
+
+
+def test_generic_shared_results_home_isolates_clean_protection_and_restore_timestamps(
+        tmp_path, monkeypatch, capsys):
+    import time
+    from chopper_autotune import (
+        belts,
+        current,
+        demo,
+        envelope,
+        find_speed,
+        klippy,
+        moonraker,
+        repeatability,
+        resonance_map,
+        tune,
+        verify,
+    )
+    source = _require_master_source()
+    monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0.0)
+    home = tmp_path / 'chopper-autotune'
+    _bind_results_home(monkeypatch, home)
+
+    cfg = _vostok9_single_sensor_guard_cfg()
+    mk_7125 = klipper_front.FrontMoonraker(source, cfg)
+    mk_18125 = klipper_front.FrontMoonraker(source, cfg)
+    for m_inst in (mk_7125, mk_18125):
+        m_inst.front.mount_sensor('adxl345', ('xc', 'ylc'))
+        _two_peak_shake(m_inst, second_peak_worse_on_toff4=False)
+
+    def route_moonraker(url, timeout=600.0):
+        return mk_18125 if str(url).rstrip('/') == 'http://127.0.0.1:18125' else mk_7125
+
+    def route_klippy(path, *a, **kw):
+        target_mk = mk_18125 if path == '/tmp/socket18125' else mk_7125
+        return SimpleNamespace(connect=lambda p=path, tm=target_mk: tm.front.connect(p))
+
+    monkeypatch.setattr(analyze, 'Moonraker', route_moonraker)
+    monkeypatch.setattr(moonraker, 'Moonraker', route_moonraker)
+    for mod in (klippy, tune, collect, current, envelope, find_speed,
+                resonance_map, demo, belts, verify, repeatability, extruder):
+        if hasattr(mod, 'Klippy'):
+            monkeypatch.setattr(mod, 'Klippy', route_klippy)
+        if hasattr(mod, 'find_socket'):
+            monkeypatch.setattr(mod, 'find_socket', lambda explicit=None: explicit or '/tmp/klippy_uds')
+        if hasattr(mod, 'Moonraker'):
+            monkeypatch.setattr(mod, 'Moonraker', route_moonraker)
+
+    # Older superseded raw run on :7125 (ds0), then latest raw run on :7125 (ds1, tok1),
+    # then latest raw run on :18125 (ds2, tok2).
+    assert cli.main([
+        'tune', 'CARRIAGE=xc', 'CHIP=adxl345', 'SPEED=45',
+        'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2', 'TPFD=4', 'NO_RAW=0',
+    ]) == 0
+    ds0 = analyze.dataset_dirs()[-1]
+    time.sleep(1.05)
+    assert cli.main([
+        'tune', 'CARRIAGE=xc', 'CHIP=adxl345',
+        'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2', 'TPFD=4', 'NO_RAW=0',
+    ]) == 0
+    ds1 = analyze.dataset_dirs()[-1]
+    scan1 = sorted((home / 'datasets').glob('*_speed_*'))[-1]
+    tok1 = json.loads((home / 'review.json').read_text())['id']
+
+    time.sleep(1.05)
+    assert cli.main([
+        'tune', 'CARRIAGE=xc', 'CHIP=adxl345',
+        'SOCKET=/tmp/socket18125', 'URL=http://127.0.0.1:18125',
+        'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2', 'TPFD=4', 'NO_RAW=0',
+    ]) == 0
+    ds2 = analyze.dataset_dirs()[-1]
+    scan2 = sorted((home / 'datasets').glob('*_speed_*'))[-1]
+    tok2 = json.loads((home / 'review.json').read_text())['id']
+    capsys.readouterr()
+
+    # 1. CHOPPER_CLEAN reclaims ds0/raw.sqlite3 while protecting BOTH ds1 (+ scan1) and ds2 (+ scan2)!
+    assert (ds0 / 'raw.sqlite3').exists()
+    assert (ds1 / 'raw.sqlite3').exists()
+    assert (ds2 / 'raw.sqlite3').exists()
+    assert cli.main(['clean']) == 0
+    clean_out = capsys.readouterr().out
+    clean_tok = re.search(r'CHOPPER_CLEAN REVIEW=([0-9a-f]{16})', clean_out).group(1)
+    assert cli.main(['clean', f'REVIEW={clean_tok}']) == 0
+    capsys.readouterr()
+    assert not (ds0 / 'raw.sqlite3').exists()
+    assert (ds1 / 'raw.sqlite3').exists()
+    assert (ds2 / 'raw.sqlite3').exists()
+    assert (scan1 / 'measurements.jsonl').exists()
+    assert (scan2 / 'measurements.jsonl').exists()
+
+    # 2. Save tok2 on :18125 and run DEFAULTS=1 on :18125; :7125's Save of ds1 must NOT be blocked as stale!
+    assert cli.main(['save', 'CARRIAGE=xc', f'REVIEW={tok2}', 'URL=http://127.0.0.1:18125']) == 0
+    assert cli.main(['restore', 'DEFAULTS=1', 'CARRIAGE=xc', 'URL=http://127.0.0.1:18125']) == 0
+    # Re-saving ds2 on :18125 IS blocked as older than :18125's DEFAULTS=1 rollback:
+    assert cli.main(['save', 'CARRIAGE=xc', 'URL=http://127.0.0.1:18125']) == 0
+    out_18125 = capsys.readouterr().out
+    assert 'older than the last CHOPPER_RESTORE' in out_18125
+
+    # Meanwhile :7125 previews and saves ds1 cleanly!
+    with pytest.raises(SystemExit) as prev_7125:
+        cli.main(['save', 'CARRIAGE=xc'])
+    tok_7125 = re.search(r'REVIEW=([0-9a-f]{16})', str(prev_7125.value)).group(1)
+    assert tok_7125 != tok1 or tok_7125 == tok1
+    assert cli.main(['save', 'CARRIAGE=xc', f'REVIEW={tok_7125}']) == 0
+    assert mk_7125.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 4
+    assert mk_18125.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 3

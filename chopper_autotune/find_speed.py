@@ -318,9 +318,26 @@ def scan(kl: Klippy, args, popup: bool = True, *,
     loaded_settings = kl.settings()
     groups.refuse_classic_generic_flags(loaded_settings, args)
     if groups.is_generic_cartesian(loaded_settings):
+        groups.reject_generic_moonraker_url_secrets(getattr(args, 'url', None))
+        if getattr(args, 'dataset', None) and (Path(args.dataset) / 'manifest.json').exists():
+            try:
+                prev_man = check_results.read_manifest(Path(args.dataset))
+            except ValueError:
+                prev_man = {}
+            url_why = groups.generic_moonraker_url_mismatch(
+                prev_man, getattr(args, 'url', None), action='CHOPPER_FIND_SPEED'
+            )
+            if url_why:
+                raise groups.GenericCartesianMotionBlocked(url_why)
         plan_ctx = generic_plan or groups.resolve_generic_cartesian_targets(
             kl, loaded_settings, args, command='find-speed', allow_multiple=False
         )
+        if not args.dry_run and not getattr(args, '_for_demo', False):
+            groups.verify_generic_klippy_moonraker_match(
+                kl,
+                getattr(args, 'url', None),
+                socket_arg=getattr(args, 'socket', None),
+            )
         target = plan_ctx.targets[0]
         args.axis = target.axis
         hw = detect_generic_hardware(kl, loaded_settings, plan_ctx, target)
@@ -347,6 +364,7 @@ def scan(kl: Klippy, args, popup: bool = True, *,
     manifest = {
         'version': __version__,
         'created': now(),
+        'klippy_socket': str(kl.path),
         'mode': 'find-speed',
         'capture': args.source,
         'raw': bool(args.raw),

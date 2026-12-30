@@ -58,9 +58,20 @@ def _comparable_layouts(step_layout: dict, current_layout: dict, files: dict,
     return norm_step, norm_cur
 
 
-def _clear_stale_plans():
-    for name in ('verify-plan.json', 'repeatability-plan.json'):
+def _clear_stale_plans(*, only_url: str | None = None):
+    from . import groups
+    for name in ('verify-plan.json', 'repeatability-plan.json', 'backup-preview.json'):
         target = dataset.RESULTS_HOME / name
+        if only_url is not None and name in ('verify-plan.json', 'backup-preview.json'):
+            saved = dataset.load_json(target)
+            if isinstance(saved, dict):
+                inner = saved.get('plan') if name == 'verify-plan.json' else saved
+                if isinstance(inner, dict) and (
+                    inner.get('kinematics') == 'generic_cartesian' or 'moonraker_url' in inner
+                ):
+                    rec_url = groups.normalize_moonraker_url(inner.get('moonraker_url'))
+                    if rec_url != groups.normalize_moonraker_url(only_url):
+                        continue
         try:
             target.unlink(missing_ok=True)
         except OSError as exc:
@@ -307,8 +318,10 @@ def restore_all(mk, token, *, selected_url: 'str | None' = None):
     from . import summary
     try:
         if sections:
-            review.invalidate()
-            _clear_stale_plans()
+            is_gen_restore = config.files_are_generic_cartesian(files)
+            only_u = norm_url if is_gen_restore else None
+            review.invalidate(only_url=only_u)
+            _clear_stale_plans(only_url=only_u)
         if 'history' not in record:
             record.update(history=[], layout=layout(files))
             bindings = config.generic_bindings_for_files(files)
@@ -319,7 +332,10 @@ def restore_all(mk, token, *, selected_url: 'str | None' = None):
             write_record(mk, record, 'restoring')
             config.upload_edits(mk, files, edits, check_active_tree=True)
         if sections:
-            config._record_restore(sections, files=files)
+            if config.files_are_generic_cartesian(files):
+                config._record_restore(sections, files=files, moonraker_url=norm_url)
+            else:
+                config._record_restore(sections, files=files)
         config.verify_all_active_files_match(mk, dict(files, **edits))
         write_record(mk, record, 'closed')
         print('Closed the series. Restored files: %s' % (', '.join(edits) or 'none'))
@@ -568,7 +584,7 @@ def restore_current(mk, token, *, selected_url: 'str | None' = None):
             raise SystemExit(
                 'Cannot update local rollback state in %s (%s). No config files changed and '
                 'Klipper keeps running. Free disk space and run %s again.'
-                % (dataset.RESULTS_HOME, exc.strerror or exc, PREVIEW_CURRENT)
+                % (dataset.RESULTS_HOME, exc.strerror or exc, preview_cmd)
             ) from None
         config.tell(mk, ['Restoring run_current from the latest current save:'] + lines)
         written = _upload_current_edits(mk, files, edits)

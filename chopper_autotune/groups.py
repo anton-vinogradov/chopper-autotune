@@ -8,10 +8,12 @@ helpers with rail.py, collect.py, and analyze.py.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import math
 import re
 from typing import Any, Mapping, Sequence
 import urllib.parse
+import uuid
 
 from . import tmc
 from .klippy import ACCEL_SECTIONS, accel_command_chip
@@ -95,6 +97,131 @@ def redact_moonraker_url(url: Any) -> str:
         port = None
     netloc = '%s%s' % (host, (':%d' % port) if port is not None else '')
     return urllib.parse.urlunsplit((parts.scheme.lower(), netloc, parts.path.rstrip('/'), '', ''))
+
+
+def reject_generic_moonraker_url_secrets(url: Any) -> None:
+    """Refuse userinfo credentials, query tokens, or fragments in URL= on generic_cartesian
+    so console hints, logs, and manifests never expose secrets."""
+    if not isinstance(url, str) or not url.strip():
+        return
+    raw = url.strip()
+    try:
+        parts = urllib.parse.urlsplit(raw)
+    except ValueError:
+        raise GenericCartesianMotionBlocked(
+            'invalid URL= on generic_cartesian; pass a plain base address such as '
+            'http://127.0.0.1:7125'
+        ) from None
+    if (parts.username is not None
+            or parts.password is not None
+            or '@' in (parts.netloc or '')
+            or parts.query
+            or parts.fragment
+            or '?' in raw
+            or '#' in raw):
+        raise GenericCartesianMotionBlocked(
+            'drop credentials or query tokens from URL= on generic_cartesian: '
+            'pass a plain base address such as http://127.0.0.1:7125 so console and '
+            'log hints never expose secrets'
+        )
+
+
+def moonraker_target_tag(url: Any) -> str:
+    """Opaque 16-hex identifier for a normalized Moonraker target URL."""
+    norm = normalize_moonraker_url(url)
+    return hashlib.sha256(norm.encode('utf-8')).hexdigest()[:16]
+
+
+def open_generic_moonraker(url: Any, *, caller_cls=None):
+    """Instantiate Moonraker for `url`, honoring test stand-ins on caller_cls / analyze / moonraker."""
+    from . import analyze as _analyze_mod
+    from . import moonraker as _moonraker_mod
+    norm = normalize_moonraker_url(url)
+    default_cls = _moonraker_mod.Moonraker
+    if caller_cls is not None and caller_cls is not default_cls:
+        return caller_cls(norm)
+    if getattr(_analyze_mod, 'Moonraker', default_cls) is not default_cls:
+        return _analyze_mod.Moonraker(norm)
+    return default_cls(norm)
+
+
+def verify_generic_klippy_moonraker_match(
+        kl,
+        selected_url: Any,
+        *,
+        socket_arg: Any = None,
+        mk=None,
+        caller_mk_cls=None) -> None:
+    """Prove over live chopper_autotune_guard status that `kl` (Klippy socket) and `selected_url`
+    (Moonraker HTTP) talk to the exact same running Klipper instance before moving or writing."""
+    reject_generic_moonraker_url_secrets(selected_url)
+    norm_url = normalize_moonraker_url(selected_url)
+    disp_url = redact_moonraker_url(norm_url)
+    sock_disp = (
+        str(socket_arg).strip()
+        if isinstance(socket_arg, str) and socket_arg.strip()
+        else str(getattr(kl, 'path', None) or '<auto>')
+    )
+    try:
+        kl_res = kl.request('objects/query', {'objects': {'chopper_autotune_guard': None}})
+        kl_guard = ((kl_res or {}).get('status') or {}).get('chopper_autotune_guard')
+    except Exception as exc:
+        raise GenericCartesianMotionBlocked(
+            'cannot query [chopper_autotune_guard] on Klippy socket %s (%s); '
+            'check Klipper and pass matching SOCKET= and URL=. Nothing moved.'
+            % (sock_disp, exc)
+        ) from None
+    if not isinstance(kl_guard, dict):
+        raise GenericCartesianMotionBlocked(
+            'Klippy socket %s does not expose [chopper_autotune_guard]; '
+            'run install.sh and restart Klipper before moving. Nothing moved.'
+            % sock_disp
+        )
+    probe_mk = mk if mk is not None else open_generic_moonraker(norm_url, caller_cls=caller_mk_cls)
+    try:
+        mk_guard = probe_mk.guard_status() if hasattr(probe_mk, 'guard_status') else None
+    except Exception as exc:
+        raise GenericCartesianMotionBlocked(
+            'cannot confirm that Klippy socket %s and Moonraker %s point to the same '
+            'Klipper instance (Moonraker error: %s); pass matching SOCKET= and URL=. '
+            'Nothing moved.'
+            % (sock_disp, disp_url, exc)
+        ) from None
+    if not isinstance(mk_guard, dict):
+        raise GenericCartesianMotionBlocked(
+            'cannot confirm that Klippy socket %s and Moonraker %s point to the same '
+            'Klipper instance (Moonraker %s is unreachable or missing [chopper_autotune_guard]); '
+            'pass matching SOCKET= and URL=. Nothing moved.'
+            % (sock_disp, disp_url, disp_url)
+        )
+    kl_id = kl_guard.get('instance_id')
+    mk_id = mk_guard.get('instance_id')
+    if isinstance(kl_id, str) and kl_id and isinstance(mk_id, str) and mk_id:
+        if kl_id != mk_id:
+            raise GenericCartesianMotionBlocked(
+                'Klippy socket %s and Moonraker %s point to different running Klipper '
+                'instances; pass matching SOCKET= and URL= for the target printer. '
+                'Nothing moved.'
+                % (sock_disp, disp_url)
+            )
+        return
+    probe_token = 'pair_' + uuid.uuid4().hex
+    try:
+        kl.gcode('CHOPPER_GUARD_CHECK TOKEN=%s' % probe_token)
+        after_mk_guard = probe_mk.guard_status() if hasattr(probe_mk, 'guard_status') else None
+    except Exception as exc:
+        raise GenericCartesianMotionBlocked(
+            'cannot confirm Klippy socket %s against Moonraker %s (%s); '
+            'pass matching SOCKET= and URL=. Nothing moved.'
+            % (sock_disp, disp_url, exc)
+        ) from None
+    if not isinstance(after_mk_guard, dict) or after_mk_guard.get('last_token') != probe_token:
+        raise GenericCartesianMotionBlocked(
+            'Klippy socket %s and Moonraker %s point to different running Klipper '
+            'instances; pass matching SOCKET= and URL= for the target printer. '
+            'Nothing moved.'
+            % (sock_disp, disp_url)
+        )
 
 
 def generic_moonraker_url_mismatch(

@@ -3341,6 +3341,14 @@ def refuse_other_motion(stored: dict, run: dict):
                 'measured on Moonraker %s, this run uses %s'
                 % (groups.redact_moonraker_url(stored_url), groups.redact_moonraker_url(run_url))
             )
+        stored_sock = str(stored.get('klippy_socket') or '').strip()
+        run_sock = str(run.get('klippy_socket') or '').strip()
+        if stored_sock and run_sock and stored_sock != run_sock:
+            raise groups.GenericCartesianMotionBlocked(
+                'start a new dataset (no DATASET=) or pass matching SOCKET=: dataset was '
+                'measured on Klippy socket %s, this run uses %s'
+                % (stored_sock, run_sock)
+            )
         if not groups.is_complete_generic_hardware_binding(stored):
             raise groups.GenericCartesianMotionBlocked(
                 'start a new dataset (no DATASET=): dataset lacks a complete '
@@ -3738,15 +3746,29 @@ def run_collect(args) -> int:
             raise
         groups.refuse_classic_generic_flags(loaded_settings, args)
         if groups.is_generic_cartesian(loaded_settings):
+            groups.reject_generic_moonraker_url_secrets(getattr(args, 'url', None))
+            if getattr(args, 'dataset', None) and (Path(args.dataset) / 'manifest.json').exists():
+                prev_man = Dataset.open(args.dataset).manifest()
+                url_why = groups.generic_moonraker_url_mismatch(
+                    prev_man, getattr(args, 'url', None), action='CHOPPER_COLLECT'
+                )
+                if url_why:
+                    raise groups.GenericCartesianMotionBlocked(url_why)
             generic_plan = groups.resolve_generic_cartesian_targets(
                 kl, loaded_settings, args, command='collect', allow_multiple=False
             )
+            if not args.dry_run:
+                groups.verify_generic_klippy_moonraker_match(
+                    kl,
+                    getattr(args, 'url', None),
+                    socket_arg=getattr(args, 'socket', None),
+                )
 
             def _invalidate_generic():
                 nonlocal invalidated_review
                 if not args.dry_run and not invalidated_review:
                     from .review import invalidate
-                    invalidate()
+                    invalidate(only_url=getattr(args, 'url', None))
                     invalidated_review = True
 
             code, root = collect(
@@ -3819,7 +3841,10 @@ def hear_and_save(settings: dict, ds: Dataset, mk) -> 'list[str]':
                 manifest, 'Carriage ' + manifest['carriage'],
                 autotune_manages(settings, manifest),
             )
-            token = review.publish([line], [manifest], generic=True)
+            token = review.publish(
+                [line], [manifest], generic=True,
+                moonraker_url=manifest.get('moonraker_url'),
+            )
             advice.append('To save the registers this run found: ' + save_command([manifest], token))
         else:
             advice.append(
@@ -4038,6 +4063,7 @@ def collect(kl: Klippy, args, popup: bool = True, *,
             raise SystemExit('refusing to resume a scan or demo as a register search. '
                              'Please start a new dataset without DATASET=')
         early_run = {
+            'klippy_socket': str(kl.path),
             'group_key': hw.group_key if hw.carriage else None,
             'axis': args.axis,
             'driver': hw.driver.name,
@@ -4078,6 +4104,7 @@ def collect(kl: Klippy, args, popup: bool = True, *,
         live_ds = Dataset.open(args.dataset)
         live_saved = live_ds.manifest()
         live_run = {
+            'klippy_socket': str(kl.path),
             'group_key': hw.group_key if hw.carriage else None,
             'axis': args.axis,
             'driver': hw.driver.name,

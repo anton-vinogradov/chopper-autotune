@@ -681,7 +681,10 @@ def demo(kl: Klippy, args, *, generic_plan=None) -> int:
     if args.speed is not None:
         speed = args.speed
     else:
-        speed = known_speed(args.axis, group_key=state_key) if carr else known_speed(args.axis)
+        speed = (
+            known_speed(args.axis, group_key=state_key, klippy_socket=str(kl.path))
+            if carr else known_speed(args.axis)
+        )
         if speed is not None:
             sel_flag = ('CARRIAGE=%s' % carr) if carr else ('MOTOR=%s' % hw.motor)
             print('Using resonance speed %d mm/s from the last motor %s run (pass SPEED= with '
@@ -890,7 +893,8 @@ def _showcase(kl, hw, args, ds, configs, speed, travel, accel, motion, screen):
     return results
 
 
-def known_speed(axis: str, *, group_key: 'str | None' = None) -> 'int | None':
+def known_speed(axis: str, *, group_key: 'str | None' = None,
+                klippy_socket: 'str | None' = None) -> 'int | None':
     """Resonance speed the axis (or generic_cartesian DriveGroup) was tuned at, from the
     most recent collect/descent run, so the show starts immediately instead of re-scanning
     for ~2.5 minutes. Only tuning datasets (a 'search' mode, single speed) are trusted."""
@@ -903,6 +907,10 @@ def known_speed(axis: str, *, group_key: 'str | None' = None) -> 'int | None':
         recorded_key = manifest.get('group_key') or manifest['axis']
         if recorded_key != want:
             continue
+        if (group_key and klippy_socket
+                and manifest.get('klippy_socket')
+                and str(manifest['klippy_socket']) != str(klippy_socket)):
+            continue
         speeds = manifest.get('speeds') or []
         if len(speeds) == 1:
             return int(speeds[0])
@@ -913,4 +921,6 @@ def _scan_args(args, *, carriage: 'str | None' = None):
     """Through the real find-speed parser (as tune does), so scan defaults live in one place;
     demo() has already set args.csv and args.raw, and dry_run never reaches here (early return)."""
     from .tune import scan_args
-    return scan_args(args, args.axis, carriage=carriage)
+    sub = scan_args(args, args.axis, carriage=carriage)
+    sub._for_demo = True
+    return sub

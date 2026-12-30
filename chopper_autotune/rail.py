@@ -1398,9 +1398,16 @@ class GenericCarriageMove(RailMove):
         self._reply_lost = False
         self._lost_reason = ''
         self.preserve_review = bool(getattr(args, 'preserve_review', False))
+        groups.reject_generic_moonraker_url_secrets(getattr(args, 'url', None))
         norm_url = groups.normalize_moonraker_url(getattr(args, 'url', None))
         self._moonraker_url = (
             norm_url if norm_url != groups.DEFAULT_MOONRAKER_URL else None
+        )
+        raw_sock = getattr(args, 'socket', None)
+        self._explicit_socket = (
+            str(raw_sock).strip()
+            if isinstance(raw_sock, str) and raw_sock.strip()
+            else None
         )
         self._preflight_done = False
         self._expected_hex = self.plan_ctx.expected_xy_hex
@@ -1573,6 +1580,8 @@ class GenericCarriageMove(RailMove):
         }
         if self._moonraker_url:
             fields['moonraker_url'] = self._moonraker_url
+        if self._explicit_socket:
+            fields['explicit_socket'] = self._explicit_socket
         if self.hw.driver.has_tpfd:
             fields['rail_tpfd'] = {
                 drive.stepper: (drive.baseline or {}).get('tpfd', self.hw.driver.default.tpfd)

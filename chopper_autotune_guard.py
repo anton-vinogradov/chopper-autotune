@@ -4,6 +4,7 @@
 # via chopper-autotune/chopper_autotune_guard.cfg when present.
 import json
 import math
+import uuid
 
 GUARD_VERSION = 1
 VALID_AXES = ('x', 'y')
@@ -99,6 +100,7 @@ class ChopperAutotuneGuard:
     def __init__(self, config):
         self.printer = config.get_printer()
         self.gcode = self.printer.lookup_object('gcode')
+        self.instance_id = uuid.uuid4().hex
         self.last_token = None
         self.last_op = None
         self._own_handlers = {}
@@ -689,6 +691,7 @@ class ChopperAutotuneGuard:
             'kin_limits': kin_limits,
             'dual_carriage': dc_info,
             'kin_ranges': kin_ranges,
+            'instance_id': self.instance_id,
             'last_token': self.last_token,
             'last_op': self.last_op,
         }

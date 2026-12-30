@@ -179,6 +179,8 @@ def next_steps_for(plan: dict, issues: list, unfinished: set,
         base_kw = {'carriage': str(carriage)}
         if plan.get('need_chip') and plan.get('sensor'):
             base_kw['chip'] = str(plan['sensor'])
+        if plan.get('explicit_socket'):
+            base_kw['socket'] = str(plan['explicit_socket'])
         plan_url = groups.normalize_moonraker_url(plan.get('moonraker_url'))
         if plan_url != groups.DEFAULT_MOONRAKER_URL:
             base_kw['url'] = plan_url
@@ -374,7 +376,9 @@ def _store(plan: dict, issues: list, unfinished: set, revision: str | None = Non
         panel.pop('verify_advice', None)
     if revision:
         panel['verify_revision'] = revision
-    review.save_preview_path().unlink(missing_ok=True)
+    review.invalidate_save_preview(
+        only_url=plan.get('moonraker_url') if is_gen else None
+    )
     if pending != panel:
         review.store(panel)
 

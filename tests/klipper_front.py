@@ -1388,11 +1388,11 @@ class Front:
                          if fields is None or field in fields}
         return out
 
-    def connect(self) -> Klippy:
+    def connect(self, path: str = '<front>') -> Klippy:
         """Our Klippy client on a socket pair, this printer serving the API requests."""
         client, server = socket.socketpair()
         threading.Thread(target=self.serve, args=(server,), daemon=True).start()
-        return Klippy('<front>', timeout=10.0).connect(sock=client)
+        return Klippy(path, timeout=10.0).connect(sock=client)
 
     def _flush_all_streams(self):
         now_t = self.toolhead.print_time

@@ -164,10 +164,39 @@ def save_preview_path() -> Path:
     return dataset.RESULTS_HOME / 'save-preview.json'
 
 
-def invalidate():
+def _target_matches_only_url(target: Path, only_url: str | None) -> bool:
+    if only_url is None:
+        return True
+    from . import groups
+    rec = dataset.load_json(target)
+    if not isinstance(rec, dict) or not isinstance(rec.get('group_keys'), list):
+        return True
+    return (
+        groups.normalize_moonraker_url(rec.get('moonraker_url'))
+        == groups.normalize_moonraker_url(only_url)
+    )
+
+
+def invalidate_save_preview(*, only_url: str | None = None):
+    target = save_preview_path()
+    if not _target_matches_only_url(target, only_url):
+        return
+    try:
+        target.unlink(missing_ok=True)
+    except OSError as exc:
+        raise SystemExit(
+            'Cannot clear the previous Save confirmation (%s: %s). '
+            'Free disk space or remove %s before starting a new command.'
+            % (target, exc.strerror or exc, target)
+        ) from exc
+
+
+def invalidate(*, only_url: str | None = None):
     # A new attempt can fail before it creates a dataset. The previous Save
     # button must not survive it, even when it is still the newest dataset.
     for target in (path(), save_preview_path()):
+        if not _target_matches_only_url(target, only_url):
+            continue
         try:
             target.unlink(missing_ok=True)
         except OSError as exc:
@@ -204,7 +233,9 @@ def review_id(lines: list, runs: list) -> str:
 
 
 def publish(lines: list, runs: list, unchanged: dict | None = None, *,
-            generic: bool = False) -> str:
+            generic: bool = False,
+            moonraker_url: str | None = None) -> str:
+    from . import groups
     from .collect import run_motors
     from .peaks import add_speeds
     token = review_id(lines, runs)
@@ -217,6 +248,12 @@ def publish(lines: list, runs: list, unchanged: dict | None = None, *,
     if is_generic:
         record['carriages'] = [run['carriage'] for run in runs]
         record['group_keys'] = [run['group_key'] for run in runs]
+        eff_url = moonraker_url
+        if eff_url is None and runs:
+            eff_url = runs[0].get('moonraker_url')
+        norm_url = groups.normalize_moonraker_url(eff_url)
+        if norm_url != groups.DEFAULT_MOONRAKER_URL:
+            record['moonraker_url'] = norm_url
     counts = {}
     record['tune_settings'] = {}
     keys = [run['group_key'] for run in runs] if is_generic else list(record['motors'])
@@ -347,17 +384,27 @@ class ReviewedSave:
         from .analyze import _is_generic_manifest, carriage_runs, motor_runs
         for run in self.runs:
             if _is_generic_manifest(run):
-                latest = next(carriage_runs(run['carriage']), None)
+                latest = next(
+                    carriage_runs(run['carriage'], moonraker_url=run.get('moonraker_url')),
+                    None,
+                )
             else:
                 latest = next(motor_runs(run['axis']), None)
             if latest is None or latest[1] != run:
                 raise SystemExit(STALE)
 
     def consume(self):
+        from . import groups
+        run_url = (
+            self.runs[0].get('moonraker_url')
+            if self.runs and isinstance(self.runs[0], dict) and self.runs[0].get('carriage')
+            else None
+        )
+        only_u = run_url if (self.runs and self.runs[0].get('carriage')) else None
         if self.record is None or self.stateless:
             if self.stateless:
                 self.check_result()
-            invalidate()
+            invalidate(only_url=only_u)
             return
         self.check_result()
         consume_record(self.record, STALE, self.preview_file)
@@ -365,11 +412,14 @@ class ReviewedSave:
             saved_gks = {r.get('group_key') for r in self.runs if r.get('group_key')}
             pending = dataset.load_json(path())
             if isinstance(pending, dict):
+                pend_url = groups.normalize_moonraker_url(pending.get('moonraker_url'))
+                want_url = groups.normalize_moonraker_url(run_url)
                 pend_gks = set(pending.get('group_keys') or ())
-                if not pend_gks or not pend_gks.isdisjoint(saved_gks):
+                if ((not isinstance(pending.get('group_keys'), list) or pend_url == want_url)
+                        and (not pend_gks or not pend_gks.isdisjoint(saved_gks))):
                     path().unlink(missing_ok=True)
         else:
-            save_preview_path().unlink(missing_ok=True)
+            invalidate_save_preview(only_url=only_u)
 
 
 def consume_record(record: dict, stale: str, file: Path | None = None):

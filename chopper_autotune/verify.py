@@ -155,8 +155,10 @@ def scan_context(axis, sweep, speed, *, group_key: 'str | None' = None):
     return dict(source, incomplete=True)
 
 
-def _pending_generic(hw, settings, *, url: str = _DEFAULT_MOONRAKER_URL):
+def _pending_generic(hw, settings, *, url: str = _DEFAULT_MOONRAKER_URL,
+                     socket_arg: str | None = None):
     from . import groups
+    groups.reject_generic_moonraker_url_secrets(url)
     record = dataset.load_json(review.path())
     if (not isinstance(record, dict) or not record.get('id') or record.get('kind')
             or not isinstance(record.get('group_keys'), list)
@@ -178,15 +180,24 @@ def _pending_generic(hw, settings, *, url: str = _DEFAULT_MOONRAKER_URL):
                 % hw.carriage
             )
         raise SystemExit(NO_TUNE)
+    rec_url = record.get('moonraker_url')
     items = []
     for c_name, g_key in zip(record['carriages'], record['group_keys']):
         path, run = next(
             (
-                (p, r) for p, r in analyze.carriage_runs(c_name)
+                (p, r) for p, r in analyze.carriage_runs(c_name, moonraker_url=rec_url)
                 if r.get('group_key') == g_key
             ),
             (None, None),
         )
+        if run is None:
+            path, run = next(
+                (
+                    (p, r) for p, r in analyze.carriage_runs(c_name)
+                    if r.get('group_key') == g_key
+                ),
+                (None, None),
+            )
         if (not run or run.get('cleanup_complete') is not True or not run.get('winner')
                 or analyze.last_restore_for_manifest(run) > dataset.written(path)):
             raise SystemExit(NO_TUNE)
@@ -204,6 +215,17 @@ def _pending_generic(hw, settings, *, url: str = _DEFAULT_MOONRAKER_URL):
         if url_why:
             raise groups.GenericCartesianMotionBlocked(url_why)
     run, candidate = items[record['group_keys'].index(hw.group_key)]
+    if run.get('klippy_socket') and str(run['klippy_socket']) != str(hw.kl.path):
+        raise groups.GenericCartesianMotionBlocked(
+            'dataset for carriage %s was measured on Klippy socket %s, not %s; '
+            'pass matching SOCKET= to CHOPPER_VERIFY. Nothing moved.'
+            % (hw.carriage, run['klippy_socket'], hw.kl.path)
+        )
+    selected_url = groups.normalize_moonraker_url(url)
+    mk_probe = _make_moonraker(selected_url)
+    groups.verify_generic_klippy_moonraker_match(
+        hw.kl, selected_url, socket_arg=socket_arg, mk=mk_probe
+    )
     source = run.get('verification')
     if not source or source.get('incomplete'):
         raise SystemExit('Missing or incomplete Tune scan. Repeat CHOPPER_TUNE without SAVE.')
@@ -227,8 +249,6 @@ def _pending_generic(hw, settings, *, url: str = _DEFAULT_MOONRAKER_URL):
     )
     if mismatch:
         raise SystemExit('Motor or carriage topology changed since Tune (%s).' % mismatch)
-    selected_url = groups.normalize_moonraker_url(url)
-    mk_probe = _make_moonraker(selected_url)
     disk_raw_cfg, disk_settings = analyze.require_generic_disk_config(
         mk_probe, action='CHOPPER_VERIFY'
     )
@@ -263,9 +283,10 @@ def _pending_generic(hw, settings, *, url: str = _DEFAULT_MOONRAKER_URL):
     return record['id'], run, original, candidate
 
 
-def _pending(hw, settings, *, url: str = _DEFAULT_MOONRAKER_URL):
+def _pending(hw, settings, *, url: str = _DEFAULT_MOONRAKER_URL,
+             socket_arg: str | None = None):
     if getattr(hw, 'carriage', ''):
-        return _pending_generic(hw, settings, url=url)
+        return _pending_generic(hw, settings, url=url, socket_arg=socket_arg)
     record = dataset.load_json(review.path())
     if not isinstance(record, dict) or not record.get('id') or record.get('kind'):
         raise SystemExit(NO_TUNE)
@@ -316,7 +337,10 @@ def _pending(hw, settings, *, url: str = _DEFAULT_MOONRAKER_URL):
 
 def _plan(hw, settings, args):
     token, run, original, candidate = _pending(
-        hw, settings, url=getattr(args, 'url', _DEFAULT_MOONRAKER_URL)
+        hw,
+        settings,
+        url=getattr(args, 'url', _DEFAULT_MOONRAKER_URL),
+        socket_arg=getattr(args, 'socket', None),
     )
     source = run['verification']
     primary, = run['speeds']
@@ -392,6 +416,9 @@ def _plan(hw, settings, args):
         )
         if norm_plan_url != groups.DEFAULT_MOONRAKER_URL:
             plan['moonraker_url'] = norm_plan_url
+        raw_sock = getattr(args, 'socket', None) or run.get('explicit_socket')
+        if isinstance(raw_sock, str) and raw_sock.strip():
+            plan['explicit_socket'] = raw_sock.strip()
         return plan, original, candidate, motion
 
     motion = collect.ForceMove(hw.kl, hw)
@@ -777,7 +804,7 @@ def run_verify(args):
         print(result['verdict'])
         public = {
             key: value for key, value in plan.items()
-            if key not in ('socket', 'klipper_pid', 'moonraker_url')
+            if key not in ('socket', 'klipper_pid', 'moonraker_url', 'explicit_socket')
         }
         dataset.save_json(report, dict(public, mode='verify', **result, records=records,
                                        created=collect.now(), id=args.review))

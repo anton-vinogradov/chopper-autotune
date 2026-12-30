@@ -146,11 +146,22 @@ def motor_runs(axis: str, runs: 'list[Path] | None' = None):
         yield path, manifest
 
 
-def carriage_runs(carriage: str, runs: 'list[Path] | None' = None):
+_UNSET_URL = object()
+
+
+def carriage_runs(carriage: str, runs: 'list[Path] | None' = None, *,
+                  moonraker_url: object = _UNSET_URL):
     """The (path, manifest) of each generic_cartesian tuning run of `carriage`, newest first."""
+    want_url = (
+        groups.normalize_moonraker_url(moonraker_url)
+        if moonraker_url is not _UNSET_URL else None
+    )
     for path in reversed(dataset_dirs() if runs is None else runs):
         manifest = Dataset(path).search_manifest()
         if not manifest or not _is_generic_manifest(manifest) or manifest.get('carriage') != carriage:
+            continue
+        if (want_url is not None
+                and groups.normalize_moonraker_url(manifest.get('moonraker_url')) != want_url):
             continue
         include_failures = validation_incomplete(manifest)
         if not manifest.get('winner') and not any(
@@ -163,11 +174,15 @@ def carriage_runs(carriage: str, runs: 'list[Path] | None' = None):
 
 
 def latest_dataset(bases=None, axis: 'str | None' = None,
-                   carriage: 'str | None' = None) -> str:
+                   carriage: 'str | None' = None, *,
+                   moonraker_url: object = _UNSET_URL) -> str:
     """The run ANALYZE takes without DATASET=: the newest one, or with MOTOR=/CARRIAGE= the
     newest run of that motor or generic_cartesian carriage."""
     if carriage:
         dirs = dataset_dirs(bases)
+        if moonraker_url is not _UNSET_URL:
+            for path, _ in carriage_runs(carriage, dirs, moonraker_url=moonraker_url):
+                return str(path)
         for path, _ in carriage_runs(carriage, dirs):
             return str(path)
         manifests = [
@@ -2172,7 +2187,8 @@ def _persist(mk, writes: 'list[tuple[str, dict[str, str]]]', what: str, lines: '
              *, restored: 'list[str] | tuple[str, ...]' = (),
              log_line: 'str | None' = None,
              initial_files: 'dict[str, str] | None' = None,
-             initial_moves: 'tuple[dict, list[str]] | None' = None):
+             initial_moves: 'tuple[dict, list[str]] | None' = None,
+             selected_url: 'str | None' = None):
     """Write options (driver_*, run_current) into config sections through the Moonraker
     files API. Plan edits in memory before moving old copies. Back up every file and
     write LAST_SAVE before uploading the edits and restarting Klipper. A failure mid-upload
@@ -2184,9 +2200,12 @@ def _persist(mk, writes: 'list[tuple[str, dict[str, str]]]', what: str, lines: '
     jobs.finish_measurement()
     jobs.raise_if_stopped()
     refuse_if_printing(mk, 'not touching the config')
+    eff_url = selected_url if selected_url is not None else getattr(mk, 'url', None)
     originals, edits, record, moves, migration = plan_edits(
         mk, writes, checked, initial_files=initial_files, initial_moves=initial_moves
     )
+    is_gen_target = files_are_generic_cartesian(originals)
+    only_u = eff_url if is_gen_target else None
     previous = None
     if moves:
         previous, _ = checked_copies(mk, moves)
@@ -2194,7 +2213,7 @@ def _persist(mk, writes: 'list[tuple[str, dict[str, str]]]', what: str, lines: '
     from . import summary
     try:
         if checked is None:
-            review.invalidate()
+            review.invalidate(only_url=only_u)
         if moves:
             if checked:
                 checked.consume()
@@ -2205,6 +2224,7 @@ def _persist(mk, writes: 'list[tuple[str, dict[str, str]]]', what: str, lines: '
             migrate_copies(mk, moves, migration, previous, edits, intended=intended)
         journal, backups, copies = history.prepare_save(mk, originals, record, edits)
         refuse_if_printing(mk, 'not touching the config')
+        history._clear_stale_plans(only_url=only_u)
         history.preview_path().unlink(missing_ok=True)
         if log_line:
             print(log_line)
@@ -2213,7 +2233,10 @@ def _persist(mk, writes: 'list[tuple[str, dict[str, str]]]', what: str, lines: '
         upload_edits(mk, originals, edits, check_active_tree=True)
         verify_all_active_files_match(mk, dict(originals, **edits))
         if restored:
-            _record_restore(list(restored), files=originals)
+            if is_gen_target:
+                _record_restore(list(restored), files=originals, moonraker_url=eff_url)
+            else:
+                _record_restore(list(restored), files=originals)
         mk.gcode('RESTART')
     except BaseException:
         summary.invalidate_safely()
@@ -2446,6 +2469,7 @@ def run_apply(mk, driver_name: str, steppers: 'list[str]', chopper: tmc.Chopper,
     from .collect import _quote_stepper_arg, _tmc_cmd_stepper, refuse_if_printing
     if manifest and _is_generic_manifest(manifest):
         eff_url = selected_url if selected_url is not None else getattr(mk, 'url', None)
+        groups.reject_generic_moonraker_url_secrets(eff_url)
         if eff_url is not None or manifest.get('moonraker_url') is not None:
             url_why = groups.generic_moonraker_url_mismatch(
                 manifest, eff_url, action='CHOPPER_ANALYZE APPLY=1'
@@ -2681,6 +2705,7 @@ def run_save(mk, items: 'list[tuple[dict, tmc.Chopper]]', extruder_state: 'dict 
     has_gen = any(_is_generic_manifest(m) for m, _ in items)
     if has_gen:
         eff_url = selected_url if selected_url is not None else getattr(mk, 'url', None)
+        groups.reject_generic_moonraker_url_secrets(eff_url)
         for gen_man, _ in items:
             if not _is_generic_manifest(gen_man):
                 continue
@@ -2772,6 +2797,7 @@ def run_save(mk, items: 'list[tuple[dict, tmc.Chopper]]', extruder_state: 'dict 
     _persist(
         mk, writes, 'the new registers', warnings + list(lines), checked,
         initial_files=init_files, initial_moves=init_moves,
+        selected_url=selected_url,
     )
 
 
@@ -2950,14 +2976,22 @@ def tuned_sections_among(files: 'dict[str, str]', eligible: 'list[str]') -> 'lis
 # skips them by RESTORED.
 STALE_ON_RESTORE = ('belts.json', 'current.json', 'envelope.json', 'map.json')
 RESTORED = 'restored.json'
+BACKUP_PREVIEW = 'backup-preview.json'
 
 
-def _record_restore(sections: 'list[str]', *, files: 'dict[str, str] | None' = None):
+def backup_preview_path() -> Path:
+    return RESULTS_HOME / BACKUP_PREVIEW
+
+
+def _record_restore(sections: 'list[str]', *, files: 'dict[str, str] | None' = None,
+                    moonraker_url: 'str | None' = None):
     """Note the rollback of the motors or generic_cartesian carriages of these TMC sections
     (last_restore / last_restore_for_manifest); rolling back X/Y restarts the gantry plan."""
     keys = {section_motor(section) for section in sections}
-    has_generic_xy = any(k.startswith('tmc:') for k in keys)
-    xy_rolled = bool(keys & set('AB')) or has_generic_xy
+    classic_keys = {k for k in keys if not k.startswith('tmc:')}
+    gen_tmc_keys = {k for k in keys if k.startswith('tmc:')}
+    has_generic_xy = bool(gen_tmc_keys)
+    xy_rolled = bool(classic_keys & set('AB')) or has_generic_xy
     if xy_rolled:
         for name in STALE_ON_RESTORE:
             try:
@@ -2966,7 +3000,13 @@ def _record_restore(sections: 'list[str]', *, files: 'dict[str, str] | None' = N
                 pass
     now = time.time()
     times = restore_times()
-    times.update(dict.fromkeys(keys, now))
+    if classic_keys:
+        times.update(dict.fromkeys(classic_keys, now))
+    norm_url = groups.normalize_moonraker_url(moonraker_url)
+    tag = groups.moonraker_target_tag(norm_url)
+    is_default_url = norm_url == groups.DEFAULT_MOONRAKER_URL
+    for g_tmc in gen_tmc_keys:
+        times['target:%s|%s' % (tag, g_tmc)] = now
     rolled_group_keys: 'set[str]' = set()
     if has_generic_xy and files:
         try:
@@ -2980,7 +3020,7 @@ def _record_restore(sections: 'list[str]', *, files: 'dict[str, str] | None' = N
                         drv.tmc_section and ' '.join(drv.tmc_section.lower().split()) in rolled_low
                         for drv in grp.drivers
                     ):
-                        times[grp.group_key] = now
+                        times['target:%s|%s' % (tag, grp.group_key)] = now
                         rolled_group_keys.add(grp.group_key)
         except SystemExit:
             pass
@@ -2988,10 +3028,10 @@ def _record_restore(sections: 'list[str]', *, files: 'dict[str, str] | None' = N
     # Gantry tests can depend on both X and Y. Extruder results are independent.
     path = RESULTS_HOME / 'state.json'
     state = load_json(path)
-    if keys & set('AB'):
+    if classic_keys & set('AB'):
         state.pop('x', None)
         state.pop('y', None)
-    if has_generic_xy:
+    if has_generic_xy and is_default_url:
         if rolled_group_keys:
             for gk in rolled_group_keys:
                 state.pop(gk, None)
@@ -3001,7 +3041,7 @@ def _record_restore(sections: 'list[str]', *, files: 'dict[str, str] | None' = N
                 if isinstance(k, str) and k.startswith(('carriage:', 'dual_carriage:', 'extra_carriage:'))
             ]:
                 state.pop(gk, None)
-    if 'E' in keys:
+    if 'E' in classic_keys:
         state.pop('extruder', None)
     if state:
         save_json(path, state)
@@ -3020,7 +3060,7 @@ def restore_times() -> dict:
         raise SystemExit('Cannot verify the last rollback. Check %s before saving.' % path)
     default_t = restored.get('time', 0.0)
     times = {key: restored.get(key, default_t) for key in 'ABE'}
-    generic_prefixes = ('carriage:', 'dual_carriage:', 'extra_carriage:', 'tmc:')
+    generic_prefixes = ('carriage:', 'dual_carriage:', 'extra_carriage:', 'tmc:', 'target:')
     for key, val in restored.items():
         if isinstance(key, str) and key.startswith(generic_prefixes):
             times[key] = val
@@ -3034,11 +3074,16 @@ def restore_times() -> dict:
     return times
 
 
-def last_restore(motor: str) -> float:
+def last_restore(motor: str, *, moonraker_url: 'str | None' = None) -> float:
     times = restore_times()
     if motor in ('A', 'B', 'E'):
         return times[motor]
-    return times.get(motor, 0.0)
+    norm_url = groups.normalize_moonraker_url(moonraker_url)
+    tag = groups.moonraker_target_tag(norm_url)
+    stamps = [times.get('target:%s|%s' % (tag, motor), 0.0)]
+    if norm_url == groups.DEFAULT_MOONRAKER_URL:
+        stamps.append(times.get(motor, 0.0))
+    return max(stamps)
 
 
 def last_restore_for_manifest(manifest: dict) -> float:
@@ -3046,12 +3091,20 @@ def last_restore_for_manifest(manifest: dict) -> float:
     if not _is_generic_manifest(manifest):
         from .collect import motor_label
         return times[motor_label(manifest['axis'])]
+    norm_url = groups.normalize_moonraker_url(manifest.get('moonraker_url'))
+    tag = groups.moonraker_target_tag(norm_url)
+    is_default_url = norm_url == groups.DEFAULT_MOONRAKER_URL
     stamps = [0.0]
     gk = manifest.get('group_key')
-    if isinstance(gk, str) and gk in times:
-        stamps.append(times[gk])
+    if isinstance(gk, str):
+        stamps.append(times.get('target:%s|%s' % (tag, gk), 0.0))
+        if is_default_url and gk in times:
+            stamps.append(times[gk])
     for sec in manifest_tmc_sections(manifest):
-        stamps.append(times.get('tmc:' + ' '.join(sec.lower().split()), 0.0))
+        norm_sec = ' '.join(sec.lower().split())
+        stamps.append(times.get('target:%s|tmc:%s' % (tag, norm_sec), 0.0))
+        if is_default_url:
+            stamps.append(times.get('tmc:' + norm_sec, 0.0))
     return max(stamps)
 
 
@@ -3066,12 +3119,22 @@ def rollback_text(name: str, section: str, back: 'dict[str, list[str]]') -> str:
     return '%s [%s] gets back %s' % (name, section, ' and '.join(part for part in parts if part))
 
 
-def restore_last_save(mk, record: dict, moves: dict, migration: list, token: str | None) -> int:
+def restore_last_save(mk, record: dict, moves: dict, migration: list, token: str | None,
+                      *, selected_url: 'str | None' = None) -> int:
     """Ask before undoing any value the owner changed after the last save."""
     from . import history
+    from .cli import command_line
     from .collect import refuse_if_printing
+    eff_url = selected_url if selected_url is not None else getattr(mk, 'url', None)
+    norm_url = groups.normalize_moonraker_url(eff_url)
+    url_kw = {'url': norm_url} if norm_url != groups.DEFAULT_MOONRAKER_URL else {}
+    backup_cmd = command_line('restore', backup=True, **url_kw) if url_kw else 'CHOPPER_RESTORE BACKUP=1'
+    if token is None:
+        backup_preview_path().unlink(missing_ok=True)
     files = active_config_files(mk, moves)
     originals = dict(files)
+    is_gen_target = files_are_generic_cartesian(originals)
+    only_u = norm_url if is_gen_target else None
     live_raw_cfg, live_loaded = live_config_and_settings(mk)
     verify_generic_restore_bindings(
         originals, [record], loaded=live_loaded, live_raw_cfg=live_raw_cfg
@@ -3117,17 +3180,31 @@ def restore_last_save(mk, record: dict, moves: dict, migration: list, token: str
         verify_edited_settings(originals, files, expected)
     code = None
     if conflicts:
-        code = review.review_id(lines + conflicts, [record, copies_digest(originals)])
+        extra_bind = [norm_url] if url_kw else []
+        code = review.review_id(lines + conflicts, [record, copies_digest(originals), *extra_bind])
         if token is None:
+            bp = dict(id=code)
+            if url_kw:
+                bp['moonraker_url'] = norm_url
+            elif is_gen_target:
+                bp['kinematics'] = 'generic_cartesian'
+            try:
+                save_json(backup_preview_path(), bp)
+            except OSError:
+                pass
+            confirm_cmd = (
+                command_line('restore', backup=True, review=code, **url_kw)
+                if url_kw else 'CHOPPER_RESTORE BACKUP=1 REVIEW=%s' % code
+            )
             tell(mk, ['No files changed. Backup would overwrite manual edits.'] + lines + conflicts)
-            raise SystemExit('To discard the listed edits and restart Klipper, run '
-                             'CHOPPER_RESTORE BACKUP=1 REVIEW=%s' % code)
+            raise SystemExit('To discard the listed edits and restart Klipper, run ' + confirm_cmd)
     if token is not None and token != code:
-        raise SystemExit('This preview is out of date. Run CHOPPER_RESTORE BACKUP=1 again.')
+        raise SystemExit('This preview is out of date. Run %s again.' % backup_cmd)
     from . import summary
     try:
+        backup_preview_path().unlink(missing_ok=True)
         history.preview_path().unlink(missing_ok=True)
-        review.invalidate()
+        review.invalidate(only_url=only_u)
         migrate_copies(mk, moves, migration, record, files, intended=expected)
         # a section a hand already put back counts too: a run of its motor from before the
         # rollback would write the save's registers again
@@ -3135,8 +3212,12 @@ def restore_last_save(mk, record: dict, moves: dict, migration: list, token: str
         if not edited:
             # the first rollback of a save restarts the plan even when a hand already put its
             # lines back; a repeated one keeps what was measured after the first
-            if any(last_restore(section_motor(section)) < record['time'] for section in rolled):
-                _record_restore(rolled, files=originals)
+            if any(last_restore(section_motor(section), moonraker_url=norm_url) < record['time']
+                   for section in rolled):
+                if is_gen_target:
+                    _record_restore(rolled, files=originals, moonraker_url=norm_url)
+                else:
+                    _record_restore(rolled, files=originals)
             nothing = ('Nothing to put back from the last save, made %s. Klipper keeps running' if gone
                        else 'Nothing to put back from the last save, made %s: the lines it wrote '
                             'already have the values they had before it. Klipper keeps running')
@@ -3149,7 +3230,10 @@ def restore_last_save(mk, record: dict, moves: dict, migration: list, token: str
                 'Klipper restarts now'])
         upload_edits(mk, originals, {name: files[name] for name in edited}, check_active_tree=True)
         verify_all_active_files_match(mk, files)
-        _record_restore(rolled, files=originals)
+        if is_gen_target:
+            _record_restore(rolled, files=originals, moonraker_url=norm_url)
+        else:
+            _record_restore(rolled, files=originals)
         mk.gcode('RESTART')
     except BaseException:
         summary.invalidate_safely()
@@ -3234,11 +3318,15 @@ def _is_generic_printer(mk, moves: 'dict | None' = None) -> bool:
     return False
 
 
-def restore_backup(mk, confirmation: str | None, token: str | None) -> int:
+def restore_backup(mk, confirmation: str | None, token: str | None,
+                   *, selected_url: 'str | None' = None) -> int:
     from . import history
     from .collect import refuse_if_printing
+    eff_url = selected_url if selected_url is not None else getattr(mk, 'url', None)
     moves, lines, _ = old_copies(mk)
     is_gen = _is_generic_printer(mk, moves)
+    if is_gen:
+        groups.reject_generic_moonraker_url_secrets(eff_url)
     if is_gen and confirmation is not None:
         raise SystemExit(
             'WHOLE_FILES is disabled on generic_cartesian to protect multi-file kinematics, '
@@ -3255,10 +3343,17 @@ def restore_backup(mk, confirmation: str | None, token: str | None) -> int:
         if history.already_restored(mk, record):
             return 0
         rec_lines = old_copies(mk, only=set(record_moves))[1] if record_moves else []
-        return restore_last_save(mk, record, record_moves, rec_lines, token)
+        return restore_last_save(
+            mk, record, record_moves, rec_lines, token, selected_url=eff_url
+        )
 
     if token is not None:
-        raise SystemExit('REVIEW requires a recorded save. Run CHOPPER_RESTORE BACKUP=1 again.')
+        norm_u = groups.normalize_moonraker_url(eff_url)
+        b_cmd = (
+            command_line('restore', backup=True, url=norm_u)
+            if norm_u != groups.DEFAULT_MOONRAKER_URL else 'CHOPPER_RESTORE BACKUP=1'
+        )
+        raise SystemExit('REVIEW requires a recorded save. Run %s again.' % b_cmd)
     if not copies:
         raise SystemExit('no copies in %s: this tool has not saved anything yet, or someone '
                          'deleted the copies' % BACKUPS[:-1])
@@ -3308,8 +3403,11 @@ def run_restore_config(args) -> int:
     undo_current = getattr(args, 'current', False)
     token = getattr(args, 'review', None)
     parameters.check_restore(args)
-    if (undo_all or undo_current) and token is not None:
-        saved_plan = load_json(history.preview_path())
+    if getattr(args, 'carriage', None):
+        groups.reject_generic_moonraker_url_secrets(getattr(args, 'url', None))
+    if (undo_all or undo_current or args.backup) and token is not None:
+        preview_file = backup_preview_path() if args.backup else history.preview_path()
+        saved_plan = load_json(preview_file)
         if isinstance(saved_plan, dict):
             plan_url = groups.normalize_moonraker_url(saved_plan.get('moonraker_url'))
             sel_url = groups.normalize_moonraker_url(getattr(args, 'url', None))
@@ -3324,7 +3422,9 @@ def run_restore_config(args) -> int:
     refuse_if_printing(mk, 'not touching the config')
     restore_times()  # Check the previous record before changing any config file.
     if args.backup:
-        return restore_backup(mk, args.whole_files, token)
+        return restore_backup(
+            mk, args.whole_files, token, selected_url=getattr(args, 'url', None)
+        )
     if undo_current:
         return history.restore_current(mk, token, selected_url=getattr(args, 'url', None))
     if undo_all:
@@ -3348,6 +3448,7 @@ def run_restore_config(args) -> int:
             args,
         )
     else:
+        groups.reject_generic_moonraker_url_secrets(getattr(args, 'url', None))
         if not files or 'printer.cfg' not in files:
             raise SystemExit(
                 'Cannot verify on-disk printer.cfg via Moonraker before CHOPPER_RESTORE DEFAULTS=1. '
@@ -3434,6 +3535,7 @@ def run_restore_config(args) -> int:
             log_line=log_line,
             initial_files=dict(files),
             initial_moves=(moves, migration),
+            selected_url=getattr(args, 'url', None),
         )
         return 0
     motors = args.motor or 'ABE'
@@ -3758,9 +3860,12 @@ def carriage_choice(
     from .collect import BACK_TO_BACK_ROUNDS
     from .tune import winner_of
     target = 'carriage ' + carriage_name
-    for path, manifest in carriage_runs(carriage_name):
+    sel_url = getattr(args, 'url', None)
+    matching_runs = list(carriage_runs(carriage_name, moonraker_url=sel_url))
+    candidate_runs = matching_runs if matching_runs else list(carriage_runs(carriage_name))
+    for path, manifest in candidate_runs:
         url_why = groups.generic_moonraker_url_mismatch(
-            manifest, getattr(args, 'url', None), action='CHOPPER_SAVE'
+            manifest, sel_url, action='CHOPPER_SAVE'
         )
         if url_why:
             return '%s: %s' % (target, url_why), None, True
@@ -3852,6 +3957,8 @@ def carriage_choice(
         tune_kw = {'carriage': carriage_name}
         if manifest.get('need_chip') and manifest.get('sensor'):
             tune_kw['chip'] = str(manifest['sensor'])
+        if manifest.get('explicit_socket'):
+            tune_kw['socket'] = str(manifest['explicit_socket'])
         norm_url = groups.normalize_moonraker_url(manifest.get('moonraker_url'))
         if norm_url != groups.DEFAULT_MOONRAKER_URL:
             tune_kw['url'] = norm_url
@@ -3911,6 +4018,10 @@ def _prepare_generic_save_preview(
         'lines': preview_lines,
         'verify_warnings': warnings_map,
     }
+    if runs:
+        norm_rec_url = groups.normalize_moonraker_url(runs[0].get('moonraker_url'))
+        if norm_rec_url != groups.DEFAULT_MOONRAKER_URL:
+            record['moonraker_url'] = norm_rec_url
     if not persist:
         return review.ReviewedSave(runs, record, stateless=True)
     target = review.save_preview_path()
@@ -4144,11 +4255,37 @@ def _run_generic_save_latest(args, mk: Moonraker, loaded: dict,
     return 0
 
 
-def _preflight_generic_carriage_url_check(carriage: str, selected_url: 'str | None') -> None:
+def _preflight_generic_carriage_url_check(
+        carriage: str,
+        selected_url: 'str | None',
+        *,
+        token: 'str | None' = None) -> None:
     """Reject a mismatched Moonraker URL on CARRIAGE= save before contacting another printer."""
+    groups.reject_generic_moonraker_url_secrets(selected_url)
+    sel_norm = groups.normalize_moonraker_url(selected_url)
+    if token is not None:
+        for candidate_file in (review.path(), review.save_preview_path()):
+            rec = load_json(candidate_file)
+            if (isinstance(rec, dict)
+                    and isinstance(rec.get('group_keys'), list)
+                    and (token == rec.get('id') or token == review.warning_id(rec))):
+                rec_norm = groups.normalize_moonraker_url(rec.get('moonraker_url'))
+                if rec_norm != sel_norm:
+                    fake_man = {
+                        'kinematics': 'generic_cartesian',
+                        'carriage': carriage.split(',')[0].strip() or '<name>',
+                        'moonraker_url': rec_norm,
+                    }
+                    why = groups.generic_moonraker_url_mismatch(
+                        fake_man, selected_url, action='CHOPPER_SAVE'
+                    )
+                    if why:
+                        raise groups.GenericCartesianMotionBlocked(why)
     for raw_name in carriage.split(','):
         cname = raw_name.strip()
         if not cname:
+            continue
+        if next(carriage_runs(cname, moonraker_url=selected_url), None) is not None:
             continue
         _path, man = next(carriage_runs(cname), (None, None))
         if isinstance(man, dict) and _is_generic_manifest(man):
@@ -4173,7 +4310,9 @@ def run_save_latest(args, motors: 'str | None' = None, runs: 'list[Path] | None'
     lines = []
     parameters.check_save(motors or carriage, token)
     if carriage:
-        _preflight_generic_carriage_url_check(carriage, getattr(args, 'url', None))
+        _preflight_generic_carriage_url_check(
+            carriage, getattr(args, 'url', None), token=token
+        )
     mk = Moonraker(args.url)
     loaded = mk.settings()
     groups.refuse_classic_generic_flags(loaded, args)
@@ -4614,7 +4753,11 @@ def run_analyze(args) -> int:
                 % carriage
             )
     try:
-        dataset = args.dataset or latest_dataset(axis=axis, carriage=carriage)
+        dataset = args.dataset or latest_dataset(
+            axis=axis,
+            carriage=carriage,
+            moonraker_url=getattr(args, 'url', None) if (carriage and args.apply) else _UNSET_URL,
+        )
     except SystemExit:
         if (carriage or chip) and (args.apply or args.save):
             live_loaded = Moonraker(args.url).settings()
@@ -4629,6 +4772,7 @@ def run_analyze(args) -> int:
     manifest = ds.manifest()
     is_gen_ds = _is_generic_manifest(manifest)
     if is_gen_ds and args.apply and not args.save:
+        groups.reject_generic_moonraker_url_secrets(getattr(args, 'url', None))
         url_why = groups.generic_moonraker_url_mismatch(
             manifest, getattr(args, 'url', None), action='CHOPPER_ANALYZE APPLY=1'
         )

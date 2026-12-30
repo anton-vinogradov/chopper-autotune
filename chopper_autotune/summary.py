@@ -296,7 +296,7 @@ def _safe_restore_times(home: Path) -> 'tuple[dict[str, float], bool]':
         return {'A': float('inf'), 'B': float('inf'), 'E': float('inf')}, True
     default_t = raw.get('time', 0.0)
     times = {key: raw.get(key, default_t) for key in ('A', 'B', 'E')}
-    generic_prefixes = ('carriage:', 'dual_carriage:', 'extra_carriage:', 'tmc:')
+    generic_prefixes = ('carriage:', 'dual_carriage:', 'extra_carriage:', 'tmc:', 'target:')
     for key, val in raw.items():
         if isinstance(key, str) and key.startswith(generic_prefixes):
             times[key] = val
@@ -314,12 +314,21 @@ def _restore_since_for_manifest(manifest: dict, restored: 'dict[str, float]') ->
     if not analyze._is_generic_manifest(manifest):
         motor = 'A' if manifest.get('axis') == 'x' else 'B'
         return restored.get(motor, 0.0)
+    from . import groups
+    norm_url = groups.normalize_moonraker_url(manifest.get('moonraker_url'))
+    tag = groups.moonraker_target_tag(norm_url)
+    is_default_url = norm_url == groups.DEFAULT_MOONRAKER_URL
     stamps = [0.0]
     gk = manifest.get('group_key')
-    if isinstance(gk, str) and gk in restored:
-        stamps.append(restored[gk])
+    if isinstance(gk, str):
+        stamps.append(restored.get('target:%s|%s' % (tag, gk), 0.0))
+        if is_default_url and gk in restored:
+            stamps.append(restored[gk])
     for sec in analyze.manifest_tmc_sections(manifest):
-        stamps.append(restored.get('tmc:' + ' '.join(sec.lower().split()), 0.0))
+        norm_sec = ' '.join(sec.lower().split())
+        stamps.append(restored.get('target:%s|tmc:%s' % (tag, norm_sec), 0.0))
+        if is_default_url:
+            stamps.append(restored.get('tmc:' + norm_sec, 0.0))
     return max(stamps)
 
 
