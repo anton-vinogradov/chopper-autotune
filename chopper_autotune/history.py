@@ -20,7 +20,7 @@ _CLASSIC_LAYOUT_ENTRY_RE = re.compile(r'^(?:tmc\w+ )?(?:stepper_[xy]\d*|extruder
 _LAYOUT_SECTION_RE = re.compile(
     r'^\[('
     r'(?:tmc\w+ )?(?:stepper_[xy]\d*|extruder)'
-    r'|(?:carriage|dual_carriage|extra_carriage)(?:\s+[^\]#;\s]+)?'
+    r'|(?:carriage|dual_carriage|extra_carriage)\s+[^\]#;\s]+'
     r'|stepper\s+[^\]#;\s]+'
     r'|tmc\w+\s+stepper\s+[^\]#;\s]+'
     r')\]\s*(?:[#;].*)?$',
@@ -43,10 +43,10 @@ def _comparable_layouts(step_layout: dict, current_layout: dict, files: dict,
     if (guard_text is None or _is_stock_guard_cfg(guard_text)) and step_layout.get(GUARD_CFG_NAME) == []:
         norm_step = {k: v for k, v in step_layout.items() if k != GUARD_CFG_NAME}
     norm_cur = current_layout
-    # A Phase-1 extruder save recorded before generic_cartesian layout tracking only
-    # captured [extruder] / [tmc* extruder] in its layout snapshot.
-    if (step_sections
-            and all(str(s).lower().endswith(' extruder') for s in step_sections)
+    # A Phase-1 extruder save recorded before generic_cartesian layout tracking (or a
+    # pre-Stage-4 classic save) only captured classic layout entries.
+    if (((step_sections and all(str(s).lower().endswith(' extruder') for s in step_sections))
+         or not config.files_are_generic_cartesian(files))
             and all(_CLASSIC_LAYOUT_ENTRY_RE.fullmatch(e)
                     for vals in norm_step.values() for e in vals)
             and any(not _CLASSIC_LAYOUT_ENTRY_RE.fullmatch(e)
@@ -108,7 +108,13 @@ def validate(record):
         return  # A single save from before the journal.
     if (record['checksum'] != checksum(record)
             or record['status'] not in ('open', 'restoring', 'closed')
-            or not isinstance(record['history'], list)):
+            or not isinstance(record['history'], list)
+            or ('bindings' in record and not isinstance(record['bindings'], dict))
+            or any(
+                not isinstance(item, dict)
+                or ('bindings' in item and not isinstance(item['bindings'], dict))
+                for item in record['history']
+            )):
         raise ValueError
 
 
@@ -141,7 +147,10 @@ def affected_rails(files, sections):
 
 def step(record, copies):
     if 'layout' in record:
-        return {key: record[key] for key in ('time', 'sections', 'layout')}
+        out = {key: record[key] for key in ('time', 'sections', 'layout')}
+        if 'bindings' in record:
+            out['bindings'] = record['bindings']
+        return out
     # Legacy records lack a layout. Check the affected rails against the verified copies.
     old = {config.backed_up(name): text for name, text in copies.items()}
     return dict(time=record['time'], sections=record['sections'],
@@ -167,6 +176,9 @@ def prepare_save(mk, files, sections, edited):
     backups = {config.backup_name(name): files[name] for name in edited}
     journal = dict(time=time.time(), sections=sections, layout=layout(files), history=earlier,
                    copies=config.copies_digest({**copies, **backups}))
+    bindings = config.generic_bindings_for_files(files)
+    if bindings:
+        journal['bindings'] = bindings
     for name, text in backups.items():
         if copies.get(name) != text:
             uploads[name] = text
@@ -178,7 +190,7 @@ def conflict(section, option):
                      'the backups before restoring. No files changed.' % (section, option))
 
 
-def changes(record, copies, files):
+def changes(record, copies, files, *, loaded=None, live_raw_cfg=()):
     """For each option keep the first original and the last write. BACKUP or an
     interrupted upload can also leave the value just before that last write."""
     steps = record.get('history', []) + [step(record, copies)]
@@ -207,6 +219,9 @@ def changes(record, copies, files):
                         and values != config.option_values(original[option])):
                     conflicts.add((section, option))
                 latest[option] = (values, [entry['saved']])
+    config.verify_generic_restore_bindings(
+        files, steps, loaded=loaded, live_raw_cfg=live_raw_cfg
+    )
 
     lines = ['Undo saves since %s' % datetime.fromtimestamp(steps[0]['time']).strftime('%Y-%m-%d %H:%M')]
     edits, rolled, expected = {}, [], {}
@@ -255,7 +270,10 @@ def restore_all(mk, token):
     if already_restored(mk, record):
         return 0
     files = config.active_config_files(mk)
-    edits, lines, sections = changes(record, copies, files)
+    live_raw_cfg, live_loaded = config.live_config_and_settings(mk)
+    edits, lines, sections = changes(
+        record, copies, files, loaded=live_loaded, live_raw_cfg=live_raw_cfg
+    )
     restarting = bool(edits) or record.get('status') == 'restoring'
     if not edits:
         lines.append('All recorded lines are already back to their original values.')
@@ -282,11 +300,16 @@ def restore_all(mk, token):
             _clear_stale_plans()
         if 'history' not in record:
             record.update(history=[], layout=layout(files))
+            bindings = config.generic_bindings_for_files(files)
+            if bindings:
+                record['bindings'] = bindings
         if edits:
+            config.verify_all_active_files_match(mk, files)
             write_record(mk, record, 'restoring')
-            config.upload_edits(mk, files, edits)
+            config.upload_edits(mk, files, edits, check_active_tree=True)
         if sections:
             config._record_restore(sections, files=files)
+        config.verify_all_active_files_match(mk, dict(files, **edits))
         write_record(mk, record, 'closed')
         print('Closed the series. Restored files: %s' % (', '.join(edits) or 'none'))
         if restarting:
@@ -317,7 +340,7 @@ def _retune_axes_for(files: dict, motors: str) -> str:
     return axes
 
 
-def current_changes(record, copies, files):
+def current_changes(record, copies, files, *, loaded=None, live_raw_cfg=()):
     """Locate the latest run_current save in the open series and restore only run_current."""
     steps = record.get('history', []) + [step(record, copies)]
     current = layout(files)
@@ -338,6 +361,9 @@ def current_changes(record, copies, files):
                              'before editing the config or restarting Klipper.' % config.LAST_SAVE)
         if any(isinstance(opts, dict) and 'run_current' in opts for opts in sections.values()):
             target = item
+    config.verify_generic_restore_bindings(
+        files, steps, loaded=loaded, live_raw_cfg=live_raw_cfg
+    )
     if target is None:
         raise SystemExit('No saved run_current change in %s. Restore current needs a saved '
                          'CHOPPER_CURRENT run.' % config.LAST_SAVE)
@@ -418,6 +444,8 @@ def _upload_current_edits(mk, originals: dict, edits: dict) -> list[str]:
     targets = list(edits)
     for name, edited in edits.items():
         try:
+            expected_now = dict(originals, **{n: edits[n] for n in written})
+            config.verify_all_active_files_match(mk, expected_now)
             if mk.download_config(name, missing_ok=True) != originals[name]:
                 raise SystemExit('%s changed during the operation. Check the files and the journal '
                                  'before retrying or restarting Klipper.' % name)
@@ -442,6 +470,7 @@ def _upload_current_edits(mk, originals: dict, edits: dict) -> list[str]:
             raise type(error)('%s Confirmed config uploads: %s. Check %s before restarting Klipper.'
                               % (error, ', '.join(written) or 'none', name)) from error
         written.append(name)
+    config.verify_all_active_files_match(mk, dict(originals, **edits))
     return written
 
 
@@ -463,7 +492,10 @@ def restore_current(mk, token):
     if already_restored(mk, record):
         return 0
     files = config.active_config_files(mk)
-    edits, lines, step_sections = current_changes(record, copies, files)
+    live_raw_cfg, live_loaded = config.live_config_and_settings(mk)
+    edits, lines, step_sections = current_changes(
+        record, copies, files, loaded=live_loaded, live_raw_cfg=live_raw_cfg
+    )
     stale = 'This preview is out of date. Run %s again.' % PREVIEW_CURRENT
     if not edits:
         if token is not None:

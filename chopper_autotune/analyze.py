@@ -108,12 +108,21 @@ def _is_generic_manifest(manifest: dict) -> bool:
 
 def manifest_tmc_sections(manifest: dict) -> 'list[str]':
     steppers = measured_steppers(manifest)
+    driver = str(manifest.get('driver') or '')
+    expected = ['tmc%s %s' % (driver, s) for s in steppers]
+    if not _is_generic_manifest(manifest):
+        return expected
     raw = manifest.get('tmc_sections')
     if (isinstance(raw, list) and len(raw) == len(steppers)
             and all(isinstance(s, str) and s.strip() for s in raw)):
-        return [s.strip() for s in raw]
-    driver = str(manifest.get('driver') or '')
-    return ['tmc%s %s' % (driver, s) for s in steppers]
+        cleaned = [s.strip() for s in raw]
+        if all(
+            ' '.join(sec.lower().split())
+            == ' '.join(('tmc%s %s' % (driver, st)).lower().split())
+            for sec, st in zip(cleaned, steppers)
+        ):
+            return cleaned
+    return expected
 
 
 def motor_runs(axis: str, runs: 'list[Path] | None' = None):
@@ -897,6 +906,160 @@ def raw_config_of_files(files: 'dict[str, str]') -> 'dict[str, dict[str, str]]':
     }
 
 
+def files_are_generic_cartesian(files: 'dict[str, str]') -> bool:
+    if not files:
+        return False
+    raw_cfg = raw_config_of_files(files)
+    return groups.is_generic_cartesian({sec.lower(): opts for sec, opts in raw_cfg.items()})
+
+
+def live_config_and_settings(mk) -> 'tuple[dict, dict]':
+    if hasattr(mk, 'config_and_settings'):
+        try:
+            raw_cfg, loaded = mk.config_and_settings()
+            return (
+                raw_cfg if isinstance(raw_cfg, dict) else {},
+                loaded if isinstance(loaded, dict) else {},
+            )
+        except Exception:
+            pass
+    try:
+        loaded = mk.settings() if hasattr(mk, 'settings') else {}
+    except Exception:
+        loaded = {}
+    return {}, (loaded if isinstance(loaded, dict) else {})
+
+
+def generic_bindings_for_files(files: 'dict[str, str]') -> dict:
+    if not files:
+        return {}
+    raw_cfg = raw_config_of_files(files)
+    settings = {sec.lower(): opts for sec, opts in raw_cfg.items()}
+    return groups.config_bindings_snapshot(settings, raw_cfg)
+
+
+def _strip_raw_hardware_from_bindings(snap: dict) -> dict:
+    if not isinstance(snap, dict) or not snap:
+        return {}
+    out = dict(snap)
+    for key in ('xy_groups', 'z_groups'):
+        src_map = snap.get(key)
+        if isinstance(src_map, dict):
+            out[key] = {
+                gk: {k: v for k, v in entry.items() if k != 'raw_hardware'}
+                for gk, entry in src_map.items()
+                if isinstance(entry, dict)
+            }
+    return out
+
+
+def _generic_live_vs_disk_mismatch(
+        manifest: dict,
+        live_settings: dict,
+        live_raw_cfg,
+        disk_settings: dict,
+        disk_raw_cfg) -> 'str | None':
+    if not isinstance(live_settings, dict) or not isinstance(disk_settings, dict):
+        return None
+    if not groups.is_generic_cartesian(live_settings) or not groups.is_generic_cartesian(disk_settings):
+        return None
+    live_snap = groups.config_bindings_snapshot(live_settings, live_raw_cfg)
+    disk_snap = groups.config_bindings_snapshot(disk_settings, disk_raw_cfg)
+    if not live_raw_cfg or not disk_raw_cfg:
+        live_snap = _strip_raw_hardware_from_bindings(live_snap)
+        disk_snap = _strip_raw_hardware_from_bindings(disk_snap)
+    if live_snap != disk_snap:
+        carriage = str(manifest.get('carriage') or '<name>')
+        group_key = str(manifest.get('group_key') or carriage)
+        return (
+            'on-disk carriage, stepper, or driver pin bindings differ from loaded Klipper '
+            'settings for %s; restart Klipper and repeat CHOPPER_TUNE CARRIAGE=%s'
+            % (group_key, carriage)
+        )
+    return None
+
+
+def verify_generic_restore_bindings(
+        files: 'dict[str, str]',
+        steps: list,
+        *,
+        loaded=None,
+        live_raw_cfg=()) -> None:
+    """Block BACKUP=1, ALL=1, and CURRENT=1 when carriage, stepper, or physical pin/bus
+    bindings changed since the save (for example, swapping X and Z steppers or cs_pin)."""
+    all_secs = sorted({
+        str(s)
+        for row in steps
+        if isinstance(row, dict)
+        for s in (row.get('sections') or {})
+    })
+    secs_label = ', '.join(all_secs) or 'recorded sections'
+    cur_raw = raw_config_of_files(files)
+    cur_settings = {sec.lower(): opts for sec, opts in cur_raw.items()}
+    cur_is_gen = groups.is_generic_cartesian(cur_settings)
+    cur_bindings = groups.config_bindings_snapshot(cur_settings, cur_raw) if cur_is_gen else {}
+
+    for item in steps:
+        if not isinstance(item, dict):
+            continue
+        rec_bindings = item.get('bindings')
+        if isinstance(rec_bindings, dict) and rec_bindings:
+            if not cur_is_gen or cur_bindings != rec_bindings:
+                raise SystemExit(
+                    'Config carriage, stepper, or driver pin bindings changed since the save. '
+                    'Check %s before restoring. No files changed.'
+                    % secs_label
+                )
+
+    if cur_is_gen:
+        cur_layout = groups.inspect_kinematics(cur_settings, cur_raw)
+        if cur_layout.config_errors:
+            raise SystemExit(
+                'fix generic_cartesian configuration issues before restoring (%s). '
+                'No files changed.'
+                % '; '.join(cur_layout.config_errors)
+            )
+        allowed_tmc_low = set()
+        for grp in cur_layout.xy_groups:
+            if grp.kind in ('single', 'coupled_rail', 'idex_primary', 'idex_dual') and not grp.config_issues:
+                for drv in grp.drivers:
+                    if drv.supported_driver and drv.tmc_section:
+                        allowed_tmc_low.add(' '.join(drv.tmc_section.lower().split()))
+        if (cur_layout.extruder is not None
+                and cur_layout.extruder.supported_driver
+                and cur_layout.extruder.tmc_section
+                and not cur_layout.extruder.issues):
+            allowed_tmc_low.add(' '.join(cur_layout.extruder.tmc_section.lower().split()))
+        for sec in all_secs:
+            if section_file(files, sec) is None:
+                continue
+            if ' '.join(sec.lower().split()) not in allowed_tmc_low:
+                raise SystemExit(
+                    'Refusing restore: [%s] is not bound to a supported X/Y carriage or '
+                    'extruder on generic_cartesian. Check the config before restoring. '
+                    'No files changed.' % sec
+                )
+
+    if isinstance(loaded, dict) and loaded and (cur_is_gen or groups.is_generic_cartesian(loaded)):
+        if groups.is_generic_cartesian(loaded) != cur_is_gen:
+            raise SystemExit(
+                'Loaded Klipper kinematics differs from on-disk config files. '
+                'Check %s before restoring. No files changed.'
+                % secs_label
+            )
+        live_bindings = groups.config_bindings_snapshot(loaded, live_raw_cfg)
+        cmp_cur = cur_bindings
+        if not live_raw_cfg:
+            live_bindings = _strip_raw_hardware_from_bindings(live_bindings)
+            cmp_cur = _strip_raw_hardware_from_bindings(cmp_cur)
+        if live_bindings != cmp_cur:
+            raise SystemExit(
+                'On-disk carriage, stepper, or driver pin bindings differ from the running '
+                'Klipper configuration. Check %s before restoring. No files changed.'
+                % secs_label
+            )
+
+
 def file_settings(listing: 'list[str]', read) -> dict:
     """The sections as Klipper reads these files (config_chunks): {section: {option: value}},
     lower-cased as in its settings."""
@@ -1661,6 +1824,46 @@ def move_old_copies(mk, dry_run: bool = False,
     return stale
 
 
+def verify_all_active_files_match(mk, expected_files: 'dict[str, str]') -> None:
+    """Re-verify the entire active [include] tree so concurrent edits to any included file
+    (even one without TMC sections, such as printer.cfg when drivers live in drivers.cfg)
+    stop the operation before writing remaining files or restarting Klipper."""
+    if not expected_files:
+        return
+    listing: 'list[str]' = []
+    if hasattr(mk, 'list_config_files'):
+        try:
+            listing = list(mk.list_config_files())
+        except Exception:
+            listing = []
+    if not listing or 'printer.cfg' not in listing or 'printer.cfg' not in expected_files:
+        for fname, exp_text in expected_files.items():
+            if mk.download_config(fname, missing_ok=True) != exp_text:
+                raise SystemExit(
+                    '%s changed during the operation. Check the files and the journal '
+                    'before retrying or restarting Klipper.' % fname
+                )
+        return
+    omit = {
+        name for name in listing
+        if name.endswith(OLD_BACKUP_SUFFIX) and name not in expected_files
+    }
+    current = active_config_files(mk, omit) if omit else active_config_files(mk)
+    if list(current) != list(expected_files):
+        changed = sorted(set(current) ^ set(expected_files))
+        target = ', '.join(changed) if changed else 'included config files'
+        raise SystemExit(
+            '%s changed during the operation. Check the files and the journal '
+            'before retrying or restarting Klipper.' % target
+        )
+    for fname, exp_text in expected_files.items():
+        if current.get(fname) != exp_text:
+            raise SystemExit(
+                '%s changed during the operation. Check the files and the journal '
+                'before retrying or restarting Klipper.' % fname
+            )
+
+
 def upload_edit(mk, name, before, edited):
     """The owner might have edited the file while Moonraker was writing the backups."""
     if mk.download_config(name, missing_ok=True) != before:
@@ -1669,16 +1872,24 @@ def upload_edit(mk, name, before, edited):
     mk.upload_config(name, edited)
 
 
-def upload_edits(mk, originals: dict, edits: dict):
-    """Stop on the first mismatch. A preceding file may already be on the printer."""
+def upload_edits(mk, originals: dict, edits: dict, *, check_active_tree: bool = False):
+    """Stop on the first mismatch. When check_active_tree is True, re-verify all active
+    [include] files before and after each upload. A preceding file may already be on the
+    printer."""
     written = []
+    written_map: 'dict[str, str]' = {}
     for name, text in edits.items():
         try:
+            if check_active_tree:
+                verify_all_active_files_match(mk, dict(originals, **written_map))
             upload_edit(mk, name, originals[name], text)
         except (MoonrakerError, SystemExit) as error:
             raise type(error)('%s Confirmed config uploads: %s. Check %s before restarting Klipper.'
                               % (error, ', '.join(written) or 'none', name)) from error
         written.append(name)
+        written_map[name] = text
+    if check_active_tree:
+        verify_all_active_files_match(mk, dict(originals, **edits))
 
 
 def save_backups_and_journal(mk, originals, backups, journal, copies, checked):
@@ -1692,14 +1903,17 @@ def save_backups_and_journal(mk, originals, backups, journal, copies, checked):
     wrote = False
     try:
         for name, text in backups.items():
+            verify_all_active_files_match(mk, originals)
             mk.upload_config(name, text)
             wrote = True
         if copies_digest(backup_copies(mk)) != journal['copies']:
             raise SystemExit('Backup copies changed during Save. Check the config and %s '
                              'before retrying or restarting Klipper.' % LAST_SAVE)
+        verify_all_active_files_match(mk, originals)
         if checked and not backups:
             checked.consume()
         history.write_record(mk, journal, 'open')
+        verify_all_active_files_match(mk, originals)
     except MoonrakerError as error:
         advice = 'Check the config, backups and %s before retrying.' % LAST_SAVE
         if retry and not wrote:
@@ -1933,7 +2147,8 @@ def _persist(mk, writes: 'list[tuple[str, dict[str, str]]]', what: str, lines: '
             print(log_line)
         tell(mk, lines)
         save_backups_and_journal(mk, originals, backups, journal, copies, checked)
-        upload_edits(mk, originals, edits)
+        upload_edits(mk, originals, edits, check_active_tree=True)
+        verify_all_active_files_match(mk, dict(originals, **edits))
         if restored:
             _record_restore(list(restored), files=originals)
         mk.gcode('RESTART')
@@ -2169,10 +2384,7 @@ def run_apply(mk, driver_name: str, steppers: 'list[str]', chopper: tmc.Chopper,
     tmc_sections: 'list[str] | None' = None
     guard_expected_hex: 'str | None' = None
     if manifest and _is_generic_manifest(manifest):
-        if hasattr(mk, 'config_and_settings'):
-            raw_cfg, settings = mk.config_and_settings()
-        else:
-            raw_cfg, settings = {}, mk.settings()
+        raw_cfg, settings = live_config_and_settings(mk)
         if not groups.is_generic_cartesian(settings):
             kin = str((settings.get('printer') or {}).get('kinematics') or 'classic')
             raise SystemExit(
@@ -2186,6 +2398,22 @@ def run_apply(mk, driver_name: str, steppers: 'list[str]', chopper: tmc.Chopper,
             live_guard=live_guard,
             require_live_guard=True,
         )
+        if not why and hasattr(mk, 'list_config_files'):
+            try:
+                has_disk_cfg = 'printer.cfg' in mk.list_config_files()
+            except Exception:
+                has_disk_cfg = False
+            if has_disk_cfg:
+                disk_raw_cfg, disk_settings = restart_config_and_settings(mk)
+                why, _d_layout, _d_grp = groups.generic_manifest_topology_mismatch(
+                    manifest,
+                    disk_settings,
+                    disk_raw_cfg,
+                )
+                if not why:
+                    why = _generic_live_vs_disk_mismatch(
+                        manifest, settings, raw_cfg, disk_settings, disk_raw_cfg
+                    )
         if why:
             raise SystemExit(why)
         tmc_steppers = [d.tmc_command_stepper or '' for d in grp.drivers]
@@ -2426,6 +2654,8 @@ def run_save(mk, items: 'list[tuple[dict, tmc.Chopper]]', extruder_state: 'dict 
                 autotune=manifest.get('autotune'),
                 manifest=manifest,
                 raw_config=disk_raw_cfg,
+            ) or _generic_live_vs_disk_mismatch(
+                manifest, settings, live_raw_cfg, disk, disk_raw_cfg
             )
         if not why and tmc.DRIVERS[manifest['driver']].has_tpfd:
             ds = (datasets or {}).get(id(manifest))
@@ -2559,6 +2789,7 @@ def generic_eligible_tmc_sections(
         files: 'dict[str, str]',
         *,
         carriage: 'str | None' = None,
+        include_xy: bool = True,
         include_extruder: bool = True) -> 'tuple[list[str], str]':
     """Return (eligible_tmc_sections, human_target_label) for DEFAULTS=1 on generic_cartesian,
     excluding Z-axis and multi-axis steppers."""
@@ -2579,9 +2810,7 @@ def generic_eligible_tmc_sections(
             if len(names) == 1
             else 'carriages %s' % ', '.join(names)
         )
-    elif not include_extruder:
-        pass
-    else:
+    elif include_xy:
         if layout.config_errors:
             raise SystemExit(
                 'fix generic_cartesian configuration issues before restoring defaults: '
@@ -2749,6 +2978,10 @@ def restore_last_save(mk, record: dict, moves: dict, migration: list, token: str
     from .collect import refuse_if_printing
     files = active_config_files(mk, moves)
     originals = dict(files)
+    live_raw_cfg, live_loaded = live_config_and_settings(mk)
+    verify_generic_restore_bindings(
+        originals, [record], loaded=live_loaded, live_raw_cfg=live_raw_cfg
+    )
     conflicts = []
     when = datetime.fromtimestamp(record['time']).strftime('%Y-%m-%d %H:%M')
     lines, edited, gone = [], [], []
@@ -2820,7 +3053,8 @@ def restore_last_save(mk, record: dict, moves: dict, migration: list, token: str
         tell(mk, ['Rolling back the last save, made %s:' % when] + lines
              + ['The rest of the config stays as it is, including what SAVE_CONFIG wrote. '
                 'Klipper restarts now'])
-        upload_edits(mk, originals, {name: files[name] for name in edited})
+        upload_edits(mk, originals, {name: files[name] for name in edited}, check_active_tree=True)
+        verify_all_active_files_match(mk, files)
         _record_restore(rolled, files=originals)
         mk.gcode('RESTART')
     except BaseException:
@@ -3012,10 +3246,13 @@ def run_restore_config(args) -> int:
                 '(use MOTOR=E only for the extruder)'
                 % args.motor
             )
-        inc_ext = (args.motor == 'E') or (not args.motor and not getattr(args, 'carriage', None))
+        has_carriage = bool(getattr(args, 'carriage', None))
+        inc_xy = (not args.motor) and (not has_carriage)
+        inc_ext = (args.motor == 'E') or ((not args.motor) and (not has_carriage))
         eligible, target_text = generic_eligible_tmc_sections(
             files,
             carriage=getattr(args, 'carriage', None),
+            include_xy=inc_xy,
             include_extruder=inc_ext,
         )
         sections = tuned_sections_among(files, eligible)
@@ -3376,7 +3613,8 @@ def carriage_choice(
         mk,
         loaded: dict,
         *,
-        require_live_guard: bool = True) -> 'tuple[str, tuple | None, bool]':
+        require_live_guard: bool = True,
+        preview: bool = False) -> 'tuple[str, tuple | None, bool]':
     """What CHOPPER_SAVE does with one generic_cartesian X/Y carriage: its console line,
     the (manifest, registers) to write or None, and whether the line is a refusal."""
     from .cli import command_line
@@ -3413,6 +3651,8 @@ def carriage_choice(
                 autotune=manifest.get('autotune'),
                 manifest=manifest,
                 raw_config=disk_raw_cfg,
+            ) or _generic_live_vs_disk_mismatch(
+                manifest, settings, live_raw_cfg, disk_settings, disk_raw_cfg
             )
         ds = None
         if not why and driver_name in tmc.DRIVERS and tmc.DRIVERS[driver_name].has_tpfd:
@@ -3441,6 +3681,12 @@ def carriage_choice(
             manifest, combo = winner_of(str(path), args)
         except SystemExit as reason:
             return '%s: %s' % (target, reason), None, True
+        if combo.fields() != winner:
+            return (
+                '%s: recorded winner %s does not match ranking without overrides; '
+                'repeat CHOPPER_TUNE CARRIAGE=%s before saving'
+                % (target, tmc.Chopper(**winner).label(), carriage_name)
+            ), None, True
         if driver_name in tmc.DRIVERS and tmc.DRIVERS[driver_name].has_tpfd:
             why = fixed_tpfd_refusal(
                 manifest, combo.fields(), loaded, settings, disk_settings, ds=ds
@@ -3465,7 +3711,7 @@ def carriage_choice(
         if manifest.get('need_chip') and manifest.get('sensor'):
             tune_kw['chip'] = str(manifest['sensor'])
         return (
-            save_line(target, combo, 'run ' + path.name, args.dry_run,
+            save_line(target, combo, 'run ' + path.name, bool(args.dry_run or preview),
                       command_line('tune', **tune_kw), sections_label),
             (manifest, combo),
             False,
@@ -3483,6 +3729,10 @@ def _prepare_generic_save_preview(
     """Build (and optionally store in save-preview.json) a one-use review record for
     CHOPPER_SAVE CARRIAGE=<c> when review.json does not already match that exact set."""
     runs = [manifest for manifest, _ in items]
+    combos = [combo.fields() for _, combo in items]
+    if any(not review.compared(run) or combo.fields() != run.get('winner')
+           for run, combo in items):
+        raise SystemExit(review.STALE)
     pending = load_json(review.path())
     if (isinstance(pending, dict)
             and pending.get('motors') == canon_carriage
@@ -3512,6 +3762,7 @@ def _prepare_generic_save_preview(
         'motors': canon_carriage,
         'carriages': [run['carriage'] for run in runs],
         'group_keys': [run['group_key'] for run in runs],
+        'winners': combos,
         'lines': preview_lines,
         'verify_warnings': warnings_map,
     }
@@ -3530,6 +3781,13 @@ def _prepare_generic_save_preview(
 def _run_generic_save_latest(args, mk: Moonraker, loaded: dict,
                              carriage: 'str | None', token: 'str | None') -> int:
     from .collect import save_command
+    if any(getattr(args, key, None) is not None for key in tmc.Hearing().manifest_fields()):
+        raise SystemExit(
+            'drop AUDIBLE_KHZ=/AUDIBLE_WEIGHT=/SKIP_AUDIBLE= from CHOPPER_SAVE on '
+            'generic_cartesian: CHOPPER_SAVE confirms only the recorded Tune winner '
+            '(use CHOPPER_ANALYZE to inspect alternative rankings or repeat CHOPPER_TUNE). '
+            'Nothing saved.'
+        )
     live_raw_cfg = mk.config_and_settings()[0] if hasattr(mk, 'config_and_settings') else {}
     live_guard = mk.guard_status() if hasattr(mk, 'guard_status') else None
     stale = old_copies(mk, True)[2]
@@ -3562,6 +3820,7 @@ def _run_generic_save_latest(args, mk: Moonraker, loaded: dict,
             line, item, refused = carriage_choice(
                 args, cname, settings, live_raw_cfg, live_guard,
                 disk_settings, disk_raw_cfg, mk, loaded,
+                preview=True,
             )
             lines.append(line)
             if item:
@@ -3586,12 +3845,6 @@ def _run_generic_save_latest(args, mk: Moonraker, loaded: dict,
         tell(mk, warnings + lines + ['DRY_RUN=1: nothing written, Klipper keeps running'])
         return 0
 
-    if token is not None and any(
-            getattr(args, key, None) is not None for key in tmc.Hearing().manifest_fields()):
-        raise SystemExit(
-            'Use the reviewed CHOPPER_SAVE command without hearing overrides. Nothing saved.'
-        )
-
     layout = groups.inspect_kinematics(settings, live_raw_cfg)
     requested_groups = _resolve_generic_carriage_names(carriage, layout, command='save')
     requested_names = [g.root_carriage for g in requested_groups if g.root_carriage]
@@ -3605,13 +3858,24 @@ def _run_generic_save_latest(args, mk: Moonraker, loaded: dict,
                 'the measurement. Nothing saved.'
             )
 
-    refusals, items = [], []
+    is_preview_mode = bool(args.dry_run or token is None)
+    refusals, items, preview_lines = [], [], []
     for cname in requested_names:
         line, item, refused = carriage_choice(
             args, cname, settings, live_raw_cfg, live_guard,
             disk_settings, disk_raw_cfg, mk, loaded,
+            preview=is_preview_mode,
         )
         lines.append(line)
+        if is_preview_mode:
+            preview_lines.append(line)
+        else:
+            p_line, _, _ = carriage_choice(
+                args, cname, settings, live_raw_cfg, live_guard,
+                disk_settings, disk_raw_cfg, mk, loaded,
+                preview=True,
+            )
+            preview_lines.append(p_line)
         if item:
             items.append(item)
         if refused:
@@ -3643,16 +3907,43 @@ def _run_generic_save_latest(args, mk: Moonraker, loaded: dict,
     if token is not None and len(items) != len(requested_names):
         raise SystemExit(review.STALE)
 
-    if args.dry_run:
-        checked_dry = _prepare_generic_save_preview(
-            canon_carriage, lines, items, mk=mk, persist=False
+    if token is None and not args.dry_run and len(items) != len(requested_names):
+        ready_carriages = ','.join(str(m['carriage']) for m, _ in items)
+        ready_set = {str(m.get('carriage')) for m, _ in items}
+        skipped = [cname for cname in requested_names if cname not in ready_set]
+        tell(mk, lines)
+        raise SystemExit(
+            'Nothing saved: no unsaved tuning result for %s. Preview and confirm only the '
+            'ready carriage%s with CHOPPER_SAVE CARRIAGE=%s'
+            % (', '.join(skipped), 's' if len(items) > 1 else '', ready_carriages)
         )
+
+    if args.dry_run:
+        if token is not None:
+            pending_main = load_json(review.path())
+            runs_only = [m for m, _ in items]
+            if (isinstance(pending_main, dict)
+                    and pending_main.get('motors') == canon_carriage
+                    and pending_main.get('id') == review.review_id(
+                        pending_main.get('lines'), runs_only)):
+                checked_dry = review.confirm(token, canon_carriage, items)
+            else:
+                checked_dry = review.confirm(
+                    token, canon_carriage, items,
+                    file=review.save_preview_path(),
+                    expected_lines=preview_lines,
+                )
+        else:
+            checked_dry = _prepare_generic_save_preview(
+                canon_carriage, preview_lines, items, mk=mk, persist=False
+            )
         checked_dry.check(
             loaded,
             raw_config=live_raw_cfg,
             live_guard=live_guard,
             require_live_guard=True,
         )
+        checked_dry.check(disk_settings, raw_config=disk_raw_cfg)
         preview_moves = preview_edits(mk, register_writes(items, None), checked_dry)
         if preview_moves:
             tell(mk, old_copies(mk, True, only=set(preview_moves))[1])
@@ -3662,7 +3953,7 @@ def _run_generic_save_latest(args, mk: Moonraker, loaded: dict,
 
     if token is None:
         checked_preview = _prepare_generic_save_preview(
-            canon_carriage, lines, items, mk=mk, persist=True
+            canon_carriage, preview_lines, items, mk=mk, persist=True
         )
         checked_preview.check(
             loaded,
@@ -3670,6 +3961,7 @@ def _run_generic_save_latest(args, mk: Moonraker, loaded: dict,
             live_guard=live_guard,
             require_live_guard=True,
         )
+        checked_preview.check(disk_settings, raw_config=disk_raw_cfg)
         preview_edits(mk, register_writes(items, None), checked_preview)
         warnings = verify_save.warnings_for(items, checked_preview, preview=False, mk=mk)
         confirm_cmd = save_command([m for m, _ in items], checked_preview.record['id'])
@@ -3687,7 +3979,9 @@ def _run_generic_save_latest(args, mk: Moonraker, loaded: dict,
         checked = review.confirm(token, canon_carriage, items)
     else:
         checked = review.confirm(
-            token, canon_carriage, items, file=review.save_preview_path()
+            token, canon_carriage, items,
+            file=review.save_preview_path(),
+            expected_lines=preview_lines,
         )
     checked.check(
         loaded,
@@ -4307,7 +4601,7 @@ def run_analyze(args) -> int:
     else:
         print('\nRecommended for printer.cfg:\n')
     print(rail_snippet(driver, steppers, best['chopper'],
-                       sections=manifest.get('tmc_sections') if is_gen_ds else None))
+                       sections=manifest_tmc_sections(manifest) if is_gen_ds else None))
     if args.apply and not args.save:
         mk = Moonraker(args.url)
         run_apply(mk, driver.name, steppers, best['chopper'], manifest=manifest)

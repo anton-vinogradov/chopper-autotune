@@ -234,6 +234,11 @@ def check_restore(args):
         raise SystemExit('leave CARRIAGE out: BACKUP=1 puts back the whole last save. '
                          'To reset only CARRIAGE=%s to Klipper\'s default registers: '
                          'CHOPPER_RESTORE DEFAULTS=1 CARRIAGE=%s' % (carriage, carriage))
+    if carriage and args.motor:
+        raise SystemExit(
+            'use either CARRIAGE= (generic_cartesian X/Y) or MOTOR= (classic A/B/E, or E on '
+            'generic_cartesian), not both'
+        )
     if args.backup and args.motor:
         raise SystemExit('leave MOTOR out: BACKUP=1 puts back the whole last save, every motor '
                          'in it. To set only %s to Klipper\'s default registers: CHOPPER_RESTORE '

@@ -171,8 +171,7 @@ Read the selection at the top first. Rank 1 can differ from the final choice bec
 |---|---|---|
 | `DATASET` | latest | dataset directory to analyze |
 | `MOTOR` | any | classic kinematics: `a`/`b`, the newest run of this motor, the same run `CHOPPER_SAVE` takes. With a `DATASET` of another motor the command refuses |
-| `CARRIAGE` | any | `generic_cartesian` only: newest run of this X/Y carriage (`CARRIAGE=xc`); rejected if `CHIP=` is passed on classic kinematics |
-| `CHIP` | — | rejected on classic kinematics; accepted only as a compatibility check on `generic_cartesian` |
+| `CARRIAGE` | any | `generic_cartesian` only: newest run of this X/Y carriage (`CARRIAGE=xc`) |
 | `TOP` | `15` | rows in the console table |
 | `AUDIBLE_KHZ` / `AUDIBLE_WEIGHT` / `SKIP_AUDIBLE` | as collected | the audible limit, its penalty, and skipping instead, as in `CHOPPER_TUNE`; by default the dataset is ranked the way its run ranked it, and `SKIP_AUDIBLE=0` lifts the run's skip |
 | `RECOMPUTE` | `0` | recalculate vibration from raw samples and count clicks over the entire capture, including acceleration and braking |
@@ -204,7 +203,7 @@ Verify flags a direction if any reading with your registers is at or below the 9
 
 Each line also gives the range for the candidate and the original settings. See [repeatability](CHECK.md#repeatability). In **Results**, the ranges refer to the latest Verify for that motor. A warning can still cover an earlier speed omitted from this check.
 
-**Stopping and recovery.** Use [`CHOPPER_STOP`](#chopper_stop). Verify tries to restore your original registers and driver mode even on a stop. If it cannot confirm the restore, check the driver with `DUMP_TMC` and [recover axis positions](SETUP.md#homing-and-driver-temperature) before continuing. A mismatch with the loaded settings blocks motion before the test. Verify requires one motor on the selected axis, free of klipper_tmc_autotune control. It checks both axes before homing, so a TMC2660 on either X or Y rules out Verify.
+**Stopping and recovery.** Use [`CHOPPER_STOP`](#chopper_stop). Verify tries to restore your original registers and driver mode even on a stop. If it cannot confirm the restore, check the driver with `DUMP_TMC` and [recover axis positions](SETUP.md#homing-and-driver-temperature) before continuing. A mismatch with the loaded settings blocks motion before the test. On classic kinematics Verify requires one motor on the selected axis; on `generic_cartesian`, `CARRIAGE=<name>` verifies single-motor carriages and coupled single-axis rails such as `ylc`. Selected drivers must be free of klipper_tmc_autotune control. Verify checks both axes before homing, so a TMC2660 on either X or Y rules out Verify.
 
 Verify checks for an unhomed Z with Z hop enabled and for hot drivers. If either check fails, the previous report and Save warnings stay in place. Follow the [recovery steps](SETUP.md#homing-and-driver-temperature), then preview a new plan. An interruption during XY homing already blocks Save.
 
@@ -244,7 +243,7 @@ After each complete round, the console shows the mean vibration on DEFAULTS and 
 
 The show of both motors gives one result for both motors together, not the gain of each motor. After that result, the console names `CHOPPER_DEMO MOTOR=A` and `CHOPPER_DEMO MOTOR=B`, with the other parameters of the show. Each plays only its motor and measures the gain of that motor.
 
-By default `MOTOR=AB` plays both motors together, using the last tuning speed of each motor when available. Omit `SPEED` for this show. Set a belt speed only with `MOTOR=A` or `MOTOR=B`. On `generic_cartesian`, pass `CARRIAGE=<name>` for one X/Y carriage (with `CHIP=<sensor>` when `REPORT=1` measures on a multi-carriage axis); `MOTOR=A` and `MOTOR=B` are rejected. Only [Map](#chopper_map) accepts `PRINT_SPEED`.
+By default `MOTOR=AB` plays both motors together, using the last tuning speed of each motor when available. Omit `SPEED` for this show. Set a belt speed only with `MOTOR=A` or `MOTOR=B`. On `generic_cartesian`, pass `CARRIAGE=<name>` (or `CARRIAGE=xc,ylc` across X and Y) and include `CHIP=<sensor>` whenever a selected carriage shares an axis with another carriage, in both the audible show and `REPORT=1`; `MOTOR=A` and `MOTOR=B` are rejected. Only [Map](#chopper_map) accepts `PRINT_SPEED`.
 
 The audible show uses `ROUNDS=4` and `REPEATS=4` per setting in each round. The **Show** button requests `ROUNDS=2 REPEATS=2`. `TRIM` excludes a fraction of each end of the sample window for both joint and single-motor shows. DEFAULTS means the baseline you chose with `DEFAULT` or, if omitted, Klipper defaults. TUNED normally means the loaded registers. Demo does not select an unsaved Tune candidate.
 

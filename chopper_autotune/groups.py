@@ -2007,6 +2007,197 @@ def encode_tmc_expect_payload(spec: 'Mapping[str, Any]') -> str:
     return json.dumps(dict(spec), sort_keys=True, separators=(',', ':')).encode('utf-8').hex()
 
 
+_STEPPER_PIN_OPTIONS = ('step_pin', 'dir_pin', 'enable_pin', 'carriages', 'endstop_pin', 'gear_ratio')
+_TMC_PIN_BUS_OPTIONS = (
+    'cs_pin',
+    'uart_pin',
+    'tx_pin',
+    'diag_pin',
+    'diag0_pin',
+    'diag1_pin',
+    'spi_bus',
+    'spi_software_sclk_pin',
+    'spi_software_mosi_pin',
+    'spi_software_miso_pin',
+)
+_TMC_RAW_EXPLICIT_OPTIONS = ('sense_resistor', 'rref', 'spi_speed')
+
+
+def _norm_binding_str(val: Any) -> 'str | None':
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (list, tuple)):
+        if not val:
+            return None
+        parts = []
+        for item in val:
+            if isinstance(item, (list, tuple)):
+                parts.append(':'.join(str(x).strip() for x in item))
+            else:
+                parts.append(str(item).strip())
+        cleaned = ', '.join(p for p in parts if p)
+        return cleaned or None
+    text = ' '.join(str(val).strip().split())
+    return text or None
+
+
+def _norm_binding_int(val: Any, *, default: 'int | None' = None) -> 'int | None':
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        parsed = int(float(str(val).strip()))
+    except (TypeError, ValueError):
+        return None
+    if default is not None and parsed == default:
+        return None
+    return parsed
+
+
+def _lookup_ci_section(mapping: 'Mapping[str, Any]', section: str) -> dict:
+    if not isinstance(mapping, Mapping) or not section:
+        return {}
+    if section in mapping and isinstance(mapping[section], Mapping):
+        return dict(mapping[section])
+    low = section.lower()
+    if low in mapping and isinstance(mapping[low], Mapping):
+        return dict(mapping[low])
+    for key, val in mapping.items():
+        if isinstance(key, str) and key.lower() == low and isinstance(val, Mapping):
+            return dict(val)
+    return {}
+
+
+def _extract_single_driver_hardware(
+        settings: 'Mapping[str, Any]',
+        stepper_section: str,
+        tmc_section: 'str | None') -> dict:
+    st_cfg = _lookup_ci_section(settings, stepper_section)
+    st_out: 'dict[str, Any]' = {}
+    for opt in _STEPPER_PIN_OPTIONS:
+        norm = _norm_binding_str(st_cfg.get(opt))
+        if norm is not None:
+            st_out[opt] = norm
+    rot = _finite_float(st_cfg.get('rotation_distance'))
+    if rot is not None:
+        st_out['rotation_distance'] = round(float(rot), 6)
+    fspr = _norm_binding_int(st_cfg.get('full_steps_per_rotation'), default=200)
+    if fspr is not None:
+        st_out['full_steps_per_rotation'] = fspr
+
+    tmc_out: 'dict[str, Any]' = {}
+    if tmc_section:
+        tmc_cfg = _lookup_ci_section(settings, tmc_section)
+        for opt in _TMC_PIN_BUS_OPTIONS:
+            norm = _norm_binding_str(tmc_cfg.get(opt))
+            if norm is not None:
+                tmc_out[opt] = norm
+        uaddr = _norm_binding_int(tmc_cfg.get('uart_address'), default=0)
+        if uaddr is not None:
+            tmc_out['uart_address'] = uaddr
+        for opt in ('mux_address', 'chain_position', 'chain_length'):
+            ival = _norm_binding_int(tmc_cfg.get(opt), default=0 if opt.startswith('chain_') else None)
+            if ival is not None:
+                tmc_out[opt] = ival
+    return {'stepper': st_out, 'tmc': tmc_out}
+
+
+def extract_group_hardware_binding(
+        settings: 'Mapping[str, Any]',
+        group: DriveGroup) -> dict:
+    """Normalized physical pin, bus/select address, and carriage endstop fingerprint for
+    every carriage and stepper/TMC driver in `group`."""
+    carriages_out: 'dict[str, dict[str, Any]]' = {}
+    for cname in group.carriages:
+        for prefix in ('carriage ', 'dual_carriage ', 'extra_carriage '):
+            sec_name = prefix + cname
+            cfg = _lookup_ci_section(settings, sec_name)
+            if cfg:
+                c_entry: 'dict[str, Any]' = {'kind': prefix.strip()}
+                for opt in ('axis', 'primary_carriage', 'endstop_pin'):
+                    norm = _norm_binding_str(cfg.get(opt))
+                    if norm is not None:
+                        c_entry[opt] = norm
+                carriages_out[cname] = c_entry
+                break
+    drivers_out: 'dict[str, dict[str, Any]]' = {}
+    for drv in group.drivers:
+        drivers_out[drv.stepper_key] = _extract_single_driver_hardware(
+            settings, drv.stepper_section, drv.tmc_section
+        )
+    return {'carriages': carriages_out, 'drivers': drivers_out}
+
+
+def raw_group_explicit_options(
+        raw_config: 'Sequence[str] | Mapping[str, Any]',
+        group: DriveGroup) -> dict:
+    """Explicitly configured electrical/SPI options (`sense_resistor`, `rref`, `spi_speed`)
+    from raw INI config sections (`configfile.config` or `raw_config_of_files`)."""
+    if not isinstance(raw_config, Mapping) or not raw_config:
+        return {}
+    out: 'dict[str, dict[str, Any]]' = {}
+    for drv in group.drivers:
+        if not drv.tmc_section:
+            continue
+        tmc_cfg = _lookup_ci_section(raw_config, drv.tmc_section)
+        entry: 'dict[str, Any]' = {}
+        for opt in _TMC_RAW_EXPLICIT_OPTIONS:
+            raw_val = tmc_cfg.get(opt)
+            if raw_val is None:
+                raw_val = next(
+                    (v for k, v in tmc_cfg.items() if isinstance(k, str) and k.lower() == opt),
+                    None,
+                )
+            num = _finite_float(raw_val)
+            if num is not None:
+                entry[opt] = round(float(num), 6)
+            else:
+                norm = _norm_binding_str(raw_val)
+                if norm is not None:
+                    entry[opt] = norm
+        out[drv.stepper_key] = entry
+    return out
+
+
+def config_bindings_snapshot(
+        settings: 'Mapping[str, Any]',
+        raw_config: 'Sequence[str] | Mapping[str, Any]' = ()) -> dict:
+    """Full kinematic and physical pin/bus snapshot of a generic_cartesian config for
+    journal verification in CHOPPER_RESTORE BACKUP=1 / ALL=1 / CURRENT=1."""
+    if not is_generic_cartesian(dict(settings)):
+        return {}
+    layout = inspect_kinematics(dict(settings), raw_config)
+    xy_out = {}
+    for grp in layout.xy_groups:
+        xy_out[grp.group_key] = {
+            'kind': grp.kind,
+            'axes': list(grp.axes),
+            'carriages': list(grp.carriages),
+            'steppers': [d.stepper_key for d in grp.drivers],
+            'tmc_sections': [(d.tmc_section or '').lower() for d in grp.drivers],
+            'hardware': extract_group_hardware_binding(settings, grp),
+            'raw_hardware': raw_group_explicit_options(raw_config, grp),
+        }
+    z_out = {}
+    for grp in layout.z_groups:
+        z_out[grp.group_key] = {
+            'carriages': list(grp.carriages),
+            'steppers': [d.stepper_key for d in grp.drivers],
+            'tmc_sections': [(d.tmc_section or '').lower() for d in grp.drivers],
+            'hardware': extract_group_hardware_binding(settings, grp),
+            'raw_hardware': raw_group_explicit_options(raw_config, grp),
+        }
+    ext_out = None
+    if layout.extruder is not None:
+        ext = layout.extruder
+        ext_out = {
+            'tmc_section': (ext.tmc_section or '').lower(),
+            'hardware': _extract_single_driver_hardware(
+                settings, ext.stepper_section, ext.tmc_section
+            ),
+        }
+    return {'xy_groups': xy_out, 'z_groups': z_out, 'extruder': ext_out}
+
+
 def generic_manifest_topology_mismatch(
         manifest: dict,
         settings: dict,
@@ -2015,8 +2206,8 @@ def generic_manifest_topology_mismatch(
         live_guard: 'dict | None' = None,
         require_live_guard: bool = False
 ) -> 'tuple[str | None, KinematicsLayout | None, DriveGroup | None]':
-    """Verify the full DriveGroup topology fingerprint of a generic_cartesian dataset
-    against a config view (live settings or on-disk files) and optional live guard state."""
+    """Verify the full DriveGroup topology and physical pin/bus fingerprint of a
+    generic_cartesian dataset against a config view and optional live guard state."""
     carriage = str(manifest.get('carriage') or '<name>')
     group_key = manifest.get('group_key')
     retry = 'repeat CHOPPER_TUNE CARRIAGE=%s' % carriage
@@ -2037,6 +2228,8 @@ def generic_manifest_topology_mismatch(
     rec_axis = manifest.get('axis')
     rec_driver = manifest.get('driver')
     rec_coeffs = manifest.get('kin_coeffs')
+    rec_hw = manifest.get('hardware_binding')
+    rec_raw_hw = manifest.get('raw_hardware_binding')
     if (not isinstance(group_key, str) or not group_key
             or not isinstance(manifest.get('carriage'), str) or not manifest['carriage']
             or manifest.get('motion') != 'generic_carriage'
@@ -2048,13 +2241,25 @@ def generic_manifest_topology_mismatch(
             or not isinstance(rec_tmc_cmds, list) or len(rec_tmc_cmds) != len(rec_steppers)
             or not isinstance(rec_carriages, list) or not rec_carriages
             or not isinstance(rec_peers, list)
-            or not isinstance(rec_coeffs, dict)):
+            or not isinstance(rec_coeffs, dict)
+            or (rec_hw is not None and not isinstance(rec_hw, dict))
+            or (rec_raw_hw is not None and not isinstance(rec_raw_hw, dict))):
         return (
             'incomplete generic_cartesian topology fingerprint in dataset for %s; %s'
             % (group_key or carriage, retry),
             None,
             None,
         )
+    for st_item, sec_item in zip(rec_steppers, rec_tmc_secs):
+        if (not isinstance(st_item, str) or not isinstance(sec_item, str)
+                or ' '.join(sec_item.strip().lower().split())
+                != ('tmc%s %s' % (rec_driver.lower(), ' '.join(st_item.strip().lower().split())))):
+            return (
+                'mismatched TMC section %r for stepper %r in dataset for %s; %s'
+                % (sec_item, st_item, group_key, retry),
+                None,
+                None,
+            )
 
     has_raw = bool(_raw_section_names(raw_config))
     layout = inspect_kinematics(settings, raw_config)
@@ -2120,6 +2325,22 @@ def generic_manifest_topology_mismatch(
             or any(not d.supported_driver or d.driver_model != rec_driver for d in grp.drivers)):
         return (
             'TMC driver sections changed for %s; %s' % (group_key, retry),
+            layout,
+            grp,
+        )
+    if isinstance(rec_hw, dict) and extract_group_hardware_binding(settings, grp) != rec_hw:
+        return (
+            'physical pin or driver bus binding changed for %s; %s'
+            % (group_key, retry),
+            layout,
+            grp,
+        )
+    if (isinstance(rec_raw_hw, dict)
+            and isinstance(raw_config, Mapping) and raw_config
+            and raw_group_explicit_options(raw_config, grp) != rec_raw_hw):
+        return (
+            'TMC driver electrical/SPI options changed for %s; %s'
+            % (group_key, retry),
             layout,
             grp,
         )

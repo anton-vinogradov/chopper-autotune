@@ -1566,7 +1566,8 @@ def run_restore(*steps, home: 'Klippy | None' = None, after=(), resync: str = ''
                 before_home=None, banner: 'str | None' = None,
                 hold: '_SigtermHold | None' = None, finalize_hot=True,
                 flying_override: 'BaseException | None' = None,
-                orig_busy: bool = False):
+                orig_busy: bool = False,
+                preserve_review: bool = False):
     """Finish independent cleanup even on a second Stop. A failed driver or motion
     restore rules out homing on the test settings. Only a successful cleanup may
     lead to another motor, a result or a save."""
@@ -1579,7 +1580,8 @@ def run_restore(*steps, home: 'Klippy | None' = None, after=(), resync: str = ''
         if banner is not None:
             _log_restore(banner)
         result = _run_restore(steps, home, after, resync, before_home, flying,
-                              finalize_hot=finalize_hot, orig_busy=orig_busy)
+                              finalize_hot=finalize_hot, orig_busy=orig_busy,
+                              preserve_review=preserve_review)
         normal_return = True
         return result
     finally:
@@ -1587,7 +1589,8 @@ def run_restore(*steps, home: 'Klippy | None' = None, after=(), resync: str = ''
 
 
 def _run_restore(steps, home, after, resync, before_home, flying, *,
-                 finalize_hot=True, orig_busy: bool = False):
+                 finalize_hot=True, orig_busy: bool = False,
+                 preserve_review: bool = False):
     orig_flying = flying
     detected_in_restore = None
     failures = []
@@ -1662,7 +1665,7 @@ def _run_restore(steps, home, after, resync, before_home, flying, *,
                     thermal_release_err = ' '.join(str(exc).split())
         elif step_failures:
             from . import review
-            inv_warn = review.try_invalidate()
+            inv_warn = '' if preserve_review else review.try_invalidate()
             joined_steps = '; '.join(dict.fromkeys(
                 ' '.join(str(f).split()) for f in step_failures
             ))

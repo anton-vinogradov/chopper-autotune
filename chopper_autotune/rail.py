@@ -211,6 +211,10 @@ class RailMove:
         self._in_flight_xy = None
         self._reply_lost = False
         self._lost_reason = ''
+        self.preserve_review = bool(getattr(args, 'preserve_review', False))
+
+    def _maybe_invalidate_review(self) -> str:
+        return '' if getattr(self, 'preserve_review', False) else review.try_invalidate()
 
     @property
     def drives(self) -> 'list[Hardware]':
@@ -491,10 +495,12 @@ class RailMove:
                 self._restore_on_busy(PrinterBusy('printer is busy printing or paused'))
                 raise
             if motion_started(kl):
-                run_restore(*self.restores, *self.reloads, lambda: release_gantry_if_idle(kl))
+                run_restore(*self.restores, *self.reloads, lambda: release_gantry_if_idle(kl),
+                            preserve_review=getattr(self, 'preserve_review', False))
             else:
                 reloads = self.reloads if _motors_free_to_touch(kl) else ()
-                run_restore(*reloads, self.undo_preflight)
+                run_restore(*reloads, self.undo_preflight,
+                            preserve_review=getattr(self, 'preserve_review', False))
             raise
 
     def undo_preflight(self):
@@ -779,7 +785,7 @@ class RailMove:
 
     def _warn_unconfirmed_busy(self, busy: BaseException, left: 'list[str]', checks: 'list[str]',
                                note: str = '', *, raise_exc: bool = True) -> str:
-        inv_warn = review.try_invalidate()
+        inv_warn = self._maybe_invalidate_review()
         if inv_warn:
             note = ('%s; %s' % (note, inv_warn)) if note else inv_warn
         checks_text = ', '.join(dict.fromkeys(checks)) or 'active print settings'
@@ -807,7 +813,7 @@ class RailMove:
                 fn()
             except BaseException:
                 pass
-        inv_warn = review.try_invalidate()
+        inv_warn = self._maybe_invalidate_review()
         dirty_drives = [drive for drive in self.drives if getattr(drive, '_dirty', False)]
         changed_items = [item for item in self._applied.values() if item['changed']]
         left = [item['summary'] for item in changed_items]
@@ -875,7 +881,7 @@ class RailMove:
                 fn()
             except BaseException:
                 pass
-        inv_warn = review.try_invalidate()
+        inv_warn = self._maybe_invalidate_review()
         if inv_warn:
             _log_restore('WARNING: ' + inv_warn)
             try:
@@ -1241,7 +1247,8 @@ class RailMove:
                                      after=(*reload_steps, *after), resync=self.resync,
                                      before_home=pre_home, banner=banner, hold=hold,
                                      finalize_hot=lambda: mid_busy[0] is None,
-                                     flying_override=detected_hot)
+                                     flying_override=detected_hot,
+                                     preserve_review=getattr(self, 'preserve_review', False))
             except DriverTooHot as hot_from_restore:
                 flying = flying if isinstance(flying, DriverTooHot) else hot_from_restore
                 if mid_busy[0] is not None:
@@ -1390,6 +1397,8 @@ class GenericCarriageMove(RailMove):
         self._in_flight_xy = None
         self._reply_lost = False
         self._lost_reason = ''
+        self.preserve_review = bool(getattr(args, 'preserve_review', False))
+        self._preflight_done = False
         self._expected_hex = self.plan_ctx.expected_xy_hex
         self._idex_primary: 'dict[str, str]' = {}
         self._idex_parked: 'dict[str, float]' = {}
@@ -1529,6 +1538,8 @@ class GenericCarriageMove(RailMove):
         self.conditions(*max(moves, key=lambda move: move[1]))
 
     def manifest_fields(self) -> dict:
+        from . import groups
+
         grp = self.target.group
         fields = {
             'motion': 'generic_carriage',
@@ -1544,6 +1555,10 @@ class GenericCarriageMove(RailMove):
                 drv.stepper_section: [[c_name, float(c_val)] for c_name, c_val in drv.kin_coeffs]
                 for drv in grp.drivers
             },
+            'hardware_binding': groups.extract_group_hardware_binding(self.settings, grp),
+            'raw_hardware_binding': groups.raw_group_explicit_options(
+                self.plan_ctx.raw_config, grp
+            ),
             'vector': list(self.vec),
             'head_accel': round(self.asked / self.k, 3),
             'edges': self.edges,
@@ -1581,7 +1596,7 @@ class GenericCarriageMove(RailMove):
         )
         self._holding_lost = True
         self._holding_reason = detail
-        review.try_invalidate()
+        self._maybe_invalidate_review()
         raise GantryUnhomed(
             'X/Y continuous holding lost since homing (%s); stopping without move, '
             'final parking, or save. Run a fresh G28 before moving again%s'
@@ -1593,7 +1608,7 @@ class GenericCarriageMove(RailMove):
         bundle = self._query_guard_bundle()
         guard = bundle.get('chopper_autotune_guard')
         if not isinstance(guard, dict):
-            review.try_invalidate()
+            self._maybe_invalidate_review()
             raise GantryUnhomed(
                 'chopper_autotune_guard status unavailable after %s; stopping run' % expected_op
             )
@@ -1602,7 +1617,7 @@ class GenericCarriageMove(RailMove):
                 or guard.get('dc_intact') is False
                 or guard.get('tmc_intact') is False
                 or guard.get('modal_intact') is False):
-            review.try_invalidate()
+            self._maybe_invalidate_review()
             raise GantryUnhomed(
                 'CHOPPER_GUARD, G28, SET_DUAL_CARRIAGE, TMC, or modal handler changed at runtime (%s); '
                 'stopping run'
@@ -1615,13 +1630,13 @@ class GenericCarriageMove(RailMove):
                 )
             )
         if guard.get('non_finite'):
-            review.try_invalidate()
+            self._maybe_invalidate_review()
             raise GantryUnhomed(
                 'non-finite runtime kinematics values detected (%s); stopping run'
                 % ', '.join(str(v) for v in guard['non_finite'])
             )
         if guard.get('last_token') != expected_token or guard.get('last_op') != expected_op:
-            review.try_invalidate()
+            self._maybe_invalidate_review()
             raise GantryUnhomed(
                 'CHOPPER_GUARD_%s receipt mismatch (token %r != %r); command was intercepted'
                 % (expected_op.upper(), guard.get('last_token'), expected_token)
@@ -1659,7 +1674,7 @@ class GenericCarriageMove(RailMove):
         if ('Klipper G28 failure' in text) or all_off or z_unhomed:
             self._firmware_g28_motor_off = True
             self._firmware_g28_reason = text
-            review.try_invalidate()
+            self._maybe_invalidate_review()
             raise GantryUnhomed(
                 'firmware G28 failed (%s): Klipper disabled all motors (including Z) and '
                 'cleared homing; leaving motors untouched — check Z position before continuing'
@@ -1746,7 +1761,7 @@ class GenericCarriageMove(RailMove):
                 pos = snap['toolhead']['position']
                 coord = float(pos[ax_idx])
                 if not math.isfinite(coord):
-                    review.try_invalidate()
+                    self._maybe_invalidate_review()
                     raise GantryUnhomed(
                         'non-finite post-G28 position on carriage %s' % c_name
                     )
@@ -1762,7 +1777,7 @@ class GenericCarriageMove(RailMove):
             after_dc = after_guard.get('dual_carriage') or {}
             homed_now = latest_bundle['toolhead']['homed_axes']
             if not set('xy') <= set(homed_now):
-                review.try_invalidate()
+                self._maybe_invalidate_review()
                 raise GantryUnhomed(
                     'X/Y homing lost during IDEX carriage activation (homed=%r)' % homed_now
                 )
@@ -1770,7 +1785,7 @@ class GenericCarriageMove(RailMove):
             if (prim_state.get('mode') != 'PRIMARY'
                     or abs(float(prim_state.get('scale', 0.0)) - 1.0) > 1e-9
                     or abs(float(prim_state.get('offset', 1.0))) > 1e-5):
-                review.try_invalidate()
+                self._maybe_invalidate_review()
                 raise GantryUnhomed(
                     'carriage %s is not cleanly active in PRIMARY mode after switch (%r)'
                     % (want_primary, prim_state)
@@ -1788,7 +1803,7 @@ class GenericCarriageMove(RailMove):
                         or abs(float(peer_state.get('tracked_pos', peer_coord + 999.0)) - peer_coord) > 1e-3
                         or sdist is None or not (float(sdist) > 0.0)
                         or abs(tracked_coords[want_primary] - peer_coord) < float(sdist) - 1e-6):
-                    review.try_invalidate()
+                    self._maybe_invalidate_review()
                     raise GantryUnhomed(
                         'IDEX clearance or INACTIVE park verification failed between %s and %s '
                         'on axis %s'
@@ -1803,7 +1818,7 @@ class GenericCarriageMove(RailMove):
                     new_lo = max(self.axis_range[0], r_lo)
                     new_hi = min(self.axis_range[1], r_hi)
                     if not (new_hi - new_lo > 2.0 * self.edges[self.axis_idx]):
-                        review.try_invalidate()
+                        self._maybe_invalidate_review()
                         raise GantryUnhomed(
                             'live post-G28 IDEX range [%g, %g] on axis %s is narrower than '
                             'required margins'
@@ -1915,14 +1930,14 @@ class GenericCarriageMove(RailMove):
             )
         except (KlippyError, ValueError, TimeoutError, OSError) as exc:
             refuse_after_shutdown(exc)
-            review.try_invalidate()
+            self._maybe_invalidate_review()
             raise RunStopped(
                 'accelerometer %s stream probe failed at standstill on CARRIAGE=%s (%s); '
                 'check sensor connection'
                 % (self.hw.accel_chip, self.carriage, ' '.join(str(exc).split()))
             ) from exc
         if self.kl.overflows != ov_idle:
-            review.try_invalidate()
+            self._maybe_invalidate_review()
             raise RunStopped(
                 'accelerometer %s reported %d overflow(s) during stream probe standstill '
                 'on CARRIAGE=%s'
@@ -1931,7 +1946,7 @@ class GenericCarriageMove(RailMove):
         if (idle_data.ndim != 2 or idle_data.shape[1] != 4
                 or len(idle_data) < MIN_STEADY_SAMPLES
                 or not np.isfinite(idle_data).all()):
-            review.try_invalidate()
+            self._maybe_invalidate_review()
             raise RunStopped(
                 'accelerometer %s returned malformed or non-finite samples during stream probe '
                 'on CARRIAGE=%s'
@@ -1940,7 +1955,7 @@ class GenericCarriageMove(RailMove):
         dt_idle = np.diff(idle_data[:, 0])
         span_idle = float(idle_data[-1, 0] - idle_data[0, 0])
         if not (np.all(dt_idle > 0.0) and span_idle > 0.0):
-            review.try_invalidate()
+            self._maybe_invalidate_review()
             raise RunStopped(
                 'accelerometer %s returned non-monotonic timestamps during stream probe '
                 'on CARRIAGE=%s'
@@ -1948,7 +1963,7 @@ class GenericCarriageMove(RailMove):
             )
         fs_idle = (len(idle_data) - 1) / span_idle
         if not (STREAM_PROBE_HZ_RANGE[0] <= fs_idle <= STREAM_PROBE_HZ_RANGE[1]):
-            review.try_invalidate()
+            self._maybe_invalidate_review()
             raise RunStopped(
                 'accelerometer %s sample rate %.1f Hz is outside %g..%g Hz on CARRIAGE=%s'
                 % (self.hw.accel_chip, fs_idle, *STREAM_PROBE_HZ_RANGE, self.carriage)
@@ -1956,7 +1971,7 @@ class GenericCarriageMove(RailMove):
         idle_ac = idle_data[:, 1:4] - np.mean(idle_data[:, 1:4], axis=0)
         rms_idle = float(np.sqrt(np.mean(np.sum(idle_ac * idle_ac, axis=1))))
         if not (math.isfinite(rms_idle) and rms_idle > 1e-6):
-            review.try_invalidate()
+            self._maybe_invalidate_review()
             raise RunStopped(
                 'accelerometer %s stream is flatlined (AC RMS %.3g) on CARRIAGE=%s; '
                 'check sensor wiring and bus'
@@ -2000,7 +2015,7 @@ class GenericCarriageMove(RailMove):
             _t1, move_data = capture_stream(self.hw, move_cmd, probe_dur, self.guard.check)
         except (KlippyError, ValueError, TimeoutError, OSError) as exc:
             refuse_after_shutdown(exc)
-            review.try_invalidate()
+            self._maybe_invalidate_review()
             raise RunStopped(
                 'accelerometer %s stream probe failed during move on CARRIAGE=%s (%s); '
                 'check sensor connection'
@@ -2009,7 +2024,7 @@ class GenericCarriageMove(RailMove):
         self._exec_guard_move(center_ax, self._approach_feed(), set_accel=True)
 
         if self.kl.overflows != ov_move:
-            review.try_invalidate()
+            self._maybe_invalidate_review()
             raise RunStopped(
                 'accelerometer %s reported %d overflow(s) during stream probe move on CARRIAGE=%s'
                 % (self.hw.accel_chip, self.kl.overflows - ov_move, self.carriage)
@@ -2017,7 +2032,7 @@ class GenericCarriageMove(RailMove):
         if (move_data.ndim != 2 or move_data.shape[1] != 4
                 or len(move_data) < MIN_STEADY_SAMPLES
                 or not np.isfinite(move_data).all()):
-            review.try_invalidate()
+            self._maybe_invalidate_review()
             raise RunStopped(
                 'accelerometer %s returned malformed or non-finite samples during probe move '
                 'on CARRIAGE=%s'
@@ -2026,7 +2041,7 @@ class GenericCarriageMove(RailMove):
         dt_move = np.diff(move_data[:, 0])
         span_move = float(move_data[-1, 0] - move_data[0, 0])
         if not (np.all(dt_move > 0.0) and span_move > 0.0):
-            review.try_invalidate()
+            self._maybe_invalidate_review()
             raise RunStopped(
                 'accelerometer %s returned non-monotonic timestamps during probe move '
                 'on CARRIAGE=%s'
@@ -2034,7 +2049,7 @@ class GenericCarriageMove(RailMove):
             )
         fs_move = (len(move_data) - 1) / span_move
         if not (STREAM_PROBE_HZ_RANGE[0] <= fs_move <= STREAM_PROBE_HZ_RANGE[1]):
-            review.try_invalidate()
+            self._maybe_invalidate_review()
             raise RunStopped(
                 'accelerometer %s move sample rate %.1f Hz is outside %g..%g Hz on CARRIAGE=%s'
                 % (self.hw.accel_chip, fs_move, *STREAM_PROBE_HZ_RANGE, self.carriage)
@@ -2048,7 +2063,7 @@ class GenericCarriageMove(RailMove):
                 expected_hz=fs_idle,
             )
         except ShortStreamError as err:
-            review.try_invalidate()
+            self._maybe_invalidate_review()
             raise RunStopped(
                 'accelerometer %s failed stream integrity check during probe on CARRIAGE=%s (%s)'
                 % (self.hw.accel_chip, self.carriage, err)
@@ -2058,7 +2073,7 @@ class GenericCarriageMove(RailMove):
         rms_move = float(np.sqrt(np.mean(np.sum(move_ac * move_ac, axis=1))))
         ratio = rms_move / rms_idle
         if not (math.isfinite(ratio) and ratio >= STREAM_PROBE_MIN_RATIO):
-            review.try_invalidate()
+            self._maybe_invalidate_review()
             raise RunStopped(
                 'accelerometer %s failed stream liveness probe on CARRIAGE=%s '
                 '(move/idle RMS %.2fx < %.1fx; %.1f vs %.1f): verify CHIP=%s is rigidly '
@@ -2090,6 +2105,12 @@ class GenericCarriageMove(RailMove):
             )
         )
 
+    def preflight(self):
+        self.guard = ThermalGuard(self.kl, self.settings, raw_config=self.plan_ctx.raw_config)
+        refuse_blind_z_hop(self.kl, self.settings)
+        self.guard.preflight()
+        self._preflight_done = True
+
     def prepare(self):
         kl, settings = self.kl, self.settings
         print(
@@ -2097,9 +2118,8 @@ class GenericCarriageMove(RailMove):
             'for carriage %s'
             % self.carriage
         )
-        self.guard = ThermalGuard(kl, settings, raw_config=self.plan_ctx.raw_config)
-        refuse_blind_z_hop(kl, settings)
-        self.guard.preflight()
+        if not getattr(self, '_preflight_done', False):
+            self.preflight()
         try:
             self.limits = limits = live_limits(kl)
             prior_feed = _live_gcode_speed(kl)
@@ -2160,14 +2180,18 @@ class GenericCarriageMove(RailMove):
             if self._firmware_g28_motor_off:
                 # Preserve Klipper's native motor_off() state (including Z off / xyz cleared):
                 # restore only host G-code limits / saved mesh name without enabling motors or homing.
-                run_restore(*self.restores, *self.reloads)
+                run_restore(*self.restores, *self.reloads,
+                            preserve_review=getattr(self, 'preserve_review', False))
             elif isinstance(exc, DriverTooHot) and motion_started(kl):
-                run_restore(*self.restores, home=self._closing_home_target(), after=self.reloads)
+                run_restore(*self.restores, home=self._closing_home_target(), after=self.reloads,
+                            preserve_review=getattr(self, 'preserve_review', False))
             elif motion_started(kl):
-                run_restore(*self.restores, *self.reloads, lambda: release_gantry_if_idle(kl))
+                run_restore(*self.restores, *self.reloads, lambda: release_gantry_if_idle(kl),
+                            preserve_review=getattr(self, 'preserve_review', False))
             else:
                 reloads = self.reloads if _motors_free_to_touch(kl) else ()
-                run_restore(*reloads, self.undo_preflight)
+                run_restore(*reloads, self.undo_preflight,
+                            preserve_review=getattr(self, 'preserve_review', False))
             if isinstance(exc, KlippyError):
                 refuse_after_shutdown(exc)
                 raise RunStopped(
@@ -2273,7 +2297,7 @@ class GenericCarriageMove(RailMove):
             'was replaced',
         )
         if any(marker in why for marker in guard_fatal_markers):
-            review.try_invalidate()
+            self._maybe_invalidate_review()
             raise RunStopped(
                 'guarded move refused on CARRIAGE=%s (%s); stopping run'
                 % (self.carriage, why)
@@ -2300,9 +2324,10 @@ class GenericCarriageMove(RailMove):
 
     def restore(self, *after, banner: 'str | None' = None, hold=None):
         if self._firmware_g28_motor_off:
-            review.try_invalidate()
-            run_restore(*self.restores, *self.reloads, after=after, banner=banner, hold=hold)
+            self._maybe_invalidate_review()
+            run_restore(*self.restores, *self.reloads, after=after, banner=banner, hold=hold,
+                        preserve_review=getattr(self, 'preserve_review', False))
             return False
         if self._holding_lost:
-            review.try_invalidate()
+            self._maybe_invalidate_review()
         return super().restore(*after, banner=banner, hold=hold)

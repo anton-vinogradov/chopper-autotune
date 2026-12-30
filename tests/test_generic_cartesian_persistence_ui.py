@@ -474,7 +474,11 @@ def test_summary_html_and_klipperscreen_panel_support_generic_cartesian(
     assert 'carriage:xc' in html_text and 'carriage:ylc' in html_text and 'dual_carriage:wc' in html_text
     assert 'data-block="tune-carriage-xc"' in html_text
     assert 'data-block="tune-carriage-ylc"' in html_text
+    assert 'confirm in Results' not in html_text
+    assert 'CHOPPER_SAVE CARRIAGE=' in html_text
     assert rev_data['id'] not in html_text
+    summary_src = (Path(__file__).resolve().parents[1] / 'chopper_autotune' / 'summary.py').read_text(encoding='utf-8')
+    assert summary_src.count('def _render_generic_carriage_section(') == 1
 
     # 2. KlipperScreen panel renders generic X/Y steppers (excluding Z), guides X/Y taps, and displays Results.
     from test_macro_conflicts import Label, ScreenPanel, Widget, buttons_of
@@ -635,7 +639,7 @@ rotation_distance: 40
 
 [tmc5160 stepper secret_mot_b]
 cs_pin: PC6
-run_current: 1.5
+run_current: 1.19
 sense_resistor: 0.075
 
 [stepper secret_mot_yl]
@@ -710,6 +714,12 @@ probe_points: 150, 300, 20
     ]) == 0
     capsys.readouterr()
 
+    assert cli.main([
+        'tune', 'CARRIAGE=secret_beta_x', 'CHIP=adxl345 secret_probe_1',
+        'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2', 'TPFD=4', 'NO_RAW=1',
+    ]) == 0
+    capsys.readouterr()
+
     def get(path):
         if '?' not in path:
             return {}
@@ -733,13 +743,580 @@ probe_points: 150, 300, 20
     report_json = json.loads(report_text)
     assert report_json['host']['kinematics'] == 'generic_cartesian'
     assert report_json['host']['warnings'] == []
-    host_steppers = [m['stepper'] for m in report_json['host']['motors']]
-    assert host_steppers == [
-        'generic_x_stepper_1',
-        'generic_x_stepper_2',
-        'generic_y_stepper_1',
-        'generic_y_stepper_2',
-    ]
+    host_motors = {m['stepper']: m['settings']['run_current'] for m in report_json['host']['motors']}
+    assert host_motors == {
+        'generic_x_stepper_1': 1.5,
+        'generic_x_stepper_2': 1.19,
+        'generic_y_stepper_1': 1.5,
+        'generic_y_stepper_2': 1.5,
+    }
+    tuning_runs = [r for r in report_json['runs'] if r['mode'] == 'tuning']
+    recorded_currents = []
+    for run_entry in tuning_runs:
+        ms = run_entry['recorded']['motor_settings']
+        assert not any(k.startswith('generic_') for k in ms)
+        assert all(k.startswith('run_stepper_') for k in ms)
+        recorded_currents.append(tuple(v['run_current'] for v in ms.values()))
+    assert (1.5,) in recorded_currents
+    assert (1.19,) in recorded_currents
+    assert (1.5, 1.5) in recorded_currents
     modes = [r['mode'] for r in report_json['runs']]
     assert {'find-speed', 'tuning', 'verify'} <= set(modes)
     assert all(r.get('kinematics') == 'generic_cartesian' for r in report_json['runs'])
+
+
+def test_classic_save_ignores_injected_manifest_tmc_sections_targeting_other_motor(
+        tmp_path, monkeypatch):
+    source = _require_master_source()
+    monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0.0)
+    home = tmp_path / 'chopper-autotune'
+    _bind_results_home(monkeypatch, home)
+
+    classic_cfg = """
+[printer]
+kinematics: cartesian
+max_velocity: 300
+max_accel: 5000
+
+[stepper_x]
+step_pin: PF13
+dir_pin: PF12
+enable_pin: !PF14
+microsteps: 16
+rotation_distance: 40
+endstop_pin: PG6
+position_endstop: 0
+position_max: 250
+
+[tmc2209 stepper_x]
+uart_pin: PC4
+run_current: 0.8
+
+[stepper_y]
+step_pin: PG0
+dir_pin: PG1
+enable_pin: !PF15
+microsteps: 16
+rotation_distance: 40
+endstop_pin: PG9
+position_endstop: 0
+position_max: 250
+
+[tmc2209 stepper_y]
+uart_pin: PD11
+run_current: 0.8
+
+[stepper_z]
+step_pin: PF11
+dir_pin: PG3
+enable_pin: !PG5
+microsteps: 16
+rotation_distance: 8
+endstop_pin: PG10
+position_endstop: 0
+position_max: 250
+
+[adxl345]
+cs_pin: PA15
+
+[resonance_tester]
+accel_chip: adxl345
+probe_points: 125, 125, 20
+
+[force_move]
+enable_force_move: True
+"""
+    mk = klipper_front.FrontMoonraker(source, classic_cfg)
+    _bind_front(monkeypatch, mk)
+    _two_peak_shake(mk, second_peak_worse_on_toff4=False)
+
+    assert cli.main([
+        'collect', 'MOTOR=A', 'SPEED=45', 'SEARCH=grid',
+        'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=0',
+        'VALIDATE=1', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+    ]) == 0
+    ds_dir = analyze.dataset_dirs()[-1]
+    man_path = ds_dir / 'manifest.json'
+    man = json.loads(man_path.read_text(encoding='utf-8'))
+    man['tmc_sections'] = ['tmc2209 stepper_y']
+    man_path.write_text(json.dumps(man, indent=2), encoding='utf-8')
+
+    assert cli.main(['save', 'MOTOR=A']) == 0
+    assert mk.restarts == 1
+    assert mk.front.chips['tmc2209 stepper_x'].chopper()['toff'] == 4
+    assert mk.front.chips['tmc2209 stepper_y'].chopper()['toff'] == 3
+
+
+def test_save_apply_verify_block_cs_pin_swap_on_disk_and_split_include_mid_save_toctou(
+        tmp_path, monkeypatch, capsys):
+    source = _require_master_source()
+    monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0.0)
+    home = tmp_path / 'chopper-autotune'
+    _bind_results_home(monkeypatch, home)
+
+    parser = configparser.RawConfigParser(strict=False)
+    parser.optionxform = str
+    parser.read_string(_vostok9_single_sensor_guard_cfg())
+    parser.set('tmc5160 stepper motor_x', 'cs_pin', 'PC1')
+    parser.set('tmc5160 stepper motor_z', 'cs_pin', 'PC6')
+    parser.set('tmc5160 stepper motor_z', 'driver_TOFF', '6')
+
+    drivers_buf = io.StringIO()
+    drv_parser = configparser.RawConfigParser(strict=False)
+    drv_parser.optionxform = str
+    for sec in ('tmc5160 stepper motor_x', 'tmc5160 stepper motor_z'):
+        drv_parser.add_section(sec)
+        for k, v in parser.items(sec):
+            drv_parser.set(sec, k, v)
+        parser.remove_section(sec)
+    drv_parser.write(drivers_buf)
+    drivers_cfg = drivers_buf.getvalue()
+
+    main_buf = io.StringIO()
+    parser.write(main_buf)
+    main_cfg = main_buf.getvalue() + '\n[include drivers.cfg]\n'
+
+    mk = klipper_front.FrontMoonraker(source, main_cfg, extra_files={'drivers.cfg': drivers_cfg})
+    mk.front.mount_sensor('adxl345', ('xc', 'ylc'))
+    _bind_front(monkeypatch, mk)
+    _two_peak_shake(mk, second_peak_worse_on_toff4=False)
+
+    assert cli.main([
+        'tune', 'CARRIAGE=xc', 'CHIP=adxl345',
+        'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2', 'TPFD=4', 'NO_RAW=1',
+    ]) == 0
+    tune_token = json.loads((home / 'review.json').read_text())['id']
+    capsys.readouterr()
+
+    # 1. Swap cs_pin PC1 <-> PC6 on disk in drivers.cfg BEFORE Verify / Apply / Save.
+    swapped_drivers = _edit_cfg(
+        drivers_cfg,
+        updates={
+            'tmc5160 stepper motor_x': {'cs_pin': 'PC6'},
+            'tmc5160 stepper motor_z': {'cs_pin': 'PC1'},
+        },
+    )
+    mk.files['drivers.cfg'] = swapped_drivers
+
+    with pytest.raises(SystemExit, match=r'pin|binding'):
+        cli.main(['verify', 'CARRIAGE=xc', 'CHIP=adxl345'])
+    with pytest.raises(SystemExit, match=r'pin|binding'):
+        cli.main(['analyze', 'CARRIAGE=xc', 'APPLY=1', 'NO_HTML=1'])
+    with pytest.raises(SystemExit, match=r'pin|binding'):
+        cli.main(['save', 'CARRIAGE=xc'])
+    with pytest.raises(SystemExit, match=r'pin|binding'):
+        cli.main(['save', 'CARRIAGE=xc', f'REVIEW={tune_token}'])
+    assert mk.restarts == 0
+    assert mk.front.chips['tmc5160 stepper motor_z'].chopper()['toff'] == 6
+
+    # 2. Restore drivers.cfg, then swap carriages xc <-> zc in printer.cfg MID-SAVE
+    # right when last-save.json is uploaded (while edits target only drivers.cfg!).
+    mk.files['drivers.cfg'] = drivers_cfg
+    orig_upload = mk.upload_config
+
+    def swap_printer_cfg_during_journal_upload(name, content):
+        res = orig_upload(name, content)
+        if name == analyze.LAST_SAVE:
+            mk.files['printer.cfg'] = _edit_cfg(
+                main_cfg,
+                updates={
+                    'stepper motor_x': {'carriages': 'zc'},
+                    'stepper motor_z': {'carriages': 'xc'},
+                },
+            )
+        return res
+
+    monkeypatch.setattr(mk, 'upload_config', swap_printer_cfg_during_journal_upload)
+    with pytest.raises(SystemExit, match=r'printer\.cfg changed during the operation'):
+        cli.main(['save', 'CARRIAGE=xc', f'REVIEW={tune_token}'])
+    assert mk.restarts == 0
+    assert mk.files['drivers.cfg'] == drivers_cfg
+    assert mk.front.chips['tmc5160 stepper motor_z'].chopper()['toff'] == 6
+
+
+def test_generic_save_rejects_hearing_overrides_uses_would_save_and_refuses_missing_group(
+        tmp_path, monkeypatch, capsys):
+    source = _require_master_source()
+    monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0.0)
+    home = tmp_path / 'chopper-autotune'
+    _bind_results_home(monkeypatch, home)
+
+    mk = klipper_front.FrontMoonraker(source, _vostok9_single_sensor_guard_cfg())
+    mk.front.mount_sensor('adxl345', ('xc', 'ylc'))
+    _bind_front(monkeypatch, mk)
+    _two_peak_shake(mk, second_peak_worse_on_toff4=False)
+
+    assert cli.main([
+        'tune', 'CARRIAGE=xc', 'CHIP=adxl345',
+        'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2', 'TPFD=4', 'NO_RAW=1',
+    ]) == 0
+    capsys.readouterr()
+
+    # 1. Hearing overrides on CHOPPER_SAVE are rejected unconditionally (cannot re-rank TOFF=4 -> 3).
+    with pytest.raises(SystemExit, match=r'AUDIBLE_KHZ|SKIP_AUDIBLE'):
+        cli.main(['save', 'CARRIAGE=xc', 'SKIP_AUDIBLE=1', 'AUDIBLE_KHZ=35'])
+    assert not (home / 'save-preview.json').exists()
+
+    # 2. Requesting CARRIAGE=xc,ylc when ylc has no tuning run uses "would save" (never "saving")
+    # and refuses without issuing an unconfirmable REVIEW= code!
+    with pytest.raises(SystemExit, match=r'no unsaved tuning result for ylc.*CHOPPER_SAVE CARRIAGE=xc') as exc_info:
+        cli.main(['save', 'CARRIAGE=xc,ylc'])
+    out_missing = capsys.readouterr().out
+    assert 'would save' in out_missing
+    assert 'saving ' not in out_missing
+    assert 'REVIEW=' not in str(exc_info.value)
+    assert not (home / 'save-preview.json').exists()
+
+    # 3. Previewing CARRIAGE=xc alone uses "would save", binds exact winner fields in save-preview.json,
+    # and confirms cleanly with REVIEW=<code>.
+    review.path().unlink(missing_ok=True)
+    with pytest.raises(SystemExit, match=r'CHOPPER_SAVE CARRIAGE=xc REVIEW=([0-9a-f]{16})') as prev_exc:
+        cli.main(['save', 'CARRIAGE=xc'])
+    out_prev = capsys.readouterr().out
+    assert 'would save' in out_prev
+    assert 'saving ' not in out_prev
+    preview_code = re.search(r'REVIEW=([0-9a-f]{16})', str(prev_exc.value)).group(1)
+    saved_preview = json.loads((home / 'save-preview.json').read_text(encoding='utf-8'))
+    assert saved_preview['winners'][0]['toff'] == 4
+
+    assert cli.main(['save', 'CARRIAGE=xc', f'REVIEW={preview_code}']) == 0
+    assert mk.restarts == 1
+    assert mk.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 4
+
+
+def test_generic_restore_defaults_motor_e_preserves_xy_and_backup_all_block_xz_swap(
+        tmp_path, monkeypatch):
+    source = _require_master_source()
+    monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0.0)
+    home = tmp_path / 'chopper-autotune'
+    _bind_results_home(monkeypatch, home)
+
+    parser = configparser.RawConfigParser(strict=False)
+    parser.optionxform = str
+    parser.read_string(_vostok9_single_sensor_guard_cfg())
+    assert parser.remove_section('autotune_tmc extruder')
+    parser.set('tmc5160 stepper motor_z', 'driver_TOFF', '6')
+    buf = io.StringIO()
+    parser.write(buf)
+    mk = klipper_front.FrontMoonraker(source, buf.getvalue())
+    mk.front.mount_sensor('adxl345', ('xc', 'ylc'))
+    _bind_front(monkeypatch, mk)
+    _two_peak_shake(mk, second_peak_worse_on_toff4=False)
+
+    # 1. Save xc (TOFF=4) and extruder E (TOFF=4).
+    assert cli.main([
+        'collect', 'CARRIAGE=xc', 'CHIP=adxl345',
+        'SPEED=45', 'SEARCH=grid', 'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2',
+        'VALIDATE=1', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+    ]) == 0
+    xc_tok = json.loads((home / 'review.json').read_text(encoding='utf-8'))['id']
+    assert cli.main(['save', 'CARRIAGE=xc', f'REVIEW={xc_tok}']) == 0
+
+    ext_current = tmc.DRIVERS['2209'].default
+    ext_winner = tmc.Chopper(1, 4, 3, 2)
+    extruder.save_winner_state(
+        '2209', ext_winner, None, tmc.Hearing(), mk.settings(), 5.0,
+        [
+            {'fields': c.fields(), 'candidate': c == ext_winner, 'magnitudes': [v] * 4, 'clicks': [0] * 4}
+            for c, v in ((ext_current, 140.0), (ext_winner, 90.0))
+        ],
+    )
+    assert cli.main(['save', 'MOTOR=E']) == 0
+    assert mk.restarts == 2
+    assert mk.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 4
+    assert mk.front.chips['tmc2209 extruder'].chopper()['toff'] == 4
+
+    # Combining CARRIAGE= and MOTOR= is rejected.
+    with pytest.raises(SystemExit, match='CARRIAGE=.*MOTOR='):
+        cli.main(['restore', 'DEFAULTS=1', 'CARRIAGE=xc', 'MOTOR=E'])
+
+    # 2. DEFAULTS=1 MOTOR=E resets ONLY extruder (TOFF 4 -> 3) while keeping xc at TOFF=4 and Z at TOFF=6!
+    assert cli.main(['restore', 'DEFAULTS=1', 'MOTOR=E']) == 0
+    assert mk.restarts == 3
+    assert mk.front.chips['tmc2209 extruder'].chopper()['toff'] == 3
+    assert mk.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 4
+    assert mk.front.chips['tmc5160 stepper motor_z'].chopper()['toff'] == 6
+
+    # Undo that DEFAULTS=1 MOTOR=E step via BACKUP=1, then save xc again as latest save so BACKUP=1 targets motor_x.
+    assert cli.main(['restore', 'BACKUP=1']) == 0
+    assert mk.restarts == 4
+    assert mk.front.chips['tmc2209 extruder'].chopper()['toff'] == 4
+
+    # 3. Swap carriages xc <-> zc in printer.cfg and restart Klipper: BOTH BACKUP=1 and ALL=1 must refuse
+    # without modifying Z!
+    swapped_cfg = _edit_cfg(
+        mk.files['printer.cfg'],
+        updates={
+            'stepper motor_x': {'carriages': 'zc'},
+            'stepper motor_z': {'carriages': 'xc'},
+        },
+    )
+    mk.files['printer.cfg'] = swapped_cfg
+    mk.gcode('RESTART')
+    restarts_after_swap = mk.restarts
+    cfg_snapshot = dict(mk.files)
+
+    with pytest.raises(SystemExit, match=r'bindings changed|not bound'):
+        cli.main(['restore', 'BACKUP=1'])
+    with pytest.raises(SystemExit, match=r'bindings changed|not bound'):
+        cli.main(['restore', 'ALL=1'])
+    assert mk.restarts == restarts_after_swap
+    assert mk.files == cfg_snapshot
+
+
+def test_classic_dual_carriage_restore_all_accepts_pre_stage4_journal(
+        tmp_path, monkeypatch):
+    source = _require_master_source()
+    home = tmp_path / 'chopper-autotune'
+    _bind_results_home(monkeypatch, home)
+
+    classic_idex_cfg = """
+[printer]
+kinematics: cartesian
+max_velocity: 300
+max_accel: 5000
+
+[stepper_x]
+step_pin: PF13
+dir_pin: PF12
+enable_pin: !PF14
+microsteps: 16
+rotation_distance: 40
+endstop_pin: PG6
+position_endstop: 0
+position_max: 250
+
+[tmc2209 stepper_x]
+uart_pin: PC4
+run_current: 0.8
+
+[dual_carriage]
+axis: x
+step_pin: PF9
+dir_pin: PF10
+enable_pin: !PG2
+microsteps: 16
+rotation_distance: 40
+endstop_pin: PG11
+position_endstop: 300
+position_max: 300
+safe_distance: 40
+
+[stepper_y]
+step_pin: PG0
+dir_pin: PG1
+enable_pin: !PF15
+microsteps: 16
+rotation_distance: 40
+endstop_pin: PG9
+position_endstop: 0
+position_max: 250
+
+[tmc2209 stepper_y]
+uart_pin: PD11
+run_current: 0.8
+
+[stepper_z]
+step_pin: PF11
+dir_pin: PG3
+enable_pin: !PG5
+microsteps: 16
+rotation_distance: 8
+endstop_pin: PG10
+position_endstop: 0
+position_max: 250
+"""
+    tuned_x_cfg = classic_idex_cfg.replace(
+        '[tmc2209 stepper_x]\n',
+        '[tmc2209 stepper_x]\ndriver_TOFF: 4\n',
+    )
+    mk = klipper_front.FrontMoonraker(source, tuned_x_cfg)
+    _bind_front(monkeypatch, mk)
+
+    # Run DEFAULTS=1 MOTOR=A to create a save record, then overwrite its layout with the exact
+    # pre-Stage-4 classic layout (which did not include unnamed [dual_carriage]).
+    assert cli.main(['restore', 'DEFAULTS=1', 'MOTOR=A']) == 0
+    from chopper_autotune import history
+    rec = json.loads(mk.files[analyze.LAST_SAVE])
+    assert 'dual_carriage' not in rec['layout']['printer.cfg']
+    rec['layout'] = {'printer.cfg': ['stepper_x', 'stepper_y', 'tmc2209 stepper_x', 'tmc2209 stepper_y']}
+    rec['checksum'] = history.checksum(rec)
+    mk.files[analyze.LAST_SAVE] = json.dumps(rec, indent=1)
+
+    assert cli.main(['restore', 'ALL=1']) == 0
+    all_code = json.loads((home / 'restore-preview.json').read_text(encoding='utf-8'))['id']
+    assert cli.main(['restore', 'ALL=1', f'REVIEW={all_code}']) == 0
+    assert mk.front.chips['tmc2209 stepper_x'].chopper()['toff'] == 4
+
+
+def test_generic_verify_recovers_modal_state_preserves_report_on_hot_and_retries_after_flatline(
+        tmp_path, monkeypatch, capsys):
+    source = _require_master_source()
+    monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0.0)
+    home = tmp_path / 'chopper-autotune'
+    _bind_results_home(monkeypatch, home)
+
+    cfg_with_mesh = _vostok9_two_sensors_guard_cfg() + """
+[bed_mesh]
+speed: 120
+horizontal_move_z: 5
+mesh_min: 10, 10
+mesh_max: 200, 200
+probe_count: 3, 3
+
+[bed_mesh default]
+version = 1
+points =
+  0.0, 0.0, 0.0
+  0.0, 0.0, 0.0
+  0.0, 0.0, 0.0
+min_x = 10.0
+max_x = 200.0
+min_y = 10.0
+max_y = 200.0
+x_count = 3
+y_count = 3
+mesh_x_pps = 2
+mesh_y_pps = 2
+algo = lagrange
+tension = 0.2
+"""
+    mk = klipper_front.FrontMoonraker(source, cfg_with_mesh)
+    mk.front.mount_sensor('adxl345 Tool0', ('xc', 'ylc'))
+    mk.front.mount_sensor('adxl345 Tool1', ('wc',))
+    _bind_front(monkeypatch, mk)
+    _two_peak_shake(mk, second_peak_worse_on_toff4=False)
+
+    # Seed an initial verification.json from a first Tune+Verify cycle, then run a fresh Tune.
+    assert cli.main([
+        'tune', 'CARRIAGE=xc', 'CHIP=adxl345 Tool0',
+        'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2', 'TPFD=4', 'NO_RAW=1',
+    ]) == 0
+    capsys.readouterr()
+    assert cli.main(['verify', 'CARRIAGE=xc', 'CHIP=adxl345 Tool0']) == 0
+    first_ver_code = re.search(r'REVIEW=([0-9a-f]{16})', capsys.readouterr().out).group(1)
+    assert cli.main([
+        'verify', 'CARRIAGE=xc', 'CHIP=adxl345 Tool0', f'REVIEW={first_ver_code}',
+    ]) == 0
+    prior_ver_json = (home / 'verification.json').read_text(encoding='utf-8')
+    assert json.loads(prior_ver_json)['id'] == first_ver_code
+
+    # Fresh Tune so we have an active pending review while prior verification.json exists on disk.
+    assert cli.main([
+        'tune', 'CARRIAGE=xc', 'CHIP=adxl345 Tool0',
+        'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2', 'TPFD=4', 'NO_RAW=1',
+    ]) == 0
+    tune_tok = json.loads((home / 'review.json').read_text(encoding='utf-8'))['id']
+    capsys.readouterr()
+
+    def set_modal_baseline():
+        assert mk.front.run('G28\nG90\nG1 Z10 F600') is None
+        assert mk.front.run('BED_MESH_PROFILE LOAD=default') is None
+        assert mk.front.run('SET_VELOCITY_LIMIT ACCEL=10000 MINIMUM_CRUISE_RATIO=0.5') is None
+        assert mk.front.run('G91') is None
+
+    def assert_modal_restored():
+        st = mk.front.status({
+            'gcode_move': ['absolute_coordinates'],
+            'toolhead': ['max_accel', 'minimum_cruise_ratio', 'homed_axes'],
+            'bed_mesh': ['profile_name'],
+        })
+        assert st['gcode_move']['absolute_coordinates'] is False
+        assert abs(float(st['toolhead']['max_accel']) - 10000.0) < 1e-3
+        assert abs(float(st['toolhead']['minimum_cruise_ratio']) - 0.5) < 1e-6
+        assert st['bed_mesh']['profile_name'] == 'default'
+        assert 'z' in st['toolhead']['homed_axes']
+
+    # 1. Pre-G28 otpw ("hot") stops before G28 and preserves prior verification.json!
+    set_modal_baseline()
+    assert cli.main(['verify', 'CARRIAGE=xc', 'CHIP=adxl345 Tool0']) == 0
+    hot_code = re.search(r'REVIEW=([0-9a-f]{16})', capsys.readouterr().out).group(1)
+    x_chip = mk.front.chips['tmc5160 stepper motor_x']
+    x_chip.reads['DRV_STATUS'] = x_chip.fields.all_fields['DRV_STATUS']['otpw']
+    with pytest.raises(collect.DriverTooHot):
+        cli.main(['verify', 'CARRIAGE=xc', 'CHIP=adxl345 Tool0', f'REVIEW={hot_code}'])
+    x_chip.reads.pop('DRV_STATUS', None)
+    mk.front.printer.reactor.poll_drivers()
+    assert (home / 'verification.json').is_file()
+    assert (home / 'verification.json').read_text(encoding='utf-8') == prior_ver_json
+    assert (home / 'review.json').is_file()
+
+    # 2. Post-prepare() DUMP_TMC failure restores G91, max_accel=10000, MCR=0.5, and bed_mesh!
+    from chopper_autotune import rail, verify
+    set_modal_baseline()
+    assert cli.main(['verify', 'CARRIAGE=xc', 'CHIP=adxl345 Tool0']) == 0
+    dump_code = re.search(r'REVIEW=([0-9a-f]{16})', capsys.readouterr().out).group(1)
+    orig_prepare = rail.GenericCarriageMove.prepare
+    fail_post_prepare_dump = {'armed': False}
+    orig_step_settings = verify._step_settings
+
+    def prepare_then_arm_dump(self_motion):
+        orig_prepare(self_motion)
+        fail_post_prepare_dump['armed'] = True
+
+    def flaky_step_settings(kl, section, edge, microsteps, interpolate):
+        if fail_post_prepare_dump['armed']:
+            fail_post_prepare_dump['armed'] = False
+            raise collect.RunStopped('simulated post-prepare DUMP_TMC failure')
+        return orig_step_settings(kl, section, edge, microsteps, interpolate)
+
+    monkeypatch.setattr(rail.GenericCarriageMove, 'prepare', prepare_then_arm_dump)
+    monkeypatch.setattr(verify, '_step_settings', flaky_step_settings)
+    with pytest.raises(collect.RunStopped, match='simulated post-prepare DUMP_TMC failure'):
+        cli.main(['verify', 'CARRIAGE=xc', 'CHIP=adxl345 Tool0', f'REVIEW={dump_code}'])
+    monkeypatch.setattr(rail.GenericCarriageMove, 'prepare', orig_prepare)
+    monkeypatch.setattr(verify, '_step_settings', orig_step_settings)
+    assert_modal_restored()
+    with pytest.raises(SystemExit, match='Verify carriage xc did not finish'):
+        cli.main(['save', 'CARRIAGE=xc', f'REVIEW={tune_tok}'])
+
+    # 3. Post-prepare() live run_current drift restores G91, max_accel=10000, MCR=0.5, and bed_mesh!
+    set_modal_baseline()
+    assert cli.main(['verify', 'CARRIAGE=xc', 'CHIP=adxl345 Tool0']) == 0
+    cur_code = re.search(r'REVIEW=([0-9a-f]{16})', capsys.readouterr().out).group(1)
+    fail_post_prepare_cur = {'armed': False}
+    orig_sec_current = verify._section_current
+
+    def prepare_then_arm_cur(self_motion):
+        orig_prepare(self_motion)
+        fail_post_prepare_cur['armed'] = True
+
+    def flaky_sec_current(kl, section):
+        if fail_post_prepare_cur['armed']:
+            fail_post_prepare_cur['armed'] = False
+            return 0.75
+        return orig_sec_current(kl, section)
+
+    monkeypatch.setattr(rail.GenericCarriageMove, 'prepare', prepare_then_arm_cur)
+    monkeypatch.setattr(verify, '_section_current', flaky_sec_current)
+    with pytest.raises(collect.RunStopped, match='Check live run_current'):
+        cli.main(['verify', 'CARRIAGE=xc', 'CHIP=adxl345 Tool0', f'REVIEW={cur_code}'])
+    monkeypatch.setattr(rail.GenericCarriageMove, 'prepare', orig_prepare)
+    monkeypatch.setattr(verify, '_section_current', orig_sec_current)
+    assert_modal_restored()
+
+    # 4. Stream flatline during prepare() blocks Save while keeping review.json alive so repeating
+    # Verify with a fresh REVIEW= code once the sensor is healthy succeeds and unlocks Save!
+    set_modal_baseline()
+    assert cli.main(['verify', 'CARRIAGE=xc', 'CHIP=adxl345 Tool0']) == 0
+    flat_code = re.search(r'REVIEW=([0-9a-f]{16})', capsys.readouterr().out).group(1)
+    mk.front.inject_sensor_fault('adxl345 Tool0', flatline=True)
+    with pytest.raises(collect.RunStopped, match='flatlined'):
+        cli.main(['verify', 'CARRIAGE=xc', 'CHIP=adxl345 Tool0', f'REVIEW={flat_code}'])
+    mk.front.inject_sensor_fault('adxl345 Tool0', flatline=False)
+    assert_modal_restored()
+    with pytest.raises(SystemExit, match='Verify carriage xc did not finish'):
+        cli.main(['save', 'CARRIAGE=xc', f'REVIEW={tune_tok}'])
+    assert (home / 'review.json').is_file()
+
+    # Retry Verify after fixing the sensor: issues a fresh REVIEW= code, runs cleanly, and unlocks Save!
+    assert cli.main(['verify', 'CARRIAGE=xc', 'CHIP=adxl345 Tool0']) == 0
+    retry_code = re.search(r'REVIEW=([0-9a-f]{16})', capsys.readouterr().out).group(1)
+    assert retry_code != flat_code
+    assert cli.main(['verify', 'CARRIAGE=xc', 'CHIP=adxl345 Tool0', f'REVIEW={retry_code}']) == 0
+    assert 'Lower vibration' in capsys.readouterr().out
+    assert json.loads((home / 'verification.json').read_text(encoding='utf-8'))['id'] == retry_code
+
+    assert cli.main(['save', 'CARRIAGE=xc', f'REVIEW={tune_tok}']) == 0
+    assert mk.restarts == 1
+    assert mk.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 4

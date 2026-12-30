@@ -1156,28 +1156,47 @@ def _classify_tune_run(home: Path, run_path: Path, manifest: dict,
                     'Configured driver_* registers changed after this Tune without matching its winner.',
                     combo, verify_kind, verify_note, verif_comps)
 
+    carriage_name = str(manifest.get('carriage') or '<name>')
     if verify_kind == 'unfinished':
         return STATUS_PENDING, verify_note, combo, verify_kind, verify_note, verif_comps
     if verify_kind == 'higher':
         if in_active_review:
+            where = (
+                'in the Klipper console (CHOPPER_SAVE CARRIAGE=%s ...).' % carriage_name
+                if is_gen else 'in Results or the Klipper console.'
+            )
             return (STATUS_PENDING,
-                    '%s Saving %s is blocked without an explicit override confirmation '
-                    'in Results or the Klipper console.'
-                    % (verify_note, subject_note),
+                    '%s Saving %s is blocked without an explicit override confirmation %s'
+                    % (verify_note, subject_note, where),
                     combo, verify_kind, verify_note, verif_comps)
         return (STATUS_PENDING,
                 '%s Saving %s is blocked (keep your settings or repeat CHOPPER_TUNE).'
                 % (verify_note, subject_note),
                 combo, verify_kind, verify_note, verif_comps)
     if verify_kind == 'inconclusive':
+        prev_hint = (
+            'preview with CHOPPER_SAVE CARRIAGE=%s DRY_RUN=1.' % carriage_name
+            if is_gen else 'preview in Results or with CHOPPER_SAVE DRY_RUN=1.'
+        )
         return (STATUS_PENDING,
-                '%s (Saving %s warns before writing; preview in Results or with '
-                'CHOPPER_SAVE DRY_RUN=1.)' % (verify_note, subject_note),
+                '%s (Saving %s warns before writing; %s)' % (verify_note, subject_note, prev_hint),
                 combo, verify_kind, verify_note, verif_comps)
     if in_active_review:
+        if is_gen:
+            return (STATUS_PENDING,
+                    'Candidate ready for review — confirm manually in the Klipper console with '
+                    'the CHOPPER_SAVE CARRIAGE=%s REVIEW=… command from tune.log or collect.log.'
+                    % carriage_name,
+                    combo, verify_kind, verify_note, verif_comps)
         return (STATUS_PENDING,
                 'Candidate ready for review — confirm in Results or use the full REVIEW '
                 'command from tune.log or the Klipper console.',
+                combo, verify_kind, verify_note, verif_comps)
+    if is_gen:
+        return (STATUS_PENDING,
+                'Unsaved candidate (active review was cleared; preview with CHOPPER_SAVE '
+                'CARRIAGE=%s DRY_RUN=1 or check tune.log / collect.log before saving).'
+                % carriage_name,
                 combo, verify_kind, verify_note, verif_comps)
     return (STATUS_PENDING,
             'Unsaved candidate (active review was cleared; preview with CHOPPER_SAVE DRY_RUN=1 '
@@ -1651,155 +1670,6 @@ def _render_gantry_motor_section(axis: str, tune_entry: 'tuple[Path, dict] | Non
     return ''.join(parts)
 
 
-def _render_generic_carriage_section(
-        group_key: str,
-        tune_entry: 'tuple[Path, dict] | None',
-        scan_entry: 'tuple[Path, dict] | None',
-        settings: 'dict | None',
-        settings_source: str,
-        since: float,
-        restore_corrupt: bool,
-        active_tune_review: bool,
-        rev_record: dict,
-        verif_record: dict,
-        home: Path,
-        name_map: 'dict[Path, tuple[str, bool]]') -> str:
-    if tune_entry is None and scan_entry is None:
-        return ''
-    ref_man = tune_entry[1] if tune_entry is not None else scan_entry[1]
-    carriage = str(ref_man.get('carriage') or group_key.partition(':')[2] or group_key)
-    steppers = dataset.measured_steppers(ref_man) if isinstance(ref_man, dict) else []
-    stepper_label = ', '.join(steppers) if steppers else group_key
-    slug = re.sub(r'[^a-z0-9_-]+', '-', group_key.lower()).strip('-') or 'carriage'
-
-    verify_kind, verify_note, verif_comps = '', '', []
-    if tune_entry is not None:
-        tune_path, manifest = tune_entry
-        status, reason, combo, verify_kind, verify_note, verif_comps = _classify_tune_run(
-            home, tune_path, manifest, settings, settings_source, since,
-            restore_corrupt, active_tune_review, rev_record, verif_record, name_map
-        )
-    else:
-        tune_path, manifest, combo = None, None, None
-        scan_path, _ = scan_entry
-        if restore_corrupt or _dataset_mtime(scan_path) < since:
-            status = STATUS_STALE
-            reason = 'Speed scan predates the latest CHOPPER_RESTORE rollback.'
-        else:
-            status = STATUS_MEASURED
-            reason = 'Resonance speed scan recorded; CHOPPER_TUNE register search has not run yet.'
-
-    parts = [
-        '<section data-block="tune-%s">' % escape(slug, quote=True),
-        '<div class="sec-head"><h2>Carriage Chopper Tuning — %s (%s · %s)</h2>%s</div>'
-        % (_esc(carriage, home), _esc(group_key, home), _esc(stepper_label, home), _badge(status)),
-        '<p class="muted">%s</p>' % _esc(reason, home),
-    ]
-    if tune_path is not None and manifest is not None:
-        driver_name = str(manifest.get('driver') or '')
-        driver = tmc.DRIVERS.get(driver_name)
-        speeds = manifest.get('speeds') or []
-        speed_text = (', '.join(str(s) for s in speeds) + ' mm/s') if speeds else '—'
-        comparison = (manifest.get('tune_comparison')
-                      if isinstance(manifest.get('tune_comparison'), dict) else {})
-        orig_fields = (comparison.get('current') if isinstance(comparison.get('current'), dict)
-                       else manifest.get('baseline_registers'))
-        stock_fields = driver.default.fields() if driver else None
-        cand_text = ('/'.join(str(v) for v in combo.fields().values()) if combo
-                     else _combo_text(manifest.get('winner'), driver_name))
-        amps = [row.get('run_current') for row in (manifest.get('motor_settings') or {}).values()
-                if isinstance(row, dict) and row.get('run_current') is not None]
-        amps_text = (' / '.join('%g' % float(a) for a in amps) + ' A') if amps else 'not recorded'
-
-        parts.append('<div class="kv-grid">')
-        parts.append('<div class="kv"><span>Selected registers</span><strong><code>%s</code></strong></div>'
-                     % escape(cand_text, quote=True))
-        parts.append('<div class="kv"><span>Prior / Default</span><strong><code>%s</code> / <code>%s</code></strong></div>'
-                     % (escape(_combo_text(orig_fields, driver_name), quote=True),
-                        escape(_combo_text(stock_fields, driver_name), quote=True)))
-        parts.append('<div class="kv"><span>Tuning speed &amp; current</span><strong>%s · %s</strong></div>'
-                     % (escape(speed_text, quote=True), escape(amps_text, quote=True)))
-        if combo is not None and driver is not None:
-            f_khz = tmc.chopper_freq_hz(combo, driver) / 1000.0
-            h_eff = tmc.effective_hysteresis(combo)
-            parts.append('<div class="kv"><span>Est. f_chop / hysteresis</span><strong>%.1f kHz · h_eff %d</strong></div>'
-                         % (f_khz, h_eff))
-        parts.append('</div>')
-
-        selected_vals = comparison.get('selected') if isinstance(comparison.get('selected'), list) else []
-        yours_vals = comparison.get('yours') if isinstance(comparison.get('yours'), list) else []
-        default_vals = comparison.get('defaults') if isinstance(comparison.get('defaults'), list) else []
-        bars = []
-        if default_vals and all(type(v) in (int, float) for v in default_vals):
-            mean_def = sum(default_vals) / len(default_vals)
-            bars.append(('Klipper defaults', mean_def, '%.0f mean' % mean_def, '#7d93a6'))
-        if yours_vals and all(type(v) in (int, float) for v in yours_vals):
-            mean_yours = sum(yours_vals) / len(yours_vals)
-            bars.append(('Your prior regs', mean_yours, '%.0f mean' % mean_yours, '#3b73a2'))
-        if selected_vals and all(type(v) in (int, float) for v in selected_vals):
-            mean_sel = sum(selected_vals) / len(selected_vals)
-            vs_yours = review.vibration(selected_vals, yours_vals) if yours_vals else ''
-            lbl_txt = '%.0f mean' % mean_sel + (' (%s vs yours)' % vs_yours if vs_yours else '')
-            bars.append(('Selected ' + cand_text, mean_sel, lbl_txt, '#087d77'))
-        if len(bars) >= 2:
-            dir_note = ''
-            dirs = comparison.get('directions')
-            if isinstance(dirs, list) and len(dirs) == 2 and all(type(d) in (int, float) for d in dirs):
-                dir_note = ' Mean vs yours: forward %+.1f%%, reverse %+.1f%%.' % (dirs[0], dirs[1])
-            parts.append(_svg_horizontal_bars(
-                bars,
-                caption='Paired 4-round final comparison at %s (lower vibration).%s' % (speed_text, dir_note),
-            ))
-
-        if status != STATUS_STALE and verify_kind in ('unfinished', 'higher', 'inconclusive', 'lower'):
-            if verify_kind == 'lower':
-                parts.append('<div class="note-box"><strong>Verify passed:</strong> %s</div>'
-                             % _esc(verify_note, home))
-            elif verify_kind == 'inconclusive':
-                parts.append('<div class="note-box note-warn"><strong>Verify inconclusive:</strong> %s</div>'
-                             % _esc(verify_note, home))
-            elif verify_kind == 'unfinished':
-                parts.append('<div class="note-box note-warn"><strong>Verify incomplete:</strong> %s</div>'
-                             % _esc(verify_note, home))
-            else:
-                parts.append('<div class="note-box note-warn"><strong>Verify warning:</strong> %s</div>'
-                             % _esc(verify_note, home))
-
-        if status != STATUS_STALE and verif_comps:
-            parts.append(_svg_verify_deltas(verif_comps))
-
-        parts.append('<p class="muted">Tuning dataset: <code>%s</code></p>'
-                     % escape(_report_ref(tune_path, name_map), quote=True))
-
-    if scan_entry is not None:
-        scan_path, _ = scan_entry
-        try:
-            curve = find_speed.build_curve(dataset.Dataset(scan_path))
-        except (SystemExit, OSError, ValueError, KeyError, TypeError):
-            curve = []
-        if len(curve) >= 2:
-            smoothed = peaks.smooth([m for _, m in curve])
-            peak_idx = peaks.find_peaks(smoothed)
-            peak_speeds = [curve[i][0] for i in peak_idx]
-            primary = None
-            if manifest and isinstance(manifest.get('speeds'), list) and len(manifest['speeds']) == 1:
-                primary = manifest['speeds'][0]
-            elif peak_idx:
-                primary = peaks.recommend(curve, peak_idx)
-            parts.append(_svg_speed_curve(
-                curve,
-                peak_speeds=peak_speeds,
-                primary_speed=primary,
-                caption='Speed scan on Klipper defaults (%s). Red dots mark peaks; dark ring marks tuning speed.'
-                % ('peaks: ' + ', '.join('%d mm/s' % s for s in peak_speeds) if peak_speeds else 'no interior peak'),
-            ))
-        parts.append('<p class="muted">Speed scan report: <code>%s</code></p>'
-                     % escape(_report_ref(scan_path, name_map), quote=True))
-
-    parts.append('</section>')
-    return ''.join(parts)
-
-
 def _classify_extruder(ext_state: dict, ext_mtime: float,
                        settings: 'dict | None', settings_source: str,
                        since_e: float, restore_corrupt: bool,
@@ -1954,155 +1824,6 @@ def _render_extruder_section(home: Path, settings: 'dict | None', settings_sourc
                 bars,
                 caption='Paired extruder comparison at %s filament speed (lower vibration).' % speed_txt,
             ))
-    parts.append('</section>')
-    return ''.join(parts)
-
-
-def _render_generic_carriage_section(
-        group_key: str,
-        tune_entry: 'tuple[Path, dict] | None',
-        scan_entry: 'tuple[Path, dict] | None',
-        settings: 'dict | None',
-        settings_source: str,
-        since: float,
-        restore_corrupt: bool,
-        active_tune_review: bool,
-        rev_record: dict,
-        verif_record: dict,
-        home: Path,
-        name_map: 'dict[Path, tuple[str, bool]]') -> str:
-    if tune_entry is None and scan_entry is None:
-        return ''
-    ref_man = tune_entry[1] if tune_entry is not None else scan_entry[1]
-    carriage = str(ref_man.get('carriage') or group_key.partition(':')[2] or group_key)
-    steppers = dataset.measured_steppers(ref_man) if isinstance(ref_man, dict) else []
-    stepper_label = ', '.join(steppers) if steppers else group_key
-    slug = re.sub(r'[^a-z0-9_-]+', '-', group_key.lower()).strip('-') or 'carriage'
-
-    verify_kind, verify_note, verif_comps = '', '', []
-    if tune_entry is not None:
-        tune_path, manifest = tune_entry
-        status, reason, combo, verify_kind, verify_note, verif_comps = _classify_tune_run(
-            home, tune_path, manifest, settings, settings_source, since,
-            restore_corrupt, active_tune_review, rev_record, verif_record, name_map
-        )
-    else:
-        tune_path, manifest, combo = None, None, None
-        scan_path, _ = scan_entry
-        if restore_corrupt or _dataset_mtime(scan_path) < since:
-            status = STATUS_STALE
-            reason = 'Speed scan predates the latest CHOPPER_RESTORE rollback.'
-        else:
-            status = STATUS_MEASURED
-            reason = 'Resonance speed scan recorded; CHOPPER_TUNE register search has not run yet.'
-
-    parts = [
-        '<section data-block="tune-%s">' % escape(slug, quote=True),
-        '<div class="sec-head"><h2>Carriage Chopper Tuning — %s (%s · %s)</h2>%s</div>'
-        % (_esc(carriage, home), _esc(group_key, home), _esc(stepper_label, home), _badge(status)),
-        '<p class="muted">%s</p>' % _esc(reason, home),
-    ]
-    if tune_path is not None and manifest is not None:
-        driver_name = str(manifest.get('driver') or '')
-        driver = tmc.DRIVERS.get(driver_name)
-        speeds = manifest.get('speeds') or []
-        speed_text = (', '.join(str(s) for s in speeds) + ' mm/s') if speeds else '—'
-        comparison = (manifest.get('tune_comparison')
-                      if isinstance(manifest.get('tune_comparison'), dict) else {})
-        orig_fields = (comparison.get('current') if isinstance(comparison.get('current'), dict)
-                       else manifest.get('baseline_registers'))
-        stock_fields = driver.default.fields() if driver else None
-        cand_text = ('/'.join(str(v) for v in combo.fields().values()) if combo
-                     else _combo_text(manifest.get('winner'), driver_name))
-        amps = [row.get('run_current') for row in (manifest.get('motor_settings') or {}).values()
-                if isinstance(row, dict) and row.get('run_current') is not None]
-        amps_text = (' / '.join('%g' % float(a) for a in amps) + ' A') if amps else 'not recorded'
-
-        parts.append('<div class="kv-grid">')
-        parts.append('<div class="kv"><span>Selected registers</span><strong><code>%s</code></strong></div>'
-                     % escape(cand_text, quote=True))
-        parts.append('<div class="kv"><span>Prior / Default</span><strong><code>%s</code> / <code>%s</code></strong></div>'
-                     % (escape(_combo_text(orig_fields, driver_name), quote=True),
-                        escape(_combo_text(stock_fields, driver_name), quote=True)))
-        parts.append('<div class="kv"><span>Tuning speed &amp; current</span><strong>%s · %s</strong></div>'
-                     % (escape(speed_text, quote=True), escape(amps_text, quote=True)))
-        if combo is not None and driver is not None:
-            f_khz = tmc.chopper_freq_hz(combo, driver) / 1000.0
-            h_eff = tmc.effective_hysteresis(combo)
-            parts.append('<div class="kv"><span>Est. f_chop / hysteresis</span><strong>%.1f kHz · h_eff %d</strong></div>'
-                         % (f_khz, h_eff))
-        parts.append('</div>')
-
-        selected_vals = comparison.get('selected') if isinstance(comparison.get('selected'), list) else []
-        yours_vals = comparison.get('yours') if isinstance(comparison.get('yours'), list) else []
-        default_vals = comparison.get('defaults') if isinstance(comparison.get('defaults'), list) else []
-        bars = []
-        if default_vals and all(type(v) in (int, float) for v in default_vals):
-            mean_def = sum(default_vals) / len(default_vals)
-            bars.append(('Klipper defaults', mean_def, '%.0f mean' % mean_def, '#7d93a6'))
-        if yours_vals and all(type(v) in (int, float) for v in yours_vals):
-            mean_yours = sum(yours_vals) / len(yours_vals)
-            bars.append(('Your prior regs', mean_yours, '%.0f mean' % mean_yours, '#3b73a2'))
-        if selected_vals and all(type(v) in (int, float) for v in selected_vals):
-            mean_sel = sum(selected_vals) / len(selected_vals)
-            vs_yours = review.vibration(selected_vals, yours_vals) if yours_vals else ''
-            lbl_txt = '%.0f mean' % mean_sel + (' (%s vs yours)' % vs_yours if vs_yours else '')
-            bars.append(('Selected ' + cand_text, mean_sel, lbl_txt, '#087d77'))
-        if len(bars) >= 2:
-            dir_note = ''
-            dirs = comparison.get('directions')
-            if isinstance(dirs, list) and len(dirs) == 2 and all(type(d) in (int, float) for d in dirs):
-                dir_note = ' Mean vs yours: forward %+.1f%%, reverse %+.1f%%.' % (dirs[0], dirs[1])
-            parts.append(_svg_horizontal_bars(
-                bars,
-                caption='Paired 4-round final comparison at %s (lower vibration).%s' % (speed_text, dir_note),
-            ))
-
-        if status != STATUS_STALE and verify_kind in ('unfinished', 'higher', 'inconclusive', 'lower'):
-            if verify_kind == 'lower':
-                parts.append('<div class="note-box"><strong>Verify passed:</strong> %s</div>'
-                             % _esc(verify_note, home))
-            elif verify_kind == 'inconclusive':
-                parts.append('<div class="note-box note-warn"><strong>Verify inconclusive:</strong> %s</div>'
-                             % _esc(verify_note, home))
-            elif verify_kind == 'unfinished':
-                parts.append('<div class="note-box note-warn"><strong>Verify incomplete:</strong> %s</div>'
-                             % _esc(verify_note, home))
-            else:
-                parts.append('<div class="note-box note-warn"><strong>Verify warning:</strong> %s</div>'
-                             % _esc(verify_note, home))
-
-        if status != STATUS_STALE and verif_comps:
-            parts.append(_svg_verify_deltas(verif_comps))
-
-        parts.append('<p class="muted">Tuning dataset: <code>%s</code></p>'
-                     % escape(_report_ref(tune_path, name_map), quote=True))
-
-    if scan_entry is not None:
-        scan_path, _ = scan_entry
-        try:
-            curve = find_speed.build_curve(dataset.Dataset(scan_path))
-        except (SystemExit, OSError, ValueError, KeyError, TypeError):
-            curve = []
-        if len(curve) >= 2:
-            smoothed = peaks.smooth([m for _, m in curve])
-            peak_idx = peaks.find_peaks(smoothed)
-            peak_speeds = [curve[i][0] for i in peak_idx]
-            primary = None
-            if manifest and isinstance(manifest.get('speeds'), list) and len(manifest['speeds']) == 1:
-                primary = manifest['speeds'][0]
-            elif peak_idx:
-                primary = peaks.recommend(curve, peak_idx)
-            parts.append(_svg_speed_curve(
-                curve,
-                peak_speeds=peak_speeds,
-                primary_speed=primary,
-                caption='Speed scan on Klipper defaults (%s). Red dots mark peaks; dark ring marks tuning speed.'
-                % ('peaks: ' + ', '.join('%d mm/s' % s for s in peak_speeds) if peak_speeds else 'no interior peak'),
-            ))
-        parts.append('<p class="muted">Speed scan report: <code>%s</code></p>'
-                     % escape(_report_ref(scan_path, name_map), quote=True))
-
     parts.append('</section>')
     return ''.join(parts)
 
@@ -2371,155 +2092,6 @@ def _render_current_section(home: Path, settings: 'dict | None', settings_source
     return ''.join(parts)
 
 
-def _render_generic_carriage_section(
-        group_key: str,
-        tune_entry: 'tuple[Path, dict] | None',
-        scan_entry: 'tuple[Path, dict] | None',
-        settings: 'dict | None',
-        settings_source: str,
-        since: float,
-        restore_corrupt: bool,
-        active_tune_review: bool,
-        rev_record: dict,
-        verif_record: dict,
-        home: Path,
-        name_map: 'dict[Path, tuple[str, bool]]') -> str:
-    if tune_entry is None and scan_entry is None:
-        return ''
-    ref_man = tune_entry[1] if tune_entry is not None else scan_entry[1]
-    carriage = str(ref_man.get('carriage') or group_key.partition(':')[2] or group_key)
-    steppers = dataset.measured_steppers(ref_man) if isinstance(ref_man, dict) else []
-    stepper_label = ', '.join(steppers) if steppers else group_key
-    slug = re.sub(r'[^a-z0-9_-]+', '-', group_key.lower()).strip('-') or 'carriage'
-
-    verify_kind, verify_note, verif_comps = '', '', []
-    if tune_entry is not None:
-        tune_path, manifest = tune_entry
-        status, reason, combo, verify_kind, verify_note, verif_comps = _classify_tune_run(
-            home, tune_path, manifest, settings, settings_source, since,
-            restore_corrupt, active_tune_review, rev_record, verif_record, name_map
-        )
-    else:
-        tune_path, manifest, combo = None, None, None
-        scan_path, _ = scan_entry
-        if restore_corrupt or _dataset_mtime(scan_path) < since:
-            status = STATUS_STALE
-            reason = 'Speed scan predates the latest CHOPPER_RESTORE rollback.'
-        else:
-            status = STATUS_MEASURED
-            reason = 'Resonance speed scan recorded; CHOPPER_TUNE register search has not run yet.'
-
-    parts = [
-        '<section data-block="tune-%s">' % escape(slug, quote=True),
-        '<div class="sec-head"><h2>Carriage Chopper Tuning — %s (%s · %s)</h2>%s</div>'
-        % (_esc(carriage, home), _esc(group_key, home), _esc(stepper_label, home), _badge(status)),
-        '<p class="muted">%s</p>' % _esc(reason, home),
-    ]
-    if tune_path is not None and manifest is not None:
-        driver_name = str(manifest.get('driver') or '')
-        driver = tmc.DRIVERS.get(driver_name)
-        speeds = manifest.get('speeds') or []
-        speed_text = (', '.join(str(s) for s in speeds) + ' mm/s') if speeds else '—'
-        comparison = (manifest.get('tune_comparison')
-                      if isinstance(manifest.get('tune_comparison'), dict) else {})
-        orig_fields = (comparison.get('current') if isinstance(comparison.get('current'), dict)
-                       else manifest.get('baseline_registers'))
-        stock_fields = driver.default.fields() if driver else None
-        cand_text = ('/'.join(str(v) for v in combo.fields().values()) if combo
-                     else _combo_text(manifest.get('winner'), driver_name))
-        amps = [row.get('run_current') for row in (manifest.get('motor_settings') or {}).values()
-                if isinstance(row, dict) and row.get('run_current') is not None]
-        amps_text = (' / '.join('%g' % float(a) for a in amps) + ' A') if amps else 'not recorded'
-
-        parts.append('<div class="kv-grid">')
-        parts.append('<div class="kv"><span>Selected registers</span><strong><code>%s</code></strong></div>'
-                     % escape(cand_text, quote=True))
-        parts.append('<div class="kv"><span>Prior / Default</span><strong><code>%s</code> / <code>%s</code></strong></div>'
-                     % (escape(_combo_text(orig_fields, driver_name), quote=True),
-                        escape(_combo_text(stock_fields, driver_name), quote=True)))
-        parts.append('<div class="kv"><span>Tuning speed &amp; current</span><strong>%s · %s</strong></div>'
-                     % (escape(speed_text, quote=True), escape(amps_text, quote=True)))
-        if combo is not None and driver is not None:
-            f_khz = tmc.chopper_freq_hz(combo, driver) / 1000.0
-            h_eff = tmc.effective_hysteresis(combo)
-            parts.append('<div class="kv"><span>Est. f_chop / hysteresis</span><strong>%.1f kHz · h_eff %d</strong></div>'
-                         % (f_khz, h_eff))
-        parts.append('</div>')
-
-        selected_vals = comparison.get('selected') if isinstance(comparison.get('selected'), list) else []
-        yours_vals = comparison.get('yours') if isinstance(comparison.get('yours'), list) else []
-        default_vals = comparison.get('defaults') if isinstance(comparison.get('defaults'), list) else []
-        bars = []
-        if default_vals and all(type(v) in (int, float) for v in default_vals):
-            mean_def = sum(default_vals) / len(default_vals)
-            bars.append(('Klipper defaults', mean_def, '%.0f mean' % mean_def, '#7d93a6'))
-        if yours_vals and all(type(v) in (int, float) for v in yours_vals):
-            mean_yours = sum(yours_vals) / len(yours_vals)
-            bars.append(('Your prior regs', mean_yours, '%.0f mean' % mean_yours, '#3b73a2'))
-        if selected_vals and all(type(v) in (int, float) for v in selected_vals):
-            mean_sel = sum(selected_vals) / len(selected_vals)
-            vs_yours = review.vibration(selected_vals, yours_vals) if yours_vals else ''
-            lbl_txt = '%.0f mean' % mean_sel + (' (%s vs yours)' % vs_yours if vs_yours else '')
-            bars.append(('Selected ' + cand_text, mean_sel, lbl_txt, '#087d77'))
-        if len(bars) >= 2:
-            dir_note = ''
-            dirs = comparison.get('directions')
-            if isinstance(dirs, list) and len(dirs) == 2 and all(type(d) in (int, float) for d in dirs):
-                dir_note = ' Mean vs yours: forward %+.1f%%, reverse %+.1f%%.' % (dirs[0], dirs[1])
-            parts.append(_svg_horizontal_bars(
-                bars,
-                caption='Paired 4-round final comparison at %s (lower vibration).%s' % (speed_text, dir_note),
-            ))
-
-        if status != STATUS_STALE and verify_kind in ('unfinished', 'higher', 'inconclusive', 'lower'):
-            if verify_kind == 'lower':
-                parts.append('<div class="note-box"><strong>Verify passed:</strong> %s</div>'
-                             % _esc(verify_note, home))
-            elif verify_kind == 'inconclusive':
-                parts.append('<div class="note-box note-warn"><strong>Verify inconclusive:</strong> %s</div>'
-                             % _esc(verify_note, home))
-            elif verify_kind == 'unfinished':
-                parts.append('<div class="note-box note-warn"><strong>Verify incomplete:</strong> %s</div>'
-                             % _esc(verify_note, home))
-            else:
-                parts.append('<div class="note-box note-warn"><strong>Verify warning:</strong> %s</div>'
-                             % _esc(verify_note, home))
-
-        if status != STATUS_STALE and verif_comps:
-            parts.append(_svg_verify_deltas(verif_comps))
-
-        parts.append('<p class="muted">Tuning dataset: <code>%s</code></p>'
-                     % escape(_report_ref(tune_path, name_map), quote=True))
-
-    if scan_entry is not None:
-        scan_path, _ = scan_entry
-        try:
-            curve = find_speed.build_curve(dataset.Dataset(scan_path))
-        except (SystemExit, OSError, ValueError, KeyError, TypeError):
-            curve = []
-        if len(curve) >= 2:
-            smoothed = peaks.smooth([m for _, m in curve])
-            peak_idx = peaks.find_peaks(smoothed)
-            peak_speeds = [curve[i][0] for i in peak_idx]
-            primary = None
-            if manifest and isinstance(manifest.get('speeds'), list) and len(manifest['speeds']) == 1:
-                primary = manifest['speeds'][0]
-            elif peak_idx:
-                primary = peaks.recommend(curve, peak_idx)
-            parts.append(_svg_speed_curve(
-                curve,
-                peak_speeds=peak_speeds,
-                primary_speed=primary,
-                caption='Speed scan on Klipper defaults (%s). Red dots mark peaks; dark ring marks tuning speed.'
-                % ('peaks: ' + ', '.join('%d mm/s' % s for s in peak_speeds) if peak_speeds else 'no interior peak'),
-            ))
-        parts.append('<p class="muted">Speed scan report: <code>%s</code></p>'
-                     % escape(_report_ref(scan_path, name_map), quote=True))
-
-    parts.append('</section>')
-    return ''.join(parts)
-
-
 def _valid_ceiling_label(val) -> bool:
     if not isinstance(val, str):
         return False
@@ -2758,155 +2330,6 @@ def _render_repeatability_section(home: Path) -> str:
             for line in clean_lines[:6]:
                 parts.append('<li>%s</li>' % _esc(line, home))
             parts.append('</ul>')
-    parts.append('</section>')
-    return ''.join(parts)
-
-
-def _render_generic_carriage_section(
-        group_key: str,
-        tune_entry: 'tuple[Path, dict] | None',
-        scan_entry: 'tuple[Path, dict] | None',
-        settings: 'dict | None',
-        settings_source: str,
-        since: float,
-        restore_corrupt: bool,
-        active_tune_review: bool,
-        rev_record: dict,
-        verif_record: dict,
-        home: Path,
-        name_map: 'dict[Path, tuple[str, bool]]') -> str:
-    if tune_entry is None and scan_entry is None:
-        return ''
-    ref_man = tune_entry[1] if tune_entry is not None else scan_entry[1]
-    carriage = str(ref_man.get('carriage') or group_key.partition(':')[2] or group_key)
-    steppers = dataset.measured_steppers(ref_man) if isinstance(ref_man, dict) else []
-    stepper_label = ', '.join(steppers) if steppers else group_key
-    slug = re.sub(r'[^a-z0-9_-]+', '-', group_key.lower()).strip('-') or 'carriage'
-
-    verify_kind, verify_note, verif_comps = '', '', []
-    if tune_entry is not None:
-        tune_path, manifest = tune_entry
-        status, reason, combo, verify_kind, verify_note, verif_comps = _classify_tune_run(
-            home, tune_path, manifest, settings, settings_source, since,
-            restore_corrupt, active_tune_review, rev_record, verif_record, name_map
-        )
-    else:
-        tune_path, manifest, combo = None, None, None
-        scan_path, _ = scan_entry
-        if restore_corrupt or _dataset_mtime(scan_path) < since:
-            status = STATUS_STALE
-            reason = 'Speed scan predates the latest CHOPPER_RESTORE rollback.'
-        else:
-            status = STATUS_MEASURED
-            reason = 'Resonance speed scan recorded; CHOPPER_TUNE register search has not run yet.'
-
-    parts = [
-        '<section data-block="tune-%s">' % escape(slug, quote=True),
-        '<div class="sec-head"><h2>Carriage Chopper Tuning — %s (%s · %s)</h2>%s</div>'
-        % (_esc(carriage, home), _esc(group_key, home), _esc(stepper_label, home), _badge(status)),
-        '<p class="muted">%s</p>' % _esc(reason, home),
-    ]
-    if tune_path is not None and manifest is not None:
-        driver_name = str(manifest.get('driver') or '')
-        driver = tmc.DRIVERS.get(driver_name)
-        speeds = manifest.get('speeds') or []
-        speed_text = (', '.join(str(s) for s in speeds) + ' mm/s') if speeds else '—'
-        comparison = (manifest.get('tune_comparison')
-                      if isinstance(manifest.get('tune_comparison'), dict) else {})
-        orig_fields = (comparison.get('current') if isinstance(comparison.get('current'), dict)
-                       else manifest.get('baseline_registers'))
-        stock_fields = driver.default.fields() if driver else None
-        cand_text = ('/'.join(str(v) for v in combo.fields().values()) if combo
-                     else _combo_text(manifest.get('winner'), driver_name))
-        amps = [row.get('run_current') for row in (manifest.get('motor_settings') or {}).values()
-                if isinstance(row, dict) and row.get('run_current') is not None]
-        amps_text = (' / '.join('%g' % float(a) for a in amps) + ' A') if amps else 'not recorded'
-
-        parts.append('<div class="kv-grid">')
-        parts.append('<div class="kv"><span>Selected registers</span><strong><code>%s</code></strong></div>'
-                     % escape(cand_text, quote=True))
-        parts.append('<div class="kv"><span>Prior / Default</span><strong><code>%s</code> / <code>%s</code></strong></div>'
-                     % (escape(_combo_text(orig_fields, driver_name), quote=True),
-                        escape(_combo_text(stock_fields, driver_name), quote=True)))
-        parts.append('<div class="kv"><span>Tuning speed &amp; current</span><strong>%s · %s</strong></div>'
-                     % (escape(speed_text, quote=True), escape(amps_text, quote=True)))
-        if combo is not None and driver is not None:
-            f_khz = tmc.chopper_freq_hz(combo, driver) / 1000.0
-            h_eff = tmc.effective_hysteresis(combo)
-            parts.append('<div class="kv"><span>Est. f_chop / hysteresis</span><strong>%.1f kHz · h_eff %d</strong></div>'
-                         % (f_khz, h_eff))
-        parts.append('</div>')
-
-        selected_vals = comparison.get('selected') if isinstance(comparison.get('selected'), list) else []
-        yours_vals = comparison.get('yours') if isinstance(comparison.get('yours'), list) else []
-        default_vals = comparison.get('defaults') if isinstance(comparison.get('defaults'), list) else []
-        bars = []
-        if default_vals and all(type(v) in (int, float) for v in default_vals):
-            mean_def = sum(default_vals) / len(default_vals)
-            bars.append(('Klipper defaults', mean_def, '%.0f mean' % mean_def, '#7d93a6'))
-        if yours_vals and all(type(v) in (int, float) for v in yours_vals):
-            mean_yours = sum(yours_vals) / len(yours_vals)
-            bars.append(('Your prior regs', mean_yours, '%.0f mean' % mean_yours, '#3b73a2'))
-        if selected_vals and all(type(v) in (int, float) for v in selected_vals):
-            mean_sel = sum(selected_vals) / len(selected_vals)
-            vs_yours = review.vibration(selected_vals, yours_vals) if yours_vals else ''
-            lbl_txt = '%.0f mean' % mean_sel + (' (%s vs yours)' % vs_yours if vs_yours else '')
-            bars.append(('Selected ' + cand_text, mean_sel, lbl_txt, '#087d77'))
-        if len(bars) >= 2:
-            dir_note = ''
-            dirs = comparison.get('directions')
-            if isinstance(dirs, list) and len(dirs) == 2 and all(type(d) in (int, float) for d in dirs):
-                dir_note = ' Mean vs yours: forward %+.1f%%, reverse %+.1f%%.' % (dirs[0], dirs[1])
-            parts.append(_svg_horizontal_bars(
-                bars,
-                caption='Paired 4-round final comparison at %s (lower vibration).%s' % (speed_text, dir_note),
-            ))
-
-        if status != STATUS_STALE and verify_kind in ('unfinished', 'higher', 'inconclusive', 'lower'):
-            if verify_kind == 'lower':
-                parts.append('<div class="note-box"><strong>Verify passed:</strong> %s</div>'
-                             % _esc(verify_note, home))
-            elif verify_kind == 'inconclusive':
-                parts.append('<div class="note-box note-warn"><strong>Verify inconclusive:</strong> %s</div>'
-                             % _esc(verify_note, home))
-            elif verify_kind == 'unfinished':
-                parts.append('<div class="note-box note-warn"><strong>Verify incomplete:</strong> %s</div>'
-                             % _esc(verify_note, home))
-            else:
-                parts.append('<div class="note-box note-warn"><strong>Verify warning:</strong> %s</div>'
-                             % _esc(verify_note, home))
-
-        if status != STATUS_STALE and verif_comps:
-            parts.append(_svg_verify_deltas(verif_comps))
-
-        parts.append('<p class="muted">Tuning dataset: <code>%s</code></p>'
-                     % escape(_report_ref(tune_path, name_map), quote=True))
-
-    if scan_entry is not None:
-        scan_path, _ = scan_entry
-        try:
-            curve = find_speed.build_curve(dataset.Dataset(scan_path))
-        except (SystemExit, OSError, ValueError, KeyError, TypeError):
-            curve = []
-        if len(curve) >= 2:
-            smoothed = peaks.smooth([m for _, m in curve])
-            peak_idx = peaks.find_peaks(smoothed)
-            peak_speeds = [curve[i][0] for i in peak_idx]
-            primary = None
-            if manifest and isinstance(manifest.get('speeds'), list) and len(manifest['speeds']) == 1:
-                primary = manifest['speeds'][0]
-            elif peak_idx:
-                primary = peaks.recommend(curve, peak_idx)
-            parts.append(_svg_speed_curve(
-                curve,
-                peak_speeds=peak_speeds,
-                primary_speed=primary,
-                caption='Speed scan on Klipper defaults (%s). Red dots mark peaks; dark ring marks tuning speed.'
-                % ('peaks: ' + ', '.join('%d mm/s' % s for s in peak_speeds) if peak_speeds else 'no interior peak'),
-            ))
-        parts.append('<p class="muted">Speed scan report: <code>%s</code></p>'
-                     % escape(_report_ref(scan_path, name_map), quote=True))
-
     parts.append('</section>')
     return ''.join(parts)
 

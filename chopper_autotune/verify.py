@@ -193,6 +193,23 @@ def _pending_generic(hw, settings):
     )
     if mismatch:
         raise SystemExit('Motor or carriage topology changed since Tune (%s).' % mismatch)
+    try:
+        mk_probe = analyze.Moonraker('http://127.0.0.1:7125')
+        disk_listing = mk_probe.list_config_files() if hasattr(mk_probe, 'list_config_files') else []
+    except (analyze.MoonrakerError, OSError, TypeError):
+        mk_probe, disk_listing = None, []
+    if mk_probe is not None and 'printer.cfg' in disk_listing:
+        disk_raw_cfg, disk_settings = analyze.restart_config_and_settings(mk_probe)
+        disk_mismatch, _, _ = groups.generic_manifest_topology_mismatch(
+            run, disk_settings, disk_raw_cfg
+        )
+        if not disk_mismatch:
+            disk_mismatch = analyze._generic_live_vs_disk_mismatch(
+                run, settings, raw_cfg, disk_settings, disk_raw_cfg
+            )
+        if disk_mismatch:
+            raise SystemExit('On-disk config changed since Tune (%s).' % disk_mismatch)
+        review.check_config(run, disk_settings, raw_config=disk_raw_cfg)
     expected_setup = {
         drive.stepper: _stepper_setup(settings, drive.stepper, drive.driver.name, drive.tmc_section)
         for drive in hw.rail
@@ -290,7 +307,9 @@ def _plan(hw, settings, args):
     if getattr(hw, 'carriage', ''):
         from . import groups, rail
         motion = rail.GenericCarriageMove(
-            hw.kl, hw, SimpleNamespace(csv=False, dry_run=bool(args.dry_run))
+            hw.kl,
+            hw,
+            SimpleNamespace(csv=False, dry_run=bool(args.dry_run), preserve_review=True),
         )
         try:
             rail.refuse_cut(motion.caps, max(speeds), 'carriage ' + hw.carriage)
@@ -555,14 +574,21 @@ def _measure_generic(hw, plan, motion, original, candidate, screen):
                            measure_time=plan['measure_time'])
     records = []
     accel = plan['accel']
-    _check_setup(hw, plan)
-    _check_driver(hw, plan, original, None, before=True)
-    # Append full DUMP_TMC driver/setup readback to motion.restores so a failed readback
-    # blocks closing G28 and releases the gantry cleanly.
-    motion.restores.append(lambda: (_check_driver(hw, plan, original, None), _check_setup(hw, plan)))
     hold = collect._SigtermHold()
     restored = False
     try:
+        # Append full DUMP_TMC driver/setup readback inside try/finally so any failure
+        # after motion.prepare() restores modal G91/limits/mesh, skips closing G28 on
+        # unconfirmed drivers, and releases X/Y cleanly.
+        motion.restores.append(lambda: (
+            _check_driver(
+                hw, plan, original, None,
+                before=not any(getattr(d, 'settled', False) for d in hw.rail),
+            ),
+            _check_setup(hw, plan),
+        ))
+        _check_setup(hw, plan)
+        _check_driver(hw, plan, original, None, before=True)
         collect.measure_baseline(hw, records, args, set(), *motion.standstill)
         if hasattr(kl, 'is_printing'):
             collect.refuse_if_printing(kl)
@@ -673,9 +699,22 @@ def run_verify(args):
             _check_driver(hw, plan, original, None, before=True)
             kl.subscribe_accel(hw.accel_chip)
             collect.refuse_if_printing(kl)
-            previous = verify_save.begin(plan, args.review)
-            report.unlink(missing_ok=True)
-            motion.prepare()
+            motion.preflight()
+            entered_prepare = False
+            try:
+                collect.refuse_if_printing(kl)
+                previous = verify_save.begin(plan, args.review)
+                report.unlink(missing_ok=True)
+                entered_prepare = True
+                motion.prepare()
+            except collect.PrinterBusy:
+                if not entered_prepare:
+                    raise
+                raise
+            except BaseException:
+                if not entered_prepare:
+                    collect.run_restore(motion.undo_preflight, preserve_review=True)
+                raise
             records = _measure_generic(hw, plan, motion, original, candidate, screen)
         else:
             _preflight(hw, plan, original, motion)

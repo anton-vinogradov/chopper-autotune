@@ -391,10 +391,12 @@ def consume_record(record: dict, stale: str, file: Path | None = None):
 
 
 def confirm(token: str | None, motors: str, items: list, *,
-            file: Path | None = None) -> ReviewedSave:
+            file: Path | None = None,
+            expected_lines: 'list[str] | None' = None) -> ReviewedSave:
     """Never re-rank, switch runs or save a subset after the owner confirmed a result."""
     from .collect import run_motors
     runs = [manifest for manifest, _ in items]
+    combos = [combo.fields() for _, combo in items]
     if any(not compared(run) or combo.fields() != run['winner'] for run, combo in items):
         raise SystemExit(STALE)
     if token is None:
@@ -406,6 +408,8 @@ def confirm(token: str | None, motors: str, items: list, *,
     confirmed = token == warning_id(record)
     if (not confirmed and token != record.get('id')
             or motors != record.get('motors') or motors != run_motors(runs)
+            or ('winners' in record and record.get('winners') != combos)
+            or (expected_lines is not None and record.get('lines') != expected_lines)
             or record.get('id') != review_id(record.get('lines'), runs)):
         raise SystemExit(STALE)
     return ReviewedSave(

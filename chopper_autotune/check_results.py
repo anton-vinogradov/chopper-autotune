@@ -428,7 +428,7 @@ def _recorded(manifest, driver):
                 if driver.name == '2240':
                     slope = values.get('slope_control')
                     motor['slope_control'] = slope if tmc.valid_slope_control(slope) else UNKNOWN
-                pub_name = 'generic_%s_stepper_%d' % (manifest['axis'], idx)
+                pub_name = 'run_stepper_%d' % idx
                 data['motor_settings'][pub_name] = motor
         else:
             pattern = r'stepper_%s(?:[1-9][0-9]?)?' % manifest['axis']
