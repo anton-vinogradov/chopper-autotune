@@ -413,3 +413,40 @@ def test_uninstall_removes_guard_via_linked_klippy_when_both_firmwares_exist(hom
     run(home, 'uninstall')
     assert not guard_mod.exists()
     assert not guard_cfg.exists()
+
+
+def test_install_skips_enabling_guard_cfg_when_user_defines_chopper_guard_macro(home, monkeypatch):
+    monkeypatch.setattr(setup, 'REPO', home / 'source')
+    cfg = home / 'printer_data/config'
+    guard_cfg = cfg / 'chopper-autotune/chopper_autotune_guard.cfg'
+    (cfg / 'printer.cfg').write_text(
+        '[printer]\nkinematics: corexy\n\n[gcode_macro CHOPPER_GUARD_MOVE]\ngcode:\n    M118 user\n'
+    )
+
+    assert setup.setup('install') is False
+    assert not guard_cfg.exists()
+
+
+def test_uninstall_keeps_guard_when_explicitly_included_or_section_declared_by_user(home, monkeypatch):
+    monkeypatch.setattr(setup, 'REPO', home / 'source')
+    cfg = home / 'printer_data/config'
+    guard_mod = home / 'kalico/klippy/extras/chopper_autotune_guard.py'
+    guard_cfg = cfg / 'chopper-autotune/chopper_autotune_guard.cfg'
+
+    # Case 1: user explicitly included chopper-autotune/chopper_autotune_guard.cfg in printer.cfg.
+    assert setup.setup('install') is True
+    (cfg / 'printer.cfg').write_text(
+        (cfg / 'printer.cfg').read_text()
+        + '\n[include chopper-autotune/chopper_autotune_guard.cfg]\n'
+    )
+    assert setup.setup('uninstall') is False
+    assert guard_cfg.is_file()
+    assert guard_mod.is_file()
+
+    # Clean up explicit include, re-install, then Case 2: user declared [chopper_autotune_guard]
+    # directly in printer.cfg without referencing guard.cfg.
+    (cfg / 'printer.cfg').write_text('[printer]\nkinematics: corexy\n[chopper_autotune_guard]\n')
+    assert setup.setup('install') is True
+    assert setup.setup('uninstall') is False
+    assert not guard_cfg.exists()
+    assert guard_mod.is_file()

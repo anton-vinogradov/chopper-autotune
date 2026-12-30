@@ -590,3 +590,59 @@ def test_concurrent_edit_or_print_during_local_record_restore_stops_before_first
 
     assert not current_then_tune.uploads and not current_then_tune.deletes
     assert 'RESTART' not in current_then_tune.scripts
+
+
+def test_upgrade_adding_stock_guard_cfg_preserves_open_two_save_journal_for_current_and_all(
+        monkeypatch):
+    with open(CFG, encoding='utf-8') as f:
+        new_macros = f.read()
+    old_macros = new_macros.replace('[include chopper-autotune/chopper_autotune_guard.cf?]\n', '')
+    assert old_macros != new_macros
+
+    base_printer = '[include chopper_autotune.cfg]\n' + BEFORE_SAVE
+    mk = FakeMoonraker({
+        'printer.cfg': base_printer,
+        'extra.cfg': EXTRA_CFG,
+        'chopper_autotune.cfg': old_macros,
+    })
+    monkeypatch.setattr(analyze, 'Moonraker', lambda url: mk)
+    monkeypatch.setenv('CHOPPER_SYNC', '1')
+
+    # Pre-upgrade open series with two saves: CURRENT followed by TUNE.
+    run_save_currents(mk, [('2209', 'stepper_x', 0.8), ('2209', 'stepper_y', 0.8)])
+    run_save(mk, [(X, A), (Y, B)])
+    saved_record = json.loads(mk.files['chopper-autotune/last-save.json'])
+    assert 'chopper-autotune/chopper_autotune_guard.cfg' not in saved_record['layout']
+    assert 'chopper-autotune/chopper_autotune_guard.cfg' not in saved_record['history'][0]['layout']
+
+    # Simulate git pull + install.sh adding narrow wildcard include and stock guard.cfg.
+    mk.files['chopper_autotune.cfg'] = new_macros
+    mk.files['chopper-autotune/chopper_autotune_guard.cfg'] = '[chopper_autotune_guard]\n'
+    mk.scripts.clear()
+    mk.uploads.clear()
+
+    # Checking other files is NOT weakened: an added user file or modified guard.cfg still blocks!
+    mk.files['printer.cfg'] = '[include user_added.cfg]\n' + mk.files['printer.cfg']
+    mk.files['user_added.cfg'] = '# empty user include\n'
+    with pytest.raises(SystemExit, match='Config files or motor sections changed'):
+        preview_current()
+    del mk.files['user_added.cfg']
+    mk.files['printer.cfg'] = mk.files['printer.cfg'].removeprefix('[include user_added.cfg]\n')
+
+    mk.files['chopper-autotune/chopper_autotune_guard.cfg'] = (
+        '[chopper_autotune_guard]\n[gcode_macro EXTRA]\ngcode:\n    M118 hi\n'
+    )
+    with pytest.raises(SystemExit, match='Config files or motor sections changed'):
+        preview_current()
+    mk.files['chopper-autotune/chopper_autotune_guard.cfg'] = '[chopper_autotune_guard]\n'
+
+    # With stock guard.cfg, both CURRENT=1 and ALL=1 rollbacks succeed cleanly.
+    cur_plan = preview_current()
+    confirm_current(cur_plan)
+    assert read(mk.files['printer.cfg'])['tmc2209 stepper_x']['run_current'] == '1.20'
+    assert read(mk.files['printer.cfg'])['tmc2209 stepper_x']['driver_toff'] == str(A.toff)
+
+    assert cli.main(['restore', 'ALL=1']) == 0
+    all_plan = json.loads((dataset.RESULTS_HOME / 'restore-preview.json').read_text())
+    assert cli.main(['restore', 'ALL=1', 'REVIEW=' + all_plan['id']]) == 0
+    assert read(mk.files['printer.cfg']) == read(base_printer)

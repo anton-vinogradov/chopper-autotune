@@ -7,10 +7,75 @@ import math
 
 GUARD_VERSION = 1
 VALID_AXES = ('x', 'y')
+GUARD_COMMANDS = (
+    'CHOPPER_GUARD_CHECK',
+    'CHOPPER_GUARD_HOME',
+    'CHOPPER_GUARD_MOVE',
+    'CHOPPER_GUARD_CLEAR_XY_HOMING',
+)
+CHECK_ALLOWED_PARAMS = frozenset({
+    'TOKEN',
+    'AXES',
+    'REQUIRE_HOMED',
+    'EXPECTED',
+    'CARRIAGE',
+    'AXIS',
+    'PEER_POS',
+    'PRIMARY_X',
+    'PRIMARY_Y',
+    'PARKED_X',
+    'PARKED_Y',
+})
+HOME_ALLOWED_PARAMS = frozenset({
+    'TOKEN',
+    'AXES',
+    'EXPECTED',
+})
+MOVE_ALLOWED_PARAMS = frozenset({
+    'TOKEN',
+    'EXPECTED',
+    'CARRIAGE',
+    'AXIS',
+    'X',
+    'Y',
+    'F',
+    'BASE_X',
+    'BASE_Y',
+    'SPEED_FACTOR',
+    'WAIT',
+    'PEER_POS',
+    'PRIMARY_X',
+    'PRIMARY_Y',
+    'PARKED_X',
+    'PARKED_Y',
+})
+CLEAR_ALLOWED_PARAMS = frozenset({
+    'TOKEN',
+})
+_SENTINEL = object()
 
 
 def encode_expected_steppers(spec):
     return json.dumps(spec, sort_keys=True, separators=(',', ':')).encode('utf-8').hex()
+
+
+def _is_finite_number(val):
+    if val is None or isinstance(val, bool):
+        return False
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return False
+    return math.isfinite(num)
+
+
+def _json_num(val, non_finite, label):
+    if val is None:
+        return None
+    if _is_finite_number(val):
+        return float(val)
+    non_finite.append(label)
+    return None
 
 
 class ChopperAutotuneGuard:
@@ -19,26 +84,34 @@ class ChopperAutotuneGuard:
         self.gcode = self.printer.lookup_object('gcode')
         self.last_token = None
         self.last_op = None
-        self.gcode.register_command(
-            'CHOPPER_GUARD_CHECK',
-            self.cmd_CHOPPER_GUARD_CHECK,
-            desc='Verify live generic_cartesian stepper coefficients and IDEX state',
+        self._own_handlers = {}
+        registrations = (
+            (
+                'CHOPPER_GUARD_CHECK',
+                self.cmd_CHOPPER_GUARD_CHECK,
+                'Verify live generic_cartesian stepper coefficients and IDEX state',
+            ),
+            (
+                'CHOPPER_GUARD_HOME',
+                self.cmd_CHOPPER_GUARD_HOME,
+                'Verify live generic_cartesian coefficients around G28 homing',
+            ),
+            (
+                'CHOPPER_GUARD_MOVE',
+                self.cmd_CHOPPER_GUARD_MOVE,
+                'Atomically verify generic_cartesian/IDEX safety invariants and execute single-axis move',
+            ),
+            (
+                'CHOPPER_GUARD_CLEAR_XY_HOMING',
+                self.cmd_CHOPPER_GUARD_CLEAR_XY_HOMING,
+                'Clear X and Y homing state while preserving Z homing',
+            ),
         )
-        self.gcode.register_command(
-            'CHOPPER_GUARD_HOME',
-            self.cmd_CHOPPER_GUARD_HOME,
-            desc='Verify live generic_cartesian coefficients around G28 homing',
-        )
-        self.gcode.register_command(
-            'CHOPPER_GUARD_MOVE',
-            self.cmd_CHOPPER_GUARD_MOVE,
-            desc='Atomically verify generic_cartesian/IDEX safety invariants and execute G1',
-        )
-        self.gcode.register_command(
-            'CHOPPER_GUARD_CLEAR_XY_HOMING',
-            self.cmd_CHOPPER_GUARD_CLEAR_XY_HOMING,
-            desc='Clear X and Y homing state while preserving Z homing',
-        )
+        ready_handlers = getattr(self.gcode, 'ready_gcode_handlers', None)
+        for cmd, handler, desc in registrations:
+            self.gcode.register_command(cmd, handler, desc=desc)
+            if isinstance(ready_handlers, dict):
+                self._own_handlers[cmd] = ready_handlers.get(cmd)
 
     def _toolhead_and_kin(self):
         toolhead = self.printer.lookup_object('toolhead', None)
@@ -54,21 +127,86 @@ class ChopperAutotuneGuard:
             and hasattr(kin, 'carriages')
         )
 
+    def _command_integrity(self):
+        hijacked = []
+        ready_map = getattr(self.gcode, 'ready_gcode_handlers', None)
+        active_map = getattr(self.gcode, 'gcode_handlers', None)
+        macro_names = {
+            name.split(None, 1)[1].strip().upper()
+            for name, _obj in self.printer.lookup_objects()
+            if isinstance(name, str) and name.lower().startswith('gcode_macro ')
+            and len(name.split(None, 1)) == 2
+        }
+        for cmd in GUARD_COMMANDS:
+            expected_fn = self._own_handlers.get(cmd)
+            bad = cmd in macro_names
+            if isinstance(ready_map, dict) and expected_fn is not None:
+                if ready_map.get(cmd) is not expected_fn:
+                    bad = True
+            if isinstance(active_map, dict) and active_map and expected_fn is not None:
+                if getattr(self.gcode, 'is_printer_ready', True) and active_map.get(cmd) is not expected_fn:
+                    bad = True
+            if bad:
+                hijacked.append(cmd)
+        return (not hijacked), hijacked
+
+    def _g28_integrity(self):
+        for name, _obj in self.printer.lookup_objects():
+            if not isinstance(name, str):
+                continue
+            low = name.strip().lower()
+            if low in ('homing_override', 'ratos_homing', 'gcode_macro g28'):
+                return False, None, 'G28 is overridden by [%s]' % (name,)
+        homing_obj = self.printer.lookup_object('homing', None)
+        expected_g28 = getattr(homing_obj, 'cmd_G28', None) if homing_obj is not None else None
+        if not callable(expected_g28):
+            return False, None, 'Klipper homing object cmd_G28 is unavailable'
+        ready_map = getattr(self.gcode, 'ready_gcode_handlers', None)
+        if isinstance(ready_map, dict) and ready_map.get('G28') != expected_g28:
+            return False, None, 'G28 handler in ready_gcode_handlers was replaced'
+        active_map = getattr(self.gcode, 'gcode_handlers', None)
+        if (isinstance(active_map, dict) and active_map
+                and getattr(self.gcode, 'is_printer_ready', True)
+                and active_map.get('G28') != expected_g28):
+            return False, None, 'active G28 handler was replaced'
+        return True, expected_g28, ''
+
+    def _require_intact_commands(self, gcmd):
+        ok, hijacked = self._command_integrity()
+        if not ok:
+            raise gcmd.error(
+                'CHOPPER_GUARD command handler intercepted or replaced (%s)'
+                % (', '.join(hijacked),)
+            )
+
     def get_status(self, eventtime=None):
         toolhead, kin = self._toolhead_and_kin()
         is_gc = self._is_generic_cartesian(kin)
+        cmds_ok, hijacked = self._command_integrity()
+        g28_ok, _g28_fn, g28_reason = self._g28_integrity()
+        non_finite = []
         kin_steppers = {}
         kin_limits = []
         dc_info = {}
         kin_ranges = {}
         if is_gc:
             for ks in kin.kin_steppers:
-                kin_steppers[ks.get_name()] = {
+                st_name = ks.get_name()
+                raw_coeffs = ks.get_kin_coeffs()
+                kin_steppers[st_name] = {
                     'short_name': ks.get_name(short=True),
                     'carriages': [c.get_name() for c in ks.get_carriages()],
-                    'coeffs': [float(v) for v in ks.get_kin_coeffs()],
+                    'coeffs': [
+                        _json_num(v, non_finite, '%s.coeffs[%d]' % (st_name, idx))
+                        for idx, v in enumerate(raw_coeffs)
+                    ],
                 }
-            kin_limits = [[float(lo), float(hi)] for lo, hi in getattr(kin, 'limits', ())]
+            for idx, pair in enumerate(getattr(kin, 'limits', ())):
+                lo, hi = pair
+                kin_limits.append([
+                    _json_num(lo, non_finite, 'kin_limits[%d][0]' % (idx,)),
+                    _json_num(hi, non_finite, 'kin_limits[%d][1]' % (idx,)),
+                ])
             dc_mod = getattr(kin, 'dc_module', None)
             if dc_mod is not None and toolhead is not None:
                 pos = toolhead.get_position()
@@ -77,19 +215,33 @@ class ChopperAutotuneGuard:
                         'rail_name': dc.get_name(),
                         'mode': dc.mode,
                         'axis': int(dc.axis),
-                        'scale': float(dc.scale),
-                        'offset': float(dc.offset),
-                        'safe_dist': None if dc.safe_dist is None else float(dc.safe_dist),
+                        'scale': _json_num(dc.scale, non_finite, '%s.scale' % (short_name,)),
+                        'offset': _json_num(dc.offset, non_finite, '%s.offset' % (short_name,)),
+                        'safe_dist': (
+                            None if dc.safe_dist is None
+                            else _json_num(dc.safe_dist, non_finite, '%s.safe_dist' % (short_name,))
+                        ),
                         'has_peer': dc.dual_rail is not None,
-                        'tracked_pos': float(dc.get_axis_position(pos)),
+                        'tracked_pos': _json_num(
+                            dc.get_axis_position(pos), non_finite, '%s.tracked_pos' % (short_name,)
+                        ),
                     }
                 for ax_idx in dc_mod.get_axes():
                     if 0 <= ax_idx < 3:
                         lo, hi = dc_mod.get_kin_range(toolhead, ax_idx)
-                        kin_ranges['xyz'[ax_idx]] = [float(lo), float(hi)]
+                        ax_name = 'xyz'[ax_idx]
+                        kin_ranges[ax_name] = [
+                            _json_num(lo, non_finite, 'kin_ranges.%s[0]' % (ax_name,)),
+                            _json_num(hi, non_finite, 'kin_ranges.%s[1]' % (ax_name,)),
+                        ]
         return {
             'version': GUARD_VERSION,
             'generic_cartesian': is_gc,
+            'commands_intact': cmds_ok,
+            'hijacked_commands': hijacked,
+            'g28_intact': g28_ok,
+            'g28_reason': g28_reason,
+            'non_finite': non_finite,
             'kin_steppers': kin_steppers,
             'kin_limits': kin_limits,
             'dual_carriage': dc_info,
@@ -99,11 +251,37 @@ class ChopperAutotuneGuard:
         }
 
     @staticmethod
+    def _require_allowed_params(gcmd, cmd_name, allowed):
+        unexpected = sorted(set(gcmd.get_command_parameters()) - allowed)
+        if unexpected:
+            raise gcmd.error(
+                '%s forbids extra parameters: %s' % (cmd_name, ', '.join(unexpected))
+            )
+
+    @staticmethod
     def _require_token(gcmd):
         token = gcmd.get('TOKEN', '').strip()
         if not token:
             raise gcmd.error('CHOPPER_GUARD requires non-empty TOKEN')
         return token
+
+    @staticmethod
+    def _require_finite(gcmd, val, label):
+        if not _is_finite_number(val):
+            raise gcmd.error('%s must be a finite number (got %r)' % (label, val))
+        return float(val)
+
+    @classmethod
+    def _get_finite_float(cls, gcmd, key, default=_SENTINEL, above=None):
+        raw = gcmd.get(key, None)
+        if raw is None:
+            if default is not _SENTINEL:
+                return default
+            raise gcmd.error('Missing required parameter %s' % (key,))
+        val = cls._require_finite(gcmd, raw, key)
+        if above is not None and not (val > above):
+            raise gcmd.error('%s must be finite and > %g (got %r)' % (key, above, raw))
+        return val
 
     @staticmethod
     def _parse_axes(gcmd, key='AXES', default='xy', allow_empty=False):
@@ -112,11 +290,10 @@ class ChopperAutotuneGuard:
             return ''
         if not raw or any(ch not in VALID_AXES for ch in raw):
             raise gcmd.error('Invalid %s=%r (expected x, y, or xy)' % (key, raw))
-        ordered = ''.join(ax for ax in VALID_AXES if ax in raw)
-        return ordered
+        return ''.join(ax for ax in VALID_AXES if ax in raw)
 
-    @staticmethod
-    def _decode_expected(gcmd):
+    @classmethod
+    def _decode_expected(cls, gcmd):
         raw_hex = gcmd.get('EXPECTED', '').strip()
         if not raw_hex:
             raise gcmd.error('CHOPPER_GUARD requires EXPECTED hex specification')
@@ -137,12 +314,10 @@ class ChopperAutotuneGuard:
                     or not isinstance(coeffs, list)
                     or len(coeffs) != 3):
                 raise gcmd.error('Invalid carriages/coeffs for %s in EXPECTED' % (st_name,))
-            try:
-                fcoeffs = [float(v) for v in coeffs]
-            except (TypeError, ValueError):
-                raise gcmd.error('Non-numeric coeffs for %s in EXPECTED' % (st_name,))
-            if not all(math.isfinite(v) for v in fcoeffs):
-                raise gcmd.error('Non-finite coeffs for %s in EXPECTED' % (st_name,))
+            fcoeffs = [
+                cls._require_finite(gcmd, v, 'EXPECTED[%s].coeffs[%d]' % (st_name, idx))
+                for idx, v in enumerate(coeffs)
+            ]
             cleaned[st_name] = {'carriages': carriages, 'coeffs': fcoeffs}
         return cleaned
 
@@ -151,16 +326,26 @@ class ChopperAutotuneGuard:
         if toolhead is None or not self._is_generic_cartesian(kin):
             raise gcmd.error('chopper_autotune_guard requires generic_cartesian kinematics')
         toolhead.flush_step_generation()
+        max_v, max_a = toolhead.get_max_velocity()
+        if not (_is_finite_number(max_v) and max_v > 0. and _is_finite_number(max_a) and max_a > 0.):
+            raise gcmd.error('toolhead max_velocity/max_accel must be finite and positive')
+        for idx, coord in enumerate(toolhead.get_position()[:4]):
+            self._require_finite(gcmd, coord, 'toolhead.position[%d]' % (idx,))
         return toolhead, kin
 
     def _verify_kinematics(self, gcmd, kin, expected_map, axes):
-        live_map = {
-            ks.get_name(): (
-                [c.get_name() for c in ks.get_carriages()],
-                [float(v) for v in ks.get_kin_coeffs()],
-            )
-            for ks in kin.kin_steppers
-        }
+        live_map = {}
+        for ks in kin.kin_steppers:
+            st_name = ks.get_name()
+            raw_coeffs = ks.get_kin_coeffs()
+            if len(raw_coeffs) != 3:
+                raise gcmd.error("live stepper '%s' has invalid kin_coeffs length" % (st_name,))
+            fcoeffs = [
+                self._require_finite(gcmd, v, "live stepper '%s' kin_coeffs[%d]" % (st_name, idx))
+                for idx, v in enumerate(raw_coeffs)
+            ]
+            live_map[st_name] = ([c.get_name() for c in ks.get_carriages()], fcoeffs)
+
         for st_name in sorted(expected_map):
             spec = expected_map[st_name]
             if st_name not in live_map:
@@ -174,7 +359,10 @@ class ChopperAutotuneGuard:
                     "live stepper '%s' controls carriages %r != expected %r"
                     % (st_name, live_carriages, spec['carriages'])
                 )
-            if any(abs(a - b) > 1e-9 for a, b in zip(live_coeffs, spec['coeffs'])):
+            if not all(
+                math.isfinite(a) and math.isfinite(b) and abs(a - b) <= 1e-9
+                for a, b in zip(live_coeffs, spec['coeffs'])
+            ):
                 raise gcmd.error(
                     "live stepper '%s' has kin_coeffs %s != expected %s "
                     '(SET_STEPPER_CARRIAGES modified runtime kinematics)'
@@ -183,25 +371,197 @@ class ChopperAutotuneGuard:
         for ax in axes:
             idx = 'xyz'.index(ax)
             for st_name in sorted(live_map):
-                if st_name not in expected_map and abs(live_map[st_name][1][idx]) > 1e-9:
-                    raise gcmd.error(
-                        "unexpected stepper '%s' has non-zero %s coefficient %g"
-                        % (st_name, ax.upper(), live_map[st_name][1][idx])
-                    )
+                if st_name not in expected_map:
+                    coeff = live_map[st_name][1][idx]
+                    if not (math.isfinite(coeff) and abs(coeff) <= 1e-9):
+                        raise gcmd.error(
+                            "unexpected stepper '%s' has non-zero %s coefficient %r"
+                            % (st_name, ax.upper(), coeff)
+                        )
 
-    @staticmethod
-    def _verify_no_coupled_idex_modes(gcmd, dc_mod, axes='xy'):
+    def _verify_no_coupled_idex_modes(self, gcmd, dc_mod, axes='xy'):
         if dc_mod is None:
             return
         axis_indices = {'xyz'.index(ax) for ax in axes}
         for short_name, dc in dc_mod.dc_rails.items():
-            if dc.axis in axis_indices and dc.mode in ('COPY', 'MIRROR'):
+            if dc.axis in axis_indices:
+                self._require_finite(gcmd, dc.scale, "dual_carriage '%s' scale" % (short_name,))
+                self._require_finite(gcmd, dc.offset, "dual_carriage '%s' offset" % (short_name,))
+                if dc.mode in ('COPY', 'MIRROR'):
+                    raise gcmd.error(
+                        "dual_carriage '%s' on axis %s is in mode %s (COPY/MIRROR forbidden)"
+                        % (short_name, 'XYZ'[dc.axis], dc.mode)
+                    )
+
+    def _verify_idex_structural_safety(self, gcmd, dc_mod, axes='xy'):
+        """Verify before homing or moving that every multi-carriage XY axis has paired
+        rails, finite bounds/endstops, positive safe_distance > 0, and no COPY/MIRROR."""
+        if dc_mod is None:
+            return
+        self._verify_no_coupled_idex_modes(gcmd, dc_mod, 'xy')
+        check_indices = {'xyz'.index(ax) for ax in axes} | ({0, 1} & set(dc_mod.get_axes()))
+        for ax_idx in sorted(check_indices):
+            if ax_idx not in dc_mod.get_axes():
+                continue
+            axis_dcs = [
+                (name, dc) for name, dc in dc_mod.dc_rails.items() if dc.axis == ax_idx
+            ]
+            for short_name, dc in axis_dcs:
+                pmin = self._require_finite(
+                    gcmd, dc.rail.position_min, "carriage '%s' position_min" % (short_name,)
+                )
+                pmax = self._require_finite(
+                    gcmd, dc.rail.position_max, "carriage '%s' position_max" % (short_name,)
+                )
+                if not (pmin < pmax):
+                    raise gcmd.error(
+                        "carriage '%s' has invalid range [%g, %g]" % (short_name, pmin, pmax)
+                    )
+                self._require_finite(
+                    gcmd,
+                    dc.rail.get_homing_info().position_endstop,
+                    "carriage '%s' position_endstop" % (short_name,),
+                )
+                if len(axis_dcs) > 1:
+                    if dc.dual_rail is None or dc.safe_dist is None:
+                        raise gcmd.error(
+                            "carriage '%s' on multi-carriage axis %s lacks confirmed peer link "
+                            'or positive safe_distance (%r)'
+                            % (short_name, 'XYZ'[ax_idx], dc.safe_dist)
+                        )
+                    sdist = self._require_finite(
+                        gcmd, dc.safe_dist, "carriage '%s' safe_distance" % (short_name,)
+                    )
+                    if not (sdist > 0.):
+                        raise gcmd.error(
+                            "carriage '%s' on multi-carriage axis %s requires safe_distance > 0 "
+                            '(got %g)'
+                            % (short_name, 'XYZ'[ax_idx], sdist)
+                        )
+            if len(axis_dcs) == 2:
+                (_n0, dc0), (_n1, dc1) = axis_dcs
+                e0 = float(dc0.rail.get_homing_info().position_endstop)
+                e1 = float(dc1.rail.get_homing_info().position_endstop)
+                order = dc_mod.get_dc_order(dc0, dc1)
+                endstop_gap = (e1 - e0) if order < 0 else (e0 - e1) if order > 0 else 0.0
+                req_safe = max(float(dc0.safe_dist), float(dc1.safe_dist))
+                if not (endstop_gap > req_safe):
+                    raise gcmd.error(
+                        'empty or zero-width post-homing safe IDEX range on axis %s '
+                        '(endstop gap %g <= safe_distance %g)'
+                        % ('XYZ'[ax_idx], endstop_gap, req_safe)
+                    )
+
+    def _allowed_axis_range(self, gcmd, kin, toolhead, axis_idx):
+        lim_lo, lim_hi = kin.limits[axis_idx]
+        lo = self._require_finite(gcmd, lim_lo, 'kin.limits[%d][0]' % (axis_idx,))
+        hi = self._require_finite(gcmd, lim_hi, 'kin.limits[%d][1]' % (axis_idx,))
+        if lo > hi:
+            raise gcmd.error('axis %s is not homed' % ('XYZ'[axis_idx],))
+        dc_mod = getattr(kin, 'dc_module', None)
+        if dc_mod is not None and axis_idx in dc_mod.get_axes():
+            dc_lo, dc_hi = dc_mod.get_kin_range(toolhead, axis_idx)
+            f_dc_lo = self._require_finite(gcmd, dc_lo, 'dc_range[%d][0]' % (axis_idx,))
+            f_dc_hi = self._require_finite(gcmd, dc_hi, 'dc_range[%d][1]' % (axis_idx,))
+            lo = max(lo, f_dc_lo)
+            hi = min(hi, f_dc_hi)
+        if not (lo < hi):
+            raise gcmd.error(
+                'empty or zero-width safe IDEX/kinematic range [%g, %g] on axis %s'
+                % (lo, hi, 'XYZ'[axis_idx])
+            )
+        return lo, hi
+
+    def _verify_axis_idex_state(self, gcmd, dc_mod, toolhead, axis_idx,
+                                expected_primary=None, expected_parked_pos=None,
+                                target_phys=None):
+        if dc_mod is None or axis_idx not in dc_mod.get_axes():
+            return
+        cur_pos = toolhead.get_position()
+        axis_dcs = [
+            (name, dc) for name, dc in dc_mod.dc_rails.items() if dc.axis == axis_idx
+        ]
+        if expected_primary is None:
+            prim_list = [r.rail.get_name(short=True) for r in dc_mod.primary_rails if r.axis == axis_idx]
+            if not prim_list:
+                raise gcmd.error('no primary dual_carriage rail configured on axis %s' % ('XYZ'[axis_idx],))
+            expected_primary = prim_list[0]
+        if expected_primary not in dc_mod.dc_rails:
+            raise gcmd.error(
+                "expected PRIMARY carriage '%s' is missing from dual_carriage rails on axis %s"
+                % (expected_primary, 'XYZ'[axis_idx])
+            )
+        primary_dc = dc_mod.dc_rails[expected_primary]
+        if primary_dc.axis != axis_idx:
+            raise gcmd.error(
+                "carriage '%s' belongs to axis %s, expected %s"
+                % (expected_primary, 'XYZ'[primary_dc.axis], 'XYZ'[axis_idx])
+            )
+        p_scale = self._require_finite(gcmd, primary_dc.scale, "carriage '%s' scale" % (expected_primary,))
+        p_offset = self._require_finite(gcmd, primary_dc.offset, "carriage '%s' offset" % (expected_primary,))
+        p_pos = self._require_finite(
+            gcmd, primary_dc.get_axis_position(cur_pos), "carriage '%s' tracked_pos" % (expected_primary,)
+        )
+        if (primary_dc.mode != 'PRIMARY'
+                or not (abs(p_scale - 1.0) <= 1e-9)
+                or not (abs(p_offset) <= 1e-5)):
+            raise gcmd.error(
+                "carriage '%s' on axis %s is not cleanly active in PRIMARY mode "
+                '(mode=%s, scale=%g, offset=%g)'
+                % (expected_primary, 'XYZ'[axis_idx], primary_dc.mode, p_scale, p_offset)
+            )
+
+        check_phys = p_pos if target_phys is None else target_phys
+        for peer_name, peer_dc in axis_dcs:
+            if peer_dc is primary_dc:
+                continue
+            peer_scale = self._require_finite(gcmd, peer_dc.scale, "carriage '%s' scale" % (peer_name,))
+            peer_pos = self._require_finite(
+                gcmd, peer_dc.get_axis_position(cur_pos), "carriage '%s' tracked_pos" % (peer_name,)
+            )
+            if peer_dc.mode != 'INACTIVE' or not (abs(peer_scale) <= 1e-9):
                 raise gcmd.error(
-                    "dual_carriage '%s' on axis %s is in mode %s (COPY/MIRROR forbidden)"
-                    % (short_name, 'XYZ'[dc.axis], dc.mode)
+                    "peer carriage '%s' on axis %s is in mode %s (expected INACTIVE)"
+                    % (peer_name, 'XYZ'[axis_idx], peer_dc.mode)
+                )
+            want_park = (
+                expected_parked_pos if expected_parked_pos is not None
+                else self._require_finite(
+                    gcmd,
+                    peer_dc.rail.get_homing_info().position_endstop,
+                    "peer carriage '%s' position_endstop" % (peer_name,),
+                )
+            )
+            if not (abs(peer_pos - want_park) <= 1e-3):
+                raise gcmd.error(
+                    "peer carriage '%s' on axis %s is at %g != expected parked position %g"
+                    % (peer_name, 'XYZ'[axis_idx], peer_pos, want_park)
+                )
+            sdist = self._require_finite(
+                gcmd, primary_dc.safe_dist, "carriage '%s' safe_distance" % (expected_primary,)
+            )
+            order = dc_mod.get_dc_order(primary_dc, peer_dc)
+            if order < 0:
+                cur_gap = peer_pos - p_pos
+                end_gap = peer_pos - check_phys
+            elif order > 0:
+                cur_gap = p_pos - peer_pos
+                end_gap = check_phys - peer_pos
+            else:
+                raise gcmd.error(
+                    "ambiguous dual_carriage order between '%s' and '%s'"
+                    % (expected_primary, peer_name)
+                )
+            if not (cur_gap >= sdist - 1e-6 and end_gap >= sdist - 1e-6):
+                raise gcmd.error(
+                    "IDEX clearance violation between '%s' and parked peer '%s' on axis %s "
+                    '(min gap %g < safe_distance %g)'
+                    % (expected_primary, peer_name, 'XYZ'[axis_idx], min(cur_gap, end_gap), sdist)
                 )
 
-    def _verify_carriage_and_idex(self, gcmd, kin, toolhead, carriage, axis):
+    def _verify_carriage_and_idex(self, gcmd, kin, toolhead, carriage, axis,
+                                  peer_pos=None, primary_overrides=None,
+                                  parked_overrides=None, target_phys=None):
         axis_idx = 'xyz'.index(axis)
         if carriage not in kin.carriages:
             raise gcmd.error("unknown carriage '%s'" % (carriage,))
@@ -212,67 +572,129 @@ class ChopperAutotuneGuard:
                 % (carriage, 'xyz'[c_obj.get_axis()], axis)
             )
         dc_mod = getattr(kin, 'dc_module', None)
-        self._verify_no_coupled_idex_modes(gcmd, dc_mod, 'xy')
-        if dc_mod is not None and axis_idx in dc_mod.get_axes():
-            if carriage not in dc_mod.dc_rails:
-                raise gcmd.error("carriage '%s' is missing from dual_carriage rails" % (carriage,))
-            target_dc = dc_mod.dc_rails[carriage]
-            if (target_dc.mode != 'PRIMARY'
-                    or abs(float(target_dc.scale) - 1.0) > 1e-9
-                    or abs(float(target_dc.offset)) > 1e-5):
+        self._verify_idex_structural_safety(gcmd, dc_mod, 'xy')
+        if dc_mod is None:
+            return
+        primary_map = dict(primary_overrides or {})
+        parked_map = dict(parked_overrides or {})
+        if axis_idx in dc_mod.get_axes():
+            if primary_map.get(axis) is not None and primary_map[axis] != carriage:
                 raise gcmd.error(
-                    "carriage '%s' is not cleanly active in PRIMARY mode "
-                    '(mode=%s, scale=%g, offset=%g)'
-                    % (carriage, target_dc.mode, target_dc.scale, target_dc.offset)
+                    'PRIMARY_%s=%s conflicts with CARRIAGE=%s'
+                    % (axis.upper(), primary_map[axis], carriage)
                 )
-            axis_dcs = [
-                (name, dc) for name, dc in dc_mod.dc_rails.items() if dc.axis == axis_idx
-            ]
-            for peer_name, peer_dc in axis_dcs:
-                if peer_dc is target_dc:
-                    continue
-                if peer_dc.mode != 'INACTIVE' or abs(float(peer_dc.scale)) > 1e-9:
+            primary_map[axis] = carriage
+            if peer_pos is not None:
+                if (parked_map.get(axis) is not None
+                        and not (abs(parked_map[axis] - peer_pos) <= 1e-6)):
                     raise gcmd.error(
-                        "peer carriage '%s' on axis %s is in mode %s (expected INACTIVE)"
-                        % (peer_name, axis.upper(), peer_dc.mode)
+                        'PARKED_%s=%g conflicts with PEER_POS=%g'
+                        % (axis.upper(), parked_map[axis], peer_pos)
                     )
-            if len(axis_dcs) > 1:
-                safe_dist = target_dc.safe_dist
-                if (target_dc.dual_rail is None
-                        or safe_dist is None
-                        or not math.isfinite(float(safe_dist))
-                        or float(safe_dist) <= 0.):
-                    raise gcmd.error(
-                        "carriage '%s' on multi-carriage axis %s lacks confirmed peer link "
-                        'or positive safe_distance (%r)'
-                        % (carriage, axis.upper(), safe_dist)
-                    )
-
-    @staticmethod
-    def _allowed_axis_range(gcmd, kin, toolhead, axis_idx):
-        lim_lo, lim_hi = kin.limits[axis_idx]
-        if lim_lo > lim_hi:
-            raise gcmd.error('axis %s is not homed' % ('XYZ'[axis_idx],))
-        lo, hi = float(lim_lo), float(lim_hi)
-        dc_mod = getattr(kin, 'dc_module', None)
-        if dc_mod is not None and axis_idx in dc_mod.get_axes():
-            dc_lo, dc_hi = dc_mod.get_kin_range(toolhead, axis_idx)
-            lo = max(lo, float(dc_lo))
-            hi = min(hi, float(dc_hi))
-        if lo >= hi:
+                parked_map[axis] = peer_pos
+        elif peer_pos is not None:
             raise gcmd.error(
-                'empty or zero-width safe IDEX/kinematic range [%g, %g] on axis %s'
-                % (lo, hi, 'XYZ'[axis_idx])
+                'PEER_POS is only valid when AXIS=%s is a dual_carriage axis' % (axis,)
             )
-        return lo, hi
+        for check_idx in (0, 1):
+            if check_idx in dc_mod.get_axes():
+                ax_name = 'xy'[check_idx]
+                self._verify_axis_idex_state(
+                    gcmd,
+                    dc_mod,
+                    toolhead,
+                    check_idx,
+                    expected_primary=primary_map.get(ax_name),
+                    expected_parked_pos=parked_map.get(ax_name),
+                    target_phys=(target_phys if check_idx == axis_idx else None),
+                )
+
+    def _verify_no_active_coordinate_transforms(self, gcmd, gm, toolhead):
+        bm = self.printer.lookup_object('bed_mesh', None)
+        if bm is not None:
+            bm_status = bm.get_status(0.) if hasattr(bm, 'get_status') else {}
+            active_profile = bm_status.get('profile_name') or getattr(bm, 'loaded', '')
+            active_zmesh = bm.get_mesh() if hasattr(bm, 'get_mesh') else None
+            fade_target = getattr(bm, 'fade_target', 0.0)
+            f_fade = self._require_finite(gcmd, 0.0 if fade_target is None else fade_target,
+                                          'bed_mesh.fade_target')
+            if active_profile or active_zmesh is not None or not (abs(f_fade) <= 1e-9):
+                raise gcmd.error(
+                    'active bed_mesh transform must be cleared with BED_MESH_CLEAR '
+                    'before CHOPPER_GUARD_MOVE'
+                )
+
+        bt = self.printer.lookup_object('bed_tilt', None)
+        if bt is not None:
+            raw_x = getattr(bt, 'x_adjust', 0.0)
+            raw_y = getattr(bt, 'y_adjust', 0.0)
+            raw_z = getattr(bt, 'z_adjust', 0.0)
+            x_adj = self._require_finite(gcmd, 0.0 if raw_x is None else raw_x, 'bed_tilt.x_adjust')
+            y_adj = self._require_finite(gcmd, 0.0 if raw_y is None else raw_y, 'bed_tilt.y_adjust')
+            z_adj = self._require_finite(gcmd, 0.0 if raw_z is None else raw_z, 'bed_tilt.z_adjust')
+            if not (abs(x_adj) <= 1e-12 and abs(y_adj) <= 1e-12 and abs(z_adj) <= 1e-12):
+                raise gcmd.error(
+                    'active bed_tilt transform (%g, %g, %g) couples Z into X/Y moves'
+                    % (x_adj, y_adj, z_adj)
+                )
+
+        sk = self.printer.lookup_object('skew_correction', None)
+        if sk is not None:
+            has_skew = getattr(sk, 'skew', None) is not None
+            for attr in ('xy_factor', 'xz_factor', 'yz_factor'):
+                raw_f = getattr(sk, attr, 0.0)
+                val_f = self._require_finite(gcmd, 0.0 if raw_f is None else raw_f,
+                                             'skew_correction.' + attr)
+                if not (abs(val_f) <= 1e-12):
+                    has_skew = True
+            if has_skew:
+                raise gcmd.error(
+                    'active skew_correction transform must be cleared before CHOPPER_GUARD_MOVE'
+                )
+
+        seen = set()
+        cur = getattr(gm, 'move_transform', None)
+        while cur is not None and cur is not toolhead:
+            if id(cur) in seen:
+                raise gcmd.error('cyclic gcode_move move_transform chain detected')
+            seen.add(id(cur))
+            cls_name = type(cur).__name__
+            inst_dict = getattr(cur, '__dict__', {})
+            if cur is bm and cls_name == 'BedMesh' and 'move' not in inst_dict:
+                cur = getattr(cur, 'next_transform', None) or getattr(cur, 'toolhead', None)
+            elif cur is sk and cls_name == 'SkewCorrection' and 'move' not in inst_dict:
+                cur = getattr(cur, 'next_transform', None)
+            elif cur is bt and cls_name == 'BedTilt' and 'move' not in inst_dict:
+                cur = getattr(cur, 'next_transform', None)
+            else:
+                raise gcmd.error(
+                    'active or unverified gcode_move transform (%s) is forbidden during '
+                    'CHOPPER_GUARD_MOVE'
+                    % (cls_name,)
+                )
+
+        tr_pos = gm.position_with_transform()
+        th_pos = toolhead.get_position()
+        for idx in range(min(4, len(tr_pos), len(th_pos))):
+            f_tr = self._require_finite(gcmd, tr_pos[idx], 'transform_position[%d]' % (idx,))
+            f_th = self._require_finite(gcmd, th_pos[idx], 'toolhead_position[%d]' % (idx,))
+            if not (abs(f_tr - f_th) <= 1e-5):
+                raise gcmd.error(
+                    'coordinate transform offset detected on axis %d (%g != %g)'
+                    % (idx, f_tr, f_th)
+                )
 
     def cmd_CHOPPER_GUARD_CHECK(self, gcmd):
+        self._require_intact_commands(gcmd)
+        self._require_allowed_params(gcmd, 'CHOPPER_GUARD_CHECK', CHECK_ALLOWED_PARAMS)
         token = self._require_token(gcmd)
         axes = self._parse_axes(gcmd, 'AXES', 'xy')
         req_homed = self._parse_axes(gcmd, 'REQUIRE_HOMED', '', allow_empty=True)
         expected = self._decode_expected(gcmd)
         toolhead, kin = self._require_generic_kin(gcmd)
         self._verify_kinematics(gcmd, kin, expected, axes)
+        dc_mod = getattr(kin, 'dc_module', None)
+        self._verify_idex_structural_safety(gcmd, dc_mod, axes)
         if req_homed:
             homed = kin.get_status(0.).get('homed_axes', '')
             missing = [ax.upper() for ax in req_homed if ax not in homed]
@@ -283,27 +705,59 @@ class ChopperAutotuneGuard:
             axis = self._parse_axes(gcmd, 'AXIS', '')
             if len(axis) != 1:
                 raise gcmd.error('AXIS=x or AXIS=y is required with CARRIAGE=')
-            self._verify_carriage_and_idex(gcmd, kin, toolhead, carriage, axis)
+            peer_pos = self._get_finite_float(gcmd, 'PEER_POS', None)
+            primary_ov = {
+                'x': gcmd.get('PRIMARY_X', '').strip() or None,
+                'y': gcmd.get('PRIMARY_Y', '').strip() or None,
+            }
+            parked_ov = {
+                'x': self._get_finite_float(gcmd, 'PARKED_X', None),
+                'y': self._get_finite_float(gcmd, 'PARKED_Y', None),
+            }
+            self._verify_carriage_and_idex(
+                gcmd, kin, toolhead, carriage, axis,
+                peer_pos=peer_pos, primary_overrides=primary_ov, parked_overrides=parked_ov,
+            )
         self.last_token = token
         self.last_op = 'check'
 
     def cmd_CHOPPER_GUARD_HOME(self, gcmd):
+        self._require_intact_commands(gcmd)
+        self._require_allowed_params(gcmd, 'CHOPPER_GUARD_HOME', HOME_ALLOWED_PARAMS)
         token = self._require_token(gcmd)
         axes = self._parse_axes(gcmd, 'AXES', 'xy')
         expected = self._decode_expected(gcmd)
         toolhead, kin = self._require_generic_kin(gcmd)
+        g28_ok, expected_g28, g28_reason = self._g28_integrity()
+        if not g28_ok:
+            raise gcmd.error('refusing guarded G28: %s' % (g28_reason,))
         self._verify_kinematics(gcmd, kin, expected, axes)
-        home_cmd = 'G28 ' + ' '.join(ax.upper() for ax in axes)
-        self.gcode.run_script_from_command(home_cmd)
+        dc_mod = getattr(kin, 'dc_module', None)
+        self._verify_idex_structural_safety(gcmd, dc_mod, axes)
+
+        # Clear homing state on the requested axes first so a skipped/no-op homing
+        # cannot leave stale coordinates marked homed.
+        kin.clear_homing_state(axes)
+        g28_line = 'G28 ' + ' '.join(ax.upper() for ax in axes)
+        g28_params = {ax.upper(): '' for ax in axes}
+        g28_cmd = self.gcode.create_gcode_command('G28', g28_line, g28_params)
+        expected_g28(g28_cmd)
         toolhead.wait_moves()
         toolhead.flush_step_generation()
+
+        self._require_intact_commands(gcmd)
+        g28_ok_after, _, g28_reason_after = self._g28_integrity()
+        if not g28_ok_after:
+            raise gcmd.error('G28 handler changed during homing: %s' % (g28_reason_after,))
         self._verify_kinematics(gcmd, kin, expected, axes)
         homed = kin.get_status(0.).get('homed_axes', '')
         missing = [ax.upper() for ax in axes if ax not in homed]
         if missing:
             raise gcmd.error('G28 did not leave expected axes homed: %s' % (', '.join(missing),))
-        dc_mod = getattr(kin, 'dc_module', None)
-        self._verify_no_coupled_idex_modes(gcmd, dc_mod, axes)
+        self._verify_idex_structural_safety(gcmd, dc_mod, axes)
+        cur_pos = toolhead.get_position()
+        for idx, coord in enumerate(cur_pos[:4]):
+            self._require_finite(gcmd, coord, 'post-G28 toolhead.position[%d]' % (idx,))
         if dc_mod is not None:
             for ax in axes:
                 ax_idx = 'xyz'.index(ax)
@@ -311,11 +765,39 @@ class ChopperAutotuneGuard:
                     kin.update_limits(ax_idx, dc_mod.get_kin_range(toolhead, ax_idx))
         for ax in axes:
             self._allowed_axis_range(gcmd, kin, toolhead, 'xyz'.index(ax))
+        if dc_mod is not None:
+            for ax in axes:
+                ax_idx = 'xyz'.index(ax)
+                if ax_idx in dc_mod.get_axes():
+                    self._verify_axis_idex_state(gcmd, dc_mod, toolhead, ax_idx)
+                    prim_dc = next(r for r in dc_mod.primary_rails if r.axis == ax_idx)
+                    prim_endstop = self._require_finite(
+                        gcmd, prim_dc.rail.get_homing_info().position_endstop, 'primary endstop'
+                    )
+                    if not (abs(float(cur_pos[ax_idx]) - prim_endstop) <= 1e-3):
+                        raise gcmd.error(
+                            'G28 did not place primary carriage on axis %s at endstop %g (got %g)'
+                            % (ax.upper(), prim_endstop, cur_pos[ax_idx])
+                        )
+        for ax in axes:
+            ax_idx = 'xyz'.index(ax)
+            if dc_mod is None or ax_idx not in dc_mod.get_axes():
+                prim_c = next(c for c in kin.primary_carriages if c.get_axis() == ax_idx)
+                endstop = self._require_finite(
+                    gcmd, prim_c.get_rail().get_homing_info().position_endstop, 'axis endstop'
+                )
+                if not (abs(float(cur_pos[ax_idx]) - endstop) <= 1e-3):
+                    raise gcmd.error(
+                        'G28 did not place axis %s at endstop %g (got %g)'
+                        % (ax.upper(), endstop, cur_pos[ax_idx])
+                    )
         self.last_token = token
         self.last_op = 'home'
 
     def cmd_CHOPPER_GUARD_MOVE(self, gcmd):
+        self._require_intact_commands(gcmd)
         token = self._require_token(gcmd)
+        self._require_allowed_params(gcmd, 'CHOPPER_GUARD_MOVE', MOVE_ALLOWED_PARAMS)
         expected = self._decode_expected(gcmd)
         carriage = gcmd.get('CARRIAGE', '').strip()
         if not carriage:
@@ -323,17 +805,27 @@ class ChopperAutotuneGuard:
         axis = self._parse_axes(gcmd, 'AXIS', '')
         if len(axis) != 1:
             raise gcmd.error('CHOPPER_GUARD_MOVE requires single AXIS=x or AXIS=y')
-        if gcmd.get('Z', None) is not None or gcmd.get('E', None) is not None:
-            raise gcmd.error('CHOPPER_GUARD_MOVE forbids Z and E motion')
-        feed = gcmd.get_float('F', above=0.)
-        base_x = gcmd.get_float('BASE_X')
-        base_y = gcmd.get_float('BASE_Y')
-        expected_sf = gcmd.get_float('SPEED_FACTOR', 1.0, above=0.)
-        wait = bool(gcmd.get_int('WAIT', 0))
-        x_val = gcmd.get_float('X', None)
-        y_val = gcmd.get_float('Y', None)
-        if (x_val if axis == 'x' else y_val) is None:
-            raise gcmd.error('CHOPPER_GUARD_MOVE requires target %s= coordinate' % (axis.upper(),))
+        other_axis = 'Y' if axis == 'x' else 'X'
+        if gcmd.get(other_axis, None) is not None:
+            raise gcmd.error(
+                'CHOPPER_GUARD_MOVE with AXIS=%s forbids %s= cross-axis coordinate'
+                % (axis, other_axis)
+            )
+        target_coord = self._get_finite_float(gcmd, axis.upper())
+        feed = self._get_finite_float(gcmd, 'F', above=0.)
+        base_x = self._get_finite_float(gcmd, 'BASE_X')
+        base_y = self._get_finite_float(gcmd, 'BASE_Y')
+        expected_sf = self._get_finite_float(gcmd, 'SPEED_FACTOR', 1.0, above=0.)
+        wait = bool(gcmd.get_int('WAIT', 0, minval=0, maxval=1))
+        peer_pos = self._get_finite_float(gcmd, 'PEER_POS', None)
+        primary_ov = {
+            'x': gcmd.get('PRIMARY_X', '').strip() or None,
+            'y': gcmd.get('PRIMARY_Y', '').strip() or None,
+        }
+        parked_ov = {
+            'x': self._get_finite_float(gcmd, 'PARKED_X', None),
+            'y': self._get_finite_float(gcmd, 'PARKED_Y', None),
+        }
 
         toolhead, kin = self._require_generic_kin(gcmd)
         self._verify_kinematics(gcmd, kin, expected, 'xy')
@@ -342,28 +834,59 @@ class ChopperAutotuneGuard:
             raise gcmd.error('X and Y must both be homed before guarded move (homed=%r)' % (homed,))
 
         gm = self.printer.lookup_object('gcode_move')
+        self._verify_no_active_coordinate_transforms(gcmd, gm, toolhead)
         gm_status = gm.get_status()
         if not gm_status.get('absolute_coordinates', False):
             raise gcmd.error('G90 absolute coordinates required; G91 relative mode is active')
-        live_sf = float(gm_status.get('speed_factor', 0.))
-        if abs(live_sf - expected_sf) > 1e-6:
+        live_sf = self._require_finite(gcmd, gm_status.get('speed_factor', None), 'speed_factor')
+        if not (abs(live_sf - expected_sf) <= 1e-6):
             raise gcmd.error(
                 'speed_factor changed (%g != expected %g; M220 active)' % (live_sf, expected_sf)
             )
-        live_bx = float(gm_status['position'][0]) - float(gm_status['gcode_position'][0])
-        live_by = float(gm_status['position'][1]) - float(gm_status['gcode_position'][1])
-        if abs(live_bx - base_x) > 1e-4 or abs(live_by - base_y) > 1e-4:
+        cur_th = list(toolhead.get_position())
+        gm_pos = gm_status['position']
+        gm_gpos = gm_status['gcode_position']
+        for idx in range(4):
+            p_i = self._require_finite(gcmd, gm_pos[idx], 'gcode_move.position[%d]' % (idx,))
+            self._require_finite(gcmd, gm_gpos[idx], 'gcode_move.gcode_position[%d]' % (idx,))
+            self._require_finite(
+                gcmd, gm_status['homing_origin'][idx], 'gcode_move.homing_origin[%d]' % (idx,)
+            )
+            if not (abs(p_i - float(cur_th[idx])) <= 1e-5):
+                raise gcmd.error(
+                    'gcode_move position[%d]=%g is out of sync with toolhead=%g'
+                    % (idx, p_i, cur_th[idx])
+                )
+        live_bx = float(gm_pos[0]) - float(gm_gpos[0])
+        live_by = float(gm_pos[1]) - float(gm_gpos[1])
+        if not (abs(live_bx - base_x) <= 1e-4 and abs(live_by - base_y) <= 1e-4):
             raise gcmd.error(
                 'G-code base offset changed (X=%g Y=%g != expected X=%g Y=%g; '
                 'G92 or SET_GCODE_OFFSET active)'
                 % (live_bx, live_by, base_x, base_y)
             )
 
-        self._verify_carriage_and_idex(gcmd, kin, toolhead, carriage, axis)
+        axis_idx = 'xyz'.index(axis)
+        live_base = (live_bx, live_by)
+        target_phys = self._require_finite(
+            gcmd, target_coord + live_base[axis_idx], 'target_physical_position'
+        )
+        self._verify_carriage_and_idex(
+            gcmd,
+            kin,
+            toolhead,
+            carriage,
+            axis,
+            peer_pos=peer_pos,
+            primary_overrides=primary_ov,
+            parked_overrides=parked_ov,
+            target_phys=target_phys,
+        )
+
         lo_x, hi_x = self._allowed_axis_range(gcmd, kin, toolhead, 0)
         lo_y, hi_y = self._allowed_axis_range(gcmd, kin, toolhead, 1)
-        phys_x = (x_val + live_bx) if x_val is not None else float(gm_status['position'][0])
-        phys_y = (y_val + live_by) if y_val is not None else float(gm_status['position'][1])
+        phys_x = target_phys if axis_idx == 0 else float(cur_th[0])
+        phys_y = target_phys if axis_idx == 1 else float(cur_th[1])
         if not (lo_x - 1e-6 <= phys_x <= hi_x + 1e-6):
             raise gcmd.error(
                 'target physical X=%g is outside safe IDEX/kinematic range [%g, %g]'
@@ -375,17 +898,14 @@ class ChopperAutotuneGuard:
                 % (phys_y, lo_y, hi_y)
             )
 
-        g1_params = {'F': repr(feed)}
-        parts = ['G1']
-        if x_val is not None:
-            g1_params['X'] = repr(x_val)
-            parts.append('X%s' % g1_params['X'])
-        if y_val is not None:
-            g1_params['Y'] = repr(y_val)
-            parts.append('Y%s' % g1_params['Y'])
-        parts.append('F%s' % g1_params['F'])
-        g1_cmd = self.gcode.create_gcode_command('G1', ' '.join(parts), g1_params)
-        gm.cmd_G1(g1_cmd)
+        move_speed = self._require_finite(gcmd, feed * float(gm.speed_factor), 'move_speed')
+        if not (move_speed > 0.):
+            raise gcmd.error('computed move speed must be positive')
+        newpos = list(cur_th)
+        newpos[axis_idx] = target_phys
+        gm.speed = move_speed
+        gm.last_position = list(newpos)
+        toolhead.move(newpos, move_speed)
         if wait:
             toolhead.wait_moves()
             toolhead.flush_step_generation()
@@ -393,11 +913,12 @@ class ChopperAutotuneGuard:
         self.last_op = 'move'
 
     def cmd_CHOPPER_GUARD_CLEAR_XY_HOMING(self, gcmd):
+        self._require_intact_commands(gcmd)
+        self._require_allowed_params(
+            gcmd, 'CHOPPER_GUARD_CLEAR_XY_HOMING', CLEAR_ALLOWED_PARAMS
+        )
         token = self._require_token(gcmd)
-        toolhead, kin = self._toolhead_and_kin()
-        if toolhead is None or kin is None:
-            raise gcmd.error('toolhead kinematics unavailable')
-        toolhead.flush_step_generation()
+        _toolhead, kin = self._require_generic_kin(gcmd)
         kin.clear_homing_state('xy')
         self.last_token = token
         self.last_op = 'clear_xy_homing'

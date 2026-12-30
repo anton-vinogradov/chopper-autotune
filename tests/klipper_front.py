@@ -47,7 +47,7 @@ KLIPPY_NAMES = {'klippy', 'gcode', 'toolhead', 'mcu', 'chelper', 'stepper', 'mat
 # the extras built from the release's own module; any other one an object loads (homing,
 # statistics, verify_heater...) is a bare stand-in the tools never meet
 REAL_EXTRAS = {'gcode_move', 'display_status', 'stepper_enable', 'force_move', 'respond',
-               'heaters', 'chopper_autotune_guard'}
+               'heaters', 'chopper_autotune_guard', 'gcode_macro'}
 CLOCK = [0.]                # the seconds the tools slept (sleep()): Klipper's time ran on
 
 
@@ -88,11 +88,15 @@ class Config:
     def getsection(self, section):
         return Config(self.front, section)
 
+    def get_prefix_options(self, prefix):
+        return [option for option in self.front.fileconfig.options(self.section)
+                if option.startswith(prefix)]
+
     def get_prefix_sections(self, prefix):
         return [Config(self.front, section) for section in self.front.fileconfig.sections()
                 if section.startswith(prefix)]
 
-    def _get(self, parse, option, default):
+    def _get(self, parse, option, default, *, minval=None, maxval=None, above=None, below=None):
         key = (self.section.lower(), option.lower())
         if not self.front.fileconfig.has_option(self.section, option):
             if default is self.required:
@@ -103,39 +107,30 @@ class Config:
             return default
         value = parse(self.front.fileconfig.get(self.section, option))
         self.front.tracking[key] = value
+        if minval is not None and value < minval:
+            raise ConfigError("Option '%s' in section '%s' must have minimum of %s"
+                              % (option, self.section, minval))
+        if maxval is not None and value > maxval:
+            raise ConfigError("Option '%s' in section '%s' must have maximum of %s"
+                              % (option, self.section, maxval))
+        if above is not None and value <= above:
+            raise ConfigError("Option '%s' in section '%s' must be above %s"
+                              % (option, self.section, above))
+        if below is not None and value >= below:
+            raise ConfigError("Option '%s' in section '%s' must be below %s"
+                              % (option, self.section, below))
         return value
 
     def get(self, option, default=required, note_valid=True):
         return self._get(str, option, default)
 
     def getint(self, option, default=required, minval=None, maxval=None, note_valid=True):
-        val = self._get(int, option, default)
-        if val is not None:
-            if minval is not None and val < minval:
-                raise ConfigError("Option '%s' in section '%s' must have minimum of %s"
-                                  % (option, self.section, minval))
-            if maxval is not None and val > maxval:
-                raise ConfigError("Option '%s' in section '%s' must have maximum of %s"
-                                  % (option, self.section, maxval))
-        return val
+        return self._get(int, option, default, minval=minval, maxval=maxval)
 
     def getfloat(self, option, default=required, minval=None, maxval=None, above=None,
                  below=None, note_valid=True):
-        val = self._get(float, option, default)
-        if val is not None:
-            if minval is not None and val < minval:
-                raise ConfigError("Option '%s' in section '%s' must have minimum of %s"
-                                  % (option, self.section, minval))
-            if maxval is not None and val > maxval:
-                raise ConfigError("Option '%s' in section '%s' must have maximum of %s"
-                                  % (option, self.section, maxval))
-            if above is not None and val <= above:
-                raise ConfigError("Option '%s' in section '%s' must be above %s"
-                                  % (option, self.section, above))
-            if below is not None and val >= below:
-                raise ConfigError("Option '%s' in section '%s' must be below %s"
-                                  % (option, self.section, below))
-        return val
+        return self._get(float, option, default, minval=minval, maxval=maxval,
+                         above=above, below=below)
 
     def getboolean(self, option, default=required, note_valid=True):
         return self._get(boolean, option, default)
@@ -164,6 +159,18 @@ class Config:
                                   % (option, self.section, count))
             return tuple(res)
         return self._get(lambda text: lparser(text, len(seps) - 1), option, default)
+
+    def getlist(self, option, default=required, sep=',', count=None, note_valid=True):
+        return self.getlists(option, default, seps=(sep,), count=count,
+                             parser=str, note_valid=note_valid)
+
+    def getintlist(self, option, default=required, sep=',', count=None, note_valid=True):
+        return self.getlists(option, default, seps=(sep,), count=count,
+                             parser=int, note_valid=note_valid)
+
+    def getfloatlist(self, option, default=required, sep=',', count=None, note_valid=True):
+        return self.getlists(option, default, seps=(sep,), count=count,
+                             parser=float, note_valid=note_valid)
 
 
 def sleep(seconds: float):
@@ -618,10 +625,12 @@ def release_modules(source: str, front):
     tmc_uart.MCU_TMC_uart = Chip
     bulk_sensor = types.ModuleType(prefix + 'extras.bulk_sensor')
     bulk_sensor.BatchBulkHelper = BulkHelper
+    probe_stub = types.ModuleType(prefix + 'extras.probe')
+    probe_stub.ProbePointsHelper = lambda *args, **kwargs: mock.MagicMock(name='probe_helper')
     stubs = {'stepper': stepper, 'chelper': chelper, 'mcu': types.ModuleType(prefix + 'mcu'),
              'queuelogger': types.ModuleType(prefix + 'queuelogger'),
              'extras.bus': types.ModuleType(prefix + 'extras.bus'), 'extras.tmc_uart': tmc_uart,
-             'extras.bulk_sensor': bulk_sensor}
+             'extras.bulk_sensor': bulk_sensor, 'extras.probe': probe_stub}
     guard_path = os.path.join(REPO_ROOT, 'chopper_autotune_guard.py')
     if os.path.isfile(guard_path):
         spec = importlib.util.spec_from_file_location(prefix + 'extras.chopper_autotune_guard',
@@ -943,15 +952,6 @@ class Front:
             out.append([t, mg * math.sin(i * 0.7), mg * math.cos(i * 1.3), 980.])
         return out
 
-    def _consume_sensor_overflows(self, sensor: 'str | None') -> int:
-        canon = self._canonical_sensor(sensor)
-        fault = self._sensor_faults.get(canon)
-        if not fault or not fault.get('overflows'):
-            return 0
-        count = int(fault['overflows'])
-        fault['overflows'] = 0
-        return count
-
     @staticmethod
     def sources() -> 'list[str | None]':
         """The fetched releases the printer is built from."""
@@ -990,6 +990,7 @@ class Front:
         self.crashes, self.scripts, self.listeners = [], [], []
         self._sensor_mounts = {}
         self._sensor_faults = {}
+        self._sensor_overflow_totals = {}
         self._stream_lock = threading.Lock()
         self._stream_sinks = {}
         self._index_configured_sensors()
@@ -1019,7 +1020,13 @@ class Front:
                 printer.load_object(Config(self, name), name)
             printer.objects['force_move'].manual_move = self.manual_move
             self.calc_move_time = import_module('extras.force_move').calc_move_time
-            self.gcode.register_command('G28', self.cmd_G28)
+            homing_obj = types.SimpleNamespace(cmd_G28=self.cmd_G28)
+            printer.objects['homing'] = homing_obj
+            self.gcode.register_command('G28', homing_obj.cmd_G28)
+            for section in self.fileconfig.sections():
+                if section.split()[0] == 'gcode_macro' and ' ' in section:
+                    macro_mod = import_module('extras.gcode_macro')
+                    printer.objects[section] = macro_mod.load_config_prefix(Config(self, section))
             if self.fileconfig.has_section('bed_mesh'):
                 printer.objects['bed_mesh'] = BedMesh(self)
             for section in self.fileconfig.sections():
@@ -1350,18 +1357,33 @@ class Front:
         return Klippy('<front>', timeout=10.0).connect(sock=client)
 
     def _flush_all_streams(self):
-        end_t = self.toolhead.print_time + 0.1
+        now_t = self.toolhead.print_time
+        end_t = now_t + 0.1
         with self._stream_lock:
             sinks = list(self._stream_sinks.items())
-        for sink_key, sink in sinks:
+            active_sensors = list(dict.fromkeys(sink['sensor'] for _, sink in sinks))
+            batch_overflows = {}
+            for sensor in active_sensors:
+                fault = self._sensor_faults.get(sensor) or {}
+                if fault.get('drop'):
+                    batch_overflows[sensor] = None
+                    continue
+                inc = max(0, int(fault.get('overflows') or 0))
+                total = self._sensor_overflow_totals.get(sensor, 0) + inc
+                self._sensor_overflow_totals[sensor] = total
+                batch_overflows[sensor] = total
+        for _sink_key, sink in sinks:
             sensor = sink['sensor']
+            if batch_overflows.get(sensor) is None:
+                if now_t > sink['sampled']:
+                    sink['sampled'] = now_t
+                continue
             data = self.samples(sink['sampled'], end_t, sensor=sensor)
-            overflows = self._consume_sensor_overflows(sensor)
-            if data or overflows:
-                if data:
-                    sink['sampled'] = data[-1][0] + 1 / SAMPLE_HZ
+            total_ovf = batch_overflows[sensor]
+            if data:
+                sink['sampled'] = data[-1][0] + 1 / SAMPLE_HZ
                 sink['send'](dict(sink['template'],
-                                  params={'data': data, 'overflows': overflows}))
+                                  params={'data': data, 'errors': 0, 'overflows': total_ovf}))
 
     def serve(self, sock):
         lock = threading.Lock()
@@ -1385,8 +1407,13 @@ class Front:
         finally:
             self.listeners.remove(listener)
             with self._stream_lock:
+                removed_sensors = set()
                 for key in [k for k in self._stream_sinks if k[0] is conn_id]:
+                    removed_sensors.add(self._stream_sinks[key]['sensor'])
                     del self._stream_sinks[key]
+                still_active = {s['sensor'] for s in self._stream_sinks.values()}
+                for sensor in removed_sensors - still_active:
+                    self._sensor_overflow_totals[sensor] = 0
 
     def serve_requests(self, sock, conn_id, send, output, subscriptions):
         buffer = b''
@@ -1440,13 +1467,15 @@ class Front:
                       'process_id': os.getpid(), 'software_version': self.source}
         elif '/dump_' in method:                    # an accelerometer's stream
             sensor_param = params.get('sensor')
-            if self._sensor_endpoints:
+            if self.is_generic_cartesian or self._sensor_endpoints:
                 canon = self._sensor_endpoints.get((method, sensor_param))
                 if canon is None:
                     return {}, "Unknown sensor '%s' for %s" % (sensor_param, method)
             else:
                 canon = sensor_param
             with self._stream_lock:
+                if not any(s['sensor'] == canon for s in self._stream_sinks.values()):
+                    self._sensor_overflow_totals[canon] = 0
                 self._stream_sinks[(conn_id, method, sensor_param)] = {
                     'template': dict(params['response_template']),
                     'sampled': self.toolhead.print_time,

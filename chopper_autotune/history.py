@@ -15,6 +15,22 @@ from .collect import PrinterBusy, refuse_if_printing
 
 PREVIEW = 'CHOPPER_RESTORE ALL=1'
 PREVIEW_CURRENT = 'CHOPPER_RESTORE CURRENT=1'
+GUARD_CFG_NAME = 'chopper-autotune/chopper_autotune_guard.cfg'
+
+
+def _is_stock_guard_cfg(text: str) -> bool:
+    active = [
+        re.split(r'[#;]', line, maxsplit=1)[0].strip()
+        for line in text.replace('\r\n', '\n').split('\n')
+    ]
+    return [line for line in active if line] == ['[chopper_autotune_guard]']
+
+
+def _comparable_step_layout(step_layout: dict, files: dict) -> dict:
+    guard_text = files.get(GUARD_CFG_NAME)
+    if (guard_text is None or _is_stock_guard_cfg(guard_text)) and step_layout.get(GUARD_CFG_NAME) == []:
+        return {k: v for k, v in step_layout.items() if k != GUARD_CFG_NAME}
+    return step_layout
 
 
 def _clear_stale_plans():
@@ -49,9 +65,12 @@ def already_restored(mk, record):
 
 def layout(files):
     """Include the rail's other motors and their files, even if a save touched only one."""
-    return {name: sorted(re.findall(r'^\[((?:tmc\w+ )?(?:stepper_[xy]\d*|extruder))\]',
-                                    text, re.MULTILINE))
-            for name, text in files.items()}
+    return {
+        name: sorted(re.findall(r'^\[((?:tmc\w+ )?(?:stepper_[xy]\d*|extruder))\]',
+                                text, re.MULTILINE))
+        for name, text in files.items()
+        if not (name == GUARD_CFG_NAME and _is_stock_guard_cfg(text))
+    }
 
 
 def checksum(record):
@@ -143,7 +162,7 @@ def changes(record, copies, files):
     first, last, saved_at = {}, {}, {}
     conflicts = set()
     for item in steps:
-        if ('layout' in item and item['layout'] != current
+        if ('layout' in item and _comparable_step_layout(item['layout'], files) != current
                 or 'rails' in item and item['rails'] != affected_rails(current, item['sections'])):
             raise SystemExit('Config files or motor sections changed since the save. Check %s '
                              'before restoring. No files changed.'
@@ -277,7 +296,7 @@ def current_changes(record, copies, files):
     all_sections = sorted({s for row in steps for s in row['sections']})
     target = None
     for item in steps:
-        if ('layout' in item and item['layout'] != current
+        if ('layout' in item and _comparable_step_layout(item['layout'], files) != current
                 or 'rails' in item and item['rails'] != affected_rails(current, item['sections'])):
             raise SystemExit('Config files or motor sections changed since the save. Check %s '
                              'before restoring. No files changed.' % ', '.join(all_sections))
