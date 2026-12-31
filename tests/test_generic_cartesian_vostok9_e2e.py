@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 from urllib.parse import parse_qs
 
 import pytest
@@ -30,6 +31,7 @@ from chopper_autotune import (
     tmc,
 )
 import klipper_front
+import test_klipper_contract
 from test_generic_cartesian_persistence_ui import CHECK_SCRIPT, _two_peak_shake
 from test_generic_cartesian_preview import _bind_front, _bind_results_home
 from test_generic_cartesian_sim import VOSTOK9_CFG, _edit_cfg, _require_master_source
@@ -45,9 +47,7 @@ def _vostok9_multifile_trial_files() -> dict[str, str]:
         updates={
             'adxl345 Tool1': {'cs_pin': 'PB12'},
             'resonance_tester': {
-                'accel_chip': None,
-                'accel_chips': 'adxl345 Tool0, adxl345 Tool1',
-                'accel_chip_x': 'adxl345 Tool0',
+                'accel_chip': 'adxl345 Tool0',
             },
             'force_move': {'enable_force_move': 'True'},
             'chopper_autotune_guard': {},
@@ -182,6 +182,38 @@ def test_vostok9_host_install_links_guard_without_touching_user_includes_and_loa
     assert guard_st.get('generic_cartesian') is True
     assert guard_st.get('commands_intact') is True
 
+    # Verify the exact [resonance_tester] and accelerometer sections from _vostok9_multifile_trial_files()
+    # against pinned Klipper ce7002b's real extras/resonance_tester.py via test_klipper_contract.clean_capture.
+    parsed_e2e = configparser.RawConfigParser(strict=False)
+    parsed_e2e.optionxform = str
+    parsed_e2e.read_string(files['printer.cfg'])
+    tester_opts = {
+        k: v for k, v in parsed_e2e.items('resonance_tester')
+        if k != 'probe_points'
+    }
+    sensor_sections = [
+        sec for sec in parsed_e2e.sections()
+        if sec.split()[0].lower() in collect.ACCEL_SECTIONS
+    ]
+    assert sensor_sections == ['adxl345 Tool0', 'adxl345 Tool1']
+    assert test_klipper_contract.clean_capture(
+        source, tester_opts, sensor_sections, 'adxl345 Tool0', None, monkeypatch
+    )
+    sweep_cfg = test_klipper_contract.sweep_settings(tester_opts, sensor_sections)
+    named_tool1 = test_klipper_contract.sweep_chip(
+        SimpleNamespace(config_sections=lambda: list(sensor_sections)),
+        sweep_cfg,
+        'adxl345 Tool1',
+    )
+    assert test_klipper_contract.clean_capture(
+        source,
+        tester_opts,
+        sensor_sections,
+        'adxl345 Tool1',
+        named_tool1,
+        monkeypatch,
+    )
+
 
 def test_vostok9_full_owner_lifecycle_e_to_xy_idex_verify_save_demo_clean_report_and_restore_all(
         tmp_path, monkeypatch, capsys):
@@ -269,17 +301,16 @@ def test_vostok9_full_owner_lifecycle_e_to_xy_idex_verify_save_demo_clean_report
     assert 'z' in mk.front.status({'toolhead': ['homed_axes']})['toolhead']['homed_axes']
     assert mk.front.status({'stepper_enable': None})['stepper_enable']['steppers']['stepper motor_z'] is True
 
-    # Verify xc:
+    # Verify xc: omitting CHIP= on multi-carriage X axis refuses cleanly; explicit CHIP= succeeds.
+    with pytest.raises(SystemExit, match=r'CHIP='):
+        cli.main(['verify', 'CARRIAGE=xc'])
+    capsys.readouterr()
     assert cli.main(['verify', 'CARRIAGE=xc', 'CHIP=adxl345 Tool0']) == 0
     xc_ver_tok = re.search(r'REVIEW=([0-9a-f]{16})', capsys.readouterr().out).group(1)
     assert cli.main(['verify', 'CARRIAGE=xc', 'CHIP=adxl345 Tool0', f'REVIEW={xc_ver_tok}']) == 0
     assert 'Lower vibration' in capsys.readouterr().out
 
-    # Verify ylc: omitting CHIP= refuses cleanly (ambiguous accel_chips without accel_chip_y),
-    # while SETUP Step 7 command CHOPPER_VERIFY CARRIAGE=ylc CHIP="adxl345 Tool0" succeeds!
-    with pytest.raises(SystemExit, match=r'CHIP='):
-        cli.main(['verify', 'CARRIAGE=ylc'])
-    capsys.readouterr()
+    # Verify ylc with explicit CHIP="adxl345 Tool0" (exact SETUP Step 7 command):
     assert cli.main(['verify', 'CARRIAGE=ylc', 'CHIP=adxl345 Tool0']) == 0
     ylc_ver_tok = re.search(r'REVIEW=([0-9a-f]{16})', capsys.readouterr().out).group(1)
     assert cli.main(['verify', 'CARRIAGE=ylc', 'CHIP=adxl345 Tool0', f'REVIEW={ylc_ver_tok}']) == 0
@@ -497,3 +528,61 @@ def test_vostok9_out_of_scope_commands_and_z_axis_refuse_cleanly_without_touchin
     assert mk.files['printer.cfg'] == init_files['printer.cfg']
     assert mk.files['drivers_xy.cfg'] == init_files['drivers_xy.cfg']
     assert mk.files['z_axis.cfg'] == init_files['z_axis.cfg']
+
+
+def test_vostok9_ambiguous_y_sensor_without_resonance_tester_requires_explicit_chip(
+        tmp_path, monkeypatch, capsys):
+    source = _require_master_source()
+    monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0.0)
+    home = tmp_path / 'chopper-autotune'
+    _bind_results_home(monkeypatch, home)
+
+    files = _vostok9_multifile_trial_files()
+    parser = configparser.RawConfigParser(strict=False)
+    parser.optionxform = str
+    parser.read_string(files['printer.cfg'])
+    assert parser.remove_section('resonance_tester')
+    buf = io.StringIO()
+    parser.write(buf)
+    no_tester_printer_cfg = (
+        buf.getvalue().rstrip()
+        + '\n\n[include drivers_xy.cfg]\n[include z_axis.cfg]\n'
+    )
+
+    mk = klipper_front.FrontMoonraker(
+        source,
+        no_tester_printer_cfg,
+        extra_files={
+            'drivers_xy.cfg': files['drivers_xy.cfg'],
+            'z_axis.cfg': files['z_axis.cfg'],
+        },
+    )
+    mk.front.mount_sensor('adxl345 Tool0', ('xc', 'ylc'))
+    mk.front.mount_sensor('adxl345 Tool1', ('wc',))
+    _two_peak_shake(mk, second_peak_worse_on_toff4=False)
+    _bind_front(monkeypatch, mk)
+    monkeypatch.setenv('CHOPPER_SYNC', '1')
+
+    # Without [resonance_tester], two accelerometer sections make single-carriage ylc ambiguous:
+    with pytest.raises(SystemExit, match=r'CHIP='):
+        cli.main(['tune', 'CARRIAGE=ylc'])
+    assert mk.front.scripts == []
+
+    assert cli.main([
+        'tune', 'CARRIAGE=ylc', 'CHIP=adxl345 Tool0',
+        'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2', 'TPFD=4', 'NO_RAW=1',
+    ]) == 0
+    capsys.readouterr()
+
+    mk.front.scripts.clear()
+    with pytest.raises(SystemExit, match=r'CHIP='):
+        cli.main(['verify', 'CARRIAGE=ylc'])
+    assert mk.front.scripts == []
+
+    assert cli.main(['verify', 'CARRIAGE=ylc', 'CHIP=adxl345 Tool0']) == 0
+    ver_tok = re.search(r'REVIEW=([0-9a-f]{16})', capsys.readouterr().out).group(1)
+    monkeypatch.delenv('CHOPPER_SYNC', raising=False)
+    assert cli.main([
+        'verify', 'CARRIAGE=ylc', 'CHIP=adxl345 Tool0', f'REVIEW={ver_tok}',
+    ]) == 0
+    assert 'Lower vibration' in capsys.readouterr().out
