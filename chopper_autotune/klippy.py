@@ -263,14 +263,17 @@ class Klippy:
     def gcode(self, script: str):
         return self.request('gcode/script', {'script': script})
 
+    def ensure_output_subscribed(self):
+        if not self._output_subscribed:
+            self.request('gcode/subscribe_output', {'response_template': {'key': OUTPUT_KEY}})
+            self._output_subscribed = True
+
     def gcode_output(self, script: str) -> 'list[str]':
         """Run a script and return the console lines it printed (DUMP_TMC, QUERY_*...).
         The console subscription is shared by every client and console lines travel
         the same socket ahead of the script's own response, so the script is fenced
         with ECHO markers and only the lines between them are returned."""
-        if not self._output_subscribed:
-            self.request('gcode/subscribe_output', {'response_template': {'key': OUTPUT_KEY}})
-            self._output_subscribed = True
+        self.ensure_output_subscribed()
         with self._lock:
             self._next_id += 1
             token = 'CHOPPER-%d-%d' % (os.getpid(), self._next_id)

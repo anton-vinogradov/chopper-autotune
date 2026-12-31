@@ -193,13 +193,20 @@ def hardware(kl, stepper='stepper_x'):
                     baseline={'tbl': 0, 'toff': 3, 'hstrt': 5, 'hend': 0})
 
 
+def _stub_ref(kl, slipped=None):
+    return SimpleNamespace(
+        home_start=lambda: collect_mod.home_xy(kl, 'G28 Y\nG28 X\nG90'),
+        calibrate=lambda: None,
+        slipped=slipped or (lambda: 0.0),
+    )
+
+
 def test_current_checks_inside_a_rung_and_ends_with_the_motors_off(monkeypatch):
     # a rung is 15-30 s of load: the check runs before every stroke pair, not once per rung
     import chopper_autotune.current as cur
     kl = StatusKl()
     monkeypatch.setattr(cur, 'detect_hardware', lambda kl_, axis, accel=False: hardware(kl_))
-    monkeypatch.setattr(cur, 'Referee', lambda *a: SimpleNamespace(calibrate=lambda: None,
-                                                                     slipped=lambda: 0.0))
+    monkeypatch.setattr(cur, 'Referee', lambda *a: _stub_ref(a[0]))
     strokes = []
     real_gcode = kl.gcode
 
@@ -232,8 +239,7 @@ def test_envelope_lifts_the_cruise_ratio_and_puts_it_back_after_a_stop(monkeypat
     import chopper_autotune.envelope as env
     kl = StatusKl()
     monkeypatch.setattr(env, 'detect_hardware', lambda kl_, axis, accel=False: hardware(kl_))
-    monkeypatch.setattr(env, 'Referee', lambda *a: SimpleNamespace(calibrate=lambda: None,
-                                                                     slipped=lambda: 0.0))
+    monkeypatch.setattr(env, 'Referee', lambda *a: _stub_ref(a[0]))
     monkeypatch.setattr(env, 'enter_spreadcycle', lambda kl_, hw, restores=False: None)
     monkeypatch.setattr(env, 'exit_spreadcycle', lambda kl_, hw: None)
     real_gcode = kl.gcode
@@ -260,8 +266,7 @@ def test_envelope_runs_only_the_rungs_its_strokes_reach(tmp_path, monkeypatch, c
     monkeypatch.setattr(env, 'detect_hardware', lambda kl_, axis, accel=False: Hardware(
         kl=kl_, stepper='stepper_x', driver=tmc.DRIVERS['2240'], accel_chip='adxl345',
         kinematics='cartesian', axis_span=400, center=(200, 200), max_accel=1000, baseline={}))
-    monkeypatch.setattr(env, 'Referee', lambda *a: SimpleNamespace(calibrate=lambda: None,
-                                                                     slipped=lambda: 0.0))
+    monkeypatch.setattr(env, 'Referee', lambda *a: _stub_ref(a[0]))
     monkeypatch.setattr(env, 'enter_spreadcycle', lambda kl_, hw, restores=False: None)
     monkeypatch.setattr(env, 'exit_spreadcycle', lambda kl_, hw: None)
     monkeypatch.setattr(env, 'STATE', str(tmp_path / 'envelope.json'))
@@ -295,8 +300,8 @@ def test_the_envelope_calls_a_short_ladder_untested_only_without_a_skip(tmp_path
     def stress_burst(kl_, board, motor, vec, speed, accel, span, check, per_axis):
         burst.update(motor=motor, speed=speed, accel=accel)
     monkeypatch.setattr(env, 'stress_burst', stress_burst)
-    monkeypatch.setattr(env, 'Referee', lambda *a: SimpleNamespace(
-        calibrate=lambda: None, slipped=lambda: 2.0 if skip_at and burst['motor'] == 'x'
+    monkeypatch.setattr(env, 'Referee', lambda *a: _stub_ref(
+        a[0], lambda: 2.0 if skip_at and burst['motor'] == 'x'
         and burst['accel'] == 10000 and burst['speed'] >= skip_at else 0.0))
     monkeypatch.setattr(env, 'enter_spreadcycle', lambda kl_, hw, restores=False: None)
     monkeypatch.setattr(env, 'exit_spreadcycle', lambda kl_, hw: None)
@@ -329,8 +334,7 @@ def test_a_stop_after_a_motor_of_the_envelope_is_not_swallowed(tmp_path, monkeyp
             raise SystemExit(143)                   # CHOPPER_STOP right after motor A
     kl.gcode = gcode
     referees = []
-    monkeypatch.setattr(env, 'Referee', lambda *a: referees.append(a) or SimpleNamespace(
-        calibrate=lambda: None, slipped=lambda: 0.0))
+    monkeypatch.setattr(env, 'Referee', lambda *a: referees.append(a) or _stub_ref(a[0]))
     with pytest.raises(SystemExit) as stop:
         env.envelope(kl, build_parser().parse_args(['envelope', '--yes']))
     assert stop.value.code == 143 and len(referees) == 1       # motor B never started
@@ -343,8 +347,7 @@ def test_an_interrupted_current_restore_saves_nothing(tmp_path, monkeypatch, fau
     import chopper_autotune.current as cur
     kl = StatusKl()
     monkeypatch.setattr(cur, 'detect_hardware', lambda kl_, axis, accel=False: hardware(kl_))
-    monkeypatch.setattr(cur, 'Referee', lambda *a: SimpleNamespace(calibrate=lambda: None,
-                                                                     slipped=lambda: 0.0))
+    monkeypatch.setattr(cur, 'Referee', lambda *a: _stub_ref(a[0]))
     monkeypatch.setattr(cur, 'STATE', str(tmp_path / 'current.json'))
     saved = []
     monkeypatch.setattr(analyze_mod, 'run_save_currents', lambda mk, items, *rest: saved.append(items))
@@ -592,8 +595,7 @@ def test_kalicos_per_axis_limits_step_aside_for_the_strokes_and_come_back_after_
     kl = LimitedKl()
     monkeypatch.setattr(module, 'detect_hardware', lambda kl_, axis, accel=False: dataclasses.replace(
         hardware(kl_), kinematics='limited_corexy'))
-    monkeypatch.setattr(module, 'Referee', lambda *a: SimpleNamespace(calibrate=lambda: None,
-                                                                        slipped=lambda: 0.0))
+    monkeypatch.setattr(module, 'Referee', lambda *a: _stub_ref(a[0]))
     if tool == 'envelope':
         monkeypatch.setattr(env, 'enter_spreadcycle', lambda kl_, hw, restores=False: None)
         monkeypatch.setattr(env, 'exit_spreadcycle', lambda kl_, hw: None)
@@ -647,8 +649,8 @@ def test_on_limited_cartesian_the_envelope_lifts_the_tested_axis_only_and_advise
         limit = next(s for s in kl.scripts[start:] if s.startswith('SET_KINEMATICS_LIMIT'))
         bursts.append((motor, speed, accel, limit))
     monkeypatch.setattr(env, 'stress_burst', stress_burst)
-    monkeypatch.setattr(env, 'Referee', lambda *a: SimpleNamespace(
-        calibrate=lambda: None, slipped=lambda: 2.0 if bursts[-1][:2] == ('x', 350)
+    monkeypatch.setattr(env, 'Referee', lambda *a: _stub_ref(
+        a[0], lambda: 2.0 if bursts[-1][:2] == ('x', 350)
         or bursts[-1][0] == 'y' and bursts[-1][2] >= 6000 else 0.0))
     monkeypatch.setattr(env, 'enter_spreadcycle', lambda kl_, hw, restores=False: None)
     monkeypatch.setattr(env, 'exit_spreadcycle', lambda kl_, hw: None)
@@ -692,8 +694,7 @@ def test_the_velocity_advice_explains_itself_per_kinematics(tmp_path, monkeypatc
     monkeypatch.setattr(env, 'detect_hardware', lambda kl_, axis, accel=False: dataclasses.replace(
         hardware(kl_), kinematics=kinematics))
     monkeypatch.setattr(env, 'stress_burst', lambda *args, **kwargs: None)
-    monkeypatch.setattr(env, 'Referee', lambda *a: SimpleNamespace(calibrate=lambda: None,
-                                                                     slipped=lambda: 0.0))
+    monkeypatch.setattr(env, 'Referee', lambda *a: _stub_ref(a[0]))
     monkeypatch.setattr(env, 'enter_spreadcycle', lambda kl_, hw, restores=False: None)
     monkeypatch.setattr(env, 'exit_spreadcycle', lambda kl_, hw: None)
     monkeypatch.setattr(env, 'STATE', str(tmp_path / 'envelope.json'))
@@ -711,8 +712,7 @@ def test_current_strokes_load_a_heavy_bed_as_the_printer_does(monkeypatch):
                                                            'run_current': 1.2}})
     monkeypatch.setattr(cur, 'detect_hardware', lambda kl_, axis, accel=False: dataclasses.replace(
         hardware(kl_), kinematics='limited_cartesian', max_accel=8000))
-    monkeypatch.setattr(cur, 'Referee', lambda *a: SimpleNamespace(calibrate=lambda: None,
-                                                                     slipped=lambda: 0.0))
+    monkeypatch.setattr(cur, 'Referee', lambda *a: _stub_ref(a[0]))
     cur.current_tune(kl, build_parser().parse_args(['current', '--motor', 'b', '--yes']))
     accels = [script for script in kl.scripts if script.startswith('M204 S')]
     assert set(accels[:-1]) == {'M204 S2000'}

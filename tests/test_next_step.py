@@ -412,6 +412,9 @@ def run_current(monkeypatch, argv, kinematics='corexy', configured=(1.2, 1.2), a
         def __init__(self, *args):
             pass
 
+        def home_start(self):
+            pass
+
         def calibrate(self):
             pass
 

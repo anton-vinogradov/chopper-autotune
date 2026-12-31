@@ -10,11 +10,11 @@ from . import parameters, review
 from .collect import (DriverTooHot, GantryUnhomed, LCD_WIDTH, PrinterBusy, RunStopped, Screen,
                       ThermalGuard, _SigtermHold, _is_stop, _log_restore, confirmed,
                       coupled_xy, detect_hardware, exit_spreadcycle, finalize_thermal_stop,
-                      full_steps_per_mm, home_xy, motion_started, motor_label, rail_twins,
-                      refuse_blind_z_hop, refuse_if_printing, refuse_multi_motor,
+                      full_steps_per_mm, home_xy, live_stealth, motion_started, motor_label,
+                      rail_twins, refuse_blind_z_hop, refuse_if_printing, refuse_multi_motor,
                       release_gantry_if_idle, run_restore, xy_driver_sections)
 from .dataset import save_json
-from .klippy import Klippy, KlippyError, find_socket
+from .klippy import Klippy, KlippyDisconnected, KlippyError, find_socket
 
 BELT_SPEEDS = (100, 150, 200)
 STATE = os.path.expanduser('~/printer_data/config/chopper-autotune/current.json')
@@ -34,14 +34,9 @@ def stress_vector(kinematics: str, motor: str) -> 'tuple[float, float]':
     return (1.0, 0.0) if motor == 'x' else (0.0, 1.0)
 
 
-def start_homing(kl: Klippy, ref, session: 'MotionSession | None' = None):
-    home_start = getattr(ref, 'home_start', None)
-    if home_start is not None:
-        home_start()
-    else:
-        if session is not None:
-            session.record_homed()
-        home_xy(kl, HOME_XY_PAIR + '\nG90')
+def _is_lost_reply(exc: BaseException) -> bool:
+    return (isinstance(exc, (KlippyDisconnected, TimeoutError, OSError))
+            or (isinstance(exc, KlippyError) and 'timed out' in str(exc).lower()))
 
 
 def bisect_threshold(holds, lo: float, hi: float, resolution: float) -> float:
@@ -169,8 +164,8 @@ class Referee:
                 adjusted.append(value - nearest)
             return adjusted, (coords[0], coords[1])
         except ValueError:
-            raise SystemExit('GET_POSITION did not confirm X/Y coordinates and step counts. '
-                             'Check homing before retrying.')
+            raise GantryUnhomed('GET_POSITION did not confirm X/Y coordinates and step counts. '
+                                'Check homing before retrying.')
 
     def _read(self, expected, *, homed: bool = False) -> 'tuple[list[int], tuple[float, float]]':
         report = '\n'.join(self.kl.gcode_output('M400\nGET_POSITION'))
@@ -183,22 +178,6 @@ class Referee:
                 for a, b, steps in zip(self.start, end, self.steps)]
         return ((x + y) / 2, (x - y) / 2) if self.coupled else (x, y)
 
-    def _home_and_read(self, script: str) -> 'list[str]':
-        captured: 'list[list[str]]' = []
-        prev = getattr(self.kl, '_home_runner', None)
-        self.kl._home_runner = lambda s: captured.append(self.kl.gcode_output(s))
-        try:
-            home_xy(self.kl, script)
-        finally:
-            if prev is None:
-                try:
-                    delattr(self.kl, '_home_runner')
-                except AttributeError:
-                    pass
-            else:
-                self.kl._home_runner = prev
-        return captured[0] if captured else self.kl.gcode_output(script)
-
     def home_start(self):
         """Home Y then X and read GET_POSITION in the same G-code script so a concurrent
         print cannot move the head between G28 and the position snapshot; wrap homing
@@ -207,7 +186,7 @@ class Referee:
         if session is not None:
             session.record_homed()
         try:
-            lines = self._home_and_read(HOME_XY_PAIR + '\nG90\nM400\nGET_POSITION')
+            lines = home_xy(self.kl, HOME_XY_PAIR + '\nG90\nM400\nGET_POSITION', output=True)
         except (KlippyError, TimeoutError, OSError) as failure:
             raise GantryUnhomed('X/Y homing failed (%s). Check both axes before retrying.'
                                 % failure) from failure
@@ -223,8 +202,8 @@ class Referee:
         start_counts, actual_xy = self._read(self.home, homed=True)
         if (self._homed_xy is not None
                 and any(abs(a - b) > 0.001 for a, b in zip(actual_xy, self._homed_xy))):
-            raise SystemExit('GET_POSITION did not confirm X/Y coordinates and step counts. '
-                             'Check homing before retrying.')
+            raise GantryUnhomed('GET_POSITION did not confirm X/Y coordinates and step counts. '
+                                'Check homing before retrying.')
         if hasattr(self.kl, 'is_printing'):
             refuse_if_printing(self.kl)
         self.start = start_counts
@@ -258,8 +237,8 @@ class Referee:
             session.note_accel(self.accel)
             session.clear_xy()
         try:
-            lines = self._home_and_read('M204 S%s\n%s\nM400\nGET_POSITION'
-                                        % (self.accel, HOME_XY_PAIR))
+            lines = home_xy(self.kl, 'M204 S%s\n%s\nM400\nGET_POSITION'
+                            % (self.accel, HOME_XY_PAIR), output=True)
         except (KlippyError, TimeoutError, OSError) as failure:
             raise GantryUnhomed('X/Y homing failed (%s). Check both axes before retrying.'
                                 % failure) from failure
@@ -735,8 +714,8 @@ class MotionSession:
         return {'limits': limits, 'gcode_xy': gcode_xy, 'mesh': mesh_name,
                 'shaper': shaper, 'per_axis': axis_now}
 
-    def _inspect_busy_state(self, state: dict,
-                            restored_keys: 'set[str]') -> 'tuple[list[str], list[str]]':
+    def _inspect_busy_state(self, state: dict, restored_keys: 'set[str]',
+                            ambiguous_keys: 'set[str]' = frozenset()) -> 'tuple[list[str], list[str]]':
         unconfirmed: 'list[str]' = []
         taken: 'list[str]' = []
         live_xy = state.get('gcode_xy')
@@ -753,6 +732,9 @@ class MotionSession:
         for key, item in self.applied.items():
             if item.get('restored_in_close') or key in restored_keys:
                 if not item['prior'](state):
+                    taken.append(item['taken'](state))
+            elif key in ambiguous_keys:
+                if not (item['prior'](state) or item['ours'](state)):
                     taken.append(item['taken'](state))
             elif not item['ours'](state):
                 taken.append(item['taken'](state))
@@ -825,11 +807,14 @@ class MotionSession:
                 raise_exc=raise_on_unconfirmed)
 
         restored_keys: 'set[str]' = set()
-        unconfirmed_notes, taken_by_print = self._inspect_busy_state(state, restored_keys)
+        ambiguous_keys: 'set[str]' = set()
+        unconfirmed_notes, taken_by_print = self._inspect_busy_state(
+            state, restored_keys, ambiguous_keys)
         still_chopper = [
             (key, item) for key, item in self.applied.items()
             if not item.get('restored_in_close') and item['ours'](state) and item['changed']
         ]
+        drives_list = list(dirty_drives)
 
         def finish_partial(rem_motors, rem_drives, rem_items, latest_state,
                            unconf: 'list[str]', taken: 'list[str]') -> str:
@@ -856,108 +841,122 @@ class MotionSession:
                 raise busy
             return ''
 
-        motors_to_restore: 'list[str]' = []
-        if pending_motors:
-            sec_for = {m: 'tmc%s stepper_%s' % (hw[m].driver.name, m) for m in pending_motors}
+        def reprobe_state() -> 'tuple[dict | None, list[str], list[str]]':
             try:
-                cur_status = self.kl.request(
-                    'objects/query',
-                    {'objects': {sec: ['run_current'] for sec in sec_for.values()}})['status']
+                latest = self._query_live_state()
             except (KlippyError, OSError, TimeoutError, KeyError, TypeError) as failure:
                 errors.append(str(failure))
-                for m in pending_motors:
-                    left.append('run_current on stepper_%s' % m)
-                    checks.append('SET_TMC_CURRENT on stepper_%s' % m)
-            else:
-                for m in pending_motors:
-                    sec = sec_for[m]
-                    data = cur_status.get(sec) if isinstance(cur_status, dict) else None
-                    live_cur = data.get('run_current') if isinstance(data, dict) else None
-                    want_cfg = expected_cfg[sec]
-                    want_trial = trial_map.get(m, want_cfg)
-                    if type(live_cur) in (int, float) and math.isclose(live_cur, want_cfg):
-                        unrestored.discard(m)
-                    elif type(live_cur) in (int, float) and math.isclose(live_cur, want_trial):
-                        motors_to_restore.append(m)
-                    elif type(live_cur) in (int, float):
-                        taken_by_print.append('run_current on stepper_%s (%g A)' % (m, live_cur))
-                    else:
-                        left.append('run_current on stepper_%s' % m)
-                        checks.append('SET_TMC_CURRENT on stepper_%s' % m)
+                return None, [], []
+            u_now, t_now = self._inspect_busy_state(latest, restored_keys, ambiguous_keys)
+            return latest, u_now, t_now
 
         if unconfirmed_notes or taken_by_print:
-            return finish_partial(motors_to_restore, dirty_drives, still_chopper,
+            rem_motors: 'list[str]' = []
+            if pending_motors:
+                sec_for = {m: 'tmc%s stepper_%s' % (hw[m].driver.name, m) for m in pending_motors}
+                try:
+                    cur_status = self.kl.request(
+                        'objects/query',
+                        {'objects': {sec: ['run_current'] for sec in sec_for.values()}})['status']
+                except (KlippyError, OSError, TimeoutError, KeyError, TypeError) as failure:
+                    errors.append(str(failure))
+                    rem_motors.extend(pending_motors)
+                else:
+                    for m in pending_motors:
+                        sec = sec_for[m]
+                        data = cur_status.get(sec) if isinstance(cur_status, dict) else None
+                        live_cur = data.get('run_current') if isinstance(data, dict) else None
+                        want_cfg = expected_cfg[sec]
+                        want_trial = trial_map.get(m, want_cfg)
+                        if type(live_cur) in (int, float) and math.isclose(live_cur, want_cfg):
+                            unrestored.discard(m)
+                        elif type(live_cur) in (int, float) and not math.isclose(live_cur, want_trial):
+                            taken_by_print.append('run_current on stepper_%s (%g A)' % (m, live_cur))
+                        else:
+                            rem_motors.append(m)
+            return finish_partial(rem_motors, drives_list, still_chopper,
                                   state, unconfirmed_notes, taken_by_print)
 
-        writes_done = 0
-        for m_idx, m in enumerate(motors_to_restore):
+        need_recheck = False
+        for m_idx, m in enumerate(pending_motors):
             sec = 'tmc%s stepper_%s' % (hw[m].driver.name, m)
             want_cfg = expected_cfg[sec]
             want_trial = trial_map.get(m, want_cfg)
-            if writes_done > 0:
-                try:
-                    latest = self._query_live_state()
-                    cur_now = self.kl.request(
-                        'objects/query', {'objects': {sec: ['run_current']}})['status']
-                except (KlippyError, OSError, TimeoutError, KeyError, TypeError) as failure:
-                    errors.append(str(failure))
-                    return finish_partial(motors_to_restore[m_idx:], dirty_drives, still_chopper,
-                                          None, [], [])
-                u_now, t_now = self._inspect_busy_state(latest, restored_keys)
-                data = cur_now.get(sec) if isinstance(cur_now, dict) else None
-                live_cur = data.get('run_current') if isinstance(data, dict) else None
-                if type(live_cur) in (int, float) and math.isclose(live_cur, want_cfg):
-                    unrestored.discard(m)
-                    if u_now or t_now:
-                        return finish_partial(motors_to_restore[m_idx + 1:], dirty_drives,
-                                              still_chopper, latest, u_now, t_now)
-                    continue
-                taken_cur = (type(live_cur) in (int, float)
-                             and not math.isclose(live_cur, want_trial))
-                if taken_cur:
-                    t_now.append('run_current on stepper_%s (%g A)' % (m, live_cur))
-                elif not (type(live_cur) in (int, float) and math.isclose(live_cur, want_trial)):
-                    u_now.append('run_current on stepper_%s unavailable' % m)
-                if u_now or t_now:
-                    rem_m = ([] if taken_cur else [m]) + motors_to_restore[m_idx + 1:]
-                    return finish_partial(rem_m, dirty_drives, still_chopper,
-                                          latest, u_now, t_now)
+            try:
+                cur_now = self.kl.request(
+                    'objects/query', {'objects': {sec: ['run_current']}})['status']
+            except (KlippyError, OSError, TimeoutError, KeyError, TypeError) as failure:
+                errors.append(str(failure))
+                return finish_partial(pending_motors[m_idx:], drives_list, still_chopper,
+                                      None, [], [])
+            need_recheck = True
+            data = cur_now.get(sec) if isinstance(cur_now, dict) else None
+            live_cur = data.get('run_current') if isinstance(data, dict) else None
+            if type(live_cur) in (int, float) and math.isclose(live_cur, want_cfg):
+                unrestored.discard(m)
+                continue
+            latest, u_now, t_now = reprobe_state()
+            if latest is None:
+                return finish_partial(pending_motors[m_idx:], drives_list, still_chopper,
+                                      None, [], [])
+            taken_cur = (type(live_cur) in (int, float)
+                         and not math.isclose(live_cur, want_trial))
+            if taken_cur:
+                t_now.append('run_current on stepper_%s (%g A)' % (m, live_cur))
+            elif not (type(live_cur) in (int, float) and math.isclose(live_cur, want_trial)):
+                u_now.append('run_current on stepper_%s unavailable' % m)
+            if u_now or t_now:
+                rem_m = ([] if taken_cur else [m]) + pending_motors[m_idx + 1:]
+                return finish_partial(rem_m, drives_list, still_chopper,
+                                      latest, u_now, t_now)
             try:
                 self.kl.gcode('SET_TMC_CURRENT STEPPER=stepper_%s CURRENT=%r'
                               % (m, configured[m]))
                 check_reported_currents(self.kl, {sec: want_cfg})
                 unrestored.discard(m)
-                writes_done += 1
             except BaseException as failure:
                 if _is_stop(failure):
                     raise
                 errors.append(str(failure))
                 left.append('run_current on stepper_%s' % m)
                 checks.append('SET_TMC_CURRENT on stepper_%s' % m)
+                if _is_lost_reply(failure):
+                    latest, u_now, t_now = reprobe_state()
+                    return finish_partial(pending_motors[m_idx + 1:], drives_list, still_chopper,
+                                          latest, u_now, t_now)
 
-        drives_list = list(dirty_drives)
         for d_idx, drive in enumerate(drives_list):
-            if writes_done > 0:
-                try:
-                    latest = self._query_live_state()
-                except (KlippyError, OSError, TimeoutError, KeyError, TypeError) as failure:
-                    errors.append(str(failure))
-                    return finish_partial([], drives_list[d_idx:], still_chopper, None, [], [])
-                u_now, t_now = self._inspect_busy_state(latest, restored_keys)
-                if u_now or t_now:
+            if getattr(drive.driver, 'spreadcycle_switch', None):
+                st = live_stealth(self.kl, drive.stepper, drive.driver)
+                need_recheck = True
+                if st is True:
+                    self.exit_drive_spreadcycle(drive)
+                    continue
+                if st is None:
+                    latest, u_now, t_now = reprobe_state()
+                    u_drv = ['could not confirm live driver mode on %s' % drive.stepper]
+                    return finish_partial([], drives_list[d_idx:], still_chopper,
+                                          latest, u_drv + u_now, t_now)
+            if need_recheck:
+                latest, u_now, t_now = reprobe_state()
+                if latest is None or u_now or t_now:
                     return finish_partial([], drives_list[d_idx:], still_chopper,
                                           latest, u_now, t_now)
+            need_recheck = True
             try:
                 fn = self._drive_exit.get(id(drive), exit_spreadcycle)
                 fn(self.kl, drive)
                 self.exit_drive_spreadcycle(drive)
-                writes_done += 1
             except BaseException as failure:
                 if _is_stop(failure):
                     raise
                 errors.append(str(failure))
                 left.append('TMC mode on ' + drive.stepper)
                 checks.append('DUMP_TMC on ' + drive.stepper)
+                if _is_lost_reply(failure):
+                    latest, u_now, t_now = reprobe_state()
+                    return finish_partial([], drives_list[d_idx + 1:], still_chopper,
+                                          latest, u_now, t_now)
 
         restored_items = []
         for idx, (key, item) in enumerate(still_chopper):
@@ -965,21 +964,15 @@ class MotionSession:
                 left.append(item['summary'])
                 checks.append(item['check'])
                 continue
-            if writes_done > 0:
-                try:
-                    latest = self._query_live_state()
-                except (KlippyError, OSError, TimeoutError, KeyError, TypeError) as failure:
-                    errors.append(str(failure))
-                    for _k, rem in still_chopper[idx:]:
-                        left.append(rem['summary'])
-                        checks.append(rem['check'])
-                    break
-                u_now, t_now = self._inspect_busy_state(latest, restored_keys)
-                if u_now or t_now:
+            if need_recheck:
+                latest, u_now, t_now = reprobe_state()
+                if latest is None or u_now or t_now:
                     return finish_partial([], [], still_chopper[idx:], latest, u_now, t_now)
+            need_recheck = True
+            ambiguous_keys.add(key)
             try:
                 item['restore']()
-                writes_done += 1
+                ambiguous_keys.discard(key)
                 restored_keys.add(key)
                 restored_items.append(item)
             except BaseException as failure:
@@ -988,6 +981,9 @@ class MotionSession:
                 errors.append(str(failure))
                 left.append(item['summary'])
                 checks.append(item['check'])
+                if _is_lost_reply(failure):
+                    latest, u_now, t_now = reprobe_state()
+                    return finish_partial([], [], still_chopper[idx + 1:], latest, u_now, t_now)
 
         if restored_items:
             try:
@@ -1407,7 +1403,7 @@ def current_tune(kl: Klippy, args) -> int:
     hold = _SigtermHold()
     session.bind()
     try:
-        start_homing(kl, ref, session)
+        ref.home_start()
         homed = True
         guard.check()
         free_strokes(kl, settings, limits, restores)

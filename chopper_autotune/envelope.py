@@ -19,8 +19,8 @@ from .collect import (KLIPPY_DIR, PrinterBusy, Screen, ThermalGuard, _SigtermHol
 from .current import (MotionSession, SLIP_HEAD_MM, Referee, _session_for, accel_along,
                       planned_limits, belt_cap, belt_top, check_currents, check_xy_path,
                       expected_currents, free_strokes, live_limits, motion_restores,
-                      restore_axis_limits, start_homing, start_strokes, stress_vector,
-                      stroke_accel, stroke_peak, velocity_caps, velocity_needs)
+                      restore_axis_limits, start_strokes, stress_vector, stroke_accel, stroke_peak,
+                      velocity_caps, velocity_needs)
 from .dataset import save_json
 from .klippy import Klippy, find_socket
 
@@ -356,7 +356,7 @@ def envelope(kl: Klippy, args) -> int:
     hold = _SigtermHold()
     session.bind()
     try:
-        start_homing(kl, ref, session)
+        ref.home_start()
         homed = True
         guard.check()
         free_strokes(kl, settings, limits, restores)

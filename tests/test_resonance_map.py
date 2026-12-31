@@ -449,6 +449,7 @@ def test_the_envelope_uses_only_complete_maps_with_known_peaks(monkeypatch, caps
     monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0)
     monkeypatch.setattr(envelope, 'detect_hardware', lambda kl, axis, accel=False: hardware(kl))
     monkeypatch.setattr(envelope, 'Referee', lambda *a: SimpleNamespace(
+        home_start=lambda: collect.home_xy(a[0], 'G28 Y\nG28 X\nG90'),
         calibrate=lambda: None, slipped=lambda: 0.0))
     monkeypatch.setattr(envelope, 'enter_spreadcycle', lambda *a, **kw: None)
     monkeypatch.setattr(envelope, 'exit_spreadcycle', lambda *a: None)

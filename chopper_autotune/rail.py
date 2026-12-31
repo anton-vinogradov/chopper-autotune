@@ -798,8 +798,8 @@ class RailMove:
             'shaper': shaper,
         }
 
-    def _inspect_busy_state(self, state: dict,
-                            restored_keys: 'set[str]') -> 'tuple[list[str], list[str]]':
+    def _inspect_busy_state(self, state: dict, restored_keys: 'set[str]',
+                            ambiguous_keys: 'set[str]' = frozenset()) -> 'tuple[list[str], list[str]]':
         unconfirmed: 'list[str]' = []
         taken: 'list[str]' = []
         live_xy = state.get('gcode_xy')
@@ -819,6 +819,9 @@ class RailMove:
                 continue
             if item.get('restored_in_close') or key in restored_keys:
                 if not item['prior'](state):
+                    taken.append(item['taken'](state))
+            elif key in ambiguous_keys:
+                if not (item['prior'](state) or item['ours'](state)):
                     taken.append(item['taken'](state))
             elif not item['ours'](state):
                 taken.append(item['taken'](state))
@@ -948,29 +951,54 @@ class RailMove:
                 raise_exc=raise_on_unconfirmed)
 
         restored_keys: 'set[str]' = set()
-        unconfirmed_notes, taken_by_print = self._inspect_busy_state(state, restored_keys)
+        ambiguous_keys: 'set[str]' = set()
+        unconfirmed_notes, taken_by_print = self._inspect_busy_state(
+            state, restored_keys, ambiguous_keys)
         still_chopper = [
             (key, item) for key, item in self._applied.items()
             if not item.get('restored_in_close') and item['changed']
             and ((key == 'bed_mesh' and state['mesh'] is None) or item['ours'](state))
         ]
+        errors: 'list[str]' = []
+        left: 'list[str]' = []
+        checks: 'list[str]' = []
 
-        if unconfirmed_notes or taken_by_print:
-            if not still_chopper and not dirty_drives:
-                return ''
-            left = [item['summary'] for _k, item in still_chopper]
-            checks = [item['check'] for _k, item in still_chopper]
-            if dirty_drives:
-                names = ', '.join(drive.stepper for drive in dirty_drives)
+        def warn_remaining(rem_drives: 'list[Hardware]', rem_items, latest_state,
+                           unconf: 'list[str]', taken: 'list[str]',
+                           extra_notes: 'list[str] | tuple[str, ...]' = ()) -> str:
+            if rem_drives:
+                names = ', '.join(d.stepper for d in rem_drives)
                 left.append('TMC registers/mode on ' + names)
                 checks.append('DUMP_TMC on ' + names)
-            notes = list(unconfirmed_notes)
-            if taken_by_print:
-                notes.append('print already set ' + ', '.join(dict.fromkeys(taken_by_print)))
-            return self._warn_unconfirmed_busy(
-                busy, left, checks,
-                '; '.join(dict.fromkeys(notes)),
-                raise_exc=raise_on_unconfirmed)
+            for rem_key, rem in rem_items:
+                if (latest_state is None
+                        or (rem_key == 'bed_mesh' and latest_state['mesh'] is None)
+                        or rem['ours'](latest_state)):
+                    left.append(rem['summary'])
+                    checks.append(rem['check'])
+            notes = list(errors)
+            notes.extend(unconf)
+            if taken:
+                notes.append('print already set ' + ', '.join(dict.fromkeys(taken)))
+            notes.extend(extra_notes)
+            if left or errors:
+                return self._warn_unconfirmed_busy(
+                    busy, left, checks, '; '.join(dict.fromkeys(n for n in notes if n)),
+                    raise_exc=raise_on_unconfirmed)
+            return ''
+
+        def reprobe_state() -> 'tuple[dict | None, list[str], list[str]]':
+            try:
+                latest = self._query_live_state()
+            except (KlippyError, OSError, TimeoutError, KeyError, TypeError) as failure:
+                errors.append(str(failure))
+                return None, [], []
+            u_now, t_now = self._inspect_busy_state(latest, restored_keys, ambiguous_keys)
+            return latest, u_now, t_now
+
+        if unconfirmed_notes or taken_by_print:
+            return warn_remaining(dirty_drives, still_chopper, state,
+                                  unconfirmed_notes, taken_by_print)
 
         drives_to_restore: 'list[tuple[Hardware, str]]' = []
         unconfirmed_drives: 'list[Hardware]' = []
@@ -995,80 +1023,33 @@ class RailMove:
             pending_drives = [d for d, _ in drives_to_restore] + [
                 d for d in unconfirmed_drives if id(d) not in seen_ids
             ]
-            if not still_chopper and not pending_drives:
-                return ''
-            left = [item['summary'] for _k, item in still_chopper]
-            checks = [item['check'] for _k, item in still_chopper]
-            if pending_drives:
-                names = ', '.join(drive.stepper for drive in pending_drives)
-                left.append('TMC registers/mode on ' + names)
-                checks.append('DUMP_TMC on ' + names)
-            notes = []
-            if taken_by_print:
-                notes.append('print already set ' + ', '.join(dict.fromkeys(taken_by_print)))
-            notes.extend(dict.fromkeys(drive_notes))
-            return self._warn_unconfirmed_busy(
-                busy, left, checks, '; '.join(notes),
-                raise_exc=raise_on_unconfirmed)
+            return warn_remaining(pending_drives, still_chopper, state,
+                                  [], taken_by_print, extra_notes=drive_notes)
 
-        errors = []
-        left = []
-        checks = []
-        writes_done = 0
-
-        def warn_remaining(rem_drives: 'list[Hardware]', rem_items, latest_state,
-                           unconf: 'list[str]', taken: 'list[str]',
-                           extra_note: str = '') -> str:
-            if rem_drives:
-                names = ', '.join(d.stepper for d in rem_drives)
-                left.append('TMC registers/mode on ' + names)
-                checks.append('DUMP_TMC on ' + names)
-            for rem_key, rem in rem_items:
-                if (latest_state is None
-                        or (rem_key == 'bed_mesh' and latest_state['mesh'] is None)
-                        or rem['ours'](latest_state)):
-                    left.append(rem['summary'])
-                    checks.append(rem['check'])
-            notes = list(errors)
-            notes.extend(unconf)
-            if taken:
-                notes.append('print already set ' + ', '.join(dict.fromkeys(taken)))
-            if extra_note:
-                notes.append(extra_note)
-            if left or errors:
-                return self._warn_unconfirmed_busy(
-                    busy, left, checks, '; '.join(dict.fromkeys(n for n in notes if n)),
-                    raise_exc=raise_on_unconfirmed)
-            return ''
-
+        need_recheck = bool(dirty_drives)
         for idx, (drive, kind) in enumerate(drives_to_restore):
-            if writes_done > 0:
-                try:
-                    latest = self._query_live_state()
-                except (KlippyError, OSError, TimeoutError, KeyError, TypeError) as failure:
-                    errors.append(str(failure))
-                    return warn_remaining([d for d, _ in drives_to_restore[idx:]],
-                                          still_chopper, None, [], [])
-                u_now, t_now = self._inspect_busy_state(latest, restored_keys)
-                if u_now or t_now:
-                    return warn_remaining([d for d, _ in drives_to_restore[idx:]],
-                                          still_chopper, latest, u_now, t_now)
-            else:
-                latest = state
-            if len(dirty_drives) > 1 or writes_done > 0:
+            if len(dirty_drives) > 1 or idx > 0:
                 now_kind, now_reason = self._classify_dirty_drive_on_busy(drive)
+                need_recheck = True
                 if now_kind == 'clean':
                     continue
                 if now_kind not in ('ours', 'ours_mode_only'):
                     rem_drives = ([drive] if now_kind == 'uncertain' else []) + [
                         d for d, _ in drives_to_restore[idx + 1:]
                     ]
+                    latest, u_now, t_now = reprobe_state()
+                    if now_kind == 'taken':
+                        t_now.append(now_reason)
                     return warn_remaining(
-                        rem_drives, still_chopper, latest, [],
-                        [now_reason] if now_kind == 'taken' else [],
-                        extra_note=now_reason if now_kind != 'taken' else '',
+                        rem_drives, still_chopper, latest, u_now, t_now,
+                        extra_notes=(now_reason,) if now_kind != 'taken' and now_reason else (),
                     )
                 kind = now_kind
+            latest, u_now, t_now = reprobe_state()
+            if latest is None or u_now or t_now:
+                return warn_remaining([d for d, _ in drives_to_restore[idx:]],
+                                      still_chopper, latest, u_now, t_now)
+            need_recheck = True
             try:
                 if kind == 'ours':
                     restore_chopper(self.kl, drive)
@@ -1078,13 +1059,16 @@ class RailMove:
                 if drive.settled and kind == 'ours':
                     confirm_home_registers(self.kl, drive)
                 drive._dirty = False
-                writes_done += 1
             except BaseException as failure:
                 if _is_stop(failure):
                     raise
                 errors.append(str(failure))
                 left.append('TMC registers/mode on ' + drive.stepper)
                 checks.append('DUMP_TMC on ' + drive.stepper)
+                if self._is_lost_reply(failure):
+                    latest, u_now, t_now = reprobe_state()
+                    return warn_remaining([d for d, _ in drives_to_restore[idx + 1:]],
+                                          still_chopper, latest, u_now, t_now)
 
         restored_items = []
         for idx, (key, item) in enumerate(still_chopper):
@@ -1092,21 +1076,15 @@ class RailMove:
                 left.append(item['summary'])
                 checks.append(item['check'])
                 continue
-            if writes_done > 0:
-                try:
-                    latest = self._query_live_state()
-                except (KlippyError, OSError, TimeoutError, KeyError, TypeError) as failure:
-                    errors.append(str(failure))
-                    for _k, rem in still_chopper[idx:]:
-                        left.append(rem['summary'])
-                        checks.append(rem['check'])
-                    break
-                u_now, t_now = self._inspect_busy_state(latest, restored_keys)
-                if u_now or t_now:
+            if need_recheck:
+                latest, u_now, t_now = reprobe_state()
+                if latest is None or u_now or t_now:
                     return warn_remaining([], still_chopper[idx:], latest, u_now, t_now)
+            need_recheck = True
+            ambiguous_keys.add(key)
             try:
                 item['restore']()
-                writes_done += 1
+                ambiguous_keys.discard(key)
                 restored_keys.add(key)
                 restored_items.append(item)
             except BaseException as failure:
@@ -1115,6 +1093,9 @@ class RailMove:
                 errors.append(str(failure))
                 left.append(item['summary'])
                 checks.append(item['check'])
+                if self._is_lost_reply(failure):
+                    latest, u_now, t_now = reprobe_state()
+                    return warn_remaining([], still_chopper[idx + 1:], latest, u_now, t_now)
 
         if restored_items:
             try:
