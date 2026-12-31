@@ -232,9 +232,17 @@ load, the tool checks the `GET_POSITION` counters on a move 6 mm along X and
 3 mm along Y away from the switches. It stops if the distance error exceeds
 0.05 mm or repeated homing differs by more than 0.1 mm.
 
-After each set of strokes, `G28 X Y` re-establishes both coordinates.
-At the same coordinates, the change in MCU counts is the extra travel
-needed to reach the switches. For CoreXY the X and Y displacements are
+At the start and after each set of strokes, `G28 Y` followed by `G28 X`
+re-establishes both coordinates so X always triggers at Y's endstop position.
+On multi-MCU setups such as a CAN toolhead endstop, Klipper records the
+post-trigger halt position within its 25 ms `TRSYNC_TIMEOUT` window. The tool
+converts that directional overshoot into integer microsteps and subtracts it
+from the MCU counters before comparing trigger positions. On CoreXY with
+different A and B step densities, simultaneous asymmetric overshoot on both
+switches produces a fractional microstep offset. The tool stops on that
+ambiguous report instead of rounding. It also refuses `[endstop_phase]` on X/Y
+steppers because phase adjustments shift MCU step counters relative to trigger
+coordinates. For CoreXY the X and Y displacements are
 half the sum and half the difference of the belt travels in millimetres.
 The test flags a residual displacement of at least 0.3 mm on either axis.
 Switch repeatability affects the result. Skips that cancel leave no signal.

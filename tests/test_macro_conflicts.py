@@ -1210,6 +1210,8 @@ COMMANDS = {'Tune': 'CHOPPER_TUNE MOTOR=AB', 'Current': 'CHOPPER_CURRENT',
     '[ratos_homing]',
     '[dual_carriage]\naxis: x',
     '[beacon]\nhome_xy_position: 20,20',
+    '[endstop_phase stepper_x]',
+    '[endstop_phase stepper_y]',
 ])
 def test_custom_homing_blocks_current_and_envelope_before_confirmation(built_panel, section):
     panel = built_panel(awd_cfg('voron-2209', twins=False) + '\n' + section)
@@ -1218,6 +1220,13 @@ def test_custom_homing_blocks_current_and_envelope_before_confirmation(built_pan
         buttons_of(panel)[tool + ' ✗'].tap()
         assert section.splitlines()[0] in panel.status.markup
     assert not panel.sent
+
+
+def test_endstop_phase_on_z_or_bare_section_leaves_current_and_envelope_available(built_panel):
+    panel = built_panel(awd_cfg('voron-2209', twins=False)
+                        + '\n[endstop_phase]\n[endstop_phase stepper_z]\n')
+    buttons_of(panel)['Advanced'].tap()
+    assert {'Current', 'Envelope'} <= buttons_of(panel).keys()
 
 
 @pytest.mark.parametrize('cfg', [
