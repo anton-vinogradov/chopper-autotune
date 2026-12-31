@@ -1055,6 +1055,22 @@ class RailMove:
                     restore_chopper(self.kl, drive)
                     drive._active_chopper = tmc.baseline_chopper(
                         drive.baseline, default=drive.driver.default).fields()
+                    if drive.stealth and not untouched_autotune(drive):
+                        mode_kind, mode_reason = self._classify_dirty_drive_on_busy(drive)
+                        latest_mode, u_mode, t_mode = reprobe_state()
+                        if mode_kind == 'clean':
+                            if latest_mode is None or u_mode or t_mode:
+                                return warn_remaining([d for d, _ in drives_to_restore[idx + 1:]],
+                                                      still_chopper, latest_mode, u_mode, t_mode)
+                            continue
+                        if mode_kind != 'ours_mode_only' or latest_mode is None or u_mode or t_mode:
+                            if mode_kind == 'taken':
+                                t_mode.append(mode_reason)
+                            return warn_remaining(
+                                [drive, *[d for d, _ in drives_to_restore[idx + 1:]]],
+                                still_chopper, latest_mode, u_mode, t_mode,
+                                extra_notes=(mode_reason,) if mode_kind == 'uncertain' and mode_reason else (),
+                            )
                 exit_spreadcycle(self.kl, drive)
                 if drive.settled and kind == 'ours':
                     confirm_home_registers(self.kl, drive)

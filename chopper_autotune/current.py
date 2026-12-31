@@ -168,7 +168,11 @@ class Referee:
                                 'Check homing before retrying.')
 
     def _read(self, expected, *, homed: bool = False) -> 'tuple[list[int], tuple[float, float]]':
-        report = '\n'.join(self.kl.gcode_output('M400\nGET_POSITION'))
+        try:
+            report = '\n'.join(self.kl.gcode_output('M400\nGET_POSITION'))
+        except (KlippyError, TimeoutError, OSError) as failure:
+            raise GantryUnhomed('GET_POSITION did not confirm X/Y coordinates and step counts (%s). '
+                                'Check homing before retrying.' % failure) from failure
         return self._parse_position(report, expected, homed=homed)
 
     def _delta(self, end):

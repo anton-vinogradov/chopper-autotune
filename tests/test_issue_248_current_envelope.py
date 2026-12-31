@@ -11,7 +11,10 @@ from types import SimpleNamespace
 import pytest
 
 import klipper_front
-from chopper_autotune import collect, current, demo, envelope, summary as _summary  # noqa: F401
+# Import summary before machine() / _connect_cli() monkeypatch klippy.Klippy to a lambda,
+# so summary.Klippy binds to the real Klippy class for isinstance() checks in later tests.
+import chopper_autotune.summary  # noqa: F401
+from chopper_autotune import collect, current, demo, envelope
 from chopper_autotune.cli import main
 from chopper_autotune.klippy import Klippy, KlippyError
 from test_klipper_front import (AT_RUNTIME, SOURCES, TUNED, assert_clean, limits_in_force,
@@ -1018,3 +1021,98 @@ def test_mesh_or_xy_takeover_after_first_dump_tmc_prevents_overwriting_first_dri
     console_after = '\n'.join(front.console[c_idx:])
     assert 'print already set' in console_after
     assert 'stepper_x, stepper_x1' in console_after
+
+
+@pytest.mark.parametrize('takeover', ['status_only_control', 'named_mesh', 'unnamed_mesh', 'xy_move'])
+def test_stealthchop_mode_write_after_chopconf_restore_stops_on_mid_driver_takeover(
+        monkeypatch, takeover):
+    from test_rail import MESH
+
+    require(LATEST)
+    cfg = (awd_cfg('meijjaa') + MESH + '\n[bed_mesh saved]\nversion: 1\n').replace(
+        '[tmc5160 stepper_x]\n',
+        '[tmc5160 stepper_x]\nstealthchop_threshold: 999999\n',
+    ).replace(
+        '[tmc5160 stepper_x1]\n',
+        '[tmc5160 stepper_x1]\nstealthchop_threshold: 999999\n',
+    )
+    mk = _connect_cli(monkeypatch, LATEST, cfg)
+    front = mk.front
+    mesh = front.printer.objects['bed_mesh']
+    assert front.run('BED_MESH_PROFILE LOAD=default\n' + AT_RUNTIME) is None
+    prior = limits_in_force(front)
+    chip_x = front.chips['tmc5160 stepper_x']
+    chip_x1 = front.chips['tmc5160 stepper_x1']
+    orig_toff = chip_x.field('toff')
+    assert chip_x.field('en_pwm_mode') == 1 and chip_x1.field('en_pwm_mode') == 1
+    state = {'state': 'standby'}
+    front.printer.objects['print_stats'] = SimpleNamespace(get_status=lambda _t: state.copy())
+    monkeypatch.setattr(mk, 'is_printing', lambda: state['state'] == 'printing')
+    real_gcode = Klippy.gcode
+    busy_started = []
+    boundary = []
+
+    def hook_gcode(kl, script):
+        ans = real_gcode(kl, script)
+        if not busy_started and len(front.head_moves) >= 2 and script.startswith('G1 X') and 'M400' in script:
+            state['state'] = 'printing'
+            busy_started.append(True)
+        elif (takeover != 'status_only_control' and busy_started and not boundary
+              and 'SET_TMC_FIELD STEPPER=stepper_x ' in script
+              and 'FIELD=en_pwm_mode' not in script):
+            if takeover == 'named_mesh':
+                assert front.run('BED_MESH_PROFILE LOAD=saved') is None
+            elif takeover == 'unnamed_mesh':
+                mesh.mesh_matrix = [[0.0]]
+            else:
+                cx, cy = front.status({'gcode_move': ['gcode_position']})['gcode_move']['gcode_position'][:2]
+                assert front.run('G90\nG1 X%.3f Y%.3f F600\nM400' % (cx + 0.05, cy)) is None
+            boundary.append((len(front.scripts), len(front.console)))
+        return ans
+
+    monkeypatch.setattr(Klippy, 'gcode', hook_gcode)
+    with pytest.raises(SystemExit) as exc:
+        main(['collect', 'MOTOR=A', 'RAW=0', 'SPEED=60', 'TBL=1:1', 'TOFF=5:5',
+              'HSTRT=4:4', 'HEND=3:3', 'ITERATIONS=1', 'VALIDATE=0'])
+    assert exc.value.code != 0 and busy_started == [True]
+    if takeover == 'status_only_control':
+        assert chip_x.field('toff') == orig_toff and chip_x1.field('toff') == orig_toff
+        assert chip_x.field('en_pwm_mode') == 1 and chip_x1.field('en_pwm_mode') == 1
+        assert mesh.loaded == 'default' and limits_in_force(front) == prior
+        return
+
+    assert len(boundary) == 1
+    s_idx, c_idx = boundary[0]
+    writes_after = [
+        line.strip() for s in front.scripts[s_idx:] for line in s.splitlines()
+        if line.strip().startswith(('M204 ', 'M220 ', 'G91', 'SET_VELOCITY_LIMIT ',
+                                    'SET_INPUT_SHAPER ', 'SET_TMC_FIELD ', 'BED_MESH_', 'G28'))
+    ]
+    assert writes_after == []
+    assert chip_x.field('en_pwm_mode') == 0 and chip_x1.field('en_pwm_mode') == 0
+    console_after = '\n'.join(front.console[c_idx:])
+    assert 'print already set' in console_after
+    assert 'stepper_x, stepper_x1' in console_after
+
+
+@pytest.mark.parametrize('tool', ['current', 'envelope'])
+@pytest.mark.parametrize('exc_cls', [TimeoutError, KlippyError])
+def test_calibrate_get_position_transport_error_raises_gantry_unhomed_without_retry_g28(
+        monkeypatch, tool, exc_cls):
+    require(LATEST)
+    front = klipper_front.Front(LATEST, printer_cfg())
+    real_out = Klippy.gcode_output
+    failed_at = []
+
+    def hook_out(kl, script):
+        if script == 'M400\nGET_POSITION' and not failed_at:
+            failed_at.append(len(front.homings))
+            raise exc_cls('lost GET_POSITION snapshot at calibrate start')
+        return real_out(kl, script)
+
+    monkeypatch.setattr(Klippy, 'gcode_output', hook_out)
+    handler = current.current_tune if tool == 'current' else envelope.envelope
+    with pytest.raises(collect.GantryUnhomed, match='lost GET_POSITION snapshot'):
+        run_tool(front, handler, [tool, '--motor', 'a', '--yes'])
+    assert failed_at == [len(front.homings)]
+    assert [h['axes'] for h in front.homings] == ['y', 'x']
