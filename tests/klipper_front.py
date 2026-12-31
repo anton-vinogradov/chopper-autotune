@@ -198,10 +198,11 @@ class Reactor:
         self.front = front
         self.callbacks, self.timers = [], {}
         self.pauses = 0
+        self.epoch = CLOCK[0]
 
     def monotonic(self):
         toolhead = getattr(self.front, 'toolhead', None)
-        return CLOCK[0] + (toolhead.print_time if toolhead is not None else 0.)
+        return (CLOCK[0] - self.epoch) + (toolhead.print_time if toolhead is not None else 0.)
 
     def pause(self, waketime):
         """A wait (TEMPERATURE_WAIT): the time runs on, the hotend reaches its target."""

@@ -682,6 +682,12 @@ def test_extruder_stops_when_the_last_hot_reading_goes_stale(source, monkeypatch
     assert sum('FORCE_MOVE STEPPER=extruder' in script for script in front.scripts) == 1
 
 
+def test_front_reactor_starts_at_zero_after_accumulated_sleep_clock(monkeypatch):
+    require(SOURCES[-1])
+    monkeypatch.setattr(klipper_front, 'CLOCK', [5000.])
+    test_extruder_stops_when_the_last_hot_reading_goes_stale(SOURCES[-1], monkeypatch)
+
+
 @pytest.mark.parametrize('reply, error, message', [
     ({'temperature': 200., 'can_extrude': False}, collect.RunStopped, 'can_extrude=False'),
     ({'temperature': 200., 'can_extrude': 1}, collect.RunStopped, 'can_extrude=1'),
