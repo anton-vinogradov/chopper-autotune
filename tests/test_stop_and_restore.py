@@ -1823,7 +1823,7 @@ def test_rail_queries_recheck_print_before_approach_and_mesh_clear(monkeypatch, 
                     assert front.run('G90\nM204 S3200\nM220 S72') is None
                 boundary.append((len(front.scripts), len(front.head_moves), limits_in_force(front)))
             elif with_mesh and params == {
-                    'objects': {'bed_mesh': ['profile_name', 'profiles']}}:
+                    'objects': {'bed_mesh': ['profile_name', 'profiles', 'mesh_matrix']}}:
                 state['state'] = 'printing'
                 if case == 'mesh_keep_job':
                     assert front.run('BED_MESH_PROFILE LOAD=job') is None

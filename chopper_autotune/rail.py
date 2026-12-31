@@ -26,9 +26,10 @@ from .collect import (DriverTooHot, ForceMove, GantryUnhomed, Hardware, PrinterB
                       run_restore, set_rail_fields, travel_for, untouched_autotune,
                       validate_generic_stream_window, xy_driver_sections)
 from .parameters import MIN_STEADY_SAMPLES
-from .current import (accel_along, active_bed_mesh, axis_limits, belt_cap, config_limits,
-                      free_strokes, live_limits, motion_restores, shaper_freqs, stress_vector,
-                      untouched_limits_taken, velocity_caps, velocity_needs)
+from .current import (accel_along, active_bed_mesh, axis_limits, bed_mesh_state, belt_cap,
+                      config_limits, extract_gcode_xy, free_strokes, live_limits, motion_restores,
+                      shaper_freqs, stress_vector, untouched_limits_taken, velocity_caps,
+                      velocity_needs)
 from .klippy import Klippy, KlippyDisconnected, KlippyError
 
 EDGE_MM = 25.0              # kept between a move and each bed edge, or EDGE_SHARE of the axis
@@ -192,7 +193,11 @@ class RailMove:
             'bed_mesh': ['profile_name', 'profiles', 'mesh_matrix']}})['status']
         self.homed = status['toolhead']['homed_axes']
         self.origin = self.offset()
-        self.mesh = status.get('bed_mesh') or {}
+        raw_mesh = status.get('bed_mesh')
+        if 'bed_mesh' in settings and bed_mesh_state(raw_mesh) is None:
+            raise SystemExit('Cannot confirm [bed_mesh] status. Check Klipper before retrying. '
+                             'Nothing moved.')
+        self.mesh = raw_mesh or {}
         self.limits = live_limits(kl)
         self.per_axis, self.per_axis_source = ((config_limits(settings, hw.kinematics), 'by config')
                                                if args.dry_run else
@@ -518,15 +523,17 @@ class RailMove:
         motors would sound in the window. Loaded back after the closing homing; an
         adaptive mesh, no saved profile, is not (the next print makes its own)."""
         kl = self.kl
-        mesh = kl.request('objects/query', {'objects': {'bed_mesh': ['profile_name', 'profiles']}})[
-            'status'].get('bed_mesh') or {}
-        if not mesh.get('profile_name') and 'bed_mesh' in self.settings:
-            extra = kl.request('objects/query', {'objects': {
-                'bed_mesh': ['profile_name', 'mesh_matrix']}})['status'].get('bed_mesh') or {}
-            mesh = {**mesh, **extra}
+        mesh = kl.request('objects/query', {'objects': {
+            'bed_mesh': ['profile_name', 'profiles', 'mesh_matrix']}})['status'].get('bed_mesh')
         if hasattr(kl, 'is_printing'):
             refuse_if_printing(kl)
-        name = active_bed_mesh(mesh)
+        if 'bed_mesh' in self.settings:
+            name = bed_mesh_state(mesh)
+            if name is None:
+                raise SystemExit('Cannot confirm [bed_mesh] status. Check Klipper before retrying. '
+                                 'Nothing moved.')
+        else:
+            name = active_bed_mesh(mesh)
         if not name:
             return
         raw_name = mesh.get('profile_name') or ''
@@ -544,10 +551,10 @@ class RailMove:
             'summary': 'bed_mesh %r cleared' % name,
             'check': 'BED_MESH_PROFILE LOAD=%s' % name if saved
                      else 're-calibrate bed_mesh (%s had no saved profile)' % name,
-            'ours': lambda state: (state['mesh'] or '') == '',
-            'prior': lambda state: (state['mesh'] or '') == name,
+            'ours': lambda state: state['mesh'] == '',
+            'prior': lambda state: state['mesh'] == name,
             'restore': reload_mesh,
-            'taken': lambda state: 'bed_mesh (%s)' % state['mesh'],
+            'taken': lambda state: 'bed_mesh (%s)' % (state['mesh'] or 'unconfirmed'),
         }
         kl.gcode('BED_MESH_CLEAR')
 
@@ -776,13 +783,13 @@ class RailMove:
     def _query_live_state(self) -> dict:
         kl = self.kl
         limits = live_limits(kl)
+        want_mesh = 'bed_mesh' in self.settings or 'bed_mesh' in self._applied
         objects = {'gcode_move': ['gcode_position']}
-        if 'bed_mesh' in self.settings or 'bed_mesh' in self._applied:
+        if want_mesh:
             objects['bed_mesh'] = ['profile_name', 'mesh_matrix']
         queried = kl.request('objects/query', {'objects': objects})['status']
-        pos = (queried.get('gcode_move') or {}).get('gcode_position')
-        gcode_xy = tuple(float(v) for v in pos[:2]) if pos and len(pos) >= 2 else None
-        mesh_name = active_bed_mesh(queried.get('bed_mesh'))
+        gcode_xy = extract_gcode_xy(queried)
+        mesh_name = bed_mesh_state(queried.get('bed_mesh')) if want_mesh else ''
         shaper = shaper_freqs(kl) if 'input_shaper' in self._applied else {}
         return {
             'limits': limits,
@@ -790,6 +797,32 @@ class RailMove:
             'mesh': mesh_name,
             'shaper': shaper,
         }
+
+    def _inspect_busy_state(self, state: dict,
+                            restored_keys: 'set[str]') -> 'tuple[list[str], list[str]]':
+        unconfirmed: 'list[str]' = []
+        taken: 'list[str]' = []
+        live_xy = state.get('gcode_xy')
+        if live_xy is None or (self._expected_xy is None and motion_started(self.kl)):
+            unconfirmed.append('toolhead position unconfirmed')
+        elif (self._expected_xy is not None
+              and any(abs(a - b) > 1e-2 for a, b in zip(live_xy, self._expected_xy))):
+            taken.append('toolhead position X%.1f Y%.1f' % live_xy)
+        want_mesh = 'bed_mesh' in self.settings or 'bed_mesh' in self._applied
+        if want_mesh and state['mesh'] is None:
+            unconfirmed.append('bed_mesh status unconfirmed')
+        elif 'bed_mesh' not in self._applied and 'bed_mesh' in self.settings and state['mesh']:
+            taken.append('bed_mesh (%s)' % state['mesh'])
+        taken.extend(untouched_limits_taken(self.limits, state['limits'], self._applied))
+        for key, item in self._applied.items():
+            if key == 'bed_mesh' and state['mesh'] is None:
+                continue
+            if item.get('restored_in_close') or key in restored_keys:
+                if not item['prior'](state):
+                    taken.append(item['taken'](state))
+            elif not item['ours'](state):
+                taken.append(item['taken'](state))
+        return unconfirmed, taken
 
     def _warn_unconfirmed_busy(self, busy: BaseException, left: 'list[str]', checks: 'list[str]',
                                note: str = '', *, raise_exc: bool = True) -> str:
@@ -914,38 +947,29 @@ class RailMove:
                 busy, left, checks, 'could not read live state: %s' % failure,
                 raise_exc=raise_on_unconfirmed)
 
-        taken_by_print = []
-        live_xy = state.get('gcode_xy')
-        if (self._expected_xy is not None and live_xy is not None
-                and any(abs(a - b) > 1e-2 for a, b in zip(live_xy, self._expected_xy))):
-            taken_by_print.append('toolhead position X%.1f Y%.1f' % live_xy)
-        if 'bed_mesh' not in self._applied and 'bed_mesh' in self.settings and state['mesh']:
-            taken_by_print.append('bed_mesh (%s)' % state['mesh'])
-        taken_by_print.extend(untouched_limits_taken(self.limits, state['limits'], self._applied))
-        still_chopper = []
-        for item in self._applied.values():
-            if item.get('restored_in_close'):
-                if not item['prior'](state):
-                    taken_by_print.append(item['taken'](state))
-                continue
-            if item['ours'](state):
-                if item['changed']:
-                    still_chopper.append(item)
-            else:
-                taken_by_print.append(item['taken'](state))
+        restored_keys: 'set[str]' = set()
+        unconfirmed_notes, taken_by_print = self._inspect_busy_state(state, restored_keys)
+        still_chopper = [
+            (key, item) for key, item in self._applied.items()
+            if not item.get('restored_in_close') and item['changed']
+            and ((key == 'bed_mesh' and state['mesh'] is None) or item['ours'](state))
+        ]
 
-        if taken_by_print:
+        if unconfirmed_notes or taken_by_print:
             if not still_chopper and not dirty_drives:
                 return ''
-            left = [item['summary'] for item in still_chopper]
-            checks = [item['check'] for item in still_chopper]
+            left = [item['summary'] for _k, item in still_chopper]
+            checks = [item['check'] for _k, item in still_chopper]
             if dirty_drives:
                 names = ', '.join(drive.stepper for drive in dirty_drives)
                 left.append('TMC registers/mode on ' + names)
                 checks.append('DUMP_TMC on ' + names)
+            notes = list(unconfirmed_notes)
+            if taken_by_print:
+                notes.append('print already set ' + ', '.join(dict.fromkeys(taken_by_print)))
             return self._warn_unconfirmed_busy(
                 busy, left, checks,
-                'print already set ' + ', '.join(dict.fromkeys(taken_by_print)),
+                '; '.join(dict.fromkeys(notes)),
                 raise_exc=raise_on_unconfirmed)
 
         drives_to_restore: 'list[tuple[Hardware, str]]' = []
@@ -973,8 +997,8 @@ class RailMove:
             ]
             if not still_chopper and not pending_drives:
                 return ''
-            left = [item['summary'] for item in still_chopper]
-            checks = [item['check'] for item in still_chopper]
+            left = [item['summary'] for _k, item in still_chopper]
+            checks = [item['check'] for _k, item in still_chopper]
             if pending_drives:
                 names = ', '.join(drive.stepper for drive in pending_drives)
                 left.append('TMC registers/mode on ' + names)
@@ -990,8 +1014,48 @@ class RailMove:
         errors = []
         left = []
         checks = []
+        writes_done = 0
+
+        def warn_remaining(rem_drives: 'list[Hardware]', rem_items, latest_state,
+                           unconf: 'list[str]', taken: 'list[str]',
+                           extra_note: str = '') -> str:
+            if rem_drives:
+                names = ', '.join(d.stepper for d in rem_drives)
+                left.append('TMC registers/mode on ' + names)
+                checks.append('DUMP_TMC on ' + names)
+            for rem_key, rem in rem_items:
+                if (latest_state is None
+                        or (rem_key == 'bed_mesh' and latest_state['mesh'] is None)
+                        or rem['ours'](latest_state)):
+                    left.append(rem['summary'])
+                    checks.append(rem['check'])
+            notes = list(errors)
+            notes.extend(unconf)
+            if taken:
+                notes.append('print already set ' + ', '.join(dict.fromkeys(taken)))
+            if extra_note:
+                notes.append(extra_note)
+            if left or errors:
+                return self._warn_unconfirmed_busy(
+                    busy, left, checks, '; '.join(dict.fromkeys(n for n in notes if n)),
+                    raise_exc=raise_on_unconfirmed)
+            return ''
+
         for idx, (drive, kind) in enumerate(drives_to_restore):
-            if len(dirty_drives) > 1 or idx > 0:
+            if writes_done > 0:
+                try:
+                    latest = self._query_live_state()
+                except (KlippyError, OSError, TimeoutError, KeyError, TypeError) as failure:
+                    errors.append(str(failure))
+                    return warn_remaining([d for d, _ in drives_to_restore[idx:]],
+                                          still_chopper, None, [], [])
+                u_now, t_now = self._inspect_busy_state(latest, restored_keys)
+                if u_now or t_now:
+                    return warn_remaining([d for d, _ in drives_to_restore[idx:]],
+                                          still_chopper, latest, u_now, t_now)
+            else:
+                latest = state
+            if len(dirty_drives) > 1 or writes_done > 0:
                 now_kind, now_reason = self._classify_dirty_drive_on_busy(drive)
                 if now_kind == 'clean':
                     continue
@@ -999,21 +1063,11 @@ class RailMove:
                     rem_drives = ([drive] if now_kind == 'uncertain' else []) + [
                         d for d, _ in drives_to_restore[idx + 1:]
                     ]
-                    if rem_drives:
-                        names = ', '.join(d.stepper for d in rem_drives)
-                        left.append('TMC registers/mode on ' + names)
-                        checks.append('DUMP_TMC on ' + names)
-                    for rem in still_chopper:
-                        left.append(rem['summary'])
-                        checks.append(rem['check'])
-                    note = (('print already set ' + now_reason)
-                            if now_kind == 'taken' else now_reason)
-                    if errors:
-                        note = '; '.join([*errors, note])
-                    if left or errors:
-                        return self._warn_unconfirmed_busy(
-                            busy, left, checks, note, raise_exc=raise_on_unconfirmed)
-                    return ''
+                    return warn_remaining(
+                        rem_drives, still_chopper, latest, [],
+                        [now_reason] if now_kind == 'taken' else [],
+                        extra_note=now_reason if now_kind != 'taken' else '',
+                    )
                 kind = now_kind
             try:
                 if kind == 'ours':
@@ -1024,42 +1078,40 @@ class RailMove:
                 if drive.settled and kind == 'ours':
                     confirm_home_registers(self.kl, drive)
                 drive._dirty = False
+                writes_done += 1
             except BaseException as failure:
+                if _is_stop(failure):
+                    raise
                 errors.append(str(failure))
                 left.append('TMC registers/mode on ' + drive.stepper)
                 checks.append('DUMP_TMC on ' + drive.stepper)
 
         restored_items = []
-        prior_steps_ran = bool(drives_to_restore)
-        for idx, item in enumerate(still_chopper):
+        for idx, (key, item) in enumerate(still_chopper):
             if item['restore'] is None:
                 left.append(item['summary'])
                 checks.append(item['check'])
                 continue
-            if prior_steps_ran or idx > 0:
+            if writes_done > 0:
                 try:
                     latest = self._query_live_state()
                 except (KlippyError, OSError, TimeoutError, KeyError, TypeError) as failure:
                     errors.append(str(failure))
-                    for rem in still_chopper[idx:]:
+                    for _k, rem in still_chopper[idx:]:
                         left.append(rem['summary'])
                         checks.append(rem['check'])
                     break
-                if not item['ours'](latest):
-                    taken_now = item['taken'](latest)
-                    for rem in still_chopper[idx:]:
-                        if rem is not item:
-                            left.append(rem['summary'])
-                            checks.append(rem['check'])
-                    if left or errors:
-                        return self._warn_unconfirmed_busy(
-                            busy, left, checks, 'print already set ' + taken_now,
-                            raise_exc=raise_on_unconfirmed)
-                    break
+                u_now, t_now = self._inspect_busy_state(latest, restored_keys)
+                if u_now or t_now:
+                    return warn_remaining([], still_chopper[idx:], latest, u_now, t_now)
             try:
                 item['restore']()
+                writes_done += 1
+                restored_keys.add(key)
                 restored_items.append(item)
             except BaseException as failure:
+                if _is_stop(failure):
+                    raise
                 errors.append(str(failure))
                 left.append(item['summary'])
                 checks.append(item['check'])
@@ -1380,7 +1432,11 @@ class GenericCarriageMove(RailMove):
         }})['status']
         self.homed = status['toolhead']['homed_axes']
         self.origin = self.offset()
-        self.mesh = status.get('bed_mesh') or {}
+        raw_mesh = status.get('bed_mesh')
+        if 'bed_mesh' in settings and bed_mesh_state(raw_mesh) is None:
+            raise SystemExit('Cannot confirm [bed_mesh] status. Check Klipper before retrying. '
+                             'Nothing moved.')
+        self.mesh = raw_mesh or {}
         self.limits = live_limits(kl)
         self.per_axis, self.per_axis_source = (
             (config_limits(settings, 'cartesian'), 'by config')

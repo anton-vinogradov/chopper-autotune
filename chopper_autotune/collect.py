@@ -714,6 +714,9 @@ def home_xy(kl: Klippy, script: str):
     if hasattr(kl, 'is_printing'):
         refuse_if_printing(kl)
     kl._motion_started = True
+    runner = getattr(kl, '_home_runner', None)
+    if runner is not None:
+        return runner(script)
     kl.gcode(script)
 
 

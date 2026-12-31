@@ -14,13 +14,13 @@ import sys
 from . import parameters
 from .collect import (KLIPPY_DIR, PrinterBusy, Screen, ThermalGuard, _SigtermHold, confirmed,
                       coupled_xy, detect_hardware, enter_spreadcycle, exit_spreadcycle, fit_row,
-                      full_steps_per_mm, home_xy, motion_started, rail_twins, refuse_blind_z_hop,
+                      full_steps_per_mm, motion_started, rail_twins, refuse_blind_z_hop,
                       refuse_corexz, refuse_if_printing, release_gantry_if_idle, run_restore)
 from .current import (MotionSession, SLIP_HEAD_MM, Referee, _session_for, accel_along,
                       planned_limits, belt_cap, belt_top, check_currents, check_xy_path,
                       expected_currents, free_strokes, live_limits, motion_restores,
-                      restore_axis_limits, start_strokes, stress_vector, stroke_accel, stroke_peak,
-                      velocity_caps, velocity_needs)
+                      restore_axis_limits, start_homing, start_strokes, stress_vector,
+                      stroke_accel, stroke_peak, velocity_caps, velocity_needs)
 from .dataset import save_json
 from .klippy import Klippy, find_socket
 
@@ -356,7 +356,7 @@ def envelope(kl: Klippy, args) -> int:
     hold = _SigtermHold()
     session.bind()
     try:
-        ref.home_start()
+        start_homing(kl, ref, session)
         homed = True
         guard.check()
         free_strokes(kl, settings, limits, restores)

@@ -281,25 +281,51 @@ def test_asymmetric_corexy_step_densities_normalize_before_rounding_without_wide
         ref_sym._read(ref_sym.home, homed=True)
 
 
-@pytest.mark.parametrize('bad_line', [
-    'toolhead: X:-0.000781 Y:0.000000',           # -0.5 step at S=640 (ambiguous half-step)
-    'toolhead: X:-0.003906 Y:0.000000',           # -2.5 steps at S=640 (ambiguous half-step)
-    'toolhead: X:0.000000 Y:0.1abc',              # trailing characters on Y
-    'toolhead: X:0.0abc Y:0.000000',              # trailing characters on X
-    'toolhead: X:0.000000 Y:0.000000 X:0.000000', # duplicate X token
-    'toolhead: X:nan Y:0.000000',                 # non-finite coordinate
+@pytest.mark.parametrize('bad_mcu, bad_toolhead', [
+    ('mcu: stepper_x:-3 stepper_y:-3', 'toolhead: X:-0.000781 Y:0.000000'),           # -0.5 step at S=640
+    ('mcu: stepper_x:-3 stepper_y:-3', 'toolhead: X:-0.003906 Y:0.000000'),           # -2.5 steps at S=640
+    ('mcu: stepper_x:-3 stepper_y:-3', 'toolhead: X:0.000000 Y:0.1abc'),              # trailing chars on Y
+    ('mcu: stepper_x:-3 stepper_y:-3', 'toolhead: X:0.0abc Y:0.000000'),              # trailing chars on X
+    ('mcu: stepper_x:-3 stepper_y:-3', 'toolhead: X:0.000000 Y:0.000000 X:0.000000'), # duplicate valid X
+    ('mcu: stepper_x:-3 stepper_y:-3', 'toolhead: X:0.000000 Y:0.000000 Y:'),         # duplicate empty Y
+    ('mcu: stepper_x:-3 stepper_y:-3', 'toolhead: X:0.000000 X:bad Y:0.000000'),      # duplicate invalid X
+    ('mcu: stepper_x:-3 stepper_y:-3', 'toolhead: X:nan Y:0.000000'),                 # non-finite X
+    ('mcu: stepper_x:0 stepper_y:0 stepper_x:garbage', 'toolhead: X:0.000000 Y:0.000000'),
+    ('mcu: stepper_x:0 stepper_y:0 stepper_y:', 'toolhead: X:0.000000 Y:0.000000'),
 ])
-def test_high_step_density_rejects_half_step_ambiguity_and_malformed_coordinates(bad_line):
+def test_high_step_density_rejects_half_step_ambiguity_and_malformed_coordinates(bad_mcu, bad_toolhead):
     high_s = _homing_settings('corexy', micro_x=128, micro_y=128)   # S = 640 steps/mm
     # Valid -3 microsteps (-3 / 640 = -0.0046875 -> %.6f prints -0.004688) passes:
     ok_rep = ['mcu: stepper_x:-3 stepper_y:-3', 'toolhead: X:-0.004688 Y:0.000000 Z:10.000000']
     ref_ok = current.Referee(SimpleNamespace(gcode_output=lambda _s: ok_rep), high_s, {'max_accel': 1000})
     assert ref_ok._read(ref_ok.home, homed=True) == ([0, 0], (-0.004688, 0.0))
 
-    bad_rep = ['mcu: stepper_x:-3 stepper_y:-3', bad_line]
+    bad_rep = [bad_mcu, bad_toolhead]
     ref_bad = current.Referee(SimpleNamespace(gcode_output=lambda _s: bad_rep), high_s, {'max_accel': 1000})
     with pytest.raises(SystemExit, match='GET_POSITION'):
         ref_bad._read(ref_bad.home, homed=True)
+
+
+def test_asymmetric_corexy_simultaneous_dual_axis_overshoot_fractional_reanchor_is_refused():
+    require(LATEST)
+    cfg = printer_cfg().replace(
+        '[stepper_x]\nmicrosteps: 16',
+        '[stepper_x]\nmicrosteps: 16\nposition_min: -1\nhoming_speed: 80\nsecond_homing_speed: 20',
+    ).replace(
+        '[stepper_y]\nmicrosteps: 16',
+        '[stepper_y]\nmicrosteps: 32\nposition_min: -1\nhoming_speed: 80\nsecond_homing_speed: 20',
+    )
+    front = klipper_front.Front(LATEST, cfg)
+    # G28 Y overshoots (-7, +15) -> Y=-0.090625; G28 X re-anchors at fractional step Y=-0.090625
+    # and overshoots (-7, -15) -> fractional raw_steps (-14.25, -0.5), which Referee must refuse.
+    front.homing_overshoot = {'y': 0.0875, 'x': 0.090625}
+    kl = front.connect()
+    try:
+        ref = current.Referee(kl, kl.settings(), current.live_limits(kl))
+        with pytest.raises(SystemExit, match='GET_POSITION did not confirm'):
+            ref.home_start()
+    finally:
+        kl.close()
 
 
 def test_probe_point_retains_strict_one_micron_tolerance_despite_fast_homing_window():
@@ -335,13 +361,8 @@ def test_real_point_three_mm_slip_and_signed_32bit_wrap_are_detected_on_top_of_o
         kl.close()
 
     # 2. Signed 32-bit wrap combined with overshoot:
-    # start trigger = 2**31 - 15 (with -7 overshoot -> mcu = 2**31 - 22)
-    # end trigger = -2**31 + 25 (+40 steps = +0.5 mm belt move, with -10 overshoot -> mcu = -2**31 + 15)
-    wrap_reports = iter([
-        ['mcu: stepper_x:%d stepper_y:0' % (2**31 - 22), 'toolhead: X:-0.087500 Y:0.000000'],
-        ['mcu: stepper_x:%d stepper_y:-10' % (-2**31 + 15), 'toolhead: X:-0.125000 Y:0.000000'],
-    ])
-    # For home #1 with X=-0.0875, Y=0 on CoreXY both motors have -7 overshoot, so stepper_y:-7 gives trigger 0:
+    # start trigger = 2**31 - 15 (with -7 overshoot on both CoreXY motors -> mcu A = 2**31 - 22, B = -7)
+    # end trigger = -2**31 + 25 (+40 steps = +0.5 mm belt A move, with -10 overshoot -> A = -2**31 + 15, B = -10)
     wrap_reports = iter([
         ['mcu: stepper_x:%d stepper_y:-7' % (2**31 - 22), 'toolhead: X:-0.087500 Y:0.000000'],
         ['mcu: stepper_x:%d stepper_y:-10' % (-2**31 + 15), 'toolhead: X:-0.125000 Y:0.000000'],
@@ -487,7 +508,7 @@ def test_motion_session_keeps_ten_micron_precision_at_confirmed_overshoot_positi
 
     def hook_out(kl, script):
         ans = real_out(kl, script)
-        if 'M400\nGET_POSITION' in script and not boundary:
+        if script == 'M400\nGET_POSITION' and not boundary:
             state['state'] = 'printing'
             if moved_mm:
                 assert front.run('G90\nG1 X%.3f Y0.000 F600\nM400' % (-0.125 + moved_mm)) is None
@@ -507,7 +528,7 @@ def test_motion_session_keeps_ten_micron_precision_at_confirmed_overshoot_positi
         assert limits_in_force(front)['minimum_cruise_ratio'] == 0.0
 
 
-@pytest.mark.parametrize('window', ['before_first_get_position', 'in_flight_rung_timeout'])
+@pytest.mark.parametrize('window', ['initial_home_timeout', 'in_flight_rung_timeout'])
 def test_print_takeover_with_unconfirmed_position_never_overwrites_settings(monkeypatch, window):
     require(LATEST)
     mk = _connect_cli(monkeypatch, LATEST, printer_cfg())
@@ -522,12 +543,11 @@ def test_print_takeover_with_unconfirmed_position_never_overwrites_settings(monk
     boundary = []
 
     def hook_gcode(kl, script):
-        if (window == 'before_first_get_position'
-                and script == 'SET_VELOCITY_LIMIT MINIMUM_CRUISE_RATIO=0' and not boundary):
-            ans = real_gcode(kl, script)
+        if window == 'initial_home_timeout' and 'G28 Y\nG28 X\nG90' in script and not boundary:
+            real_gcode(kl, script)
             state['state'] = 'printing'
             boundary.append((len(front.scripts), len(front.console)))
-            return ans
+            raise TimeoutError('lost reply during initial G28')
         if (window == 'in_flight_rung_timeout' and script.count('G1 X') == 2
                 and chip_x.field('irun') < initial_irun and not boundary):
             state['state'] = 'printing'
@@ -552,3 +572,251 @@ def test_print_takeover_with_unconfirmed_position_never_overwrites_settings(monk
     if window == 'in_flight_rung_timeout':
         assert chip_x.field('irun') == boundary[0][2]
         assert 'run_current on stepper_x' in console_after
+
+
+@pytest.mark.parametrize('tool', ['current', 'envelope'])
+@pytest.mark.parametrize('phase', ['after_initial_home', 'before_calibrate_read', 'after_slipped_home'])
+def test_post_g28_print_move_within_overshoot_band_blocks_busy_restore(monkeypatch, tool, phase):
+    require(LATEST)
+    cfg = printer_cfg().replace(
+        '[stepper_x]\n',
+        '[stepper_x]\nposition_min: -1\nhoming_speed: 80\nsecond_homing_speed: 20\n',
+    )
+    mk = _connect_cli(monkeypatch, LATEST, cfg)
+    front = mk.front
+    front.homing_overshoot['x'] = 0.125
+    assert front.run(AT_RUNTIME) is None
+    state = {'state': 'standby'}
+    front.printer.objects['print_stats'] = SimpleNamespace(get_status=lambda _t: state.copy())
+    monkeypatch.setattr(mk, 'is_printing', lambda: state['state'] == 'printing')
+    real_out = Klippy.gcode_output
+    boundary = []
+
+    def hook_out(kl, script):
+        if phase == 'before_calibrate_read' and script == 'M400\nGET_POSITION' and not boundary:
+            state['state'] = 'printing'
+            assert front.run('G90\nG1 X-0.100 Y0.000 F600\nM400') is None
+            boundary.append((len(front.scripts), len(front.console)))
+            return real_out(kl, script)
+        ans = real_out(kl, script)
+        if not boundary:
+            hit = ((phase == 'after_initial_home' and 'G28 Y\nG28 X\nG90\nM400\nGET_POSITION' in script)
+                   or (phase == 'after_slipped_home' and 'G28 Y\nG28 X\nM400\nGET_POSITION' in script))
+            if hit:
+                state['state'] = 'printing'
+                assert front.run('G90\nG1 X-0.100 Y0.000 F600\nM400') is None
+                boundary.append((len(front.scripts), len(front.console)))
+        return ans
+
+    monkeypatch.setattr(Klippy, 'gcode_output', hook_out)
+    with pytest.raises(SystemExit) as exc:
+        main([tool, 'MOTOR=A', 'YES=1'])
+    assert exc.value.code != 0 and len(boundary) == 1
+    s_idx, c_idx = boundary[0]
+    writes_after = [
+        line.strip() for s in front.scripts[s_idx:] for line in s.splitlines()
+        if line.strip().startswith(('M204 ', 'M220 ', 'G91', 'SET_VELOCITY_LIMIT ',
+                                    'SET_INPUT_SHAPER ', 'SET_TMC_CURRENT ', 'SET_TMC_FIELD ', 'G28'))
+    ]
+    assert writes_after == []
+    pos = front.status({'gcode_move': ['gcode_position', 'absolute_coordinates']})['gcode_move']
+    assert pos['gcode_position'][:2] == pytest.approx([-0.100, 0.0], abs=1e-6)
+    assert pos['absolute_coordinates'] is True
+    assert 'print already set toolhead position' in '\n'.join(front.console[c_idx:])
+
+
+@pytest.mark.parametrize('tool', ['current', 'envelope'])
+@pytest.mark.parametrize('takeover', ['named_mesh', 'unnamed_mesh', 'xy_move'])
+def test_mid_busy_restore_takeover_stops_remaining_writes_in_current_and_envelope(
+        monkeypatch, tool, takeover):
+    require(LATEST)
+    cfg = printer_cfg(extra='[bed_mesh]\n[bed_mesh saved]\n').replace(
+        'uart_pin: P30', 'uart_pin: P30\nstealthchop_threshold: 999999')
+    mk = _connect_cli(monkeypatch, LATEST, cfg)
+    front = mk.front
+    assert front.run(AT_RUNTIME) is None
+    state = {'state': 'standby'}
+    front.printer.objects['print_stats'] = SimpleNamespace(get_status=lambda _t: state.copy())
+    monkeypatch.setattr(mk, 'is_printing', lambda: state['state'] == 'printing')
+    real_out = Klippy.gcode_output
+    real_gcode = Klippy.gcode
+    busy_started = []
+    boundary = []
+
+    def hook_out(kl, script):
+        ans = real_out(kl, script)
+        if script == 'M400\nGET_POSITION' and not busy_started:
+            state['state'] = 'printing'
+            busy_started.append(True)
+        return ans
+
+    def hook_gcode(kl, script):
+        ans = real_gcode(kl, script)
+        first_restore = (script.startswith('SET_TMC_FIELD ') if tool == 'envelope'
+                         else script == 'G91')
+        if busy_started and not boundary and first_restore:
+            if takeover == 'named_mesh':
+                assert front.run('BED_MESH_PROFILE LOAD=saved') is None
+            elif takeover == 'unnamed_mesh':
+                front.printer.objects['bed_mesh'].mesh_matrix = [[0.0]]
+            else:
+                assert front.run('G90\nG1 X0.050 Y0.000 F600\nM400') is None
+            boundary.append((len(front.scripts), len(front.console)))
+        return ans
+
+    monkeypatch.setattr(Klippy, 'gcode_output', hook_out)
+    monkeypatch.setattr(Klippy, 'gcode', hook_gcode)
+    with pytest.raises(SystemExit) as exc:
+        main([tool, 'MOTOR=A', 'YES=1'])
+    assert exc.value.code != 0 and len(boundary) == 1
+    s_idx, c_idx = boundary[0]
+    writes_after = [
+        line.strip() for s in front.scripts[s_idx:] for line in s.splitlines()
+        if line.strip().startswith(('M204 ', 'M220 ', 'G91', 'SET_VELOCITY_LIMIT ',
+                                    'SET_INPUT_SHAPER ', 'SET_TMC_CURRENT ', 'SET_TMC_FIELD ', 'G28'))
+    ]
+    assert writes_after == []
+    assert limits_in_force(front)['speed_factor'] == pytest.approx(1.0)
+    assert 'print already set' in '\n'.join(front.console[c_idx:])
+
+
+@pytest.mark.parametrize('takeover', [
+    'status_only_reloads_default',
+    'named_mesh_after_first_drive',
+    'unnamed_mesh_after_first_drive',
+    'xy_move_after_first_drive',
+])
+def test_mid_busy_restore_takeover_stops_remaining_writes_in_awd_collect(monkeypatch, takeover):
+    from test_rail import MESH
+
+    require(LATEST)
+    cfg = awd_cfg('meijjaa') + MESH + '\n[bed_mesh saved]\nversion: 1\n'
+    mk = _connect_cli(monkeypatch, LATEST, cfg)
+    front = mk.front
+    mesh = front.printer.objects['bed_mesh']
+    assert front.run('BED_MESH_PROFILE LOAD=default\n' + AT_RUNTIME) is None
+    prior = limits_in_force(front)
+    chip_x = front.chips['tmc5160 stepper_x']
+    chip_x1 = front.chips['tmc5160 stepper_x1']
+    orig_toff = chip_x.field('toff')
+    state = {'state': 'standby'}
+    front.printer.objects['print_stats'] = SimpleNamespace(get_status=lambda _t: state.copy())
+    monkeypatch.setattr(mk, 'is_printing', lambda: state['state'] == 'printing')
+    real_gcode = Klippy.gcode
+    busy_started = []
+    boundary = []
+
+    def hook_gcode(kl, script):
+        ans = real_gcode(kl, script)
+        if not busy_started and len(front.head_moves) >= 2 and script.startswith('G1 X') and 'M400' in script:
+            state['state'] = 'printing'
+            busy_started.append(chip_x1.field('toff'))
+        elif (takeover != 'status_only_reloads_default' and busy_started and not boundary
+              and 'SET_TMC_FIELD STEPPER=stepper_x ' in script):
+            if takeover == 'named_mesh_after_first_drive':
+                assert front.run('BED_MESH_PROFILE LOAD=saved') is None
+            elif takeover == 'unnamed_mesh_after_first_drive':
+                mesh.mesh_matrix = [[0.0]]
+            else:
+                cx, cy = front.status({'gcode_move': ['gcode_position']})['gcode_move']['gcode_position'][:2]
+                assert front.run('G90\nG1 X%.3f Y%.3f F600\nM400' % (cx + 0.05, cy)) is None
+            boundary.append((len(front.scripts), len(front.console)))
+        return ans
+
+    monkeypatch.setattr(Klippy, 'gcode', hook_gcode)
+    with pytest.raises(SystemExit) as exc:
+        main(['collect', 'MOTOR=A', 'RAW=0', 'SPEED=60', 'TBL=1:1', 'TOFF=5:5',
+              'HSTRT=4:4', 'HEND=3:3', 'ITERATIONS=1', 'VALIDATE=0'])
+    assert exc.value.code != 0 and len(busy_started) == 1
+    if takeover == 'status_only_reloads_default':
+        assert mesh.loaded == 'default'
+        assert chip_x.field('toff') == orig_toff and chip_x1.field('toff') == orig_toff
+        assert limits_in_force(front) == prior
+        return
+
+    assert len(boundary) == 1
+    s_idx, c_idx = boundary[0]
+    writes_after = [
+        line.strip() for s in front.scripts[s_idx:] for line in s.splitlines()
+        if line.strip().startswith(('M204 ', 'M220 ', 'G91', 'SET_VELOCITY_LIMIT ',
+                                    'SET_INPUT_SHAPER ', 'SET_TMC_FIELD ', 'BED_MESH_', 'G28'))
+    ]
+    assert writes_after == []
+    assert chip_x1.field('toff') == busy_started[0] != orig_toff
+    console_after = '\n'.join(front.console[c_idx:])
+    assert 'print already set' in console_after
+    assert 'DUMP_TMC on stepper_x1' in console_after
+
+
+@pytest.mark.parametrize('bad_mesh', [
+    None,
+    {},
+    {'profile_name': None, 'mesh_matrix': [[]]},
+    {'profile_name': '', 'mesh_matrix': []},
+    {'profile_name': '', 'mesh_matrix': [0.1, 0.2]},
+    {'profile_name': '', 'mesh_matrix': [[float('nan')]]},
+])
+def test_missing_or_malformed_bed_mesh_status_refuses_motion_and_blocks_busy_overwrite(
+        monkeypatch, bad_mesh):
+    assert current.bed_mesh_state(bad_mesh) is None
+    kl_stub = SimpleNamespace(request=lambda _m, _p: {'status': {'bed_mesh': bad_mesh}})
+    with pytest.raises(SystemExit, match=r'Cannot confirm \[bed_mesh\] status'):
+        current.check_xy_path(kl_stub, {'bed_mesh': {}}, {'xy_offset': (0.0, 0.0)})
+
+    require(LATEST)
+    mk = _connect_cli(monkeypatch, LATEST, awd_cfg('meijjaa') + '\n[bed_mesh]\nmesh_min: 20,20\nmesh_max: 280,190\n')
+    front = mk.front
+    if bad_mesh is None:
+        front.printer.objects.pop('bed_mesh', None)
+    else:
+        front.printer.objects['bed_mesh'] = SimpleNamespace(get_status=lambda _t: bad_mesh)
+    with pytest.raises(SystemExit, match=r'Cannot confirm \[bed_mesh\] status'):
+        main(['collect', 'MOTOR=A', 'RAW=0', 'SPEED=60', 'TBL=1:1', 'TOFF=5:5',
+              'HSTRT=4:4', 'HEND=3:3', 'ITERATIONS=1', 'VALIDATE=0'])
+    assert not front.homings and not front.head_moves
+    assert not any(front.status({'stepper_enable': None})['stepper_enable']['steppers'].values())
+
+    # Busy restore also treats malformed bed_mesh status as unconfirmed and sends zero writes:
+    mk_busy = _connect_cli(monkeypatch, LATEST, printer_cfg(extra='[bed_mesh]\n'))
+    front_b = mk_busy.front
+    assert front_b.run(AT_RUNTIME) is None
+    state = {'state': 'standby'}
+    front_b.printer.objects['print_stats'] = SimpleNamespace(get_status=lambda _t: state.copy())
+    monkeypatch.setattr(mk_busy, 'is_printing', lambda: state['state'] == 'printing')
+    real_out = Klippy.gcode_output
+    boundary = []
+
+    def hook_out(kl, script):
+        ans = real_out(kl, script)
+        if script == 'M400\nGET_POSITION' and not boundary:
+            state['state'] = 'printing'
+            if bad_mesh is None:
+                front_b.printer.objects.pop('bed_mesh', None)
+            else:
+                front_b.printer.objects['bed_mesh'] = SimpleNamespace(get_status=lambda _t: bad_mesh)
+            boundary.append((len(front_b.scripts), len(front_b.console)))
+        return ans
+
+    monkeypatch.setattr(Klippy, 'gcode_output', hook_out)
+    with pytest.raises(SystemExit) as exc:
+        main(['current', 'MOTOR=A', 'YES=1'])
+    assert exc.value.code != 0 and len(boundary) == 1
+    s_idx, c_idx = boundary[0]
+    writes_after = [
+        line.strip() for s in front_b.scripts[s_idx:] for line in s.splitlines()
+        if line.strip().startswith(('M204 ', 'M220 ', 'G91', 'SET_VELOCITY_LIMIT ', 'G28'))
+    ]
+    assert writes_after == []
+    assert 'bed_mesh status unconfirmed' in '\n'.join(front_b.console[c_idx:])
+
+
+@pytest.mark.parametrize('bad_pos', [
+    None,
+    [0.0],
+    [float('nan'), 0.0, 0.0, 0.0],
+    [0.0, float('inf'), 0.0, 0.0],
+    [True, 0.0, 0.0, 0.0],
+])
+def test_non_finite_or_malformed_gcode_position_is_treated_as_unconfirmed(bad_pos):
+    assert current.extract_gcode_xy({'gcode_move': {'gcode_position': bad_pos}}) is None
+    assert current.extract_gcode_xy({'gcode_move': None}) is None
