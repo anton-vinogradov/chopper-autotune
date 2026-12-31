@@ -882,7 +882,7 @@ class Front:
 
     def vibration(self, move: dict) -> float:
         """How hard the head shakes, in mg, during a FORCE_MOVE: its motor alone."""
-        if self.is_generic_cartesian:
+        if self.is_generic_cartesian and move.get('stepper') != 'extruder':
             raise NotImplementedError(
                 'FORCE_MOVE accelerometer vibration synthesis is not modeled for generic_cartesian')
         return self.shake(move['speed'], self.chopper(move, move['stepper']))

@@ -24,6 +24,7 @@ from chopper_autotune import (
     extruder,
     find_speed,
     klippy,
+    moonraker,
     repeatability,
     resonance_map,
     review,
@@ -48,6 +49,7 @@ def _bind_results_home(monkeypatch, home: Path) -> None:
 
 def _bind_front(monkeypatch, mk: klipper_front.FrontMoonraker) -> None:
     monkeypatch.setattr(analyze, 'Moonraker', lambda url, timeout=600.0: mk)
+    monkeypatch.setattr(moonraker, 'Moonraker', lambda url, timeout=600.0: mk)
     for mod in (klippy, tune, collect, current, envelope, find_speed,
                 resonance_map, demo, belts, verify, repeatability, extruder):
         if hasattr(mod, 'Klippy'):

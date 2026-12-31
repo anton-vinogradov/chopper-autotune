@@ -760,6 +760,7 @@ def demo(kl: Klippy, args, *, generic_plan=None) -> int:
     try:
         ds = Dataset.create(root, {'version': __version__, 'created': now(), 'mode': 'demo',
                                    'axis': args.axis, 'stepper': hw.stepper, 'driver': hw.driver.name,
+                                   'kinematics': hw.kinematics,
                                    'motor_settings': settings,
                                    'speed': speed, 'default': default.label(), 'tuned': tuned_label,
                                    'report': args.report, 'rounds': rounds, 'repeats': repeats,

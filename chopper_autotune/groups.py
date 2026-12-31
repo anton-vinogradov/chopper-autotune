@@ -134,31 +134,16 @@ def moonraker_target_tag(url: Any) -> str:
     return hashlib.sha256(norm.encode('utf-8')).hexdigest()[:16]
 
 
-def open_generic_moonraker(url: Any, *, caller_cls=None):
-    """Instantiate Moonraker for `url`, honoring test stand-ins on caller_cls / analyze / moonraker."""
-    from . import analyze as _analyze_mod
-    from . import moonraker as _moonraker_mod
-    norm = normalize_moonraker_url(url)
-    default_cls = _moonraker_mod.Moonraker
-    if caller_cls is not None and caller_cls is not default_cls:
-        return caller_cls(norm)
-    if getattr(_analyze_mod, 'Moonraker', default_cls) is not default_cls:
-        return _analyze_mod.Moonraker(norm)
-    return default_cls(norm)
+def open_generic_moonraker(url: Any):
+    """Instantiate Moonraker for normalized `url`."""
+    from . import moonraker
+    return moonraker.Moonraker(normalize_moonraker_url(url))
 
 
 def open_generic_klippy(socket_path: str):
-    """Connect to Klippy at `socket_path`, honoring test stand-ins on klippy / collect / tune / verify."""
-    from . import collect as _collect_mod
-    from . import klippy as _klippy_mod
-    from . import tune as _tune_mod
-    from . import verify as _verify_mod
-    orig_cls = getattr(_klippy_mod, '_ORIG_KLIPPY', _klippy_mod.Klippy)
-    for mod in (_klippy_mod, _collect_mod, _tune_mod, _verify_mod):
-        cls = getattr(mod, 'Klippy', None)
-        if cls is not None and cls is not orig_cls:
-            return cls(socket_path).connect()
-    return _klippy_mod.Klippy(socket_path).connect()
+    """Connect to Klippy at `socket_path`."""
+    from . import klippy
+    return klippy.Klippy(socket_path).connect()
 
 
 def verify_generic_klippy_moonraker_match(
@@ -166,8 +151,7 @@ def verify_generic_klippy_moonraker_match(
         selected_url: Any,
         *,
         socket_arg: Any = None,
-        mk=None,
-        caller_mk_cls=None) -> None:
+        mk=None) -> None:
     """Prove over live chopper_autotune_guard status (with zero G-code) that `kl`
     (Klippy socket) and `selected_url` (Moonraker HTTP) talk to the exact same
     running Klipper instance before moving or writing."""
@@ -194,7 +178,7 @@ def verify_generic_klippy_moonraker_match(
             'run install.sh and restart Klipper before moving. Nothing moved.'
             % sock_disp
         )
-    probe_mk = mk if mk is not None else open_generic_moonraker(norm_url, caller_cls=caller_mk_cls)
+    probe_mk = mk if mk is not None else open_generic_moonraker(norm_url)
     try:
         mk_guard = probe_mk.guard_status() if hasattr(probe_mk, 'guard_status') else None
     except Exception as exc:

@@ -566,7 +566,6 @@ def run_tune(args) -> int:
                     kl,
                     getattr(args, 'url', None),
                     socket_arg=getattr(args, 'socket', None),
-                    caller_mk_cls=Moonraker,
                 )
 
             def _invalidate_generic():

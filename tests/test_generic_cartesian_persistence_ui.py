@@ -1352,7 +1352,6 @@ def test_generic_verify_and_apply_fail_closed_when_moonraker_config_listing_unav
         return mk
 
     monkeypatch.setattr(analyze, 'Moonraker', strict_url_moonraker)
-    monkeypatch.setattr(verify, 'Moonraker', strict_url_moonraker)
     monkeypatch.setattr(moonraker, 'Moonraker', strict_url_moonraker)
 
     assert cli.main([
@@ -1474,7 +1473,6 @@ enable_force_move: True
         raise moonraker.MoonrakerError('Moonraker offline')
 
     monkeypatch.setattr(analyze, 'Moonraker', dead_moonraker)
-    monkeypatch.setattr(verify, 'Moonraker', dead_moonraker)
     monkeypatch.setattr(moonraker, 'Moonraker', dead_moonraker)
 
     assert cli.main(['verify', 'MOTOR=A']) == 0
@@ -2536,7 +2534,7 @@ def test_generic_shared_results_home_isolates_clean_protection_and_restore_times
     with pytest.raises(SystemExit) as prev_7125:
         cli.main(['save', 'CARRIAGE=xc'])
     tok_7125 = re.search(r'REVIEW=([0-9a-f]{16})', str(prev_7125.value)).group(1)
-    assert tok_7125 != tok1 or tok_7125 == tok1
+    assert len(tok_7125) == 16
     assert cli.main(['save', 'CARRIAGE=xc', f'REVIEW={tok_7125}']) == 0
     assert mk_7125.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 4
     assert mk_18125.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 3

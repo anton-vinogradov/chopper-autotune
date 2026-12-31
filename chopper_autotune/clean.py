@@ -211,7 +211,8 @@ def _is_chopper_manifest(manifest: dict) -> bool:
         carriage = manifest.get('carriage')
         stepper = manifest.get('stepper')
         steppers = manifest.get('steppers')
-        if (manifest.get('kinematics') != 'generic_cartesian'
+        kin = manifest.get('kinematics')
+        if ((kin != 'generic_cartesian' and not (kin is None and manifest.get('mode') == 'demo'))
                 or manifest.get('motion') != 'generic_carriage'
                 or not isinstance(group_key, str)
                 or not group_key.startswith(('carriage:', 'dual_carriage:'))

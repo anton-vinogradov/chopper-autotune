@@ -12,7 +12,7 @@ from . import (
     check_results,
     collect,
     dataset,
-    moonraker as _moonraker_mod,
+    groups,
     peaks,
     review,
     tmc,
@@ -21,21 +21,9 @@ from . import (
 )
 from .cli import command_line
 from .klippy import Klippy, KlippyError, find_socket
-from .moonraker import Moonraker
 from .parameters import check_verify
 
-_DEFAULT_MOONRAKER = Moonraker
 _DEFAULT_MOONRAKER_URL = 'http://127.0.0.1:7125'
-
-
-def _make_moonraker(url: str):
-    own_cls = getattr(sys.modules[__name__], 'Moonraker', None)
-    if own_cls is not None and own_cls is not _DEFAULT_MOONRAKER:
-        return own_cls(url)
-    if analyze.Moonraker is not _DEFAULT_MOONRAKER:
-        return analyze.Moonraker(url)
-    return _moonraker_mod.Moonraker(url)
-
 
 STALE = 'Repeat CHOPPER_VERIFY without REVIEW to see the current plan. Nothing moved.'
 NO_TUNE = ('No pending result for this motor. Verify needs an unsaved CHOPPER_TUNE result '
@@ -222,7 +210,7 @@ def _pending_generic(hw, settings, *, url: str = _DEFAULT_MOONRAKER_URL,
             % (hw.carriage, run['klippy_socket'], hw.kl.path)
         )
     selected_url = groups.normalize_moonraker_url(url)
-    mk_probe = _make_moonraker(selected_url)
+    mk_probe = groups.open_generic_moonraker(selected_url)
     groups.verify_generic_klippy_moonraker_match(
         hw.kl, selected_url, socket_arg=socket_arg, mk=mk_probe
     )
