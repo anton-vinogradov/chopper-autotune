@@ -233,16 +233,19 @@ load, the tool checks the `GET_POSITION` counters on a move 6 mm along X and
 0.05 mm or repeated homing differs by more than 0.1 mm.
 
 At the start and after each set of strokes, `G28 Y` followed by `G28 X`
-re-establishes both coordinates so X always triggers at Y's endstop position.
-On multi-MCU setups such as a CAN toolhead endstop, Klipper records the
-post-trigger halt position within its 25 ms `TRSYNC_TIMEOUT` window. The tool
-converts that directional overshoot into integer microsteps and subtracts it
-from the MCU counters before comparing trigger positions. On CoreXY with
-different A and B step densities, simultaneous asymmetric overshoot on both
-switches produces a fractional microstep offset. The tool stops on that
-ambiguous report instead of rounding. It also refuses `[endstop_phase]` on X/Y
-steppers because phase adjustments shift MCU step counters relative to trigger
-coordinates. For CoreXY the X and Y displacements are
+homes X near Y's endstop instead of at the stroke's starting Y. That removes
+travel-dependent Y position differences, while Y's own switch scatter and
+overshoot remain. On multi-MCU setups such as a CAN toolhead endstop, Klipper
+records the post-trigger halt position. The tool bounds directional overshoot
+by the final homing speed over Klipper's 25 ms `TRSYNC_TIMEOUT` window (capped
+at 2 mm), converts it to integer microsteps and subtracts it from the MCU
+counters. The 0.05 mm check on the 6 mm / 3 mm calibration move stays
+unchanged. On CoreXY with different A and B step densities, simultaneous
+asymmetric overshoot on both switches can produce a fractional microstep
+offset; the tool stops on such an ambiguous report instead of rounding. It also
+refuses `[endstop_phase]` on X/Y steppers because phase correction shifts the
+homed coordinate without physical steps, so the coordinate offset cannot be
+attributed to overshoot. For CoreXY the X and Y displacements are
 half the sum and half the difference of the belt travels in millimetres.
 The test flags a residual displacement of at least 0.3 mm on either axis.
 Switch repeatability affects the result. Skips that cancel leave no signal.
