@@ -551,7 +551,10 @@ class Kinematics:
 
     def check_move(self, move):
         mesh = self.front.printer.lookup_object('bed_mesh', None)
-        if mesh is not None and mesh.loaded and 'z' not in self.homed and any(move.axes_d[:2]):
+        mesh_st = mesh.get_status(0.) if mesh is not None and hasattr(mesh, 'get_status') else {}
+        mesh_on = bool(mesh_st.get('profile_name')
+                       or any(bool(row) for row in (mesh_st.get('mesh_matrix') or ())))
+        if mesh_on and 'z' not in self.homed and any(move.axes_d[:2]):
             # bed_mesh splits the move and lifts each piece by the mesh: a Z move
             raise move.move_error('Must home axis first')
         for index, axis in enumerate('xyz'):
@@ -589,10 +592,16 @@ class Kinematics:
         axes = ''.join('xyz'[axis] if isinstance(axis, int) else axis for axis in homing_axes)
         delta = [0., 0., 0.]
         if self.front.homing:
-            for axis in axes:
-                index = 'xyz'.index(axis)
-                delta[index] = newpos[index] - self.head[index]
-                self.head[index] = newpos[index]
+            target_head = getattr(self.front, '_homing_physical_target', None)
+            if target_head is not None:
+                for index in range(3):
+                    delta[index] = target_head[index] - self.head[index]
+                    self.head[index] = target_head[index]
+            else:
+                for axis in axes:
+                    index = 'xyz'.index(axis)
+                    delta[index] = newpos[index] - self.head[index]
+                    self.head[index] = newpos[index]
         self.count_steps(delta, newpos)
         self.homed += ''.join(axis for axis in axes if axis not in self.homed)
 
@@ -823,11 +832,13 @@ class BedMesh:
         self.profiles = {section.split(' ', 1)[1]: {} for section in front.fileconfig.sections()
                          if section.startswith('bed_mesh ')}
         self.loaded = ''
+        self.mesh_matrix = None
         front.gcode.register_command('BED_MESH_CLEAR', self.cmd_BED_MESH_CLEAR)
         front.gcode.register_command('BED_MESH_PROFILE', self.cmd_BED_MESH_PROFILE)
 
     def cmd_BED_MESH_CLEAR(self, gcmd):
         self.loaded = ''
+        self.mesh_matrix = None
 
     def cmd_BED_MESH_PROFILE(self, gcmd):
         name = gcmd.get('LOAD')
@@ -836,7 +847,9 @@ class BedMesh:
         self.loaded = name
 
     def get_status(self, eventtime):
-        return {'profile_name': self.loaded, 'profiles': self.profiles}
+        matrix = (self.mesh_matrix if self.mesh_matrix is not None
+                  else ([[0.0]] if self.loaded else [[]]))
+        return {'profile_name': self.loaded, 'profiles': self.profiles, 'mesh_matrix': matrix}
 
 
 class Configfile:
@@ -1021,6 +1034,9 @@ class Front:
         self.fileconfig.read_string(printer_cfg)
         self.tracking = {}
         self.homing = False
+        self._homing_physical_target = None
+        self.homing_overshoot = {}
+        self.endstop_trigger_offset = {}
         self.console, self.moves, self.head_moves, self.chips = [], [], [], {}
         self.homings = []
         self.steppers, self.sensors = {}, []
@@ -1320,18 +1336,54 @@ class Front:
             homing_entry['chips'] = {section: chip.chopper()
                                      for section, chip in self.chips.items()}
             return
-        position = self.toolhead.get_position()
-        for axis in axes:
-            position['XYZ'.index(axis)] = self.fileconfig.getfloat(
-                'stepper_' + axis.lower(), 'position_endstop',
-                fallback=self.fileconfig.getfloat('stepper_' + axis.lower(), 'position_min', fallback=0.))
         self.step({rail for axis in axes
                    for rail in self.turned([float(axis == name) for name in 'XYZ'])})
-        self.homing = True
-        try:
-            self.toolhead.set_position(position, homing_axes=''.join(axis.lower() for axis in axes))
-        finally:
-            self.homing = False
+        kin = self.toolhead.get_kinematics()
+        for axis in axes:
+            idx = 'XYZ'.index(axis)
+            ax_low = axis.lower()
+            section = 'stepper_' + ax_low
+            endstop = self.fileconfig.getfloat(
+                section, 'position_endstop',
+                fallback=self.fileconfig.getfloat(section, 'position_min', fallback=0.))
+            low, high = kin.limits[ax_low]
+            toward_max = self.fileconfig.getboolean(section, 'homing_positive_dir', fallback=None)
+            if toward_max is None:
+                toward_max = endstop > (low + high) / 2
+            sign = 1.0 if toward_max else -1.0
+            trig_spec = self.endstop_trigger_offset.get(ax_low, 0.0)
+            trig_off = float(trig_spec(list(kin.head)) if callable(trig_spec) else trig_spec)
+            over_spec = self.homing_overshoot.get(ax_low, 0.0)
+            if callable(over_spec):
+                over_spec = over_spec(list(kin.head))
+            over_vec = [0.0, 0.0, 0.0]
+            if isinstance(over_spec, tuple):
+                da = over_spec[0] * self.microstep('x')
+                db = over_spec[1] * self.microstep('y')
+                over_vec = [(da + db) / 2.0, (da - db) / 2.0, 0.0]
+            elif over_spec:
+                signed_mm = sign * float(over_spec)
+                if self.coupled and ax_low in ('x', 'y'):
+                    da = round(signed_mm / self.microstep('x')) * self.microstep('x')
+                    b_in = signed_mm if ax_low == 'x' else -signed_mm
+                    db = round(b_in / self.microstep('y')) * self.microstep('y')
+                    over_vec = [(da + db) / 2.0, (da - db) / 2.0, 0.0]
+                else:
+                    over_vec[idx] = round(signed_mm / self.microstep(ax_low)) * self.microstep(ax_low)
+            position = self.toolhead.get_position()
+            position[idx] = endstop
+            target_head = list(kin.head)
+            target_head[idx] = endstop + trig_off
+            for k in range(3):
+                position[k] += over_vec[k]
+                target_head[k] += over_vec[k]
+            self.homing = True
+            self._homing_physical_target = target_head
+            try:
+                self.toolhead.set_position(position, homing_axes=ax_low)
+            finally:
+                self._homing_physical_target = None
+                self.homing = False
 
     def endstops(self) -> dict:
         """query_endstops/status: each X/Y/Z endstop, named as the release's stepper.py

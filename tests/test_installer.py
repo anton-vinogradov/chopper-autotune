@@ -330,6 +330,34 @@ def test_only_active_kalico_restarts_next_to_stopped_klipper(local):
     assert local.calls[-1] == ['sudo', '-n', 'systemctl', 'try-restart', 'kalico', 'moonraker']
 
 
+def test_klipper_backup_helper_units_are_ignored_and_never_restarted(local, monkeypatch):
+    local.units.update({'klipper-backup-filewatch': 901, 'klipper-backup-on-boot': 0})
+    assert set(installer.services(include_stopped=True)) == {'klipper', 'moonraker'}
+    marker = local.home / 'restart'
+    monkeypatch.setenv('CHOPPER_RESTART_FILE', str(marker))
+    run('install', '--no-restart')
+    assert marker.read_text().splitlines() == ['klipper', 'moonraker']
+    monkeypatch.delenv('CHOPPER_RESTART_FILE')
+    run('install', '--restart')
+    assert local.calls[-1] == ['sudo', '-n', 'systemctl', 'try-restart', 'klipper', 'moonraker']
+
+
+@pytest.mark.parametrize('unit', [
+    'klipper-backup',
+    'moonraker-backup',
+    'moonraker-backup-filewatch',
+    'kalico-backup-filewatch',
+    'klipper@backup-on-boot',
+    'klipper_backup-filewatch',
+])
+def test_lookalike_backup_printer_or_moonraker_units_still_stop_setup(local, unit, capsys):
+    local.units[unit] = 902
+    before = files(local.home)
+    run('install', '--no-restart', error=1)
+    assert ('Found %s. Chopper supports one printer only.' % unit) in capsys.readouterr().err
+    assert files(local.home) == before and not local.calls
+
+
 @pytest.mark.parametrize('problem', ['macro', 'unknown-service', 'unverified-main', 'stopped'])
 def test_unverified_restart_stays_manual_even_with_restart_flag(local, problem):
     if problem == 'macro':

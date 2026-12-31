@@ -26,9 +26,9 @@ from .collect import (DriverTooHot, ForceMove, GantryUnhomed, Hardware, PrinterB
                       run_restore, set_rail_fields, travel_for, untouched_autotune,
                       validate_generic_stream_window, xy_driver_sections)
 from .parameters import MIN_STEADY_SAMPLES
-from .current import (accel_along, axis_limits, belt_cap, config_limits, free_strokes, live_limits,
-                      motion_restores, shaper_freqs, stress_vector, untouched_limits_taken,
-                      velocity_caps, velocity_needs)
+from .current import (accel_along, active_bed_mesh, axis_limits, belt_cap, config_limits,
+                      free_strokes, live_limits, motion_restores, shaper_freqs, stress_vector,
+                      untouched_limits_taken, velocity_caps, velocity_needs)
 from .klippy import Klippy, KlippyDisconnected, KlippyError
 
 EDGE_MM = 25.0              # kept between a move and each bed edge, or EDGE_SHARE of the axis
@@ -188,7 +188,8 @@ class RailMove:
         self.limit = min(2 * self.k * ((hi - lo) / 2 - edge) / abs(part)
                          for (lo, hi), edge, part in zip(self.bed, self.edges, self.unit) if part)
         status = kl.request('objects/query', {'objects': {
-            'toolhead': ['homed_axes'], 'bed_mesh': ['profile_name', 'profiles']}})['status']
+            'toolhead': ['homed_axes'],
+            'bed_mesh': ['profile_name', 'profiles', 'mesh_matrix']}})['status']
         self.homed = status['toolhead']['homed_axes']
         self.origin = self.offset()
         self.mesh = status.get('bed_mesh') or {}
@@ -407,10 +408,12 @@ class RailMove:
         if 'z' not in self.homed:
             print('note: Z is not homed: the head crosses most of the bed at the height it is at; '
                   'clear clips, a brush or a purge bucket from its way, or home Z and raise it')
-        name = self.mesh.get('profile_name')
+        name = active_bed_mesh(self.mesh)
         if name:
+            raw_name = self.mesh.get('profile_name') or ''
+            saved = bool(raw_name) and raw_name in (self.mesh.get('profiles') or {})
             print('note: the bed mesh %s is cleared for the run%s' % (
-                name, ' and loaded back after it' if name in (self.mesh.get('profiles') or {})
+                name, ' and loaded back after it' if saved
                 else '; no saved profile, the next print makes its own'))
         if 'skew_correction' in settings:
             print('note: [skew_correction] stays on: a loaded profile moves the other axis a little '
@@ -517,12 +520,17 @@ class RailMove:
         kl = self.kl
         mesh = kl.request('objects/query', {'objects': {'bed_mesh': ['profile_name', 'profiles']}})[
             'status'].get('bed_mesh') or {}
+        if not mesh.get('profile_name') and 'bed_mesh' in self.settings:
+            extra = kl.request('objects/query', {'objects': {
+                'bed_mesh': ['profile_name', 'mesh_matrix']}})['status'].get('bed_mesh') or {}
+            mesh = {**mesh, **extra}
         if hasattr(kl, 'is_printing'):
             refuse_if_printing(kl)
-        name = mesh.get('profile_name')
+        name = active_bed_mesh(mesh)
         if not name:
             return
-        saved = name in (mesh.get('profiles') or {})
+        raw_name = mesh.get('profile_name') or ''
+        saved = bool(raw_name) and raw_name in (mesh.get('profiles') or {})
         if saved:
             reload_mesh = lambda: kl.gcode('BED_MESH_PROFILE LOAD="%s"' % name)
             reload_mesh._applied_key = 'bed_mesh'
@@ -770,11 +778,11 @@ class RailMove:
         limits = live_limits(kl)
         objects = {'gcode_move': ['gcode_position']}
         if 'bed_mesh' in self.settings or 'bed_mesh' in self._applied:
-            objects['bed_mesh'] = ['profile_name']
+            objects['bed_mesh'] = ['profile_name', 'mesh_matrix']
         queried = kl.request('objects/query', {'objects': objects})['status']
         pos = (queried.get('gcode_move') or {}).get('gcode_position')
         gcode_xy = tuple(float(v) for v in pos[:2]) if pos and len(pos) >= 2 else None
-        mesh_name = (queried.get('bed_mesh') or {}).get('profile_name') or ''
+        mesh_name = active_bed_mesh(queried.get('bed_mesh'))
         shaper = shaper_freqs(kl) if 'input_shaper' in self._applied else {}
         return {
             'limits': limits,
@@ -1368,7 +1376,7 @@ class GenericCarriageMove(RailMove):
 
         status = kl.request('objects/query', {'objects': {
             'toolhead': ['homed_axes'],
-            'bed_mesh': ['profile_name', 'profiles'],
+            'bed_mesh': ['profile_name', 'profiles', 'mesh_matrix'],
         }})['status']
         self.homed = status['toolhead']['homed_axes']
         self.origin = self.offset()

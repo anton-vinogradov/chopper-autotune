@@ -9,9 +9,10 @@ import sys
 from . import parameters, review
 from .collect import (DriverTooHot, GantryUnhomed, LCD_WIDTH, PrinterBusy, RunStopped, Screen,
                       ThermalGuard, _SigtermHold, _is_stop, _log_restore, confirmed,
-                      coupled_xy, detect_hardware, exit_spreadcycle, finalize_thermal_stop, full_steps_per_mm, home_xy,
-                      motion_started, motor_label, refuse_blind_z_hop, refuse_if_printing,
-                      refuse_multi_motor, release_gantry_if_idle, run_restore, xy_driver_sections)
+                      coupled_xy, detect_hardware, exit_spreadcycle, finalize_thermal_stop,
+                      full_steps_per_mm, home_xy, motion_started, motor_label, rail_twins,
+                      refuse_blind_z_hop, refuse_if_printing, refuse_multi_motor,
+                      release_gantry_if_idle, run_restore, xy_driver_sections)
 from .dataset import save_json
 from .klippy import Klippy, KlippyError, find_socket
 
@@ -19,6 +20,9 @@ BELT_SPEEDS = (100, 150, 200)
 STATE = os.path.expanduser('~/printer_data/config/chopper-autotune/current.json')
 STROKES_PER_SPEED = 3
 SLIP_HEAD_MM = 0.3         # residual head offset on either axis
+TRSYNC_TIMEOUT_SEC = 0.025
+MAX_HOMING_OVERSHOOT_MM = 2.0
+HOME_XY_PAIR = 'G28 Y\nG28 X'
 
 
 def stress_vector(kinematics: str, motor: str) -> 'tuple[float, float]':
@@ -60,6 +64,12 @@ class Referee:
         for name in ('homing_override', 'gcode_macro g28', 'ratos_homing', 'dual_carriage'):
             if name in settings:
                 raise SystemExit('Cannot verify repeatable X/Y homing with [%s]. Nothing moved.' % name)
+        xy_steppers = ({'stepper_x', 'stepper_y'}
+                       | {twin for axis in 'xy' for twin in rail_twins(settings, axis)})
+        for name in settings:
+            parts = name.split()
+            if len(parts) == 2 and parts[0].lower() == 'endstop_phase' and parts[1].lower() in xy_steppers:
+                raise SystemExit('Cannot verify repeatable X/Y homing with [%s]. Nothing moved.' % name)
         if (settings.get('beacon') or {}).get('home_xy_position') is not None:
             raise SystemExit('Cannot verify repeatable X/Y homing with Beacon homing. Nothing moved.')
         kinematics = settings['printer']['kinematics']
@@ -67,6 +77,7 @@ class Referee:
         if not self.coupled and kinematics not in ('cartesian', 'limited_cartesian'):
             raise SystemExit('Cannot verify X/Y position on %s. Nothing moved.' % kinematics)
         self.home, self.steps, self.probe = [], [], []
+        self.signs, self.final_speeds = [], []
         for axis in 'xy':
             rail = settings['stepper_' + axis]
             pin = rail.get('endstop_pin')
@@ -74,7 +85,9 @@ class Referee:
                 raise SystemExit('Both X and Y need physical endstops. Cannot use sensorless '
                                  'homing on %s. Nothing moved.' % axis.upper())
             end = float(rail['position_endstop'])
-            low, high = float(rail.get('position_min', 0)), float(rail['position_max'])
+            raw_min = rail.get('position_min')
+            low = 0.0 if raw_min is None else float(raw_min)
+            high = float(rail['position_max'])
             # Move a short distance into the travel, exciting both belts on CoreXY.
             distance = 6. if axis == 'x' else 3.
             toward_max = rail.get('homing_positive_dir')
@@ -83,24 +96,67 @@ class Referee:
             target = end - distance if toward_max else end + distance
             if not low <= target <= high:
                 raise SystemExit('Too little travel for the X/Y homing check. Nothing moved.')
+            raw_speed = rail.get('homing_speed')
+            homing_speed = 5.0 if raw_speed is None else float(raw_speed)
+            raw_retract = rail.get('homing_retract_dist')
+            retract_dist = 5.0 if raw_retract is None else float(raw_retract)
+            raw_second = rail.get('second_homing_speed')
+            second_speed = (homing_speed / 2.0) if raw_second is None else float(raw_second)
             self.home.append(end)
             self.probe.append(target)
             self.steps.append(full_steps_per_mm(rail) * int(rail['microsteps']))
+            self.signs.append(1.0 if toward_max else -1.0)
+            self.final_speeds.append(homing_speed if retract_dist == 0.0 else second_speed)
         self.start = None
 
-    def _read(self, expected):
+    def _read(self, expected, *, homed: bool = False) -> 'tuple[list[int], tuple[float, float]]':
         report = '\n'.join(self.kl.gcode_output('M400\nGET_POSITION'))
         counters = re.findall(r'(?m)^(?:// )?mcu: (.*)$', report)
-        position = re.findall(r'(?m)^(?:// )?toolhead: X:([-\d.]+) Y:([-\d.]+)', report)
+        toolheads = re.findall(r'(?m)^(?:// )?toolhead: (.*)$', report)
         try:
-            if len(counters) != 1 or len(position) != 1 or any(
-                    abs(float(got) - want) > 0.001 for got, want in zip(position[0], expected)):
+            if len(counters) != 1 or len(toolheads) != 1:
                 raise ValueError
+            coords = []
+            for axis in 'XY':
+                tokens = re.findall(r'(?:^|\s)%s:(\S+)' % axis, toolheads[0])
+                if len(tokens) != 1 or not re.fullmatch(r'[+-]?\d+(?:\.\d+)?', tokens[0]):
+                    raise ValueError
+                val = float(tokens[0])
+                if not math.isfinite(val):
+                    raise ValueError
+                coords.append(val)
             values = []
             for axis in 'xy':
-                value, = re.findall(r'\bstepper_%s:(-?\d+)(?=\s|$)' % axis, counters[0])
-                values.append(int(value))
-            return values
+                found = re.findall(r'(?:^|\s)stepper_%s:(-?\d+)(?=\s|$)' % axis, counters[0])
+                if len(found) != 1:
+                    raise ValueError
+                values.append(int(found[0]))
+            dx, dy = coords[0] - expected[0], coords[1] - expected[1]
+            if not homed:
+                if abs(dx) > 0.001 or abs(dy) > 0.001:
+                    raise ValueError
+                return values, (coords[0], coords[1])
+            cross_back = (0.25 * (1.0 / self.steps[0] + 1.0 / self.steps[1])
+                          if self.coupled and self.steps[0] != self.steps[1] else 0.0)
+            for idx, diff in enumerate((dx, dy)):
+                into = self.signs[idx] * diff
+                step_quant = (0.5 * (1.0 / self.steps[0] + 1.0 / self.steps[1])
+                              if self.coupled else (1.0 / self.steps[idx]))
+                max_into = (min(MAX_HOMING_OVERSHOOT_MM,
+                                self.final_speeds[idx] * TRSYNC_TIMEOUT_SEC)
+                            + step_quant + 0.001)
+                if into > max_into or -into > cross_back + 0.001:
+                    raise ValueError
+            runs = (dx + dy, dx - dy) if self.coupled else (dx, dy)
+            print_mm = 1e-6 if self.coupled else 0.5e-6
+            adjusted = []
+            for value, run, steps in zip(values, runs, self.steps):
+                raw = run * steps
+                nearest = round(raw)
+                if abs(raw - nearest) > print_mm * steps + 1e-5:
+                    raise ValueError
+                adjusted.append(value - nearest)
+            return adjusted, (coords[0], coords[1])
         except ValueError:
             raise SystemExit('GET_POSITION did not confirm X/Y coordinates and step counts. '
                              'Check homing before retrying.')
@@ -112,21 +168,36 @@ class Referee:
                 for a, b, steps in zip(self.start, end, self.steps)]
         return ((x + y) / 2, (x - y) / 2) if self.coupled else (x, y)
 
+    def home_start(self):
+        """Home Y then X so X always triggers at Y's endstop; wrap failures in GantryUnhomed
+        so restore never runs a second G28 after a failed home."""
+        session = _session_for(self.kl)
+        if session is not None:
+            session.record_homed()
+        try:
+            home_xy(self.kl, HOME_XY_PAIR + '\nG90')
+        except (KlippyError, TimeoutError, OSError) as failure:
+            raise GantryUnhomed('X/Y homing failed (%s). Check both axes before retrying.'
+                                % failure) from failure
+
     def calibrate(self):
         session = _session_for(self.kl)
         if self.currents:
             check_currents(self.kl, self.currents)
-        self.start = self._read(self.home)
+        self.start, actual_xy = self._read(self.home, homed=True)
         if session is not None:
-            session.note_xy(*self.home)
+            session.note_xy(*actual_xy)
         if hasattr(self.kl, 'is_printing'):
             refuse_if_printing(self.kl)
+        if session is not None:
+            session.clear_xy()
         self.kl.gcode('G90\nG1 X%.3f Y%.3f F600\nM400' % tuple(self.probe))
         if session is not None:
             session.note_xy(*self.probe)
         if hasattr(self.kl, 'is_printing'):
             refuse_if_printing(self.kl)
-        dx, dy = self._delta(self._read(self.probe))
+        probe_counts, _ = self._read(self.probe)
+        dx, dy = self._delta(probe_counts)
         if hasattr(self.kl, 'is_printing'):
             refuse_if_printing(self.kl)
         if any(abs(actual - (target - end)) > 0.05 for actual, target, end in
@@ -136,7 +207,7 @@ class Referee:
             raise SystemExit('X/Y homing did not repeat within 0.1 mm. Check both endstops.')
 
     def slipped(self) -> float:
-        """Re-home both axes directly. Do not approach the switches with a G1 after a slip."""
+        """Re-home Y then X directly. Do not approach the switches with a G1 after a slip."""
         session = _session_for(self.kl)
         if self.currents:
             check_currents(self.kl, self.currents)
@@ -144,15 +215,17 @@ class Referee:
             refuse_if_printing(self.kl)
         if session is not None:
             session.note_accel(self.accel)
+            session.clear_xy()
         try:
-            home_xy(self.kl, 'M204 S%s\nG28 X Y' % self.accel)
+            home_xy(self.kl, 'M204 S%s\n%s' % (self.accel, HOME_XY_PAIR))
         except (KlippyError, TimeoutError, OSError) as failure:
-            raise GantryUnhomed('X/Y homing failed (%s). Check both axes before retrying.' % failure)
-        if session is not None:
-            session.note_xy(*self.home)
+            raise GantryUnhomed('X/Y homing failed (%s). Check both axes before retrying.'
+                                % failure) from failure
         if self.currents:
             check_currents(self.kl, self.currents)
-        end = self._read(self.home)
+        end, actual_xy = self._read(self.home, homed=True)
+        if session is not None:
+            session.note_xy(*actual_xy)
         if hasattr(self.kl, 'is_printing'):
             refuse_if_printing(self.kl)
         delta = self._delta(end)
@@ -395,14 +468,28 @@ def check_currents(kl: Klippy, expected: dict):
         raise GantryUnhomed(str(failure)) from failure
 
 
+def active_bed_mesh(mesh: 'dict | None') -> str:
+    """The active [bed_mesh] label ('unnamed' when calibrated without a profile name),
+    or '' when cleared (Klipper reports profile_name='' and mesh_matrix=[[]])."""
+    if not isinstance(mesh, dict):
+        return ''
+    name = mesh.get('profile_name') or ''
+    if name:
+        return str(name)
+    matrix = mesh.get('mesh_matrix') or ()
+    if any(isinstance(row, (list, tuple)) and len(row) > 0 for row in matrix):
+        return 'unnamed'
+    return ''
+
+
 def check_xy_path(kl: Klippy, settings: dict, limits: dict):
     """These strokes use absolute head coordinates. Leave offsets and meshes untouched."""
     if any(limits['xy_offset']):
         raise SystemExit('Clear the X/Y G-code offset before running. Nothing moved.')
     if 'bed_mesh' in settings:
         mesh = kl.request('objects/query', {'objects': {
-            'bed_mesh': ['profile_name', 'mesh_matrix']}})['status']['bed_mesh']
-        if mesh.get('profile_name') or mesh.get('mesh_matrix'):
+            'bed_mesh': ['profile_name', 'mesh_matrix']}})['status'].get('bed_mesh')
+        if active_bed_mesh(mesh):
             raise SystemExit('Active bed mesh. Save it if needed, clear it and retry. Nothing moved.')
 
 
@@ -457,6 +544,7 @@ class MotionSession:
         self.kinematics = kinematics
         self.applied: dict = {}
         self.expected_xy: 'tuple[float, float] | None' = None
+        self.xy_unconfirmed = False
         self.chopper_accel = float(limits['max_accel'])
         self.lifted_axes = ''
         self.forced_drives: list = []
@@ -469,8 +557,13 @@ class MotionSession:
         if _ACTIVE_SESSIONS.get(id(self.kl)) is self:
             _ACTIVE_SESSIONS.pop(id(self.kl), None)
 
+    def clear_xy(self):
+        self.expected_xy = None
+        self.xy_unconfirmed = True
+
     def note_xy(self, x: float, y: float):
-        self.expected_xy = (round(float(x), 3), round(float(y), 3))
+        self.expected_xy = (round(float(x), 6), round(float(y), 6))
+        self.xy_unconfirmed = False
 
     def note_accel(self, accel_val: float):
         prior_accel = float(self.limits['max_accel'])
@@ -481,8 +574,11 @@ class MotionSession:
             self.applied['max_accel']['summary'] = (
                 'M204 acceleration %g (was %g)' % (self.chopper_accel, prior_accel))
 
-    def record_homed(self, home_pos):
-        self.note_xy(home_pos[0], home_pos[1])
+    def record_homed(self, home_pos=None):
+        if home_pos is None:
+            self.clear_xy()
+        else:
+            self.note_xy(home_pos[0], home_pos[1])
         prior_abs = bool(self.limits.get('absolute_coordinates', True))
         prior_accel = float(self.limits['max_accel'])
         restore_accel = lambda: self.kl.gcode('M204 S%s' % self.limits['max_accel'])
@@ -560,11 +656,11 @@ class MotionSession:
         limits = live_limits(self.kl)
         objects = {'gcode_move': ['gcode_position']}
         if 'bed_mesh' in self.settings:
-            objects['bed_mesh'] = ['profile_name']
+            objects['bed_mesh'] = ['profile_name', 'mesh_matrix']
         queried = self.kl.request('objects/query', {'objects': objects})['status']
         pos = (queried.get('gcode_move') or {}).get('gcode_position')
         gcode_xy = tuple(float(v) for v in pos[:2]) if pos and len(pos) >= 2 else None
-        mesh_name = (queried.get('bed_mesh') or {}).get('profile_name') or ''
+        mesh_name = active_bed_mesh(queried.get('bed_mesh'))
         shaper = shaper_freqs(self.kl) if 'input_shaper' in self.applied else {}
         axis_now = (axis_limits(self.kl, self.kinematics)
                     if 'per_axis' in self.applied and self.per_axis else None)
@@ -608,51 +704,15 @@ class MotionSession:
         left: 'list[str]' = []
         checks: 'list[str]' = []
 
-        if current_info is not None:
-            motors_order, hw, configured, expected_cfg, unrestored, trial_map = current_info
-            pending_motors = [m for m in motors_order if m in unrestored]
-            if pending_motors:
-                sec_for = {m: 'tmc%s stepper_%s' % (hw[m].driver.name, m) for m in pending_motors}
-                try:
-                    cur_status = self.kl.request(
-                        'objects/query',
-                        {'objects': {sec: ['run_current'] for sec in sec_for.values()}})['status']
-                except (KlippyError, OSError, TimeoutError, KeyError, TypeError) as failure:
-                    errors.append(str(failure))
-                    for m in pending_motors:
-                        left.append('run_current on stepper_%s' % m)
-                        checks.append('SET_TMC_CURRENT on stepper_%s' % m)
-                else:
-                    for m in pending_motors:
-                        sec = sec_for[m]
-                        data = cur_status.get(sec) if isinstance(cur_status, dict) else None
-                        live_cur = data.get('run_current') if isinstance(data, dict) else None
-                        want_cfg = expected_cfg[sec]
-                        want_trial = trial_map.get(m, want_cfg)
-                        if type(live_cur) in (int, float) and math.isclose(live_cur, want_cfg):
-                            unrestored.discard(m)
-                        elif type(live_cur) in (int, float) and math.isclose(live_cur, want_trial):
-                            try:
-                                self.kl.gcode('SET_TMC_CURRENT STEPPER=stepper_%s CURRENT=%r'
-                                              % (m, configured[m]))
-                                check_reported_currents(self.kl, {sec: want_cfg})
-                                unrestored.discard(m)
-                            except BaseException as failure:
-                                if _is_stop(failure):
-                                    raise
-                                errors.append(str(failure))
-                                left.append('run_current on stepper_%s' % m)
-                                checks.append('SET_TMC_CURRENT on stepper_%s' % m)
-                        elif type(live_cur) in (int, float):
-                            taken_by_print.append('run_current on stepper_%s (%g A)' % (m, live_cur))
-                        else:
-                            left.append('run_current on stepper_%s' % m)
-                            checks.append('SET_TMC_CURRENT on stepper_%s' % m)
-
         dirty_drives = [d for d in self.forced_drives if getattr(d, 'stealth', None)]
         changed_items = [item for item in self.applied.values()
                          if item['changed'] and not item.get('restored_in_close')]
-        if not self.applied and not dirty_drives and not taken_by_print and not left and not errors:
+        pending_motors: 'list[str]' = []
+        if current_info is not None:
+            motors_order, hw, configured, expected_cfg, unrestored, trial_map = current_info
+            pending_motors = [m for m in motors_order if m in unrestored]
+
+        if not self.applied and not dirty_drives and not pending_motors:
             if flying is None and raise_on_unconfirmed:
                 raise busy
             return ''
@@ -660,6 +720,9 @@ class MotionSession:
         try:
             state = self._query_live_state()
         except (KlippyError, OSError, TimeoutError, KeyError, TypeError) as failure:
+            for m in pending_motors:
+                left.append('run_current on stepper_%s' % m)
+                checks.append('SET_TMC_CURRENT on stepper_%s' % m)
             for item in changed_items:
                 left.append(item['summary'])
                 checks.append(item['check'])
@@ -671,7 +734,8 @@ class MotionSession:
                 raise_exc=raise_on_unconfirmed)
 
         live_xy = state.get('gcode_xy')
-        if (self.expected_xy is not None and live_xy is not None
+        unconfirmed_xy = self.xy_unconfirmed or self.expected_xy is None or live_xy is None
+        if (not unconfirmed_xy
                 and any(abs(a - b) > 1e-2 for a, b in zip(live_xy, self.expected_xy))):
             taken_by_print.append('toolhead position X%.1f Y%.1f' % live_xy)
         if 'bed_mesh' in self.settings and state['mesh']:
@@ -690,7 +754,49 @@ class MotionSession:
             else:
                 taken_by_print.append(item['taken'](state))
 
-        if taken_by_print:
+        if pending_motors:
+            sec_for = {m: 'tmc%s stepper_%s' % (hw[m].driver.name, m) for m in pending_motors}
+            try:
+                cur_status = self.kl.request(
+                    'objects/query',
+                    {'objects': {sec: ['run_current'] for sec in sec_for.values()}})['status']
+            except (KlippyError, OSError, TimeoutError, KeyError, TypeError) as failure:
+                errors.append(str(failure))
+                for m in pending_motors:
+                    left.append('run_current on stepper_%s' % m)
+                    checks.append('SET_TMC_CURRENT on stepper_%s' % m)
+            else:
+                for m in pending_motors:
+                    sec = sec_for[m]
+                    data = cur_status.get(sec) if isinstance(cur_status, dict) else None
+                    live_cur = data.get('run_current') if isinstance(data, dict) else None
+                    want_cfg = expected_cfg[sec]
+                    want_trial = trial_map.get(m, want_cfg)
+                    if type(live_cur) in (int, float) and math.isclose(live_cur, want_cfg):
+                        unrestored.discard(m)
+                    elif type(live_cur) in (int, float) and math.isclose(live_cur, want_trial):
+                        if unconfirmed_xy or taken_by_print:
+                            left.append('run_current on stepper_%s' % m)
+                            checks.append('SET_TMC_CURRENT on stepper_%s' % m)
+                        else:
+                            try:
+                                self.kl.gcode('SET_TMC_CURRENT STEPPER=stepper_%s CURRENT=%r'
+                                              % (m, configured[m]))
+                                check_reported_currents(self.kl, {sec: want_cfg})
+                                unrestored.discard(m)
+                            except BaseException as failure:
+                                if _is_stop(failure):
+                                    raise
+                                errors.append(str(failure))
+                                left.append('run_current on stepper_%s' % m)
+                                checks.append('SET_TMC_CURRENT on stepper_%s' % m)
+                    elif type(live_cur) in (int, float):
+                        taken_by_print.append('run_current on stepper_%s (%g A)' % (m, live_cur))
+                    else:
+                        left.append('run_current on stepper_%s' % m)
+                        checks.append('SET_TMC_CURRENT on stepper_%s' % m)
+
+        if unconfirmed_xy or taken_by_print:
             for item in still_chopper:
                 left.append(item['summary'])
                 checks.append(item['check'])
@@ -698,11 +804,15 @@ class MotionSession:
                 left.append('TMC mode on ' + drive.stepper)
                 checks.append('DUMP_TMC on ' + drive.stepper)
             if left or errors:
-                note = 'print already set ' + ', '.join(dict.fromkeys(taken_by_print))
+                notes = []
+                if unconfirmed_xy:
+                    notes.append('toolhead position unconfirmed')
+                if taken_by_print:
+                    notes.append('print already set ' + ', '.join(dict.fromkeys(taken_by_print)))
                 if errors:
-                    note += '; ' + '; '.join(errors)
+                    notes.extend(errors)
                 return self._warn_busy(
-                    busy, left, checks, note, raise_exc=raise_on_unconfirmed)
+                    busy, left, checks, '; '.join(notes), raise_exc=raise_on_unconfirmed)
             if flying is None and raise_on_unconfirmed:
                 raise busy
             return ''
@@ -980,6 +1090,8 @@ def start_strokes(kl, board, motor, vec, span, accel, per_axis, session: 'Motion
     cx, cy = board.center
     x0 = float('%.1f' % (cx - span * vec[0]))
     y0 = float('%.1f' % (cy - span * vec[1]))
+    if session is not None:
+        session.clear_xy()
     kl.gcode('G90\nG1 X%.1f Y%.1f F6000\nM400' % (x0, y0))
     if session is not None:
         session.note_xy(x0, y0)
@@ -1023,6 +1135,8 @@ def run_rung(kl: Klippy, board, motor: str, current: float, configured: float,
         for _ in range(STROKES_PER_SPEED):
             check()
             # a stroke reverses through zero speed anyway: pausing between pairs keeps the load
+            if session is not None:
+                session.clear_xy()
             kl.gcode('G1 X%.1f Y%.1f F%.0f\nG1 X%.1f Y%.1f F%.0f\nM400'
                      % (cx + span * vec[0], cy + span * vec[1], feed,
                         cx - span * vec[0], cy - span * vec[1], feed))
@@ -1169,9 +1283,8 @@ def current_tune(kl: Klippy, args) -> int:
     hold = _SigtermHold()
     session.bind()
     try:
-        home_xy(kl, 'G28 X Y\nG90')
+        ref.home_start()
         homed = True
-        session.record_homed(getattr(ref, 'home', board.center))
         guard.check()
         free_strokes(kl, settings, limits, restores)
         if per_axis:

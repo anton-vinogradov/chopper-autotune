@@ -165,6 +165,8 @@ def stress_burst(kl: Klippy, board, motor: str, vec: 'tuple[float, float]',
     start_strokes(kl, board, motor, vec, span, accel, per_axis)
     for _ in range(STRESS_REPS):
         check()
+        if session is not None:
+            session.clear_xy()
         kl.gcode('G1 X%.1f Y%.1f F%.0f\nG1 X%.1f Y%.1f F%.0f\nM400'
                  % (cx + span * vec[0], cy + span * vec[1], feed,
                     cx - span * vec[0], cy - span * vec[1], feed))
@@ -354,9 +356,8 @@ def envelope(kl: Klippy, args) -> int:
     hold = _SigtermHold()
     session.bind()
     try:
-        home_xy(kl, 'G28 X Y\nG90')
+        ref.home_start()
         homed = True
-        session.record_homed(getattr(ref, 'home', board.center))
         guard.check()
         free_strokes(kl, settings, limits, restores)
         if per_axis:
