@@ -364,7 +364,6 @@ def scan(kl: Klippy, args, popup: bool = True, *,
     manifest = {
         'version': __version__,
         'created': now(),
-        'klippy_socket': str(kl.path),
         'mode': 'find-speed',
         'capture': args.source,
         'raw': bool(args.raw),
@@ -388,6 +387,7 @@ def scan(kl: Klippy, args, popup: bool = True, *,
     }
     if any(drive.autotune is not None for drive in hw.rail):
         manifest['autotune_goals'] = {drive.stepper: drive.autotune for drive in hw.rail}
+    manifest['klippy_socket'] = kl.path
     if args.dataset and (Path(args.dataset) / 'manifest.json').exists():
         _resume_plan(Dataset.open(args.dataset), manifest, plan, ceiling)
     last = plan[-1][0]
@@ -447,7 +447,7 @@ def scan(kl: Klippy, args, popup: bool = True, *,
         raise SystemExit('a scan already exists here. Retry in a new dataset')
     try:
         args._scan_mutated = True
-        ds = Dataset.create(root, dict(manifest, klippy_socket=kl.path))
+        ds = Dataset.create(root, manifest)
         ds._mandatory_reserve_bytes = max(ds._mandatory_reserve_bytes,
                                           HTML_REPORT_BYTES + STATE_RESERVE_BYTES)
         done = ds.done_ids()
