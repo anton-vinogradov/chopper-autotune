@@ -204,7 +204,19 @@ def latest_dataset(bases=None, axis: 'str | None' = None,
         # the action first: the display shows its first characters (failure_display)
         raise SystemExit('tune motor %s first: none of its tuning runs has measurements'
                          % motor_label(axis))
-    for path in reversed(dataset_dirs(bases)):
+    dirs = dataset_dirs(bases)
+    if moonraker_url is not _UNSET_URL:
+        want_url = groups.normalize_moonraker_url(moonraker_url)
+        for path in reversed(dirs):
+            man = Dataset(path).manifest()
+            if man.get('mode') in NON_TUNING_MODES:
+                continue
+            if _is_generic_manifest(man):
+                if groups.normalize_moonraker_url(man.get('moonraker_url')) == want_url:
+                    return str(path)
+            elif want_url == groups.DEFAULT_MOONRAKER_URL:
+                return str(path)
+    for path in reversed(dirs):
         # scans and demos are not tuning results: analyzing (worse, SAVE-ing) a
         # two-combo demo dataset as "the latest run" would persist nonsense
         if Dataset(path).manifest().get('mode') not in NON_TUNING_MODES:
@@ -2469,13 +2481,14 @@ def run_apply(mk, driver_name: str, steppers: 'list[str]', chopper: tmc.Chopper,
     from .collect import _quote_stepper_arg, _tmc_cmd_stepper, refuse_if_printing
     if manifest and _is_generic_manifest(manifest):
         eff_url = selected_url if selected_url is not None else getattr(mk, 'url', None)
-        groups.reject_generic_moonraker_url_secrets(eff_url)
+        groups.reject_moonraker_url_secrets(eff_url)
         if eff_url is not None or manifest.get('moonraker_url') is not None:
             url_why = groups.generic_moonraker_url_mismatch(
                 manifest, eff_url, action='CHOPPER_ANALYZE APPLY=1'
             )
             if url_why:
                 raise groups.GenericCartesianMotionBlocked(url_why)
+        groups.verify_generic_manifest_socket_matches_moonraker(manifest, mk, eff_url)
     refuse_if_printing(mk, 'not touching the drivers')
     tmc_sections: 'list[str] | None' = None
     guard_expected_hex: 'str | None' = None
@@ -2705,7 +2718,7 @@ def run_save(mk, items: 'list[tuple[dict, tmc.Chopper]]', extruder_state: 'dict 
     has_gen = any(_is_generic_manifest(m) for m, _ in items)
     if has_gen:
         eff_url = selected_url if selected_url is not None else getattr(mk, 'url', None)
-        groups.reject_generic_moonraker_url_secrets(eff_url)
+        groups.reject_moonraker_url_secrets(eff_url)
         for gen_man, _ in items:
             if not _is_generic_manifest(gen_man):
                 continue
@@ -2715,6 +2728,7 @@ def run_save(mk, items: 'list[tuple[dict, tmc.Chopper]]', extruder_state: 'dict 
                 )
                 if url_why:
                     raise groups.GenericCartesianMotionBlocked(url_why)
+            groups.verify_generic_manifest_socket_matches_moonraker(gen_man, mk, eff_url)
     if has_gen and hasattr(mk, 'config_and_settings'):
         live_raw_cfg, settings = mk.config_and_settings()
     else:
@@ -3403,8 +3417,7 @@ def run_restore_config(args) -> int:
     undo_current = getattr(args, 'current', False)
     token = getattr(args, 'review', None)
     parameters.check_restore(args)
-    if getattr(args, 'carriage', None):
-        groups.reject_generic_moonraker_url_secrets(getattr(args, 'url', None))
+    groups.reject_moonraker_url_secrets(getattr(args, 'url', None))
     if (undo_all or undo_current or args.backup) and token is not None:
         preview_file = backup_preview_path() if args.backup else history.preview_path()
         saved_plan = load_json(preview_file)
@@ -4071,6 +4084,19 @@ def _run_generic_save_latest(args, mk: Moonraker, loaded: dict,
                     and isinstance(man.get('carriage'), str)
                     and man['carriage'] not in preview_names):
                 preview_names.append(man['carriage'])
+        checked_socks: 'set[object]' = set()
+        for cname in preview_names:
+            _p, cand_man = next(
+                carriage_runs(cname, moonraker_url=getattr(args, 'url', None)),
+                (None, None),
+            )
+            if isinstance(cand_man, dict) and _is_generic_manifest(cand_man):
+                sock_key = cand_man.get('klippy_socket') or cand_man.get('explicit_socket')
+                if sock_key not in checked_socks:
+                    groups.verify_generic_manifest_socket_matches_moonraker(
+                        cand_man, mk, getattr(args, 'url', None)
+                    )
+                    checked_socks.add(sock_key)
         refusals, items = [], []
         for cname in preview_names:
             line, item, refused = carriage_choice(
@@ -4105,6 +4131,20 @@ def _run_generic_save_latest(args, mk: Moonraker, loaded: dict,
     requested_groups = _resolve_generic_carriage_names(carriage, layout, command='save')
     requested_names = [g.root_carriage for g in requested_groups if g.root_carriage]
     canon_carriage = ','.join(requested_names)
+
+    checked_socks = set()
+    for cname in requested_names:
+        _p, cand_man = next(
+            carriage_runs(cname, moonraker_url=getattr(args, 'url', None)),
+            (None, None),
+        )
+        if isinstance(cand_man, dict) and _is_generic_manifest(cand_man):
+            sock_key = cand_man.get('klippy_socket') or cand_man.get('explicit_socket')
+            if sock_key not in checked_socks:
+                groups.verify_generic_manifest_socket_matches_moonraker(
+                    cand_man, mk, getattr(args, 'url', None)
+                )
+                checked_socks.add(sock_key)
 
     if token is not None:
         has_review_file = review.path().exists() or review.save_preview_path().exists()
@@ -4309,6 +4349,7 @@ def run_save_latest(args, motors: 'str | None' = None, runs: 'list[Path] | None'
         raise SystemExit('use either CARRIAGE= (generic_cartesian) or MOTOR= (classic A/B), not both')
     lines = []
     parameters.check_save(motors or carriage, token)
+    groups.reject_moonraker_url_secrets(getattr(args, 'url', None))
     if carriage:
         _preflight_generic_carriage_url_check(
             carriage, getattr(args, 'url', None), token=token
@@ -4714,6 +4755,7 @@ def _print_dataset_status(path: Path) -> int:
 
 
 def run_status(args) -> int:
+    groups.reject_moonraker_url_secrets(getattr(args, 'url', None))
     if getattr(args, 'dataset', None):
         return _print_dataset_status(Path(args.dataset))
 
@@ -4733,6 +4775,7 @@ def run_status(args) -> int:
 
 def run_analyze(args) -> int:
     from .collect import motor_label
+    groups.reject_moonraker_url_secrets(getattr(args, 'url', None))
     axis = getattr(args, 'axis', None)
     carriage = getattr(args, 'carriage', None)
     chip = getattr(args, 'chip', None)
@@ -4756,7 +4799,7 @@ def run_analyze(args) -> int:
         dataset = args.dataset or latest_dataset(
             axis=axis,
             carriage=carriage,
-            moonraker_url=getattr(args, 'url', None) if (carriage and args.apply) else _UNSET_URL,
+            moonraker_url=getattr(args, 'url', None) if not axis else _UNSET_URL,
         )
     except SystemExit:
         if (carriage or chip) and (args.apply or args.save):
@@ -4771,10 +4814,16 @@ def run_analyze(args) -> int:
     ds = Dataset.open(dataset)
     manifest = ds.manifest()
     is_gen_ds = _is_generic_manifest(manifest)
-    if is_gen_ds and args.apply and not args.save:
-        groups.reject_generic_moonraker_url_secrets(getattr(args, 'url', None))
+    sel_norm_url = groups.normalize_moonraker_url(getattr(args, 'url', None))
+    if is_gen_ds and not args.save and (
+        args.apply
+        or not args.dataset
+        or sel_norm_url != groups.DEFAULT_MOONRAKER_URL
+    ):
         url_why = groups.generic_moonraker_url_mismatch(
-            manifest, getattr(args, 'url', None), action='CHOPPER_ANALYZE APPLY=1'
+            manifest,
+            getattr(args, 'url', None),
+            action='CHOPPER_ANALYZE APPLY=1' if args.apply else 'CHOPPER_ANALYZE',
         )
         if url_why:
             raise groups.GenericCartesianMotionBlocked(url_why)

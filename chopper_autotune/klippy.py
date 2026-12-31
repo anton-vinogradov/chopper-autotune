@@ -399,3 +399,6 @@ class Klippy:
                 if remaining <= 0:
                     raise KlippyError('accelerometer stream stalled, no samples past %.3f' % t)
                 self._wakeup.wait(remaining)
+
+
+_ORIG_KLIPPY = Klippy

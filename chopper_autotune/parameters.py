@@ -31,6 +31,9 @@ def check_launch(args):
     """Reject mistakes before run.sh publishes a log or a new attempt cancels Save.
     Direct calls and stages inside Tune also check the values they actually use.
     """
+    if getattr(args, 'url', None) is not None:
+        from . import groups
+        groups.reject_moonraker_url_secrets(args.url)
     if getattr(args, 'carriage', None):
         from .cli import is_motor_explicit
         if is_motor_explicit(args) or getattr(args, 'motor', None):

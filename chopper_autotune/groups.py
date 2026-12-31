@@ -99,9 +99,9 @@ def redact_moonraker_url(url: Any) -> str:
     return urllib.parse.urlunsplit((parts.scheme.lower(), netloc, parts.path.rstrip('/'), '', ''))
 
 
-def reject_generic_moonraker_url_secrets(url: Any) -> None:
-    """Refuse userinfo credentials, query tokens, or fragments in URL= on generic_cartesian
-    so console hints, logs, and manifests never expose secrets."""
+def reject_moonraker_url_secrets(url: Any) -> None:
+    """Refuse userinfo credentials, query tokens, or fragments in URL= so console
+    hints, previews, logs, and errors never expose secrets."""
     if not isinstance(url, str) or not url.strip():
         return
     raw = url.strip()
@@ -109,8 +109,7 @@ def reject_generic_moonraker_url_secrets(url: Any) -> None:
         parts = urllib.parse.urlsplit(raw)
     except ValueError:
         raise GenericCartesianMotionBlocked(
-            'invalid URL= on generic_cartesian; pass a plain base address such as '
-            'http://127.0.0.1:7125'
+            'invalid URL=; pass a plain base address such as http://127.0.0.1:7125'
         ) from None
     if (parts.username is not None
             or parts.password is not None
@@ -120,10 +119,13 @@ def reject_generic_moonraker_url_secrets(url: Any) -> None:
             or '?' in raw
             or '#' in raw):
         raise GenericCartesianMotionBlocked(
-            'drop credentials or query tokens from URL= on generic_cartesian: '
-            'pass a plain base address such as http://127.0.0.1:7125 so console and '
-            'log hints never expose secrets'
+            'drop credentials or query tokens from URL=: '
+            'pass a plain base address such as http://127.0.0.1:7125 so commands, '
+            'previews, and logs never expose secrets'
         )
+
+
+reject_generic_moonraker_url_secrets = reject_moonraker_url_secrets
 
 
 def moonraker_target_tag(url: Any) -> str:
@@ -145,6 +147,20 @@ def open_generic_moonraker(url: Any, *, caller_cls=None):
     return default_cls(norm)
 
 
+def open_generic_klippy(socket_path: str):
+    """Connect to Klippy at `socket_path`, honoring test stand-ins on klippy / collect / tune / verify."""
+    from . import collect as _collect_mod
+    from . import klippy as _klippy_mod
+    from . import tune as _tune_mod
+    from . import verify as _verify_mod
+    orig_cls = getattr(_klippy_mod, '_ORIG_KLIPPY', _klippy_mod.Klippy)
+    for mod in (_klippy_mod, _collect_mod, _tune_mod, _verify_mod):
+        cls = getattr(mod, 'Klippy', None)
+        if cls is not None and cls is not orig_cls:
+            return cls(socket_path).connect()
+    return _klippy_mod.Klippy(socket_path).connect()
+
+
 def verify_generic_klippy_moonraker_match(
         kl,
         selected_url: Any,
@@ -152,9 +168,10 @@ def verify_generic_klippy_moonraker_match(
         socket_arg: Any = None,
         mk=None,
         caller_mk_cls=None) -> None:
-    """Prove over live chopper_autotune_guard status that `kl` (Klippy socket) and `selected_url`
-    (Moonraker HTTP) talk to the exact same running Klipper instance before moving or writing."""
-    reject_generic_moonraker_url_secrets(selected_url)
+    """Prove over live chopper_autotune_guard status (with zero G-code) that `kl`
+    (Klippy socket) and `selected_url` (Moonraker HTTP) talk to the exact same
+    running Klipper instance before moving or writing."""
+    reject_moonraker_url_secrets(selected_url)
     norm_url = normalize_moonraker_url(selected_url)
     disp_url = redact_moonraker_url(norm_url)
     sock_disp = (
@@ -196,32 +213,55 @@ def verify_generic_klippy_moonraker_match(
         )
     kl_id = kl_guard.get('instance_id')
     mk_id = mk_guard.get('instance_id')
-    if isinstance(kl_id, str) and kl_id and isinstance(mk_id, str) and mk_id:
-        if kl_id != mk_id:
-            raise GenericCartesianMotionBlocked(
-                'Klippy socket %s and Moonraker %s point to different running Klipper '
-                'instances; pass matching SOCKET= and URL= for the target printer. '
-                'Nothing moved.'
-                % (sock_disp, disp_url)
-            )
-        return
-    probe_token = 'pair_' + uuid.uuid4().hex
-    try:
-        kl.gcode('CHOPPER_GUARD_CHECK TOKEN=%s' % probe_token)
-        after_mk_guard = probe_mk.guard_status() if hasattr(probe_mk, 'guard_status') else None
-    except Exception as exc:
+    if not (isinstance(kl_id, str) and kl_id and isinstance(mk_id, str) and mk_id):
         raise GenericCartesianMotionBlocked(
-            'cannot confirm Klippy socket %s against Moonraker %s (%s); '
-            'pass matching SOCKET= and URL=. Nothing moved.'
-            % (sock_disp, disp_url, exc)
-        ) from None
-    if not isinstance(after_mk_guard, dict) or after_mk_guard.get('last_token') != probe_token:
+            'cannot confirm live instance_id from [chopper_autotune_guard] across '
+            'Klippy socket %s and Moonraker %s; run install.sh and restart Klipper '
+            'so the updated guard module loads. Nothing moved.'
+            % (sock_disp, disp_url)
+        )
+    if kl_id != mk_id:
         raise GenericCartesianMotionBlocked(
             'Klippy socket %s and Moonraker %s point to different running Klipper '
             'instances; pass matching SOCKET= and URL= for the target printer. '
             'Nothing moved.'
             % (sock_disp, disp_url)
         )
+
+
+def verify_generic_manifest_socket_matches_moonraker(
+        manifest: 'Mapping[str, Any]',
+        mk,
+        selected_url: Any) -> None:
+    """Confirm with zero G-code that the Klippy socket recorded when `manifest` was
+    measured and the selected Moonraker `mk` currently point to the same live Klipper."""
+    reject_moonraker_url_secrets(selected_url)
+    rec_sock = manifest.get('klippy_socket') or manifest.get('explicit_socket')
+    if not isinstance(rec_sock, str) or not rec_sock.strip():
+        raise GenericCartesianMotionBlocked(
+            'dataset lacks a recorded klippy_socket binding; repeat CHOPPER_TUNE '
+            'before applying or saving'
+        )
+    sock_path = rec_sock.strip()
+    norm_url = normalize_moonraker_url(selected_url)
+    disp_url = redact_moonraker_url(norm_url)
+    try:
+        kl = open_generic_klippy(sock_path)
+    except Exception as exc:
+        raise GenericCartesianMotionBlocked(
+            'cannot connect to measured Klippy socket %s to confirm correspondence '
+            'with Moonraker %s (%s); check Klipper and pass matching SOCKET= and URL=.'
+            % (sock_path, disp_url, exc)
+        ) from None
+    try:
+        verify_generic_klippy_moonraker_match(
+            kl, norm_url, socket_arg=sock_path, mk=mk
+        )
+    finally:
+        try:
+            kl.close()
+        except Exception:
+            pass
 
 
 def generic_moonraker_url_mismatch(

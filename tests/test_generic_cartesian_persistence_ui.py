@@ -2540,3 +2540,355 @@ def test_generic_shared_results_home_isolates_clean_protection_and_restore_times
     assert cli.main(['save', 'CARRIAGE=xc', f'REVIEW={tok_7125}']) == 0
     assert mk_7125.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 4
     assert mk_18125.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 3
+
+
+def test_generic_rerouted_moonraker_port_blocks_verify_apply_and_save_and_allows_normal_restart(
+        tmp_path, monkeypatch, capsys):
+    import shlex
+    from chopper_autotune import (
+        belts,
+        current,
+        demo,
+        envelope,
+        find_speed,
+        klippy,
+        moonraker,
+        repeatability,
+        resonance_map,
+        tune,
+        verify,
+    )
+    source = _require_master_source()
+    monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0.0)
+    home = tmp_path / 'chopper-autotune'
+    _bind_results_home(monkeypatch, home)
+
+    cfg = _vostok9_two_sensors_guard_cfg()
+    mk_7125 = klipper_front.FrontMoonraker(source, cfg)
+    mk_18125 = klipper_front.FrontMoonraker(source, cfg)
+    for m_inst in (mk_7125, mk_18125):
+        m_inst.front.mount_sensor('adxl345 Tool0', ('xc', 'ylc'))
+        m_inst.front.mount_sensor('adxl345 Tool1', ('wc', 'ylc'))
+        _two_peak_shake(m_inst, second_peak_worse_on_toff4=False)
+
+    rerouted = {'port_18125_to_first': False}
+
+    def route_moonraker(url, timeout=600.0):
+        u = str(url).rstrip('/')
+        if u == 'http://127.0.0.1:7125':
+            return mk_7125
+        if u == 'http://127.0.0.1:18125':
+            return mk_7125 if rerouted['port_18125_to_first'] else mk_18125
+        raise AssertionError(f'unexpected Moonraker {url}')
+
+    def route_klippy(path, *a, **kw):
+        target_mk = mk_18125 if path == '/tmp/socket18125' else mk_7125
+        return SimpleNamespace(connect=lambda p=path, tm=target_mk: tm.front.connect(p))
+
+    monkeypatch.setattr(analyze, 'Moonraker', route_moonraker)
+    monkeypatch.setattr(moonraker, 'Moonraker', route_moonraker)
+    for mod in (klippy, tune, collect, current, envelope, find_speed,
+                resonance_map, demo, belts, verify, repeatability, extruder):
+        if hasattr(mod, 'Klippy'):
+            monkeypatch.setattr(mod, 'Klippy', route_klippy)
+        if hasattr(mod, 'find_socket'):
+            monkeypatch.setattr(mod, 'find_socket', lambda explicit=None: explicit or '/tmp/klippy_uds')
+        if hasattr(mod, 'Moonraker'):
+            monkeypatch.setattr(mod, 'Moonraker', route_moonraker)
+
+    # Tune xc,ylc on mk_18125; also verify SETUP step 7 CHOPPER_VERIFY CARRIAGE=ylc CHIP="adxl345 Tool0"!
+    assert cli.main([
+        'tune', 'CARRIAGE=xc,ylc', 'CHIP=adxl345 Tool0',
+        'SOCKET=/tmp/socket18125', 'URL=http://127.0.0.1:18125',
+        'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2', 'TPFD=4', 'NO_RAW=1',
+    ]) == 0
+    tune_out = capsys.readouterr().out
+    save_hint = next(
+        line.split('To save: ', 1)[1].strip()
+        for line in tune_out.splitlines()
+        if 'To save: CHOPPER_SAVE' in line
+    )
+
+    assert cli.main([
+        'verify', 'CARRIAGE=ylc', 'CHIP=adxl345 Tool0',
+        'SOCKET=/tmp/socket18125', 'URL=http://127.0.0.1:18125',
+    ]) == 0
+    capsys.readouterr()
+
+    # Reroute :18125 HTTP to mk_7125 while sockets remain unchanged: Verify, Apply, and Save ALL refuse!
+    rerouted['port_18125_to_first'] = True
+    mk_7125.front.scripts.clear()
+    mk_7125.uploads.clear()
+    mk_7125.restarts = 0
+
+    for blocked_cmd in (
+        ['verify', 'CARRIAGE=xc', 'CHIP=adxl345 Tool0',
+         'SOCKET=/tmp/socket18125', 'URL=http://127.0.0.1:18125'],
+        ['analyze', 'CARRIAGE=xc', 'APPLY=1', 'NO_HTML=1', 'URL=http://127.0.0.1:18125'],
+        ['save', 'CARRIAGE=xc,ylc', 'DRY_RUN=1', 'URL=http://127.0.0.1:18125'],
+        ['save', *shlex.split(save_hint)[1:]],
+    ):
+        with pytest.raises(SystemExit, match=r'different running Klipper instances'):
+            cli.main(blocked_cmd)
+
+    assert mk_7125.front.scripts == []
+    assert mk_7125.uploads == []
+    assert mk_7125.restarts == 0
+    assert mk_7125.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 3
+
+    # Restore :18125 back to mk_18125 AND run a normal RESTART (new instance_id): Apply and Save pass!
+    rerouted['port_18125_to_first'] = False
+    old_id = mk_18125.guard_status()['instance_id']
+    mk_18125.gcode('RESTART')
+    mk_18125.front.mount_sensor('adxl345 Tool0', ('xc', 'ylc'))
+    mk_18125.front.mount_sensor('adxl345 Tool1', ('wc', 'ylc'))
+    assert mk_18125.guard_status()['instance_id'] != old_id
+    mk_18125.restarts = 0
+
+    assert cli.main([
+        'analyze', 'CARRIAGE=xc', 'APPLY=1', 'NO_HTML=1', 'URL=http://127.0.0.1:18125',
+    ]) == 0
+    assert mk_18125.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 4
+    mk_18125.gcode('RESTART')
+    mk_18125.restarts = 0
+    assert cli.main(['save', *shlex.split(save_hint)[1:]]) == 0
+    assert mk_18125.restarts == 1
+    assert mk_18125.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 4
+    assert mk_7125.restarts == 0
+    assert mk_7125.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 3
+
+
+def test_generic_missing_guard_instance_id_refuses_with_zero_gcode_even_in_sync_preview(
+        tmp_path, monkeypatch):
+    source = _require_master_source()
+    monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0.0)
+    home = tmp_path / 'chopper-autotune'
+    _bind_results_home(monkeypatch, home)
+
+    mk = klipper_front.FrontMoonraker(source, _vostok9_single_sensor_guard_cfg())
+    mk.front.mount_sensor('adxl345', ('xc', 'ylc'))
+    _bind_front(monkeypatch, mk)
+    _two_peak_shake(mk, second_peak_worse_on_toff4=False)
+
+    assert cli.main([
+        'tune', 'CARRIAGE=xc', 'CHIP=adxl345',
+        'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2', 'TPFD=4', 'NO_RAW=1',
+    ]) == 0
+
+    orig_guard_status = mk.guard_status
+
+    def guard_without_instance_id():
+        st = dict(orig_guard_status() or {})
+        st.pop('instance_id', None)
+        return st
+
+    monkeypatch.setattr(mk, 'guard_status', guard_without_instance_id)
+    monkeypatch.setenv('CHOPPER_SYNC', '1')
+    mk.front.scripts.clear()
+
+    with pytest.raises(SystemExit, match=r'instance_id.*install\.sh.*restart Klipper'):
+        cli.main(['verify', 'CARRIAGE=xc', 'CHIP=adxl345'])
+    assert mk.front.scripts == []
+
+
+def test_generic_analyze_selection_matches_apply_on_custom_url(
+        tmp_path, monkeypatch, capsys):
+    import time
+    from chopper_autotune import (
+        belts,
+        current,
+        demo,
+        envelope,
+        find_speed,
+        klippy,
+        moonraker,
+        repeatability,
+        resonance_map,
+        tune,
+        verify,
+    )
+    source = _require_master_source()
+    monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0.0)
+    home = tmp_path / 'chopper-autotune'
+    _bind_results_home(monkeypatch, home)
+
+    cfg = _vostok9_single_sensor_guard_cfg()
+    mk_7125 = klipper_front.FrontMoonraker(source, cfg)
+    mk_18125 = klipper_front.FrontMoonraker(source, cfg)
+    for m_inst in (mk_7125, mk_18125):
+        m_inst.front.mount_sensor('adxl345', ('xc', 'ylc'))
+
+    # On :18125 TOFF=4 wins; on :7125 TOFF=3 wins (and :7125 runs AFTER :18125 so :7125 is newer!).
+    _two_peak_shake(mk_18125, second_peak_worse_on_toff4=False)
+    mk_7125.front.shake = lambda _speed, ch: (
+        250.0 if ch.get('toff', 3) == 3 else 780.0
+    )
+
+    def route_moonraker(url, timeout=600.0):
+        return mk_18125 if str(url).rstrip('/') == 'http://127.0.0.1:18125' else mk_7125
+
+    def route_klippy(path, *a, **kw):
+        target_mk = mk_18125 if path == '/tmp/socket18125' else mk_7125
+        return SimpleNamespace(connect=lambda p=path, tm=target_mk: tm.front.connect(p))
+
+    monkeypatch.setattr(analyze, 'Moonraker', route_moonraker)
+    monkeypatch.setattr(moonraker, 'Moonraker', route_moonraker)
+    for mod in (klippy, tune, collect, current, envelope, find_speed,
+                resonance_map, demo, belts, verify, repeatability, extruder):
+        if hasattr(mod, 'Klippy'):
+            monkeypatch.setattr(mod, 'Klippy', route_klippy)
+        if hasattr(mod, 'find_socket'):
+            monkeypatch.setattr(mod, 'find_socket', lambda explicit=None: explicit or '/tmp/klippy_uds')
+        if hasattr(mod, 'Moonraker'):
+            monkeypatch.setattr(mod, 'Moonraker', route_moonraker)
+
+    assert cli.main([
+        'tune', 'CARRIAGE=xc', 'CHIP=adxl345', 'SPEED=45',
+        'SOCKET=/tmp/socket18125', 'URL=http://127.0.0.1:18125',
+        'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2', 'TPFD=4', 'NO_RAW=1',
+    ]) == 0
+    time.sleep(1.05)
+    assert cli.main([
+        'tune', 'CARRIAGE=xc', 'CHIP=adxl345', 'SPEED=45',
+        'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2', 'TPFD=4', 'NO_RAW=1',
+    ]) == 0
+    capsys.readouterr()
+
+    # Read-only Analyze with URL=:18125 selects :18125's dataset (TOFF=4), matching Apply on :18125!
+    assert cli.main([
+        'analyze', 'CARRIAGE=xc', 'NO_HTML=1', 'URL=http://127.0.0.1:18125',
+    ]) == 0
+    out_18125 = capsys.readouterr().out
+    assert 'driver_TOFF: 4' in out_18125
+
+    assert cli.main([
+        'analyze', 'CARRIAGE=xc', 'APPLY=1', 'NO_HTML=1', 'URL=http://127.0.0.1:18125',
+    ]) == 0
+    capsys.readouterr()
+    assert mk_18125.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 4
+
+    assert cli.main(['analyze', 'CARRIAGE=xc', 'NO_HTML=1']) == 0
+    out_7125 = capsys.readouterr().out
+    assert 'driver_TOFF: 3' in out_7125
+
+
+def test_generic_noop_restore_all_on_custom_url_keeps_fresh_collect_saveable(
+        tmp_path, monkeypatch, capsys):
+    import time
+    from chopper_autotune import (
+        belts,
+        current,
+        demo,
+        envelope,
+        find_speed,
+        klippy,
+        moonraker,
+        repeatability,
+        resonance_map,
+        tune,
+        verify,
+    )
+    source = _require_master_source()
+    monkeypatch.setattr(collect, 'PREFLIGHT_SEC', 0.0)
+    home = tmp_path / 'chopper-autotune'
+    _bind_results_home(monkeypatch, home)
+
+    cfg = _vostok9_single_sensor_guard_cfg()
+    mk_18125 = klipper_front.FrontMoonraker(source, cfg)
+    mk_18125.front.mount_sensor('adxl345', ('xc', 'ylc'))
+    _two_peak_shake(mk_18125, second_peak_worse_on_toff4=False)
+
+    def route_moonraker(url, timeout=600.0):
+        assert str(url).rstrip('/') == 'http://127.0.0.1:18125'
+        return mk_18125
+
+    def route_klippy(path, *a, **kw):
+        assert path == '/tmp/socket18125'
+        return SimpleNamespace(connect=lambda p=path: mk_18125.front.connect(p))
+
+    monkeypatch.setattr(analyze, 'Moonraker', route_moonraker)
+    monkeypatch.setattr(moonraker, 'Moonraker', route_moonraker)
+    for mod in (klippy, tune, collect, current, envelope, find_speed,
+                resonance_map, demo, belts, verify, repeatability, extruder):
+        if hasattr(mod, 'Klippy'):
+            monkeypatch.setattr(mod, 'Klippy', route_klippy)
+        if hasattr(mod, 'find_socket'):
+            monkeypatch.setattr(mod, 'find_socket', lambda explicit=None: explicit or '/tmp/socket18125')
+        if hasattr(mod, 'Moonraker'):
+            monkeypatch.setattr(mod, 'Moonraker', route_moonraker)
+
+    assert cli.main([
+        'tune', 'CARRIAGE=xc', 'CHIP=adxl345', 'SPEED=45',
+        'SOCKET=/tmp/socket18125', 'URL=http://127.0.0.1:18125',
+        'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2', 'TPFD=4', 'NO_RAW=1',
+    ]) == 0
+    tok_18125 = json.loads((home / 'review.json').read_text())['id']
+    assert cli.main(['save', 'CARRIAGE=xc', f'REVIEW={tok_18125}', 'URL=http://127.0.0.1:18125']) == 0
+    assert cli.main(['restore', 'BACKUP=1', 'URL=http://127.0.0.1:18125']) == 0
+    mk_18125.front.mount_sensor('adxl345', ('xc', 'ylc'))
+    _two_peak_shake(mk_18125, second_peak_worse_on_toff4=False)
+    time.sleep(1.05)
+
+    assert cli.main([
+        'collect', 'CARRIAGE=xc', 'CHIP=adxl345', 'SPEED=45', 'SEARCH=grid',
+        'TBL=2', 'TOFF=3:4', 'HSTRT=5', 'HEND=2', 'TPFD=4',
+        'VALIDATE=1', 'MEASURE_TIME=0.45', 'NO_RAW=1', 'YES=1',
+        'SOCKET=/tmp/socket18125', 'URL=http://127.0.0.1:18125',
+    ]) == 0
+    fresh_tok = json.loads((home / 'review.json').read_text())['id']
+    capsys.readouterr()
+
+    assert cli.main(['restore', 'ALL=1', 'URL=http://127.0.0.1:18125']) == 0
+    all_prev = capsys.readouterr().out
+    all_tok = re.search(r'REVIEW=([0-9a-f]{16})', all_prev).group(1)
+    assert cli.main(['restore', 'ALL=1', f'REVIEW={all_tok}', 'URL=http://127.0.0.1:18125']) == 0
+    all_out = capsys.readouterr().out
+    assert 'Restored files: none' in all_out
+
+    assert cli.main(['save', 'CARRIAGE=xc', f'REVIEW={fresh_tok}', 'URL=http://127.0.0.1:18125']) == 0
+    assert mk_18125.front.chips['tmc5160 stepper motor_x'].chopper()['toff'] == 4
+
+
+def test_restore_all_modes_without_carriage_reject_url_credentials_without_leaking_secret(
+        tmp_path, monkeypatch, capsys):
+    import urllib.request
+    from chopper_autotune import moonraker
+    source = _require_master_source()
+    home = tmp_path / 'chopper-autotune'
+    _bind_results_home(monkeypatch, home)
+
+    real_client = moonraker.Moonraker('http://admin:SecretPass99@127.0.0.1:19999')
+    monkeypatch.setattr(
+        urllib.request,
+        'urlopen',
+        lambda *_a, **_kw: (_ for _ in ()).throw(ConnectionRefusedError(61, 'Connection refused')),
+    )
+    with pytest.raises(moonraker.MoonrakerError) as mk_exc:
+        real_client.settings()
+    assert 'SecretPass99' not in str(mk_exc.value)
+    assert 'http://127.0.0.1:19999' in str(mk_exc.value)
+
+    mk = klipper_front.FrontMoonraker(source, _vostok9_single_sensor_guard_cfg())
+    contacted = {'count': 0}
+
+    def forbid_moonraker(url, timeout=600.0):
+        contacted['count'] += 1
+        return mk
+
+    monkeypatch.setattr(analyze, 'Moonraker', forbid_moonraker)
+    monkeypatch.setattr(moonraker, 'Moonraker', forbid_moonraker)
+
+    for secret_url in (
+        'http://admin:SecretPass99@127.0.0.1:19999',
+        'http://127.0.0.1:18125?token=SecretPass99',
+    ):
+        for mode_flag in ('DEFAULTS=1', 'BACKUP=1', 'CURRENT=1', 'ALL=1'):
+            with pytest.raises(SystemExit, match=r'drop credentials or query tokens') as exc:
+                cli.main(['restore', mode_flag, f'URL={secret_url}'])
+            captured = capsys.readouterr()
+            assert 'SecretPass99' not in str(exc.value)
+            assert 'SecretPass99' not in captured.out
+            assert 'SecretPass99' not in captured.err
+    assert contacted['count'] == 0
+    assert not (home / 'restore-preview.json').exists()
+    assert not (home / 'backup-preview.json').exists()

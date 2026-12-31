@@ -201,7 +201,8 @@ def conflict(section, option):
                      'the backups before restoring. No files changed.' % (section, option))
 
 
-def changes(record, copies, files, *, loaded=None, live_raw_cfg=()):
+def changes(record, copies, files, *, loaded=None, live_raw_cfg=(),
+            moonraker_url: 'str | None' = None):
     """For each option keep the first original and the last write. BACKUP or an
     interrupted upload can also leave the value just before that last write."""
     steps = record.get('history', []) + [step(record, copies)]
@@ -258,7 +259,9 @@ def changes(record, copies, files, *, loaded=None, live_raw_cfg=()):
             edits[name] = config.replaced_options(edits.get(name, files[name]), section, back)
             lines.append(config.rollback_text(name, section, back))
         # A previous BACKUP may already have returned this motor. Keep newer measurements.
-        if back or config.last_restore(config.section_motor(section)) < saved_at[section]:
+        if back or config.last_restore(
+                config.section_motor(section), moonraker_url=moonraker_url
+        ) < saved_at[section]:
             rolled.append(section)
     if edits:
         for name in edits:
@@ -287,7 +290,8 @@ def restore_all(mk, token, *, selected_url: 'str | None' = None):
     files = config.active_config_files(mk)
     live_raw_cfg, live_loaded = config.live_config_and_settings(mk)
     edits, lines, sections = changes(
-        record, copies, files, loaded=live_loaded, live_raw_cfg=live_raw_cfg
+        record, copies, files, loaded=live_loaded, live_raw_cfg=live_raw_cfg,
+        moonraker_url=norm_url,
     )
     restarting = bool(edits) or record.get('status') == 'restoring'
     if not edits:
