@@ -24,8 +24,9 @@ fetch() {
 # force_move.py tells a supported Klipper (collect.require_current_klipper); tmc2240.py
 # names the options its section takes (collect.autotune_carry_over); toolhead.py plans
 # the stress strokes (tests/toolhead_rig.py); stepper_enable.py and the TMC modules
-# take the commands the tools send, stepper.py names the endstops, heaters.py heats the
-# hotend (tests/klipper_front.py), bed_mesh.py names what a rail run clears and loads back
+# take the commands the tools send, stepper.py names the endstops, homing.py runs G28
+# and disables steppers on endstop failure, heaters.py heats the hotend
+# (tests/klipper_front.py), bed_mesh.py names what a rail run clears and loads back
 # (tests/test_klipper_contract.py)
 for ref in v0.13.0 "$klipper_master"; do
     for file in gcode.py klippy.py webhooks.py configfile.py extras/resonance_tester.py \
@@ -34,7 +35,7 @@ for ref in v0.13.0 "$klipper_master"; do
                 extras/respond.py extras/display_status.py extras/delayed_gcode.py \
                 extras/stepper_enable.py extras/tmc.py extras/tmc2130.py extras/tmc2208.py \
                 extras/tmc2209.py extras/tmc2660.py extras/tmc5160.py stepper.py extras/heaters.py \
-                extras/bed_mesh.py; do
+                extras/bed_mesh.py extras/homing.py; do
         fetch "https://raw.githubusercontent.com/Klipper3d/klipper/$ref/klippy/$file" \
               "$dest/klipper-$ref/$(basename "$file")"
     done
@@ -47,7 +48,7 @@ for file in gcode.py configfile.py printer.py webhooks.py extras/resonance_teste
             extras/delayed_gcode.py kinematics/limited_corexy.py kinematics/limited_cartesian.py \
             extras/stepper_enable.py extras/tmc.py extras/tmc2130.py extras/tmc2208.py \
             extras/tmc2209.py extras/tmc2660.py extras/tmc5160.py stepper.py extras/heaters.py \
-            extras/bed_mesh.py; do
+            extras/bed_mesh.py extras/homing.py; do
     fetch "https://raw.githubusercontent.com/KalicoCrew/kalico/$kalico_main/klippy/$file" \
           "$dest/kalico-$kalico_main/$(basename "$file")"
 done
@@ -56,6 +57,12 @@ done
 for file in adxl345.py lis2dw.py lis3dh.py mpu9250.py icm20948.py bmi160.py bulk_sensor.py; do
     fetch "https://raw.githubusercontent.com/Klipper3d/klipper/$klipper_master/klippy/extras/$file" \
           "$dest/klipper-$klipper_master/$file"
+done
+# generic_cartesian kinematics, carriage steppers, IDEX dual-carriage modes, and mathutil
+for file in mathutil.py kinematics/generic_cartesian.py kinematics/kinematic_stepper.py \
+            kinematics/idex_modes.py; do
+    fetch "https://raw.githubusercontent.com/Klipper3d/klipper/$klipper_master/klippy/$file" \
+          "$dest/klipper-$klipper_master/$(basename "$file")"
 done
 for file in adxl345.py lis2dw.py lis3dh.py mpu9250.py icm20948.py bulk_sensor.py; do
     fetch "https://raw.githubusercontent.com/KalicoCrew/kalico/$kalico_main/klippy/extras/$file" \

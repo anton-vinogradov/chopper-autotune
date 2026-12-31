@@ -59,6 +59,68 @@ class Panel(ScreenPanel):
         KlipperScreen itself was restarted)."""
         return getattr(self._screen, "printer", None) or self._printer
 
+    def is_generic_cartesian(self):
+        printer = self.printer.get_config_section("printer") or {}
+        return str(printer.get("kinematics") or "").strip() == "generic_cartesian"
+
+    def _generic_xy_steppers(self):
+        """Discover X/Y [stepper <name>] sections on generic_cartesian when KlipperScreen's
+        Printer.get_config_section_list is available, excluding Z-axis steppers."""
+        get_list = getattr(self.printer, "get_config_section_list", None)
+        if not callable(get_list):
+            return []
+        try:
+            all_sections = list(get_list())
+        except Exception:
+            return []
+        xy_carriages = set()
+        primary_axes = {}
+        for sec in all_sections:
+            if not isinstance(sec, str):
+                continue
+            parts = sec.split()
+            if len(parts) != 2:
+                continue
+            kind, cname = parts
+            if kind == "carriage":
+                opts = self.printer.get_config_section(sec) or {}
+                ax = str(opts.get("axis") or cname).strip().lower()
+                primary_axes[cname] = ax
+                if ax in ("x", "y"):
+                    xy_carriages.add(cname)
+        for sec in all_sections:
+            if not isinstance(sec, str):
+                continue
+            parts = sec.split()
+            if len(parts) != 2:
+                continue
+            kind, cname = parts
+            if kind in ("dual_carriage", "extra_carriage"):
+                opts = self.printer.get_config_section(sec) or {}
+                ref = str(opts.get("primary_carriage") or "").strip()
+                ax = primary_axes.get(ref) or str(opts.get("axis") or "").strip().lower()
+                if ax in ("x", "y"):
+                    xy_carriages.add(cname)
+        found = []
+        for sec in all_sections:
+            if not isinstance(sec, str) or not sec.startswith("stepper "):
+                continue
+            parts = sec.split()
+            if len(parts) != 2:
+                continue
+            opts = self.printer.get_config_section(sec) or {}
+            raw_expr = str(opts.get("carriages") or "").strip()
+            if not raw_expr:
+                continue
+            terms = [
+                t.split("*", 1)[0].strip()
+                for t in re.split(r"[+-]", raw_expr)
+                if t.strip()
+            ]
+            if terms and all(t in xy_carriages for t in terms):
+                found.append((sec, parts[1]))
+        return found
+
     def homing_refusal(self):
         """Current and Envelope compare step counts at both physical switches."""
         section = self.printer.get_config_section
@@ -103,6 +165,21 @@ class Panel(ScreenPanel):
         """The buttons whose command would refuse to run here before anything moves, each
         with what a tap says instead."""
         blocked = {}
+        if self.is_generic_cartesian():
+            blocked["CHOPPER_TUNE MOTOR=AB"] = _(
+                "This printer uses generic_cartesian kinematics. Run CHOPPER_TUNE DRY_RUN=1 "
+                "or CHOPPER_STATUS in the console to inspect carriages, then tune with "
+                "CHOPPER_TUNE CARRIAGE=<name> (plus CHIP=<sensor> on multi-carriage axes)."
+            )
+            blocked["CHOPPER_DEMO MOTOR=AB ROUNDS=2 REPEATS=2"] = _(
+                "This printer uses generic_cartesian kinematics. Play the before/after "
+                "comparison from the console with CHOPPER_DEMO CARRIAGE=<name>."
+            )
+            for cmd in ("CHOPPER_BELTS", "CHOPPER_BELTS SHOW=A", "CHOPPER_BELTS SHOW=B"):
+                blocked[cmd] = _(
+                    "Belts is for classic A/B gantry motors and is not supported on "
+                    "generic_cartesian."
+                )
         reason = self.homing_refusal()
         if reason:
             need = _("%s needs physical X and Y endstops for repeatable homing.")
@@ -426,6 +503,11 @@ class Panel(ScreenPanel):
         return True
 
     def map_refusal(self, motor=None):
+        if self.is_generic_cartesian():
+            return _(
+                "Map is not supported on generic_cartesian. Use CHOPPER_FIND_SPEED "
+                "CARRIAGE=<name> in the console to scan resonance speeds."
+            )
         if motor is None:
             if self.two_motors("stepper_x") and self.two_motors("stepper_y"):
                 return _("Both axes have multiple motors. Map needs a single motor on the selected axis.")
@@ -879,6 +961,63 @@ class Panel(ScreenPanel):
         review = self.load_review(REVIEW)
         text = self.results_text()
         changed = ""
+        is_generic_tune_review = bool(review and "group_keys" in review and "kind" not in review)
+        if review and is_generic_tune_review:
+            group_keys = review["group_keys"]
+            carriages_csv = ",".join(review["carriages"])
+            text = (
+                _("Last Tune") + "\n" + "\n".join(review["lines"])
+                + "\n\n" + _("Loaded settings") + "\n" + text
+            )
+            lower = review.get("verify_lower", {})
+            lower_lines = [
+                _("Verify %s. Lower vibration at %s mm/s in both directions.") % (
+                    gk, ", ".join(map(str, lower[gk]))
+                )
+                for gk in group_keys if gk in lower
+            ]
+            if lower_lines:
+                text = "\n\n".join(lower_lines) + "\n\n" + text
+            if review.get("verify_warnings"):
+                text = self.verify_warnings(review) + "\n\n" + text
+            verified = lower.keys() | review.get("verify_warnings", {}).keys()
+            repeatability = review.get("verify_repeatability")
+            advice_map = review.get("verify_advice")
+            unfinished = review.get("verify_unfinished") or []
+            if unfinished:
+                advice = _(
+                    "Verify has not finished for %s. If it stopped, check verify.log "
+                    "before repeating CHOPPER_VERIFY."
+                ) % ", ".join(unfinished)
+                text = advice + "\n\n" + text
+            else:
+                if isinstance(advice_map, dict):
+                    warnings_map = review.get("verify_warnings") or {}
+                    for gk in group_keys:
+                        if gk not in warnings_map:
+                            continue
+                        steps = advice_map.get(gk)
+                        if (isinstance(steps, list) and steps
+                                and all(isinstance(line, str) and line.strip() and line.isprintable()
+                                        for line in steps)):
+                            text += "\n\n" + "\n".join(steps)
+                code = (
+                    self.save_code(review)
+                    if review.get("verify_warnings")
+                    else review["id"]
+                )
+                text += "\n\n" + _(
+                    "Confirm save manually in the console: CHOPPER_SAVE CARRIAGE=%s REVIEW=%s"
+                ) % (carriages_csv, code)
+            if isinstance(repeatability, dict):
+                for gk in sorted(verified):
+                    lines = repeatability.get(gk)
+                    if (isinstance(lines, list) and lines
+                            and all(isinstance(line, str) and line.strip() and line.isprintable()
+                                    for line in lines)):
+                        text += "\n\n" + _("Latest Verify %s. Repeatability") % gk + "\n" + "\n".join(lines)
+            self.show_summary(text, None, changed="")
+            return
         if review:
             titles = {None: _("Last Tune"), "current": _("Last Current"), "extruder": _("Last Extruder")}
             text = (titles[review.get("kind")] + "\n" + "\n".join(review["lines"])
@@ -1015,7 +1154,8 @@ class Panel(ScreenPanel):
     @staticmethod
     def verify_warnings(review):
         warnings = review["verify_warnings"]
-        return "\n".join(warnings[m] for m in review["motors"] if m in warnings)
+        keys = review["group_keys"] if isinstance(review.get("group_keys"), list) else review["motors"]
+        return "\n".join(warnings[m] for m in keys if m in warnings)
 
     def show_summary(self, text, review, undo=False, changed=""):
         self.grid.hide()
@@ -1059,34 +1199,73 @@ class Panel(ScreenPanel):
         if path == REVIEW:
             if "kind" in review and review["kind"] not in ("current", "extruder"):
                 return None
-            motors = ("", "E") if review.get("kind") == "extruder" else ("", "A", "B", "AB")
-            if review.get("motors") not in motors:
-                return None
-            if "verify_revision" in review and not self.valid_code(review["verify_revision"]):
-                return None
-            if review.get("verify_unfinished", "") not in ("", "A", "B", "AB"):
-                return None
-            counts = review.get("verify_speed_counts", {})
-            if (not isinstance(counts, dict) or not counts.keys() <= set(review["motors"])
-                    or (counts and "kind" in review)
-                    or any(type(n) is not int or n < 1 for n in counts.values())):
-                return None
-            lower = review.get("verify_lower", {})
-            if (not isinstance(lower, dict) or not lower.keys() <= set(review["motors"])
-                    or (lower and "kind" in review)
-                    or lower.keys() & set(review.get("verify_unfinished", ""))
-                    or any(not isinstance(speeds, list) or len(speeds) < 2
-                           or not all(type(v) is int and v > 0 for v in speeds)
-                           for speeds in lower.values())):
-                return None
-            if "verify_warnings" in review:
-                warnings = review["verify_warnings"]
-                if ("kind" in review or not isinstance(warnings, dict)
-                        or not warnings.keys() <= set(review["motors"])
-                        or warnings.keys() & lower.keys()
-                        or not all(isinstance(line, str) and line.strip() and line.isprintable()
-                                   for line in warnings.values())):
+            if "group_keys" in review and "kind" not in review:
+                carriages = review.get("carriages")
+                gks = review.get("group_keys")
+                if (not isinstance(carriages, list) or not carriages
+                        or not isinstance(gks, list) or len(gks) != len(carriages)
+                        or not all(isinstance(c, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,48}", c)
+                                   for c in carriages)
+                        or not all(isinstance(g, str)
+                                   and re.fullmatch(r"(?:carriage|dual_carriage):[A-Za-z0-9_.-]{1,48}", g)
+                                   for g in gks)
+                        or review.get("motors") != ",".join(carriages)):
                     return None
+                if "verify_revision" in review and not self.valid_code(review["verify_revision"]):
+                    return None
+                unf = review.get("verify_unfinished", [])
+                if unf == "":
+                    unf = []
+                if not isinstance(unf, list) or not set(unf) <= set(gks):
+                    return None
+                counts = review.get("verify_speed_counts", {})
+                if (not isinstance(counts, dict) or not counts.keys() <= set(gks)
+                        or any(type(n) is not int or n < 1 for n in counts.values())):
+                    return None
+                lower = review.get("verify_lower", {})
+                if (not isinstance(lower, dict) or not lower.keys() <= set(gks)
+                        or lower.keys() & set(unf)
+                        or any(not isinstance(speeds, list) or len(speeds) < 2
+                               or not all(type(v) is int and v > 0 for v in speeds)
+                               for speeds in lower.values())):
+                    return None
+                if "verify_warnings" in review:
+                    warnings = review["verify_warnings"]
+                    if (not isinstance(warnings, dict)
+                            or not warnings.keys() <= set(gks)
+                            or warnings.keys() & lower.keys()
+                            or not all(isinstance(line, str) and line.strip() and line.isprintable()
+                                       for line in warnings.values())):
+                        return None
+            else:
+                motors = ("", "E") if review.get("kind") == "extruder" else ("", "A", "B", "AB")
+                if review.get("motors") not in motors:
+                    return None
+                if "verify_revision" in review and not self.valid_code(review["verify_revision"]):
+                    return None
+                if review.get("verify_unfinished", "") not in ("", "A", "B", "AB"):
+                    return None
+                counts = review.get("verify_speed_counts", {})
+                if (not isinstance(counts, dict) or not counts.keys() <= set(review["motors"])
+                        or (counts and "kind" in review)
+                        or any(type(n) is not int or n < 1 for n in counts.values())):
+                    return None
+                lower = review.get("verify_lower", {})
+                if (not isinstance(lower, dict) or not lower.keys() <= set(review["motors"])
+                        or (lower and "kind" in review)
+                        or lower.keys() & set(review.get("verify_unfinished", ""))
+                        or any(not isinstance(speeds, list) or len(speeds) < 2
+                               or not all(type(v) is int and v > 0 for v in speeds)
+                               for speeds in lower.values())):
+                    return None
+                if "verify_warnings" in review:
+                    warnings = review["verify_warnings"]
+                    if ("kind" in review or not isinstance(warnings, dict)
+                            or not warnings.keys() <= set(review["motors"])
+                            or warnings.keys() & lower.keys()
+                            or not all(isinstance(line, str) and line.strip() and line.isprintable()
+                                       for line in warnings.values())):
+                        return None
         elif path == RESTORE_PREVIEW and "mode" in review and review["mode"] != "current":
             return None
         token, lines = review.get("id"), review.get("lines")
@@ -1173,10 +1352,18 @@ class Panel(ScreenPanel):
             self.show_status(self.printer.get_stat("display_status", "message"))
         return False
 
+    def _display_motors(self):
+        if not self.is_generic_cartesian():
+            return self.motors
+        entries = list(self._generic_xy_steppers())
+        if self.printer.get_config_section("extruder") or self.tmc_section("extruder")[0]:
+            entries.append(("extruder", "E"))
+        return tuple(entries)
+
     def results_text(self):
         lines = [self.register_table()]
         currents = []
-        for stepper, name in self.motors:
+        for stepper, name in self._display_motors():
             section = self.tmc_section(stepper)[1]
             if section and section.get("run_current") is not None:
                 currents.append("%s %sA" % (name, section["run_current"]))
@@ -1227,12 +1414,16 @@ class Panel(ScreenPanel):
 
     def register_table(self):
         state = self.load_state()
-        rows = ["%-3s %9s   %-10s %s" % ("", _("default"), _("loaded"), _("last vibration"))]
+        display_motors = self._display_motors()
+        width = max([3] + [len(name) for _stepper, name in display_motors])
+        rows = ["%-*s %9s   %-10s %s" % (width, "", _("default"), _("loaded"), _("last vibration"))]
         partial = False
-        for stepper, name in self.motors:
+        for stepper, name in display_motors:
             default = self.default_registers(stepper)
             tuned = self.tuned_registers(stepper)
-            axis = stepper.rsplit("_", 1)[-1]
+            axis = "extruder" if stepper == "extruder" else (
+                stepper.rsplit("_", 1)[-1] if stepper.startswith("stepper_") else ""
+            )
             shown = tuned or _("unknown")
             driver, section = self.tmc_section(stepper)
             if tuned:
@@ -1245,8 +1436,10 @@ class Panel(ScreenPanel):
                     shown = _("default")
             if self.autotune(stepper):
                 shown = _("autotune")
-            rows.append("%-3s %9s → %-10s %s" % (name, default, shown,
-                                                 self.noise_change(axis, tuned, state)))
+            vib = self.noise_change(axis, tuned, state) if axis else ""
+            rows.append("%-*s %9s → %-10s %s" % (width, name, default, shown, vib))
+        if self.is_generic_cartesian() and not self._generic_xy_steppers():
+            rows.append(_("generic_cartesian: run CHOPPER_STATUS in console for carriage groups"))
         if partial:
             rows.append(_("* includes defaults for omitted registers"))
         return "\n".join(rows)

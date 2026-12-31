@@ -248,17 +248,22 @@ def verdict(hold, skip, unit: str) -> str:
 
 
 def run_envelope(args) -> int:
+    from . import groups
     completed = False
+    blocked_kinematics = False
     kl = Klippy(find_socket(args.socket)).connect()
     try:
         code = envelope(kl, args)
         completed = code == 0
         return code
+    except groups.GenericCartesianMotionBlocked:
+        blocked_kinematics = True
+        raise
     finally:
         from . import summary
         kl_cfg = summary.kl_settings(kl)
         kl.close()
-        if not args.dry_run:
+        if not args.dry_run and not blocked_kinematics:
             summary.refresh_safely(kl_cfg, settings_source='live',
                                    only_if_home_exists=not completed)
 
@@ -272,12 +277,14 @@ def awd_note(settings: dict, motors: 'list[str]') -> str:
 
 
 def envelope(kl: Klippy, args) -> int:
+    from . import groups
     from .collect import motor_label
     parameters.check_bounds(args)
     motors = ['x', 'y'] if args.axis == 'xy' else [args.axis]
+    settings = kl.settings()
+    groups.refuse_generic_cartesian_xy(settings, 'envelope')
     hw = {m: detect_hardware(kl, m, accel=False) for m in motors}
     board = hw[motors[0]]
-    settings = kl.settings()
     refuse_corexz(settings)                 # AWD runs, approximate: no refuse_multi_motor
     note = awd_note(settings, motors)
     if note:

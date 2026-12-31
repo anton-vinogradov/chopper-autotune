@@ -34,7 +34,9 @@ def _fits(limits, speed, accel):
 
 
 def _plan(kl, args):
+    from . import groups
     settings = kl.settings()
+    groups.refuse_generic_cartesian_xy(settings, 'repeatability')
     # Both motors take part in homing, including when the test drives only one.
     collect.refuse_multi_motor(settings)
     hw = collect.detect_hardware(kl, args.axis)
@@ -196,9 +198,11 @@ def _measure(plan, motion, other, capture, run, path, screen):
 
 
 def run_repeatability(args):
+    from . import groups
     check_repeatability(args)
     if args.review is not None and (args.dry_run or os.environ.get('CHOPPER_SYNC')):
         raise SystemExit(STALE)
+    blocked_kinematics = False
     kl = Klippy(find_socket(args.socket)).connect()
     try:
         plan, motion, other, capture = _plan(kl, args)
@@ -239,10 +243,13 @@ def run_repeatability(args):
         screen.final('Repeatability %s %s. See repeatability.log.' % (plan['motor'], state),
                      'Repeat %s %s' % (plan['motor'], state))
         return 0 if result['complete'] else 2
+    except groups.GenericCartesianMotionBlocked:
+        blocked_kinematics = True
+        raise
     finally:
         from . import summary
         kl_cfg = summary.kl_settings(kl)
         kl.close()
-        if not args.dry_run and args.review is not None:
+        if not args.dry_run and args.review is not None and not blocked_kinematics:
             summary.refresh_safely(kl_cfg, settings_source='live',
                                    only_if_home_exists=True)

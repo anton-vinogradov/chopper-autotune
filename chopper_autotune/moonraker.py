@@ -32,6 +32,10 @@ class Moonraker:
         self.url = url.rstrip('/')
         self.timeout = timeout
 
+    def _redacted_url(self) -> str:
+        from . import groups
+        return groups.redact_moonraker_url(self.url)
+
     def _request(self, method: str, path: str, params: dict = None):
         url = self.url + path
         data = None
@@ -51,7 +55,7 @@ class Moonraker:
                 detail = str(e)
             raise MoonrakerError('%s %s failed: %s' % (method, path, detail)) from e
         except OSError as e:
-            raise MoonrakerError('cannot reach Moonraker at %s: %s' % (self.url, e)) from e
+            raise MoonrakerError('cannot reach Moonraker at %s: %s' % (self._redacted_url(), e)) from e
         except (http.client.HTTPException, ValueError, RecursionError) as e:
             raise MoonrakerError('invalid Moonraker response to %s %s: %s' % (method, path, e)) from e
         if not isinstance(payload, dict) or payload.get('result') is None or 'error' in payload:
@@ -76,6 +80,19 @@ class Moonraker:
         cf = result['status']['configfile']
         config = cf.get('config')
         return (config if isinstance(config, dict) else {}), cf['settings']
+
+    def dual_carriage_status(self) -> 'dict | None':
+        result = self._request('GET', '/printer/objects/query?dual_carriage')
+        dc = (result.get('status') or {}).get('dual_carriage')
+        return dc if isinstance(dc, dict) else None
+
+    def guard_status(self) -> 'dict | None':
+        try:
+            result = self._request('GET', '/printer/objects/query?chopper_autotune_guard')
+        except MoonrakerError:
+            return None
+        guard = (result.get('status') or {}).get('chopper_autotune_guard')
+        return guard if isinstance(guard, dict) else None
 
     def accepted_commands(self) -> 'set[str] | None':
         """As collect.accepted_commands, through Moonraker."""

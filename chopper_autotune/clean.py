@@ -205,15 +205,34 @@ def _is_chopper_manifest(manifest: dict) -> bool:
     driver = manifest.get('driver')
     if axis not in ('x', 'y') or not isinstance(driver, str) or driver not in tmc.DRIVERS:
         return False
-    if manifest.get('stepper') != 'stepper_' + axis:
-        return False
-    steppers = manifest.get('steppers')
-    if steppers is not None:
-        pattern = r'stepper_%s(?:[1-9][0-9]?)?' % axis
-        if (not isinstance(steppers, list) or not steppers
-                or steppers[0] != 'stepper_' + axis
-                or not all(isinstance(s, str) and re.fullmatch(pattern, s) for s in steppers)):
+    is_generic = analyze._is_generic_manifest(manifest)
+    if is_generic:
+        group_key = manifest.get('group_key')
+        carriage = manifest.get('carriage')
+        stepper = manifest.get('stepper')
+        steppers = manifest.get('steppers')
+        kin = manifest.get('kinematics')
+        if ((kin != 'generic_cartesian' and not (kin is None and manifest.get('mode') == 'demo'))
+                or manifest.get('motion') != 'generic_carriage'
+                or not isinstance(group_key, str)
+                or not group_key.startswith(('carriage:', 'dual_carriage:'))
+                or not isinstance(carriage, str) or not carriage.strip()
+                or any(ch.isspace() for ch in carriage)
+                or not isinstance(stepper, str) or not stepper.startswith('stepper ')
+                or not isinstance(steppers, list) or not steppers
+                or steppers[0] != stepper
+                or not all(isinstance(s, str) and s.startswith('stepper ') for s in steppers)):
             return False
+    else:
+        if manifest.get('stepper') != 'stepper_' + axis:
+            return False
+        steppers = manifest.get('steppers')
+        if steppers is not None:
+            pattern = r'stepper_%s(?:[1-9][0-9]?)?' % axis
+            if (not isinstance(steppers, list) or not steppers
+                    or steppers[0] != 'stepper_' + axis
+                    or not all(isinstance(s, str) and re.fullmatch(pattern, s) for s in steppers)):
+                return False
     mode = manifest.get('mode')
     if mode is None:
         if manifest.get('search') not in ('grid', 'descent'):
@@ -314,10 +333,21 @@ def _offline_save_info(run_path: Path, manifest: dict) -> 'dict | None':
         chosen = ranked[0]['chopper']
         has_winner = bool(saved)
 
-    if analyze.save_refusal(syn_settings, driver_name, *steppers,
-                            fields=chosen.fields(),
-                            autotune=manifest.get('autotune')) is not None:
-        return None
+    is_generic = analyze._is_generic_manifest(manifest)
+    if is_generic:
+        if tmc.validate(chosen, driver) is not None or manifest.get('autotune'):
+            return None
+        group_sig: 'tuple' = (
+            manifest.get('group_key'),
+            tuple(manifest.get('tmc_sections') or ()),
+            tuple(steppers),
+        )
+    else:
+        if analyze.save_refusal(syn_settings, driver_name, *steppers,
+                                fields=chosen.fields(),
+                                autotune=manifest.get('autotune')) is not None:
+            return None
+        group_sig = tuple(steppers)
     if driver.has_tpfd:
         if analyze.fixed_tpfd_refusal(manifest, chosen.fields(), ds=ds) is not None:
             return None
@@ -330,7 +360,7 @@ def _offline_save_info(run_path: Path, manifest: dict) -> 'dict | None':
         tpfd_sig = None
     return {
         'has_winner': has_winner,
-        'compat_key': (driver_name, tuple(steppers), tpfd_sig),
+        'compat_key': (driver_name, group_sig, tpfd_sig),
     }
 
 
@@ -773,6 +803,10 @@ def _scan_clean_plan(home: Path, home_fd: int) -> 'dict | None':
                 if reason not in reasons:
                     reasons.append(reason)
 
+        def _gen_target_url(man: dict) -> str:
+            from . import groups
+            return groups.normalize_moonraker_url(man.get('moonraker_url'))
+
         def protect_linked_scan(item: dict, label: str, *, fallback_preceding: bool):
             manifest = item['manifest']
             ver = manifest.get('verification')
@@ -781,23 +815,32 @@ def _scan_clean_plan(home: Path, home_fd: int) -> 'dict | None':
                 protect(scan_name, 'speed scan for %s' % label)
                 return
             if fallback_preceding and not isinstance(ver, dict):
+                is_gen = analyze._is_generic_manifest(manifest)
                 axis = manifest.get('axis')
+                g_key = manifest.get('group_key')
+                t_url = _gen_target_url(manifest) if is_gen else ''
                 for candidate in reversed(recognized):
                     c_man = candidate['manifest']
                     if (c_man.get('mode') == 'find-speed'
-                            and c_man.get('axis') == axis
+                            and analyze._is_generic_manifest(c_man) == is_gen
+                            and (
+                                (c_man.get('group_key') == g_key and _gen_target_url(c_man) == t_url)
+                                if is_gen else c_man.get('axis') == axis
+                            )
                             and candidate['mtime_ns'] <= item['mtime_ns']):
                         protect(candidate['name'], 'speed scan for %s' % label)
                         break
 
-        # 1. Latest save-eligible tuning dataset of each motor (A / x and B / y), plus any
-        # older save-eligible dataset whose winner/config/TPFD signature differs offline.
+        # 1a. Latest save-eligible classic tuning dataset of each motor (A / x and B / y),
+        # plus any older save-eligible dataset whose winner/config/TPFD signature differs offline.
         for axis in ('x', 'y'):
             motor = parameters.motor_label(axis)
             seen_compat: 'set[tuple]' = set()
             protected_winner_for_compat: 'set[tuple]' = set()
             found_primary = False
             for item in reversed(recognized):
+                if analyze._is_generic_manifest(item['manifest']):
+                    continue
                 if item['manifest'].get('axis') != axis:
                     continue
                 info = _offline_save_info(datasets_path / item['name'], item['manifest'])
@@ -824,6 +867,47 @@ def _scan_clean_plan(home: Path, home_fd: int) -> 'dict | None':
                     protect(item['name'], reason)
                     protect_linked_scan(item, reason, fallback_preceding=True)
 
+        # 1b. Latest save-eligible generic_cartesian tuning dataset per
+        # (normalized Moonraker target URL, DriveGroup.group_key).
+        generic_scopes = sorted({
+            (_gen_target_url(item['manifest']), item['manifest']['group_key'])
+            for item in recognized
+            if analyze._is_generic_manifest(item['manifest'])
+            and isinstance(item['manifest'].get('group_key'), str)
+        })
+        for t_url, g_key in generic_scopes:
+            seen_compat = set()
+            protected_winner_for_compat = set()
+            found_primary = False
+            for item in reversed(recognized):
+                if not analyze._is_generic_manifest(item['manifest']):
+                    continue
+                if item['manifest'].get('group_key') != g_key or _gen_target_url(item['manifest']) != t_url:
+                    continue
+                info = _offline_save_info(datasets_path / item['name'], item['manifest'])
+                if info is None:
+                    continue
+                compat = info['compat_key']
+                has_winner = info['has_winner']
+                should_protect = False
+                reason = ''
+                if not found_primary:
+                    found_primary = True
+                    should_protect = True
+                    reason = 'latest save-eligible %s dataset' % g_key
+                elif compat not in seen_compat:
+                    should_protect = True
+                    reason = 'save-eligible %s dataset (distinct driver/TPFD config)' % g_key
+                elif has_winner and compat not in protected_winner_for_compat:
+                    should_protect = True
+                    reason = 'latest validated %s dataset' % g_key
+                seen_compat.add(compat)
+                if has_winner:
+                    protected_winner_for_compat.add(compat)
+                if should_protect:
+                    protect(item['name'], reason)
+                    protect_linked_scan(item, reason, fallback_preceding=True)
+
         # 2. Current pending REVIEW (review.json) and its speed scans.
         rev_state, rev_record = _read_bounded_json(home_fd, 'review.json', MANIFEST_MAX_BYTES)
         if rev_state == 'invalid':
@@ -831,46 +915,98 @@ def _scan_clean_plan(home: Path, home_fd: int) -> 'dict | None':
                 motor = parameters.motor_label(axis)
                 for item in reversed(recognized):
                     man = item['manifest']
-                    if man.get('mode') not in dataset.NON_TUNING_MODES and man.get('axis') == axis:
+                    if (not analyze._is_generic_manifest(man)
+                            and man.get('mode') not in dataset.NON_TUNING_MODES
+                            and man.get('axis') == axis):
                         protect(item['name'], 'unreadable review.json guard (motor %s)' % motor)
                         break
                 for item in reversed(recognized):
                     man = item['manifest']
-                    if man.get('mode') == 'find-speed' and man.get('axis') == axis:
+                    if (not analyze._is_generic_manifest(man)
+                            and man.get('mode') == 'find-speed'
+                            and man.get('axis') == axis):
                         protect(item['name'], 'unreadable review.json scan guard (motor %s)' % motor)
                         break
-        elif rev_state == 'ok' and rev_record.get('id') and not rev_record.get('kind'):
-            review_axes: 'set[str]' = set()
-            motors_field = rev_record.get('motors')
-            if isinstance(motors_field, str):
-                for ch in motors_field:
-                    if ch in analyze.MOTOR_AXES:
-                        review_axes.add(analyze.MOTOR_AXES[ch])
-            unchanged = rev_record.get('unchanged')
-            if isinstance(unchanged, dict):
-                for stepper in unchanged:
-                    if stepper in ('stepper_x', 'stepper_y'):
-                        review_axes.add(stepper[-1])
-            tune_settings = rev_record.get('tune_settings')
-            if isinstance(tune_settings, dict):
-                for ch in tune_settings:
-                    if ch in analyze.MOTOR_AXES:
-                        review_axes.add(analyze.MOTOR_AXES[ch])
-            if not review_axes:
-                review_axes = {'x', 'y'}
-            for axis in sorted(review_axes):
-                motor = parameters.motor_label(axis)
+            for t_url, g_key in generic_scopes:
                 for item in reversed(recognized):
                     man = item['manifest']
-                    if man.get('mode') in dataset.NON_TUNING_MODES or man.get('axis') != axis:
-                        continue
-                    if 'search' not in man:
-                        continue
-                    if _has_tuning_moves(dataset.Dataset(datasets_path / item['name']), man):
-                        protect(item['name'], 'current REVIEW (motor %s)' % motor)
-                        protect_linked_scan(item, 'current REVIEW (motor %s)' % motor,
-                                            fallback_preceding=True)
+                    if (analyze._is_generic_manifest(man)
+                            and man.get('mode') not in dataset.NON_TUNING_MODES
+                            and man.get('group_key') == g_key
+                            and _gen_target_url(man) == t_url):
+                        protect(item['name'], 'unreadable review.json guard (%s)' % g_key)
                         break
+                for item in reversed(recognized):
+                    man = item['manifest']
+                    if (analyze._is_generic_manifest(man)
+                            and man.get('mode') == 'find-speed'
+                            and man.get('group_key') == g_key
+                            and _gen_target_url(man) == t_url):
+                        protect(item['name'], 'unreadable review.json scan guard (%s)' % g_key)
+                        break
+        elif rev_state == 'ok' and rev_record.get('id') and not rev_record.get('kind'):
+            if isinstance(rev_record.get('group_keys'), list):
+                from . import groups as _groups_mod
+                rev_url = _groups_mod.normalize_moonraker_url(rev_record.get('moonraker_url'))
+                review_gkeys: 'set[str]' = {
+                    k for k in rev_record['group_keys'] if isinstance(k, str) and k
+                }
+                unchanged = rev_record.get('unchanged')
+                if isinstance(unchanged, dict):
+                    review_gkeys |= {k for k in unchanged if isinstance(k, str) and ':' in k}
+                tune_settings = rev_record.get('tune_settings')
+                if isinstance(tune_settings, dict):
+                    review_gkeys |= {k for k in tune_settings if isinstance(k, str) and ':' in k}
+                if not review_gkeys:
+                    review_gkeys = {gk for _u, gk in generic_scopes}
+                for g_key in sorted(review_gkeys):
+                    for item in reversed(recognized):
+                        man = item['manifest']
+                        if (not analyze._is_generic_manifest(man)
+                                or man.get('mode') in dataset.NON_TUNING_MODES
+                                or man.get('group_key') != g_key
+                                or _gen_target_url(man) != rev_url
+                                or 'search' not in man):
+                            continue
+                        if _has_tuning_moves(dataset.Dataset(datasets_path / item['name']), man):
+                            protect(item['name'], 'current REVIEW (%s)' % g_key)
+                            protect_linked_scan(item, 'current REVIEW (%s)' % g_key,
+                                                fallback_preceding=True)
+                            break
+            else:
+                review_axes: 'set[str]' = set()
+                motors_field = rev_record.get('motors')
+                if isinstance(motors_field, str):
+                    for ch in motors_field:
+                        if ch in analyze.MOTOR_AXES:
+                            review_axes.add(analyze.MOTOR_AXES[ch])
+                unchanged = rev_record.get('unchanged')
+                if isinstance(unchanged, dict):
+                    for stepper in unchanged:
+                        if stepper in ('stepper_x', 'stepper_y'):
+                            review_axes.add(stepper[-1])
+                tune_settings = rev_record.get('tune_settings')
+                if isinstance(tune_settings, dict):
+                    for ch in tune_settings:
+                        if ch in analyze.MOTOR_AXES:
+                            review_axes.add(analyze.MOTOR_AXES[ch])
+                if not review_axes:
+                    review_axes = {'x', 'y'}
+                for axis in sorted(review_axes):
+                    motor = parameters.motor_label(axis)
+                    for item in reversed(recognized):
+                        man = item['manifest']
+                        if (analyze._is_generic_manifest(man)
+                                or man.get('mode') in dataset.NON_TUNING_MODES
+                                or man.get('axis') != axis):
+                            continue
+                        if 'search' not in man:
+                            continue
+                        if _has_tuning_moves(dataset.Dataset(datasets_path / item['name']), man):
+                            protect(item['name'], 'current REVIEW (motor %s)' % motor)
+                            protect_linked_scan(item, 'current REVIEW (motor %s)' % motor,
+                                                fallback_preceding=True)
+                            break
 
         # 3. Inspect unprotected runs that hold raw artifacts.
         run_dirs_meta: 'list[dict]' = []

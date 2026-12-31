@@ -151,17 +151,22 @@ def speed_advice(hw, curve: list, target: int) -> tuple[str, str]:
 
 
 def run_resonance_map(args) -> int:
+    from . import groups
     completed = False
+    blocked_kinematics = False
     kl = Klippy(find_socket(args.socket)).connect()
     try:
         code = resonance_map(kl, args)
         completed = code == 0
         return code
+    except groups.GenericCartesianMotionBlocked:
+        blocked_kinematics = True
+        raise
     finally:
         from . import summary
         kl_cfg = summary.kl_settings(kl)
         kl.close()
-        if not args.dry_run:
+        if not args.dry_run and not blocked_kinematics:
             summary.refresh_safely(kl_cfg, settings_source='live',
                                    only_if_home_exists=not completed)
 
@@ -201,11 +206,14 @@ def prepare_map(motion: ForceMove, previous: dict | None):
 
 
 def resonance_map(kl: Klippy, args) -> int:
+    from . import groups
     args.source = 'csv' if args.csv else 'stream'
     if args.trim is None:
         args.trim = 0.25 if args.csv else 0.1
 
-    refuse_multi_motor(kl.settings(), args.axis)
+    loaded_settings = kl.settings()
+    groups.refuse_generic_cartesian_xy(loaded_settings, 'map')
+    refuse_multi_motor(loaded_settings, args.axis)
     hw = detect_hardware(kl, args.axis)
     motion = ForceMove(kl, hw)
     print('Driver tmc%s on %s (motor %s), accelerometer %s, kinematics %s, configured registers %s'

@@ -1509,6 +1509,10 @@ MACRO_LINES = [
      ['MOTOR=B', 'SPEED=98', 'REVIEW=0123456789abcdef']),
     # a backslash before a quote, and a ';' inside the quotes
     (r"""CHOPPER_ANALYZE HTML='a\\"b;c\\\\d'""", [r'HTML=a\\"b;c\\\\d']),
+    ('CHOPPER_TUNE CARRIAGE=wc CHIP="adxl345 ToolHead_W" DRY_RUN=1',
+     ['CARRIAGE=wc', 'CHIP=adxl345 ToolHead_W', 'DRY_RUN=1']),
+    ("CHOPPER_TUNE CARRIAGE=xc,ylc CHIP='lis2dw Bed_Sensor_Y' DRY_RUN=1 ; idex",
+     ['CARRIAGE=xc,ylc', 'CHIP=lis2dw Bed_Sensor_Y', 'DRY_RUN=1']),
     ('CHOPPER_STATUS', []),
 ]
 
@@ -1810,3 +1814,172 @@ def test_a_rail_dry_run_reads_the_per_axis_limits_the_run_will_get(name, options
     settings = {'printer': dict(config.settings, kinematics=name, max_velocity=400.0, max_accel=5000.0)}
     assert rail.config_limits(settings, name) == axis_limits(KinematicsKl(dispatch), name)
 
+
+@pytest.mark.parametrize('source', fetched('configfile.py'))
+def test_klipper_and_kalico_load_macros_without_guard_and_ignore_guard_backups(source, tmp_path,
+                                                                               monkeypatch):
+    require(source)
+    # Verify chopper_autotune.cfg includes only the project's narrow guard wildcard.
+    with open(CFG, encoding='utf-8') as f:
+        raw_macros = f.read()
+    assert '[include chopper-autotune/chopper_autotune_guard.cf?]' in raw_macros
+
+    # Simulate git pull / rollback without install.sh: guard.cfg does not exist, while backup
+    # files sit in chopper-autotune/. Klipper/Kalico must load cleanly and ignore backups.
+    guard_dir = tmp_path / 'chopper-autotune'
+    guard_dir.mkdir()
+    for stray in ('guard-backup.cfg', 'chopper_autotune_guard-backup.cfg',
+                  'chopper_autotune_guard.chopper-backup.cfg', 'chopper_autotune_guard.cfg.bak'):
+        (guard_dir / stray).write_text('[broken_backup_section]\ninvalid = 1\n')
+
+    main_path = printer_cfg(tmp_path, '[printer]\nkinematics: corexy\n')
+    fc_without = read_main_config(source, main_path, monkeypatch)
+    assert not fc_without.has_section('chopper_autotune_guard')
+    assert not fc_without.has_section('broken_backup_section')
+
+    # Once install.sh creates chopper_autotune_guard.cfg, real configfile.py loads it while
+    # still ignoring adjacent backup files.
+    (guard_dir / 'chopper_autotune_guard.cfg').write_text('[chopper_autotune_guard]\n')
+    fc_with = read_main_config(source, main_path, monkeypatch)
+    assert fc_with.has_section('chopper_autotune_guard')
+    assert not fc_with.has_section('broken_backup_section')
+
+
+@pytest.mark.parametrize('source', fetched('delayed_gcode.py'))
+def test_self_check_detects_macro_hijacking_chopper_guard_command(source, tmp_path):
+    require(source)
+    other = tmp_path / 'other.cfg'
+    other.write_text('[gcode_macro CHOPPER_GUARD_MOVE]\ngcode:\n    M118 noop\n')
+    dispatch, console = macro_printer(source, str(other))
+    dispatch.printer.reactor.fire_timers()
+    errors = [message for message in console if message.startswith('!!')]
+    assert len(errors) == 1
+    assert 'CHOPPER_GUARD_MOVE' in errors[0]
+
+
+@pytest.mark.parametrize('source', fetched('configfile.py'))
+def test_host_setup_guard_lifecycle_parses_cleanly_in_real_klipper_before_and_after(
+        source, tmp_path, monkeypatch):
+    from chopper_autotune import host_setup
+    require(source)
+    monkeypatch.setenv('HOME', str(tmp_path))
+    repo = tmp_path / 'source'
+    for folder in ('chopper_autotune', 'klipperscreen', '.venv'):
+        (repo / folder).mkdir(parents=True)
+    for name in ('chopper_autotune/host_setup.py', 'klipperscreen/chopper.py', host_setup.MACROS,
+                 'gcode_shell_command.py', 'chopper_autotune_guard.py'):
+        shutil.copyfile(host_setup.REPO / name, repo / name)
+    (tmp_path / 'chopper-autotune').symlink_to(repo)
+    extras_dir = tmp_path / 'klipper/klippy/extras'
+    extras_dir.mkdir(parents=True)
+    monkeypatch.setenv('KLIPPY_DIR', str(tmp_path / 'klipper/klippy'))
+    cfg_dir = tmp_path / 'printer_data/config'
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / 'moonraker.conf').write_text('[server]\n')
+    main_cfg = cfg_dir / 'printer.cfg'
+
+    def assert_real_klipper_loads():
+        fc = read_main_config(source, str(main_cfg), monkeypatch)
+        if fc.has_section('chopper_autotune_guard'):
+            assert (extras_dir / 'chopper_autotune_guard.py').is_file()
+            guard_macros = [
+                sec for sec in fc.sections()
+                if sec.lower().startswith('gcode_macro ')
+                and sec.split()[1].upper() in host_setup.GUARD_COMMANDS
+                and not fc.has_option(sec, 'rename_existing')
+            ]
+            assert guard_macros == []
+        return fc
+
+    # 1. Pre-existing [gcode_macro CHOPPER_GUARD_MOVE]: install must keep config loadable
+    # (no gcode.py:144 crash from enabling [chopper_autotune_guard] alongside the macro).
+    main_cfg.write_text(
+        '[printer]\nkinematics: corexy\n[gcode_macro CHOPPER_GUARD_MOVE]\ngcode:\n    M118 user\n'
+    )
+    assert_real_klipper_loads()
+    assert host_setup.setup('install', repo=repo) is False
+    fc_conflict = assert_real_klipper_loads()
+    assert not fc_conflict.has_section('chopper_autotune_guard')
+    assert host_setup.setup('uninstall', repo=repo) is True
+    assert_real_klipper_loads()
+
+    # 2. User explicit [include chopper-autotune/chopper_autotune_guard.cfg] survives uninstall.
+    main_cfg.write_text('[printer]\nkinematics: corexy\n')
+    assert host_setup.setup('install', repo=repo) is True
+    assert assert_real_klipper_loads().has_section('chopper_autotune_guard')
+    main_cfg.write_text(
+        main_cfg.read_text() + '\n[include chopper-autotune/chopper_autotune_guard.cfg]\n'
+    )
+    assert_real_klipper_loads()
+    assert host_setup.setup('uninstall', repo=repo) is False
+    assert assert_real_klipper_loads().has_section('chopper_autotune_guard')
+
+    # 3. User external [chopper_autotune_guard] section keeps module on uninstall.
+    main_cfg.write_text('[printer]\nkinematics: corexy\n[chopper_autotune_guard]\n')
+    assert host_setup.setup('install', repo=repo) is True
+    assert_real_klipper_loads()
+    assert host_setup.setup('uninstall', repo=repo) is False
+    assert assert_real_klipper_loads().has_section('chopper_autotune_guard')
+
+
+@pytest.mark.parametrize('source', fetched('configfile.py'))
+def test_reinstall_with_explicit_guard_include_and_disabled_recursive_glob_loads_in_real_klipper(
+        source, tmp_path, monkeypatch):
+    from chopper_autotune import host_setup
+    require(source)
+    monkeypatch.setenv('HOME', str(tmp_path))
+    repo = tmp_path / 'source'
+    for folder in ('chopper_autotune', 'klipperscreen', '.venv'):
+        (repo / folder).mkdir(parents=True)
+    for name in ('chopper_autotune/host_setup.py', 'klipperscreen/chopper.py', host_setup.MACROS,
+                 'gcode_shell_command.py', 'chopper_autotune_guard.py'):
+        shutil.copyfile(host_setup.REPO / name, repo / name)
+    (tmp_path / 'chopper-autotune').symlink_to(repo)
+    (tmp_path / 'klipper/klippy/extras').mkdir(parents=True)
+    monkeypatch.setenv('KLIPPY_DIR', str(tmp_path / 'klipper/klippy'))
+    cfg_dir = tmp_path / 'printer_data/config'
+    cfg_dir.mkdir(parents=True)
+    (cfg_dir / 'moonraker.conf').write_text('[server]\n')
+    main_cfg = cfg_dir / 'printer.cfg'
+    main_cfg.write_text('[printer]\nkinematics: corexy\n')
+
+    assert host_setup.setup('install', repo=repo) is True
+    fc1 = read_main_config(source, str(main_cfg), monkeypatch)
+    assert fc1.has_section('chopper_autotune_guard')
+
+    main_cfg.write_text(
+        main_cfg.read_text() + '\n[include chopper-autotune/chopper_autotune_guard.cfg]\n'
+    )
+    (cfg_dir / 'disabled.cfg').write_text('[include extras/**/*.cfg]\n')
+
+    assert host_setup.setup('install', repo=repo) is False
+    fc2 = read_main_config(source, str(main_cfg), monkeypatch)
+    assert fc2.has_section('chopper_autotune_guard')
+
+
+@pytest.mark.parametrize('source', fetched('homing.py'))
+def test_real_homing_cmd_g28_contract_turns_all_motors_off_on_endstop_error(source):
+    import klipper_front
+    require(source)
+    classic_cfg = (
+        '[printer]\nkinematics: corexy\nmax_velocity: 300\nmax_accel: 3000\n'
+        '[stepper_x]\nstep_pin: PA0\ndir_pin: PA1\nenable_pin: !PA2\nmicrosteps: 16\n'
+        'rotation_distance: 40\nendstop_pin: PA3\nposition_endstop: 0\nposition_max: 200\n'
+        '[stepper_y]\nstep_pin: PB0\ndir_pin: PB1\nenable_pin: !PB2\nmicrosteps: 16\n'
+        'rotation_distance: 40\nendstop_pin: PB3\nposition_endstop: 0\nposition_max: 200\n'
+        '[stepper_z]\nstep_pin: PC0\ndir_pin: PC1\nenable_pin: !PC2\nmicrosteps: 16\n'
+        'rotation_distance: 8\nendstop_pin: PC3\nposition_endstop: 0\nposition_max: 200\n'
+    )
+    front = klipper_front.Front(source, classic_cfg)
+    assert type(front.printer.lookup_object('homing')).__name__ == 'PrinterHoming'
+    assert front.run('G28 Z') is None
+    assert front.status({'toolhead': ['homed_axes']})['toolhead']['homed_axes'] == 'z'
+    assert front.status({'stepper_enable': ['steppers']})['stepper_enable']['steppers']['stepper_z'] is True
+
+    front.toolhead.get_kinematics().home = (
+        lambda _hs: (_ for _ in ()).throw(front.printer.command_error('no endstop'))
+    )
+    err = front.run('G28 X Y')
+    assert err == 'no endstop'
+    assert front.status({'toolhead': ['homed_axes']})['toolhead']['homed_axes'] == ''
+    assert front.status({'stepper_enable': ['steppers']})['stepper_enable']['steppers']['stepper_z'] is False

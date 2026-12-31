@@ -396,22 +396,51 @@ def _register_moves(report, manifest, moves, driver):
                                     for combo, name in sets.items()}
 
 
+ALLOWED_GENERIC_KINDS = ('single', 'coupled_rail', 'idex_primary', 'idex_dual')
+
+
+def _is_generic_manifest(manifest: dict) -> bool:
+    return bool(
+        manifest.get('kinematics') == 'generic_cartesian'
+        or manifest.get('motion') == 'generic_carriage'
+    )
+
+
 def _recorded(manifest, driver):
     """Keep the original plan separate from the machine that reads it."""
     data = {}
     settings = recorded_motor_settings(manifest)
+    is_gen = _is_generic_manifest(manifest)
     if settings:
-        pattern = r'stepper_%s(?:[1-9][0-9]?)?' % manifest['axis']
         data['motor_settings'] = {}
-        for stepper, values in settings.items():
-            if not re.fullmatch(pattern, stepper) or not isinstance(values, dict):
-                continue
-            motor = motor_values(values.get('microsteps'), values.get('interpolate'),
-                                 values.get('run_current'))
-            if driver.name == '2240':
-                slope = values.get('slope_control')
-                motor['slope_control'] = slope if tmc.valid_slope_control(slope) else UNKNOWN
-            data['motor_settings'][stepper] = motor
+        if is_gen:
+            idx = 0
+            for stepper, values in settings.items():
+                if (not isinstance(stepper, str)
+                        or not re.fullmatch(r'stepper [^\s\[\]#;]{1,64}', stepper)
+                        or not isinstance(values, dict)):
+                    continue
+                idx += 1
+                if idx > 16:
+                    break
+                motor = motor_values(values.get('microsteps'), values.get('interpolate'),
+                                     values.get('run_current'))
+                if driver.name == '2240':
+                    slope = values.get('slope_control')
+                    motor['slope_control'] = slope if tmc.valid_slope_control(slope) else UNKNOWN
+                pub_name = 'run_stepper_%d' % idx
+                data['motor_settings'][pub_name] = motor
+        else:
+            pattern = r'stepper_%s(?:[1-9][0-9]?)?' % manifest['axis']
+            for stepper, values in settings.items():
+                if not re.fullmatch(pattern, stepper) or not isinstance(values, dict):
+                    continue
+                motor = motor_values(values.get('microsteps'), values.get('interpolate'),
+                                     values.get('run_current'))
+                if driver.name == '2240':
+                    slope = values.get('slope_control')
+                    motor['slope_control'] = slope if tmc.valid_slope_control(slope) else UNKNOWN
+                data['motor_settings'][stepper] = motor
     version = manifest.get('version')
     if isinstance(version, str) and re.fullmatch(r'[0-9]{1,4}(?:\.[0-9]{1,3}){2}', version):
         data['version'] = version
@@ -445,6 +474,10 @@ def summarize(root: Path) -> dict:
                    raw_references=0, missing=None)
     report = dict(mode=mode, motor='A' if axis == 'x' else 'B', driver=driver,
                   recorded=_recorded(manifest, tmc.DRIVERS[driver]), quality=quality, issues=[])
+    if _is_generic_manifest(manifest):
+        report['kinematics'] = 'generic_cartesian'
+        if manifest.get('group_kind') in ALLOWED_GENERIC_KINDS:
+            report['group_kind'] = manifest['group_kind']
     scan = mode in ('find-speed', 'resonance-map')
     moves = _moves(root, tmc.DRIVERS[driver], scan, report)
     if scan:

@@ -220,24 +220,31 @@ def identify_belt(kl: Klippy, hw, motor: str, screen: Screen, cycles: int = 4):
 
 
 def run_belts(args) -> int:
+    from . import groups
     completed = False
+    blocked_kinematics = False
     kl = Klippy(find_socket(args.socket)).connect()
     try:
         code = belts(kl, args)
         completed = code == 0
         return code
+    except groups.GenericCartesianMotionBlocked:
+        blocked_kinematics = True
+        raise
     finally:
         from . import summary
         kl_cfg = summary.kl_settings(kl)
         kl.close()
-        if not args.dry_run and not args.show:
+        if not args.dry_run and not args.show and not blocked_kinematics:
             summary.refresh_safely(kl_cfg, settings_source='live',
                                    only_if_home_exists=not completed)
 
 
 def belts(kl: Klippy, args) -> int:
-    hw = detect_hardware(kl, 'x', accel=not args.show)      # SHOW= only jogs a belt
+    from . import groups
     settings = kl.settings()
+    groups.refuse_generic_cartesian_xy(settings, 'belts')
+    hw = detect_hardware(kl, 'x', accel=not args.show)      # SHOW= only jogs a belt
     if not coupled_xy(hw.kinematics):
         raise SystemExit('belt-tension match is a CoreXY/H-bot check (two belts drive one '
                          'motion); kinematics here is %s — nothing to match' % hw.kinematics)

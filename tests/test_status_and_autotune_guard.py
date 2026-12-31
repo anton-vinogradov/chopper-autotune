@@ -81,15 +81,15 @@ def test_status_lists_generic_cartesian_drivers_by_section_name(monkeypatch, cap
         '[tmc5160 stepper motor_yl]; [tmc5160 stepper motor_yr]; E tmc2209 (extruder)' % motor_x]
 
 
-def test_status_explains_why_generic_cartesian_cannot_preview_xy_tuning(monkeypatch, capsys):
+def test_status_explains_that_generic_cartesian_only_supports_dry_run_preview(monkeypatch, capsys):
     settings = {'printer': {'kinematics': 'generic_cartesian'}}
     monkeypatch.setattr(analyze, 'Moonraker', lambda url, timeout: SimpleNamespace(
         settings=lambda: settings))
 
     assert cli.main(['status']) == 0
     out = capsys.readouterr().out
-    assert 'X/Y tuning is not supported on generic_cartesian' in out
-    assert 'CHOPPER_TUNE' not in out
+    assert 'X/Y tuning on generic_cartesian uses CARRIAGE=<name>' in out
+    assert 'Preview without moving: CHOPPER_TUNE DRY_RUN=1' in out
 
 
 @pytest.mark.parametrize('source', SOURCES)

@@ -90,6 +90,8 @@ grep -qx '\[include chopper_autotune.cfg\]' "$config/printer.cfg"
 grep -qx '\[update_manager chopper-autotune\]' "$config/moonraker.conf"
 [ -L "$config/chopper_autotune.cfg" ]
 [ -f "$home/klipper/klippy/extras/gcode_shell_command.py" ]
+[ -f "$home/klipper/klippy/extras/chopper_autotune_guard.py" ]
+[ -f "$config/chopper-autotune/chopper_autotune_guard.cfg" ]
 [ "$home/klipper/klippy" = "$(realpath "$repo/.venv/chopper-klippy")" ]
 [ -L "$home/KlipperScreen/panels/chopper.py" ]
 dirty=$(as_pi git -C "$repo" status --porcelain)
@@ -140,6 +142,8 @@ grep -qx 'kinematics: corexy' "$config/printer.cfg"
 [ ! -L "$home/KlipperScreen/panels/chopper.py" ]
 [ -f "$config/chopper_force_move.cfg" ]
 [ -f "$home/klipper/klippy/extras/gcode_shell_command.py" ]
+[ ! -e "$home/klipper/klippy/extras/chopper_autotune_guard.py" ]
+[ ! -e "$config/chopper-autotune/chopper_autotune_guard.cfg" ]
 [ -d "$config/chopper-autotune/datasets" ]
 
 echo "install smoke test passed: $(grep ^PRETTY_NAME= /etc/os-release) $(uname -m)"

@@ -20,10 +20,13 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
+from uuid import uuid4
 
 import numpy as np
 
 from . import __version__, jobs, parameters, tmc
+from .groups import (classic_rail_steppers, classic_rail_twins, gear_factor,
+                     supported_driver_of)
 from .tmc import (autotune_advice, autotune_carry_over, autotune_carry_over_block,
                   autotune_goal, autotune_tag, tmc_sections)
 from .dataset import (NON_TUNING_MODES, Dataset, RESULTS_HOME, format_disk_write_error,
@@ -89,16 +92,56 @@ class Hardware:
     microsteps: 'int | None' = None
     interpolate: 'bool | None' = None
     slope_control: 'int | None' = None
+    tmc_stepper: str = ''                          # STEPPER= in DUMP_TMC / SET_TMC_FIELD
+    tmc_section: str = ''                          # exact-case [tmcXXXX ...] section name
+    axis_name: str = ''                            # 'x' or 'y'
+    group_key: str = ''                            # 'x'/'y' or DriveGroup.group_key ('carriage:xc')
+    carriage: str = ''                             # generic_cartesian root carriage ('xc', 'wc', 'ylc')
+    generic_target: object = field(default=None, repr=False)
+    generic_plan: object = field(default=None, repr=False)
+
+    def __post_init__(self):
+        if not self.tmc_stepper:
+            self.tmc_stepper = self.stepper.split()[-1] if ' ' in self.stepper else self.stepper
+        if not self.tmc_section:
+            self.tmc_section = 'tmc%s %s' % (self.driver.name, self.stepper)
+        if not self.axis_name:
+            if self.stepper.startswith('stepper_x'):
+                self.axis_name = 'x'
+            elif self.stepper.startswith('stepper_y'):
+                self.axis_name = 'y'
+            elif '_' in self.stepper and ' ' not in self.stepper:
+                self.axis_name = self.stepper.rsplit('_', 1)[-1]
+        if not self.group_key:
+            self.group_key = self.axis_name
 
     @property
     def motor(self) -> str:
-        return motor_label(self.stepper.rsplit('_', 1)[-1])
+        if self.carriage:
+            return self.carriage
+        return motor_label(self.axis_name or self.stepper.rsplit('_', 1)[-1])
 
     @property
     def rail(self) -> 'list[Hardware]':
         """The drivers of this motor's rail, which Klipper steps together: its own, then the
         twins rail_of found."""
         return [self, *self.twins]
+
+
+def _quote_stepper_arg(stepper: str) -> str:
+    return ('"%s"' % stepper) if ' ' in stepper else stepper
+
+
+def _tmc_cmd_stepper(stepper: str, tmc_stepper: str = '') -> str:
+    return tmc_stepper or (stepper.split()[-1] if ' ' in stepper else stepper)
+
+
+def _drive_tmc_stepper(drive) -> str:
+    return getattr(drive, 'tmc_stepper', None) or _tmc_cmd_stepper(drive.stepper)
+
+
+def _drive_tmc_section(drive) -> str:
+    return getattr(drive, 'tmc_section', None) or ('tmc%s %s' % (drive.driver.name, drive.stepper))
 
 
 def resolve_accel_chip(settings: dict, axis: str, sections=lambda: ()) -> str:
@@ -130,24 +173,13 @@ def resolve_accel_chip(settings: dict, axis: str, sections=lambda: ()) -> str:
                         else 'several sections (%s)' % ', '.join(found)))
 
 
-def gear_factor(ratio) -> float:
-    """[stepper] gear_ratio as Klipper keeps it in settings (pairs, [[80, 16]]) or as
-    written ('80:16, 2:1'): motor turns per output turn."""
-    if not ratio:
-        return 1.0
-    pairs = [pair.split(':') for pair in ratio.split(',')] if isinstance(ratio, str) else ratio
-    factor = 1.0
-    for a, b in pairs:
-        factor *= float(a) / float(b)
-    return factor
-
-
 def full_steps_per_mm(rail: dict) -> float:
     return (float(rail.get('full_steps_per_rotation') or 200) * gear_factor(rail.get('gear_ratio'))
             / float(rail['rotation_distance']))
 
 
-def live_stealth(kl: Klippy, stepper: str, driver: tmc.Driver) -> 'bool | None':
+def live_stealth(kl: Klippy, stepper: str, driver: tmc.Driver, *,
+                 tmc_stepper: str = '') -> 'bool | None':
     """Whether the driver has stealthChop on RIGHT NOW, read from the live GCONF: the
     config's stealthchop_threshold is not the whole truth — klipper_tmc_autotune sets the
     mode at runtime without that option (silent and autoswitch goals, and its default auto
@@ -156,8 +188,9 @@ def live_stealth(kl: Klippy, stepper: str, driver: tmc.Driver) -> 'bool | None':
     if not driver.spreadcycle_switch:
         return None
     field, _, stealth_value = driver.spreadcycle_switch
+    mux_name = _tmc_cmd_stepper(stepper, tmc_stepper)
     try:
-        lines = kl.gcode_output('DUMP_TMC STEPPER=%s REGISTER=GCONF' % stepper)
+        lines = kl.gcode_output('DUMP_TMC STEPPER=%s REGISTER=GCONF' % mux_name)
     except KlippyError as why:
         _log_restore('could not read the %s driver mode (%s)' % (stepper, why))
         return None
@@ -185,10 +218,12 @@ def autotune_stealth(settings: dict, stepper: str) -> 'bool | None':
     return None
 
 
-def chopper_before_motion(kl: Klippy, stepper: str, config: tmc.Chopper) -> 'dict | None':
+def chopper_before_motion(kl: Klippy, stepper: str, config: tmc.Chopper, *,
+                          tmc_stepper: str = '') -> 'dict | None':
     """Read the fields a scan, search or demo would overwrite on this driver."""
     from .analyze import shares_enable
-    lines = kl.gcode_output('DUMP_TMC STEPPER=%s REGISTER=CHOPCONF' % stepper)
+    mux_name = _tmc_cmd_stepper(stepper, tmc_stepper)
+    lines = kl.gcode_output('DUMP_TMC STEPPER=%s REGISTER=CHOPCONF' % mux_name)
     live = {name: tmc.parse_dump_field(lines, 'CHOPCONF', name) for name in config.fields()}
     if None in live.values():
         return None
@@ -199,9 +234,13 @@ def chopper_before_motion(kl: Klippy, stepper: str, config: tmc.Chopper) -> 'dic
     return live
 
 
-def require_chopper_before_motion(kl: Klippy, stepper: str, config: tmc.Chopper) -> dict:
+def require_chopper_before_motion(kl: Klippy, stepper: str, config: tmc.Chopper, *,
+                                  tmc_stepper: str = '') -> dict:
     try:
-        live = chopper_before_motion(kl, stepper, config)
+        if tmc_stepper and tmc_stepper != stepper:
+            live = chopper_before_motion(kl, stepper, config, tmc_stepper=tmc_stepper)
+        else:
+            live = chopper_before_motion(kl, stepper, config)
     except (KlippyError, OSError) as exc:
         refuse_after_shutdown(exc)
         raise RunStopped('Check DUMP_TMC on %s. Cannot read CHOPCONF (%s). No motion started.'
@@ -217,7 +256,9 @@ def refuse_live_changes(kl: Klippy, hw: Hardware):
         if drive.autotune is not None:
             continue
         config = tmc.baseline_chopper(drive.baseline, default=drive.driver.default)
-        live = require_chopper_before_motion(kl, drive.stepper, config)
+        live = require_chopper_before_motion(
+            kl, drive.stepper, config, tmc_stepper=_drive_tmc_stepper(drive)
+        )
         changes = ['%s=%d (loaded %s=%d)' % (name.upper(), live[name], name.upper(), value)
                    for name, value in config.fields().items() if live[name] != value]
         if changes:
@@ -225,7 +266,7 @@ def refuse_live_changes(kl: Klippy, hw: Hardware):
                              'The run would undo these settings. Keep them by updating your config '
                              'before restarting Klipper, or restart without saving to discard them.'
                              % (hw.motor, drive.stepper, ', '.join(changes)))
-    if not hw.twins:
+    if not hw.twins and not hw.carriage:
         # A resume clears the previous winner before ForceMove checks again at motor enable.
         protect_toff(kl, kl.settings())
 
@@ -240,17 +281,21 @@ def _read_managed_tpfd_before_motion(kl: Klippy, hw: Hardware, space: tmc.Space)
         if drive.autotune is None:
             continue
         config = tmc.baseline_chopper(drive.baseline, default=drive.driver.default)
-        live = require_chopper_before_motion(kl, drive.stepper, config)
+        live = require_chopper_before_motion(
+            kl, drive.stepper, config, tmc_stepper=_drive_tmc_stepper(drive)
+        )
         drive.baseline = dict(drive.baseline, tpfd=live['tpfd'])
 
 
-def live_chopper(kl: Klippy, stepper: str, driver: tmc.Driver) -> 'dict | None':
+def live_chopper(kl: Klippy, stepper: str, driver: tmc.Driver, *,
+                 tmc_stepper: str = '') -> 'dict | None':
     """The chopper registers the driver runs RIGHT NOW, from CHOPCONF: on a motor
     klipper_tmc_autotune manages they are its values, not the config's driver_* lines.
     Read after the stepper is enabled; toff 0 (a switched-off driver) or a missing line
     counts as unreadable. Sends G-code, like live_stealth."""
+    mux_name = _tmc_cmd_stepper(stepper, tmc_stepper)
     try:
-        lines = kl.gcode_output('DUMP_TMC STEPPER=%s REGISTER=CHOPCONF' % stepper)
+        lines = kl.gcode_output('DUMP_TMC STEPPER=%s REGISTER=CHOPCONF' % mux_name)
     except KlippyError as why:
         _log_restore('could not read the %s chopper registers (%s)' % (stepper, why))
         return None
@@ -270,16 +315,17 @@ def resolve_autotune_baseline(kl: Klippy, hw: Hardware, restores: bool = True):
     if hw.autotune is None:
         return
     if restores:
-        hw.baseline = managed_registers(kl, hw.stepper, hw.driver)
+        hw.baseline = managed_registers(kl, hw.stepper, hw.driver, tmc_stepper=_drive_tmc_stepper(hw))
     else:
-        live = live_chopper(kl, hw.stepper, hw.driver)
+        live = live_chopper(kl, hw.stepper, hw.driver, tmc_stepper=_drive_tmc_stepper(hw))
         if live is not None:
             print('%s: klipper_tmc_autotune registers %s' % (hw.stepper, live))
         return live
 
 
-def managed_registers(kl: Klippy, stepper: str, driver: tmc.Driver) -> dict:
-    live = live_chopper(kl, stepper, driver)
+def managed_registers(kl: Klippy, stepper: str, driver: tmc.Driver, *,
+                      tmc_stepper: str = '') -> dict:
+    live = live_chopper(kl, stepper, driver, tmc_stepper=tmc_stepper)
     if live is None:
         raise RunStopped('check %s with DUMP_TMC: cannot read the klipper_tmc_autotune '
                          'registers to put back after the run' % stepper)
@@ -294,7 +340,7 @@ def resolve_stealth(kl: Klippy, hw: Hardware):
     the config, when unreadable."""
     if not hw.driver.spreadcycle_switch:
         return
-    live = live_stealth(kl, hw.stepper, hw.driver)
+    live = live_stealth(kl, hw.stepper, hw.driver, tmc_stepper=_drive_tmc_stepper(hw))
     if hw.autotune is not None and live is not None:
         # autotune sets the mode at every start, whatever stealthchop_threshold says: the
         # live read is what to put back, not a mode a killed run left behind
@@ -393,18 +439,12 @@ def refuse_autotune_save(settings: dict, driver_name: str, *steppers: str):
 def rail_twins(settings: dict, axis: str) -> 'list[str]':
     """Extra steppers on a rail, found the way Klipper finds them (stepper.py
     LookupMultiRail): stepper_x1, stepper_x2, ... up to the first gap."""
-    twins = []
-    for index in range(1, 99):
-        name = 'stepper_%s%d' % (axis, index)
-        if name not in settings:
-            break
-        twins.append(name)
-    return twins
+    return classic_rail_twins(settings, axis)
 
 
 def rail_steppers(settings: dict, axis: str) -> 'list[str]':
     """Every stepper of an axis's rail: stepper_x, then its twins."""
-    return ['stepper_' + axis] + rail_twins(settings, axis)
+    return classic_rail_steppers(settings, axis)
 
 
 def refuse_corexz(settings: dict):
@@ -440,6 +480,14 @@ def refuse_multi_motor(settings: dict, axes: str = 'xy', rails: bool = False):
                      % (', '.join(twins), '' if len(twins) > 1 else 's'))
 
 
+def _generic_xy_stepper_lows(settings: dict) -> 'set[str]':
+    from . import groups
+    if not groups.is_generic_cartesian(settings):
+        return set()
+    layout = groups.inspect_kinematics(settings)
+    return {drv.stepper_key for g in layout.xy_groups for drv in g.drivers}
+
+
 def motors_off_but_z(kl: Klippy, cycle: bool = False) -> str:
     """Switch off the gantry and head motors: X/Y (twins included), the extruders next to
     the accelerometer, a dual carriage. Z keeps holding and its homing: M18 would unhome
@@ -447,21 +495,37 @@ def motors_off_but_z(kl: Klippy, cycle: bool = False) -> str:
     quotes: an extruder_stepper's name has a space. cycle: X/Y are enabled first, then
     disabled — after Klipper's own motor_off a register restore can re-energize an X/Y
     driver Klipper counts as off, and a plain ENABLE=0 is skipped for it."""
+    from . import groups
     settings = kl.settings()
-    gantry = {'stepper_x', 'stepper_y'} | {twin for axis in 'xy' for twin in rail_twins(settings, axis)}
+    is_gc = groups.is_generic_cartesian(settings)
+    generic_low = _generic_xy_stepper_lows(settings) if is_gc else set()
+    gantry = (
+        set() if is_gc
+        else ({'stepper_x', 'stepper_y'} | {twin for axis in 'xy' for twin in rail_twins(settings, axis)})
+    )
     try:
         names = list(kl.stepper_states())
     except BaseException as exc:
         if _is_stop(exc):
             raise
-        names = [name.split(' ', 1)[1] if name.startswith('extruder_stepper ') else name
-                 for name in settings
-                 if name in gantry or name == 'extruder'
-                 or name.startswith('extruder_stepper ') or name == 'dual_carriage']
+        if is_gc:
+            raw_secs = kl.config_sections() if hasattr(kl, 'config_sections') else ()
+            case_map = {s.lower(): s for s in raw_secs if isinstance(s, str)}
+            names = [
+                case_map.get(name, name)
+                for name in settings
+                if name in generic_low
+            ]
+        else:
+            names = [name.split(' ', 1)[1] if name.startswith('extruder_stepper ') else name
+                     for name in settings
+                     if name in gantry or name == 'extruder'
+                     or name.startswith('extruder_stepper ') or name == 'dual_carriage']
     lines = []
     for name in names:
-        if name in gantry or name.startswith('extruder') or name == 'dual_carriage':
-            for state in (1, 0) if cycle and name in gantry else (0,):
+        is_gantry = (name.lower() in generic_low) if is_gc else (name in gantry)
+        if is_gantry or (not is_gc and (name.lower().startswith('extruder') or name == 'dual_carriage')):
+            for state in (1, 0) if cycle and is_gantry else (0,):
                 lines.append('SET_STEPPER_ENABLE STEPPER="%s" ENABLE=%d' % (name, state))
     return '\n'.join(lines)
 
@@ -532,12 +596,18 @@ def release_gantry(kl: Klippy, cycle: bool = False):
     """Hand the gantry to the user's hands: the gantry and head motors off, and the X/Y
     homing forgotten (hands move the head next; SET_STEPPER_ENABLE alone keeps the axes
     homed at a stale position). Z keeps holding and its homing, homed or not."""
-    lines = [motors_off_but_z(kl, cycle)]
+    from . import groups
+    settings = kl.settings()
+    lines = [line for line in (motors_off_but_z(kl, cycle),) if line]
     if set(kl.homed_axes()) & set('xy'):
-        lines.append('SET_KINEMATIC_POSITION SET_HOMED= CLEAR_HOMED=XY')
+        if groups.is_generic_cartesian(settings):
+            lines.append('CHOPPER_GUARD_CLEAR_XY_HOMING TOKEN=%s' % uuid4().hex)
+        else:
+            lines.append('SET_KINEMATIC_POSITION SET_HOMED= CLEAR_HOMED=XY')
     if hasattr(kl, 'is_printing'):
         refuse_if_printing(kl, 'leaving the motors to the print')
-    kl.gcode('\n'.join(lines))
+    if lines:
+        kl.gcode('\n'.join(lines))
 
 
 def motion_started(kl: Klippy) -> bool:
@@ -667,6 +737,13 @@ class DriverTooHot(RunStopped):
 
 
 def _query_xy_motors_state(kl) -> 'tuple[bool, list[str], str]':
+    generic_low: 'set[str]' = set()
+    if hasattr(kl, 'settings'):
+        try:
+            generic_low = _generic_xy_stepper_lows(kl.settings())
+        except BaseException as exc:
+            if _is_stop(exc):
+                raise
     if type(kl).__module__.endswith('.klippy'):
         try:
             states = kl.stepper_states()
@@ -676,20 +753,32 @@ def _query_xy_motors_state(kl) -> 'tuple[bool, list[str], str]':
             return False, [], ' '.join(str(exc).split())
         if not isinstance(states, dict):
             return False, [], 'stepper_enable status missing'
-        on = [name for name, active in states.items()
-              if active and name.startswith(('stepper_x', 'stepper_y'))]
+        on = [
+            name for name, active in states.items()
+            if active and (name.startswith(('stepper_x', 'stepper_y')) or name.lower() in generic_low)
+        ]
         return True, on, ''
     if hasattr(kl, 'request'):
         try:
-            res = kl.request('objects/query', {'objects': {'stepper_enable': ['steppers']}})
+            res = kl.request('objects/query', {'objects': {
+                'stepper_enable': ['steppers'],
+                'configfile': ['settings'],
+            }})
         except BaseException as exc:
             if _is_stop(exc):
                 raise
             return False, [], ' '.join(str(exc).split())
-        enable = ((res or {}).get('status') or {}).get('stepper_enable')
+        status = (res or {}).get('status') or {}
+        if not generic_low:
+            cfg = (status.get('configfile') or {}).get('settings')
+            if isinstance(cfg, dict):
+                generic_low = _generic_xy_stepper_lows(cfg)
+        enable = status.get('stepper_enable')
         if isinstance(enable, dict) and isinstance(enable.get('steppers'), dict):
-            on = [name for name, active in enable['steppers'].items()
-                  if active and name.startswith(('stepper_x', 'stepper_y'))]
+            on = [
+                name for name, active in enable['steppers'].items()
+                if active and (name.startswith(('stepper_x', 'stepper_y')) or name.lower() in generic_low)
+            ]
             return True, on, ''
     return True, [], ''
 
@@ -778,8 +867,17 @@ class KlipperShutdown(RunStopped):
     """Klipper went into shutdown: every command fails from here on (#133)."""
 
 
-def xy_driver_sections(settings: dict) -> 'list[str]':
+def xy_driver_sections(settings: dict, raw_config=None) -> 'list[str]':
     """The TMC sections of every X/Y motor, twins included."""
+    from . import groups
+    if groups.is_generic_cartesian(settings):
+        layout = groups.inspect_kinematics(settings, raw_config or ())
+        return [
+            drv.tmc_section
+            for g in layout.xy_groups
+            for drv in g.drivers
+            if drv.tmc_section and drv.supported_driver
+        ]
     steppers = {'stepper_x', 'stepper_y'} | {twin for axis in 'xy' for twin in rail_twins(settings, axis)}
     return [name for name in settings if name.startswith('tmc') and name.split(' ', 1)[-1] in steppers]
 
@@ -806,24 +904,35 @@ class ThermalGuard:
     die temperature a TMC2240 reports. preflight() before the first move of a run,
     check() before every move after that."""
 
-    def __init__(self, kl: Klippy, settings: dict):
+    def __init__(self, kl: Klippy, settings: dict, *, raw_config=None):
+        from . import groups
         self.kl = kl
-        self.sections = xy_driver_sections(settings)
+        if raw_config is None and groups.is_generic_cartesian(settings) and hasattr(kl, 'config_sections'):
+            try:
+                raw_config = kl.config_sections()
+            except Exception:
+                raw_config = ()
+        self.sections = xy_driver_sections(settings, raw_config)
         self.subscribed = False
+
+        def sec_opts(name: str) -> dict:
+            sec = settings.get(name) if name in settings else settings.get(name.lower())
+            return sec if isinstance(sec, dict) else {}
+
         # Klipper leaves a TMC2240 at slope_control 0, the slowest switching edges (the
         # most heat); klipper_tmc_autotune sets 3 "to cool down 2240s"
-        self.slow = [name for name in self.sections if name.startswith('tmc2240 ')
-                     and not int(settings[name].get('driver_slope_control') or 0)
-                     and 'autotune_tmc ' + name.split(' ', 1)[1] not in settings]
+        self.slow = [name for name in self.sections if name.lower().startswith('tmc2240 ')
+                     and not int(sec_opts(name).get('driver_slope_control') or 0)
+                     and ('autotune_tmc ' + name.split(' ', 1)[1].lower()) not in settings]
         if self.slow:
             print('note: %s at Klipper\'s default slope_control 0, the slowest and hottest '
                   'switching edges; klipper_tmc_autotune sets 3 (driver_SLOPE_CONTROL: 3)'
                   % ', '.join(self.slow))
         # Klipper records hold_current's default, the driver's maximum: not set means the
         # full run current at standstill, and one bridge can then carry the sine peak
-        held = [name for name in self.sections if name.startswith('tmc2240 ')
-                and float(settings[name].get('hold_current') or float('inf'))
-                >= float(settings[name].get('run_current') or 0)]
+        held = [name for name in self.sections if name.lower().startswith('tmc2240 ')
+                and float(sec_opts(name).get('hold_current') or float('inf'))
+                >= float(sec_opts(name).get('run_current') or 0)]
         if held:
             print('note: %s stay at their full run_current at standstill, so a standstill heats '
                   'the driver like a move (#133): cool the drivers. Klipper advises against a '
@@ -889,7 +998,7 @@ class ThermalGuard:
             refuse_if_printing(self.kl)
         self.turned_on = [stepper for stepper in steppers if not before.get(stepper, False)]
         try:
-            self.kl.gcode('\n'.join('SET_STEPPER_ENABLE STEPPER=%s ENABLE=1' % stepper
+            self.kl.gcode('\n'.join('SET_STEPPER_ENABLE STEPPER=%s ENABLE=1' % _quote_stepper_arg(stepper)
                                     for stepper in steppers))
             time.sleep(PREFLIGHT_SEC)
             self.check()
@@ -929,22 +1038,30 @@ def wake_stepper(kl: Klippy, stepper: str):
     registers, and on a stepper without a dedicated enable pin it resets toff (Klipper
     restores its own copy, klipper_tmc_autotune re-applies its value) — a write landing
     before the first move, which enables the motor, would be silently undone."""
-    kl.gcode('SET_STEPPER_ENABLE STEPPER=%s ENABLE=1' % stepper)
+    kl.gcode('SET_STEPPER_ENABLE STEPPER=%s ENABLE=1' % _quote_stepper_arg(stepper))
 
 
 def driver_of(settings: dict, stepper: str) -> 'str | None':
     """The supported TMC driver ('2209') of a stepper's [tmcXXXX <stepper>] section."""
-    return next((name for name in tmc.DRIVERS if 'tmc%s %s' % (name, stepper) in settings), None)
+    return supported_driver_of(settings, stepper)
 
 
-def driver_config(settings: dict, stepper: str) -> dict:
+def driver_config(settings: dict, stepper: str, *,
+                  tmc_section: str = '', tmc_stepper: str = '') -> dict:
     """One driver as the config sets it up, as Hardware fields: its supported TMC model,
     the chopper registers of its driver_* lines, the stealthChop the config asks for, the
     klipper_tmc_autotune goal."""
     name = driver_of(settings, stepper)
     if name is None:
         raise SystemExit('no supported TMC driver section found for %s' % stepper)
-    driver, section = tmc.DRIVERS[name], settings['tmc%s %s' % (name, stepper)]
+    driver = tmc.DRIVERS[name]
+    resolved_tmc_sec = tmc_section or ('tmc%s %s' % (name, stepper))
+    section = (
+        settings.get(resolved_tmc_sec)
+        if resolved_tmc_sec in settings
+        else settings['tmc%s %s' % (name, stepper.lower())]
+    )
+    st_section = settings.get(stepper) if stepper in settings else (settings.get(stepper.lower()) or {})
 
     baseline = {}
     for register in ('tbl', 'toff', 'hstrt', 'hend') + (('tpfd',) if driver.has_tpfd else ()):
@@ -959,8 +1076,10 @@ def driver_config(settings: dict, stepper: str) -> dict:
     if name == '2240':
         slope = section.get('driver_slope_control', tmc.KLIPPER_DEFAULT_SLOPE_CONTROL)
     return {'stepper': stepper, 'driver': driver, 'baseline': baseline, 'stealth': stealth,
+            'tmc_section': resolved_tmc_sec,
+            'tmc_stepper': tmc_stepper or (stepper.split()[-1] if ' ' in stepper else stepper),
             'run_current': section.get('run_current'),
-            'microsteps': (settings.get(stepper) or {}).get('microsteps'),
+            'microsteps': st_section.get('microsteps'),
             'interpolate': section.get('interpolate'),
             'slope_control': slope,
             'autotune': autotune_goal(settings, stepper)}
@@ -999,10 +1118,64 @@ def detect_hardware(kl: Klippy, axis: str, accel: bool = True) -> Hardware:
     )
 
 
+def detect_generic_hardware(kl: Klippy, settings: dict, plan, target,
+                            *, accel: bool = True) -> Hardware:
+    """Build Hardware (and hw.twins) from a resolved GenericMotionTarget without motor-name guessing."""
+    require_current_klipper(kl)
+    lead = target.group.drivers[0]
+    own = driver_config(
+        settings,
+        lead.stepper_section,
+        tmc_section=lead.tmc_section or '',
+        tmc_stepper=lead.tmc_command_stepper or '',
+    )
+    lo, hi = target.axis_range
+    span = hi - lo
+    center_ax = (lo + hi) / 2.0
+    center = (
+        (center_ax, target.other_axis_endstop)
+        if target.axis == 'x'
+        else (target.other_axis_endstop, center_ax)
+    )
+    chip = target.accel_chip if accel else ''
+    hw = Hardware(
+        kl=kl,
+        accel_chip=chip,
+        kinematics='generic_cartesian',
+        axis_span=span,
+        center=center,
+        max_accel=float(settings['printer']['max_accel']),
+        display='display_status' in kl.object_list(),
+        measure_chip=accel_command_chip(settings, chip) if chip else '',
+        axis_name=target.axis,
+        group_key=target.group.group_key,
+        carriage=target.carriage,
+        generic_target=target,
+        generic_plan=plan,
+        **own,
+    )
+    hw.twins = [
+        replace(
+            hw,
+            twins=[],
+            **driver_config(
+                settings,
+                drv.stepper_section,
+                tmc_section=drv.tmc_section or '',
+                tmc_stepper=drv.tmc_command_stepper or '',
+            ),
+        )
+        for drv in target.group.drivers[1:]
+    ]
+    return hw
+
+
 def rail_of(hw: Hardware) -> Hardware:
     """hw with the other drivers of its rail (rail_twins) in hw.twins, each set up from
     its own section as detect_hardware sets up the motor's. Asked for by the runs that
     write the rail's registers; the other tools keep driving stepper_x/stepper_y alone."""
+    if hw.carriage:
+        return hw
     settings = hw.kl.settings()
     hw.twins = [replace(hw, twins=[], **driver_config(settings, twin))
                 for twin in rail_twins(settings, hw.stepper.rsplit('_', 1)[-1])]
@@ -1056,7 +1229,7 @@ def set_rail_fields(kl: Klippy, hw: Hardware, fields: dict):
     """The same registers into every driver of the rail, in one script: SET_TMC_FIELD
     writes at the toolhead's last move time, so all of them switch at one instant. A
     rail's re-home puts them back after (rail.RailMove)."""
-    kl.gcode('\n'.join(tmc.set_fields_script(drive.stepper, fields) for drive in hw.rail))
+    kl.gcode('\n'.join(tmc.set_fields_script(_drive_tmc_stepper(drive), fields) for drive in hw.rail))
     hw.candidate = dict(fields)
     for drive in hw.rail:
         drive.candidate = dict(fields)
@@ -1064,6 +1237,17 @@ def set_rail_fields(kl: Klippy, hw: Hardware, fields: dict):
         expected.update({k: v for k, v in fields.items() if v is not None})
         drive._active_chopper = expected
         drive._dirty = True
+    if getattr(hw, 'carriage', '') and all(drive.settled for drive in hw.rail):
+        for drive in hw.rail:
+            live = live_chopper(
+                kl, drive.stepper, drive.driver, tmc_stepper=_drive_tmc_stepper(drive)
+            )
+            if live != drive._active_chopper:
+                raise RegistersStuck(
+                    'Cannot confirm test registers on %s (expected %s, live %s). '
+                    'Check SET_TMC_FIELD and DUMP_TMC.'
+                    % (drive.stepper, drive._active_chopper, live)
+                )
 
 
 def build_plan(driver: tmc.Driver, space: tmc.Space, speeds: 'list[int]',
@@ -1382,7 +1566,8 @@ def run_restore(*steps, home: 'Klippy | None' = None, after=(), resync: str = ''
                 before_home=None, banner: 'str | None' = None,
                 hold: '_SigtermHold | None' = None, finalize_hot=True,
                 flying_override: 'BaseException | None' = None,
-                orig_busy: bool = False):
+                orig_busy: bool = False,
+                preserve_review: bool = False):
     """Finish independent cleanup even on a second Stop. A failed driver or motion
     restore rules out homing on the test settings. Only a successful cleanup may
     lead to another motor, a result or a save."""
@@ -1395,7 +1580,8 @@ def run_restore(*steps, home: 'Klippy | None' = None, after=(), resync: str = ''
         if banner is not None:
             _log_restore(banner)
         result = _run_restore(steps, home, after, resync, before_home, flying,
-                              finalize_hot=finalize_hot, orig_busy=orig_busy)
+                              finalize_hot=finalize_hot, orig_busy=orig_busy,
+                              preserve_review=preserve_review)
         normal_return = True
         return result
     finally:
@@ -1403,7 +1589,8 @@ def run_restore(*steps, home: 'Klippy | None' = None, after=(), resync: str = ''
 
 
 def _run_restore(steps, home, after, resync, before_home, flying, *,
-                 finalize_hot=True, orig_busy: bool = False):
+                 finalize_hot=True, orig_busy: bool = False,
+                 preserve_review: bool = False):
     orig_flying = flying
     detected_in_restore = None
     failures = []
@@ -1425,22 +1612,30 @@ def _run_restore(steps, home, after, resync, before_home, flying, *,
     busy_err = ''
     thermal_release_err = ''
     if home is not None:
+        home_kl = getattr(home, '__chopper_kl__', None) if callable(home) else home
+
+        def _skip_release() -> bool:
+            fn = getattr(home, '__chopper_skip_release__', None)
+            return bool(callable(fn) and fn())
+
         # A concurrent print rules out both homing and disabling its motors.
         if before_home is not None:
             try:
-                before_home(home)
+                before_home(home_kl if home_kl is not None else home)
             except DriverTooHot as late_hot:
                 if not isinstance(flying, DriverTooHot):
                     flying = late_hot
                     detected_in_restore = late_hot
         emergency_hot = isinstance(flying, DriverTooHot)
         busy = orig_busy or isinstance(flying, PrinterBusy)
-        if not busy and hasattr(home, 'is_printing'):
+        if not busy and home_kl is not None and hasattr(home_kl, 'is_printing'):
             try:
-                if home.is_printing() is not False:
+                if home_kl.is_printing() is not False:
                     busy = True
                     if not emergency_hot:
-                        refuse_if_printing(home, 'final homing skipped; leaving the motors to the print')
+                        refuse_if_printing(
+                            home_kl, 'final homing skipped; leaving the motors to the print'
+                        )
             except PrinterBusy as busy_failure:
                 failures.append(busy_failure)
                 _log_restore('restore step failed: %s' % busy_failure)
@@ -1457,9 +1652,9 @@ def _run_restore(steps, home, after, resync, before_home, flying, *,
                     _log_restore('restore step failed: %s' % busy_failure)
         should_finalize_hot = finalize_hot() if callable(finalize_hot) else bool(finalize_hot)
         if emergency_hot:
-            if not busy and should_finalize_hot:
+            if not busy and should_finalize_hot and home_kl is not None and not _skip_release():
                 try:
-                    release_gantry(home, cycle=True)
+                    release_gantry(home_kl, cycle=True)
                 except PrinterBusy as busy_exc:
                     busy = True
                     if 'cannot check print state' in str(busy_exc):
@@ -1469,32 +1664,51 @@ def _run_restore(steps, home, after, resync, before_home, flying, *,
                         raise
                     thermal_release_err = ' '.join(str(exc).split())
         elif step_failures:
+            from . import review
+            inv_warn = '' if preserve_review else review.try_invalidate()
+            joined_steps = '; '.join(dict.fromkeys(
+                ' '.join(str(f).split()) for f in step_failures
+            ))
+            inv_suffix = (' (%s)' % inv_warn) if inv_warn else ''
             error = RegistersStuck('check the X/Y drivers (DUMP_TMC) and motion limits before '
-                                   'you home by hand: restore failed (%s)%s' % (step_failures[0], resync))
+                                   'you home by hand: restore failed (%s)%s%s'
+                                   % (joined_steps, resync, inv_suffix))
             _log_restore('Not homing: a driver could not be put back or a motion setting failed. %s'
                          % error)
         elif not had_step_failure and not busy and not isinstance(flying, GantryUnhomed):
-            attempt(lambda: rehome_unless_hot(home))
+            rehome_fn = home if callable(home) else (lambda: rehome_unless_hot(home))
+            attempt(rehome_fn)
             home_failures = [failure for failure in failures if not _is_stop(failure)]
             if any(isinstance(failure, PrinterBusy) for failure in home_failures):
                 busy = True
             elif home_failures and not isinstance(home_failures[0], ZNotHomed):
-                error = GantryUnhomed('home X and Y again: the final homing failed (%s)%s'
-                                      % (' '.join(str(home_failures[0]).split()), resync))
-        if not emergency_hot and not busy and (failures or error or isinstance(flying, GantryUnhomed)):
-            attempt(lambda: release_gantry_if_idle(home, cycle=True))
+                if isinstance(home_failures[0], GantryUnhomed):
+                    error = home_failures[0]
+                else:
+                    error = GantryUnhomed('home X and Y again: the final homing failed (%s)%s'
+                                          % (' '.join(str(home_failures[0]).split()), resync))
+        release_kl = home_kl
+        if (release_kl is not None and not _skip_release()
+                and not emergency_hot and not busy
+                and (failures or error or isinstance(flying, GantryUnhomed))):
+            attempt(lambda: release_gantry_if_idle(release_kl, cycle=True))
     for step in after:
         attempt(step)
 
     if home is not None and isinstance(flying, DriverTooHot):
+        hot_kl = (
+            (getattr(home, '__chopper_kl__', None) if callable(home) else home)
+            or home
+        )
         should_finalize_hot = finalize_hot() if callable(finalize_hot) else bool(finalize_hot)
         if not should_finalize_hot:
             if detected_in_restore is not None:
                 raise detected_in_restore from orig_flying
             return False
         extra = (['restore step failed (%s), check DUMP_TMC'
-                  % ' '.join(str(step_failures[0]).split())] if step_failures else ())
-        updated = finalize_thermal_stop(home, flying, busy=busy and not busy_err,
+                  % '; '.join(dict.fromkeys(' '.join(str(f).split()) for f in step_failures))]
+                 if step_failures else ())
+        updated = finalize_thermal_stop(hot_kl, flying, busy=busy and not busy_err,
                                         busy_error=busy_err, release_error=thermal_release_err,
                                         extra_notes=extra)
         if updated is not flying or detected_in_restore is not None:
@@ -1554,7 +1768,7 @@ def _run_restore(steps, home, after, resync, before_home, flying, *,
 
 def confirm_home_registers(kl: Klippy, hw: Hardware):
     original = tmc.baseline_chopper(hw.baseline, default=hw.driver.default).fields()
-    if live_chopper(kl, hw.stepper, hw.driver) != original:
+    if live_chopper(kl, hw.stepper, hw.driver, tmc_stepper=_drive_tmc_stepper(hw)) != original:
         raise GantryUnhomed('Cannot confirm the original registers on %s. Check DUMP_TMC before homing.'
                             % hw.stepper)
 
@@ -1572,8 +1786,9 @@ def restore_drivers(kl: Klippy, drives, *limits, after=(), resync: str = '',
         except DriverTooHot as hot_now:
             detected_hot = hot_now
             flying_override = hot_now
-        except BaseException:
-            pass
+        except BaseException as exc:
+            if _is_stop(exc):
+                raise
     if before_home is None and check_thermal is not None:
         before_home = lambda _kl: check_thermal()
     flying = flying_override if flying_override is not None else orig_flying
@@ -1581,7 +1796,9 @@ def restore_drivers(kl: Klippy, drives, *limits, after=(), resync: str = '',
     if not is_busy and hasattr(kl, 'is_printing'):
         try:
             is_busy = kl.is_printing() is not False
-        except BaseException:
+        except BaseException as exc:
+            if _is_stop(exc):
+                raise
             is_busy = True
     if is_busy:
         active = [drive for drive in drives if getattr(drive, '_dirty', False)]
@@ -1598,7 +1815,7 @@ def restore_drivers(kl: Klippy, drives, *limits, after=(), resync: str = '',
             baseline_fields = tmc.baseline_chopper(
                 drive.baseline, default=drive.driver.default).fields()
             trial_fields = expected_trial_chopper(drive)
-            live = live_chopper(kl, drive.stepper, drive.driver)
+            live = live_chopper(kl, drive.stepper, drive.driver, tmc_stepper=_drive_tmc_stepper(drive))
             if live is None:
                 skipped_notes.append('%s (could not read live CHOPCONF)' % drive.stepper)
             elif live == trial_fields:
@@ -1621,11 +1838,36 @@ def restore_drivers(kl: Klippy, drives, *limits, after=(), resync: str = '',
             except Exception:
                 pass
         active = allowed
-    steps = (*[lambda drive=drive: restore_chopper(kl, drive) for drive in active],
-             *[lambda drive=drive: exit_spreadcycle(kl, drive) for drive in active],
-             *[lambda drive=drive: confirm_home_registers(kl, drive)
-               for drive in active if drive.settled],
-             *limits)
+    failed_drives: 'set[int]' = set()
+    per_drive_steps = []
+    for drive in active:
+        def _restore_c(drive=drive):
+            try:
+                restore_chopper(kl, drive)
+            except BaseException:
+                failed_drives.add(id(drive))
+                raise
+        per_drive_steps.append(_restore_c)
+    for drive in active:
+        def _exit_sc(drive=drive):
+            try:
+                exit_spreadcycle(kl, drive)
+            except BaseException:
+                failed_drives.add(id(drive))
+                raise
+        per_drive_steps.append(_exit_sc)
+    for drive in active:
+        def _confirm_c(drive=drive):
+            if drive.settled:
+                try:
+                    confirm_home_registers(kl, drive)
+                except BaseException:
+                    failed_drives.add(id(drive))
+                    raise
+            if id(drive) not in failed_drives:
+                drive._dirty = False
+        per_drive_steps.append(_confirm_c)
+    steps = (*per_drive_steps, *limits)
     result = run_restore(*steps, home=kl, after=after, resync=resync,
                          before_home=before_home, banner=banner, hold=hold,
                          flying_override=flying_override,
@@ -1742,6 +1984,9 @@ def display_text(text: str) -> str:
 def fit_row(head: str, items: 'list[str]') -> str:
     """`head` and as many of `items` as a 16-character LCD row takes, the first first;
     a '+' says some did not fit."""
+    if items and len(head) + 1 + len(items[0]) + (1 if len(items) > 1 else 0) > LCD_WIDTH:
+        room = max(1, LCD_WIDTH - len(head) - 2)
+        return '%s %s+' % (head, items[0][:room])
     row = head
     for index, item in enumerate(items):
         longer = row + (' ' if index == 0 else ',') + item
@@ -1750,6 +1995,19 @@ def fit_row(head: str, items: 'list[str]') -> str:
             return row + '+'
         row = longer
     return row
+
+
+def lcd_short(motor: str, tail: str) -> str:
+    """Format `<motor> <tail>` within a 16-character LCD row without altering classic A/B/E."""
+    full = '%s %s' % (motor, tail)
+    if len(motor) <= 1 or len(display_text(full)) <= LCD_WIDTH:
+        return full
+    clean_motor = display_text(motor).strip() or motor[:1]
+    clean_tail = display_text(tail)
+    room = LCD_WIDTH - 1 - len(clean_tail)
+    if room >= 1:
+        return '%s %s' % (clean_motor[:room], clean_tail)
+    return clean_tail[:LCD_WIDTH]
 
 
 def failure_display(message: str) -> str:
@@ -1790,7 +2048,13 @@ def enter_spreadcycle(kl: Klippy, hw: Hardware, restores: bool = True):
     if hw.stealth:
         field, force, _ = hw.stealth
         print('stealthChop is active: forcing spreadCycle for the test')
-        kl.gcode(tmc.set_fields_script(hw.stepper, {field: force}))
+        kl.gcode(tmc.set_fields_script(_drive_tmc_stepper(hw), {field: force}))
+        if getattr(hw, 'carriage', '') and live_stealth(
+                kl, hw.stepper, hw.driver, tmc_stepper=_drive_tmc_stepper(hw)) is not False:
+            raise RegistersStuck(
+                'Cannot confirm spreadCycle mode on %s. Check SET_TMC_FIELD and DUMP_TMC.'
+                % hw.stepper
+            )
     return live
 
 
@@ -1805,7 +2069,7 @@ def restore_chopper(kl: Klippy, hw: Hardware):
     """Put back the registers the driver ran before the run (see resolve_autotune_baseline)."""
     if not untouched_autotune(hw):
         fields = tmc.baseline_chopper(hw.baseline, default=hw.driver.default).fields()
-        kl.gcode(tmc.set_fields_script(hw.stepper, fields))
+        kl.gcode(tmc.set_fields_script(_drive_tmc_stepper(hw), fields))
 
 
 def exit_spreadcycle(kl: Klippy, hw: Hardware):
@@ -1813,15 +2077,104 @@ def exit_spreadcycle(kl: Klippy, hw: Hardware):
         return
     if hw.stealth:
         field, _, restore = hw.stealth
-        kl.gcode(tmc.set_fields_script(hw.stepper, {field: restore}))
+        kl.gcode(tmc.set_fields_script(_drive_tmc_stepper(hw), {field: restore}))
     if (hw.settled and hw.driver.spreadcycle_switch
-            and live_stealth(kl, hw.stepper, hw.driver) != bool(hw.stealth)):
+            and live_stealth(kl, hw.stepper, hw.driver, tmc_stepper=_drive_tmc_stepper(hw)) != bool(hw.stealth)):
         raise GantryUnhomed('Cannot confirm the original driver mode on %s. Check DUMP_TMC before homing.'
                             % hw.stepper)
 
 
 class ShortStreamError(ValueError):
     """M400 finished, but too few accelerometer samples remained in the capture window."""
+
+
+GENERIC_STREAM_HZ_RANGE = (200.0, 20000.0)
+
+
+def validate_generic_stream_window(
+    data: np.ndarray,
+    sliced: np.ndarray,
+    steady_start: float,
+    steady_end: float,
+    *,
+    expected_hz: 'float | None' = None,
+) -> float:
+    """Reject gappy, truncated, rate-collapsed, or XYZ-frozen stream windows on generic_cartesian."""
+    if (data.ndim != 2 or data.shape[1] != 4
+            or len(data) < MIN_STEADY_SAMPLES
+            or not np.isfinite(data).all()):
+        raise ShortStreamError('malformed or non-finite accelerometer stream capture')
+    if (sliced.ndim != 2 or sliced.shape[1] != 4
+            or len(sliced) < MIN_STEADY_SAMPLES
+            or not np.isfinite(sliced).all()):
+        raise ShortStreamError('only %d valid samples in the steady window' % len(sliced))
+    dt_all = np.diff(data[:, 0])
+    dt_win = np.diff(sliced[:, 0])
+    if not (np.all(dt_all > 0.0) and np.all(dt_win > 0.0)):
+        raise ShortStreamError('non-monotonic timestamps in accelerometer stream capture')
+    dt_med = float(np.median(dt_all))
+    if not (dt_med > 0.0):
+        raise ShortStreamError('invalid accelerometer timestamp step')
+    fs_med = 1.0 / dt_med
+    if not (GENERIC_STREAM_HZ_RANGE[0] <= fs_med <= GENERIC_STREAM_HZ_RANGE[1]):
+        raise ShortStreamError(
+            'accelerometer sample rate %.1f Hz is outside %g..%g Hz'
+            % (fs_med, *GENERIC_STREAM_HZ_RANGE)
+        )
+    if expected_hz is not None and math.isfinite(expected_hz) and expected_hz > 0.0:
+        if not (0.70 * expected_hz <= fs_med <= 1.30 * expected_hz):
+            raise ShortStreamError(
+                'accelerometer sample rate shifted to %.1f Hz (expected ~%.1f Hz)'
+                % (fs_med, expected_hz)
+            )
+        fs_ref = float(expected_hz)
+    else:
+        fs_ref = fs_med
+
+    steady_dur = float(steady_end - steady_start)
+    if steady_dur > 0.0:
+        expected_n = steady_dur * fs_ref
+        min_req = max(MIN_STEADY_SAMPLES, int(math.ceil(0.80 * expected_n)))
+        if len(sliced) < min_req:
+            raise ShortStreamError(
+                'only %d of ~%.0f expected samples in the steady window (dropped packets)'
+                % (len(sliced), expected_n)
+            )
+        covered = float(sliced[-1, 0] - sliced[0, 0])
+        edge_slack = max(6.0 / fs_ref, 0.15 * steady_dur)
+        if covered + edge_slack < steady_dur:
+            raise ShortStreamError(
+                'steady window covers %.3fs of %.3fs expected span'
+                % (covered, steady_dur)
+            )
+    max_gap = float(np.max(dt_win))
+    if max_gap > 8.0 / fs_ref:
+        raise ShortStreamError(
+            'timestamp gap %.4fs exceeds 8 sample periods at %.0f Hz'
+            % (max_gap, fs_ref)
+        )
+
+    step_d = np.linalg.norm(np.diff(sliced[:, 1:4], axis=0), axis=1)
+    frozen_mask = step_d <= 1e-9
+    max_run = 0
+    cur_run = 0
+    for is_frozen in frozen_mask:
+        if is_frozen:
+            cur_run += 1
+            if cur_run > max_run:
+                max_run = cur_run
+        else:
+            cur_run = 0
+    frozen_share = float(np.mean(frozen_mask)) if len(frozen_mask) else 0.0
+    med_xyz = np.median(sliced[:, 1:4], axis=0)
+    pinned_share = float(np.mean(np.linalg.norm(sliced[:, 1:4] - med_xyz, axis=1) <= 1e-6))
+    if max_run >= 8 or frozen_share >= 0.20 or pinned_share >= 0.25:
+        raise ShortStreamError(
+            'frozen or stuck accelerometer XYZ samples in steady window '
+            '(max run %d, unchanged %.0f%%)'
+            % (max_run + 1, frozen_share * 100.0)
+        )
+    return fs_ref
 
 
 def _prepared_rail_move(kl: Klippy, script: str):
@@ -1850,11 +2203,19 @@ def capture_stream(hw: Hardware, script: str, duration: float,
             hw.kl.gcode('G4 P%d\nM400' % min(1000, left))
             left -= 1000
     else:
-        if check is not None:
-            check()
-        if hasattr(hw.kl, 'is_printing'):
-            refuse_if_printing(hw.kl)
         motion = _prepared_rail_move(hw.kl, script)
+        eff_check = check
+        if eff_check is None and motion is not None and getattr(motion, 'carriage', ''):
+            eff_check = getattr(getattr(motion, 'guard', None), 'check', None)
+        try:
+            if eff_check is not None:
+                eff_check()
+            if hasattr(hw.kl, 'is_printing'):
+                refuse_if_printing(hw.kl)
+        except BaseException:
+            if motion is not None:
+                motion._clear_prepared_move()
+            raise
         if motion is not None:
             motion.begin_prepared_move()
         try:
@@ -2011,6 +2372,7 @@ def measure_move(hw: Hardware, ds: Dataset, args, record: dict, speed: float, cr
     move_overflowed = False
     move_short = False
     for attempt in range(1, attempts + 1):
+        jobs.raise_if_stopped()
         try:
             check = getattr(getattr(motion, 'guard', None), 'check', None)
             if check is not None:
@@ -2025,8 +2387,15 @@ def measure_move(hw: Hardware, ds: Dataset, args, record: dict, speed: float, cr
             else:
                 overflows = hw.kl.overflows
                 short_err = None
+                is_generic_move = bool(
+                    getattr(hw, 'carriage', '') or getattr(motion, 'carriage', '')
+                )
                 try:
-                    t_end, data = capture_stream(hw, move, duration)
+                    t_end, data = (
+                        capture_stream(hw, move, duration, check)
+                        if (is_generic_move and check is not None)
+                        else capture_stream(hw, move, duration)
+                    )
                 except ShortStreamError as err:
                     short_err = err
                 lost = hw.kl.overflows - overflows
@@ -2036,6 +2405,17 @@ def measure_move(hw: Hardware, ds: Dataset, args, record: dict, speed: float, cr
                     if len(sliced) < MIN_STEADY_SAMPLES:
                         short_err = ShortStreamError(
                             'only %d samples in the steady window' % len(sliced))
+                    elif getattr(hw, 'carriage', '') or getattr(motion, 'carriage', ''):
+                        try:
+                            validate_generic_stream_window(
+                                data,
+                                sliced,
+                                steady[0],
+                                steady[1],
+                                expected_hz=getattr(motion, 'stream_hz', None),
+                            )
+                        except ShortStreamError as err:
+                            short_err = err
                 if (lost or short_err is not None) and not _rail_motion_confirmed(
                         hw, motion, travel, direction):
                     raise (short_err or ValueError(
@@ -2333,8 +2713,14 @@ def measure_combo(hw: Hardware, ds: Dataset, args, combo: tmc.Chopper, speeds: '
     return ok, failed, magnitudes, clicks
 
 
-def rail_snippet(driver: tmc.Driver, steppers: 'list[str]', combo: tmc.Chopper) -> str:
+def rail_snippet(driver: tmc.Driver, steppers: 'list[str]', combo: tmc.Chopper,
+                 *, sections: 'list[str] | None' = None) -> str:
     """The config lines of a winner: a section for each driver of the motor's rail."""
+    if sections and len(sections) == len(steppers):
+        return '\n\n'.join(
+            tmc.cfg_snippet(driver, stepper, combo, section=sec)
+            for stepper, sec in zip(steppers, sections)
+        )
     return '\n\n'.join(tmc.cfg_snippet(driver, stepper, combo) for stepper in steppers)
 
 
@@ -2517,7 +2903,8 @@ def report_winner(hw: Hardware, ds: Dataset, args, screen: Screen, top: int,
             print('The tuner chooses the best of the rechecked candidates.')
     finale = 'Chopper: %s%s' % ('keep ' if kept else '', chosen.label())
     # 16 LCD characters: kept registers are the motor's own, the word says enough
-    short = '%s %s' % (hw.motor, 'keep' if kept else chosen.compact())
+    short_tail = 'keep' if kept else chosen.compact()
+    short = lcd_short(hw.motor, short_tail)
     if kept:
         print('\nKeep your registers %s: the best found, %s, was not quieter than them in '
               'each of %d back-to-back rounds (%.0f -> %.0f)'
@@ -2545,7 +2932,7 @@ def report_winner(hw: Hardware, ds: Dataset, args, screen: Screen, top: int,
                                       BACK_TO_BACK_ROUNDS, reference, measured))
             pct = round((1 - 1 / ratio) * 100)
             finale += ' — %d%% less vibration' % pct
-            short += ' -%d%%' % pct
+            short = lcd_short(hw.motor, '%s -%d%%' % (short_tail, pct))
         elif lower:
             print('\nvs Klipper defaults %s, back to back: lower vibration in each of %d rounds, '
                   'but by less than 0.5%% on average, so the run claims no gain (%.0f -> %.0f)'
@@ -2559,7 +2946,8 @@ def report_winner(hw: Hardware, ds: Dataset, args, screen: Screen, top: int,
     custom = (hw.driver.has_tpfd and stock.tpfd is None and any(
         (getattr(drive, 'baseline', None) or {}).get('tpfd', hw.driver.default.tpfd)
         != hw.driver.default.tpfd for drive in hw.rail))
-    write_state(hw.stepper.rsplit('_', 1)[-1], shown_registers(hw, chosen), ratio,
+    state_key = getattr(hw, 'group_key', None) or args.axis
+    write_state(state_key, shown_registers(hw, chosen), ratio,
                 speeds[0] if len(speeds) == 1 else None, custom)
     # record the recommendation: save/tune must persist THIS combo, not whatever
     # unvalidated one floats to the top of a later full re-rank
@@ -2568,7 +2956,9 @@ def report_winner(hw: Hardware, ds: Dataset, args, screen: Screen, top: int,
         from .review import report_directions
         result['final_rounds'] = report_directions(rounds, speeds, chosen, current, stock, best,
                                                   custom)
-    if getattr(args, 'for_tune', False):
+    if getattr(args, 'for_tune', False) or (
+        getattr(hw, 'carriage', '') and args.validate and len(speeds) == 1
+    ):
         from .review import comparison, tune_ranges
         comparison_data = comparison(rounds, chosen, current, stock)
         if rounds and result['final_rounds']['references']:
@@ -2580,15 +2970,18 @@ def report_winner(hw: Hardware, ds: Dataset, args, screen: Screen, top: int,
     ds.update_manifest(**result)
     if 'tune_comparison' in result and not result['tune_comparison']['current']:
         print('\nNo comparison with your registers. Keep your settings.')
-        screen.final('Motor %s: your registers were not compared. Keep your settings.' % hw.motor,
-                     '%s not compared' % hw.motor)
+        who = ('Carriage ' + hw.carriage) if getattr(hw, 'carriage', '') else ('Motor ' + hw.motor)
+        screen.final('%s: your registers were not compared. Keep your settings.' % who,
+                     lcd_short(hw.carriage or hw.motor, 'not compared'))
         return entry
     if hw.autotune is not None:
         # what to do about it the command says once, at its end (what_next, the tune's summary)
         print('\nBest measured (klipper_tmc_autotune manages this motor):\n')
     else:
         print('\nRecommended for printer.cfg:\n')
-    print(rail_snippet(hw.driver, [drive.stepper for drive in hw.rail], chosen))
+    rail_sections = [getattr(drive, 'tmc_section', '') for drive in hw.rail]
+    print(rail_snippet(hw.driver, [drive.stepper for drive in hw.rail], chosen,
+                       sections=rail_sections if any(rail_sections) else None))
     screen.final(finale, short)
     return entry
 
@@ -2619,10 +3012,10 @@ def run_grid(kl: Klippy, hw: Hardware, ds: Dataset, args, plan, travel: float, a
             eta = remaining * (time.monotonic() - started) / (ok + failed)
             screen.update('Chopper %d%% %d/%d ETA %s'
                           % (100 * index // len(plan), index, len(plan), eta_text(eta)),
-                          short='%s %d%% ETA %s' % (hw.motor, 100 * index // len(plan),
-                                                    eta_text(eta)))
+                          short=lcd_short(hw.motor, '%d%% ETA %s'
+                                          % (100 * index // len(plan), eta_text(eta))))
     done_text = 'Chopper grid done: %d ok, %d failed' % (ok, failed)
-    short = '%s grid %d fail' % (hw.motor, failed)
+    short = lcd_short(hw.motor, 'grid %d fail' % failed)
     if args.validate:
         screen.update(done_text, force=True, short=short)     # the validation still moves the motors
     else:
@@ -2789,10 +3182,10 @@ def show_candidate(screen: Screen, motor: str, count: int, score: float, estimat
     # can take a different path, so the estimate is never a stopping condition.
     if estimate and count <= estimate:
         detail = ' (estimate %d)' % estimate
-        short = '%s %d est %d' % (motor, count, estimate)
+        short = lcd_short(motor, '%d est %d' % (count, estimate))
     else:
         detail = ''
-        short = '%s %d measured' % (motor, count)
+        short = lcd_short(motor, '%d measured' % count)
     screen.update('Chopper %s cand %d%s: %.0f' % (motor, count, detail, score), short=short)
 
 
@@ -2898,6 +3291,9 @@ def run_descent(hw: Hardware, ds: Dataset, args, space: tmc.Space,
 
 def motion_text(manifest: dict) -> str:
     steppers = measured_steppers(manifest)
+    if manifest.get('motion') == 'generic_carriage':
+        return '%s (carriage %s) by CHOPPER_GUARD_MOVE' % (
+            ', '.join(steppers), manifest.get('carriage') or '?')
     return ('%s together by G1' % ', '.join(steppers) if manifest.get('motion') == 'rail'
             else '%s alone by FORCE_MOVE' % steppers[0])
 
@@ -2905,6 +3301,88 @@ def motion_text(manifest: dict) -> str:
 def refuse_other_motion(stored: dict, run: dict):
     """A dataset resumes only on the exact motor or rail it measured, moved the way it moved
     them: mixing two motors into one dataset could save untested registers onto the first."""
+    from . import groups
+
+    is_generic_ds = (
+        stored.get('motion') == 'generic_carriage'
+        or run.get('motion') == 'generic_carriage'
+        or stored.get('group_key') is not None
+        or run.get('group_key') is not None
+    )
+    exc_cls = groups.GenericCartesianMotionBlocked if is_generic_ds else SystemExit
+    if (stored.get('group_key') or run.get('group_key')) and stored.get('group_key') != run.get('group_key'):
+        raise exc_cls(
+            'start a new dataset (no DATASET=): dataset is for %s, this run is for %s; '
+            'use SEED_FROM= to start another carriage from that dataset'
+            % (stored.get('group_key') or stored.get('axis'),
+               run.get('group_key') or run.get('axis'))
+        )
+    if (stored.get('kinematics') is not None
+            and run.get('kinematics') is not None
+            and stored['kinematics'] != run['kinematics']):
+        raise exc_cls(
+            'start a new dataset (no DATASET=): dataset used kinematics %s, this run uses %s'
+            % (stored['kinematics'], run['kinematics'])
+        )
+    if (stored.get('accel_chip') is not None
+            and run.get('accel_chip') is not None
+            and stored['accel_chip'] != run['accel_chip']):
+        raise exc_cls(
+            'start a new dataset (no DATASET=): dataset measured with accelerometer %s, '
+            'this run selected %s'
+            % (stored['accel_chip'], run['accel_chip'])
+        )
+    if is_generic_ds:
+        stored_url = groups.normalize_moonraker_url(stored.get('moonraker_url'))
+        run_url = groups.normalize_moonraker_url(run.get('moonraker_url'))
+        if stored_url != run_url:
+            raise groups.GenericCartesianMotionBlocked(
+                'start a new dataset (no DATASET=) or pass matching URL=: dataset was '
+                'measured on Moonraker %s, this run uses %s'
+                % (groups.redact_moonraker_url(stored_url), groups.redact_moonraker_url(run_url))
+            )
+        stored_sock = str(stored.get('klippy_socket') or '').strip()
+        run_sock = str(run.get('klippy_socket') or '').strip()
+        if stored_sock and run_sock and stored_sock != run_sock:
+            raise groups.GenericCartesianMotionBlocked(
+                'start a new dataset (no DATASET=) or pass matching SOCKET=: dataset was '
+                'measured on Klippy socket %s, this run uses %s'
+                % (stored_sock, run_sock)
+            )
+        if not groups.is_complete_generic_hardware_binding(stored):
+            raise groups.GenericCartesianMotionBlocked(
+                'start a new dataset (no DATASET=): dataset lacks a complete '
+                'generic_cartesian hardware binding'
+            )
+        if not groups.is_complete_generic_hardware_binding(run):
+            raise groups.GenericCartesianMotionBlocked(
+                'start a new dataset (no DATASET=): current run lacks a complete '
+                'generic_cartesian hardware binding'
+            )
+        for gkey in (
+            'motion',
+            'group_key',
+            'carriage',
+            'carriages',
+            'peer_carriages',
+            'group_kind',
+            'steppers',
+            'tmc_sections',
+            'tmc_steppers',
+            'kin_coeffs',
+            'hardware_binding',
+            'raw_hardware_binding',
+            'vector',
+            'axis_safe_range',
+            'accel_chip',
+            'kinematics',
+        ):
+            if stored.get(gkey) != run.get(gkey):
+                raise groups.GenericCartesianMotionBlocked(
+                    'start a new dataset (no DATASET=): dataset %s (%r) does not match '
+                    'current generic_cartesian binding (%r)'
+                    % (gkey, stored.get(gkey), run.get(gkey))
+                )
     if 'stepper' in stored and 'stepper' in run:
         if (stored.get('motion'), measured_steppers(stored)) != (run.get('motion'), measured_steppers(run)):
             hint = ('; use SEED_FROM= to start another motor from that dataset'
@@ -2922,7 +3400,8 @@ def refuse_other_motion(stored: dict, run: dict):
                          % (stored['driver'], run['driver']))
 
 
-def _check_tpfd_resume(stored: dict, run: dict, *, has_moves: bool = False):
+def _check_tpfd_resume(stored: dict, run: dict, *, has_moves: bool = False,
+                       managed_steppers: 'set[str] | None' = None):
     driver_name = run.get('driver') or stored.get('driver')
     driver = tmc.DRIVERS.get(driver_name) if isinstance(driver_name, str) else None
     if driver is None or not driver.has_tpfd:
@@ -2955,12 +3434,17 @@ def _check_tpfd_resume(stored: dict, run: dict, *, has_moves: bool = False):
     if (stored.get('autotune') or run.get('autotune')) and not isinstance(stored.get('rail_tpfd'), dict):
         raise SystemExit('refusing to resume: dataset does not record live fixed TPFD under '
                          'klipper_tmc_autotune; start a new dataset without DATASET=')
+    managed_skip = set(managed_steppers or ())
     recorded = confirmed if isinstance(confirmed, dict) else stored.get('rail_tpfd')
     if isinstance(recorded, dict) and isinstance(run.get('rail_tpfd'), dict):
-        if recorded != run['rail_tpfd']:
+        rec_cmp = {k: v for k, v in recorded.items() if k not in managed_skip}
+        run_cmp = {k: v for k, v in run['rail_tpfd'].items() if k not in managed_skip}
+        if rec_cmp != run_cmp:
             raise SystemExit('refusing to resume: fixed driver TPFD changed (%s vs %s); '
                              'start a new dataset without DATASET='
                              % (recorded, run['rail_tpfd']))
+        return
+    if managed_skip:
         return
     old_base = stored.get('baseline_registers')
     new_base = run.get('baseline_registers')
@@ -3102,7 +3586,9 @@ def _verify_post_wake_fixed_tpfd(kl: Klippy, hw: Hardware) -> 'dict[str, int]':
     for drive in hw.rail:
         configured = (drive.baseline or {}).get('tpfd', drive.driver.default.tpfd)
         if drive.autotune is None and drive.settled:
-            live = live_chopper(kl, drive.stepper, drive.driver)
+            live = live_chopper(
+                kl, drive.stepper, drive.driver, tmc_stepper=_drive_tmc_stepper(drive)
+            )
             if live is None:
                 raise RunStopped('Check DUMP_TMC on %s. Cannot confirm fixed TPFD after '
                                  'enabling the motor.' % drive.stepper)
@@ -3203,7 +3689,8 @@ def resolve_resumed_validation_finalist(ds: Dataset, previous: dict, hw: Hardwar
 
 def check_resume(manifest: dict, speeds: 'list[int]', accel: float, measure_time: float,
                  autotune: 'str | None' = None, run: 'dict | None' = None, *,
-                 has_moves: bool = False):
+                 has_moves: bool = False,
+                 pending_managed_tpfd: 'set[str] | None' = None):
     """A resumed run must measure under the same physical conditions as the recorded one,
     or the aggregate would silently mix incomparable magnitudes under one combo key: the
     same drivers moved the same way (refuse_other_motion), and klipper_tmc_autotune's
@@ -3214,7 +3701,9 @@ def check_resume(manifest: dict, speeds: 'list[int]', accel: float, measure_time
                          'Please start a new dataset without DATASET=')
     if run is not None:
         refuse_other_motion(manifest, run)
-        _check_tpfd_resume(manifest, run, has_moves=has_moves)
+        _check_tpfd_resume(
+            manifest, run, has_moves=has_moves, managed_steppers=pending_managed_tpfd
+        )
     mismatched = [
         '%s: dataset %s vs current %s' % (key, stored, current)
         for key, stored, current in (('speeds', manifest.get('speeds'), speeds),
@@ -3232,16 +3721,69 @@ def check_resume(manifest: dict, speeds: 'list[int]', accel: float, measure_time
                          % '; '.join(mismatched))
 
 
+def _dataset_slug(hw: Hardware, fallback_axis: str) -> str:
+    if hw.carriage:
+        return re.sub(r'[^A-Za-z0-9_.-]+', '_', hw.carriage)
+    return fallback_axis
+
+
 def run_collect(args) -> int:
+    from . import groups
     from .moonraker import Moonraker
-    if not args.dry_run:
-        from .review import invalidate
-        invalidate()
     completed = False
     kl = None
+    invalidated_review = False
+    generic_plan = None
     try:
-        kl = Klippy(find_socket(args.socket)).connect()
-        code, root = collect(kl, args)
+        try:
+            kl = Klippy(find_socket(args.socket)).connect()
+            loaded_settings = kl.settings()
+        except BaseException:
+            if not args.dry_run:
+                from .review import invalidate
+                invalidate()
+                invalidated_review = True
+            raise
+        groups.refuse_classic_generic_flags(loaded_settings, args)
+        if groups.is_generic_cartesian(loaded_settings):
+            groups.reject_generic_moonraker_url_secrets(getattr(args, 'url', None))
+            if getattr(args, 'dataset', None) and (Path(args.dataset) / 'manifest.json').exists():
+                prev_man = Dataset.open(args.dataset).manifest()
+                url_why = groups.generic_moonraker_url_mismatch(
+                    prev_man, getattr(args, 'url', None), action='CHOPPER_COLLECT'
+                )
+                if url_why:
+                    raise groups.GenericCartesianMotionBlocked(url_why)
+            generic_plan = groups.resolve_generic_cartesian_targets(
+                kl, loaded_settings, args, command='collect', allow_multiple=False
+            )
+            if not args.dry_run:
+                groups.verify_generic_klippy_moonraker_match(
+                    kl,
+                    getattr(args, 'url', None),
+                    socket_arg=getattr(args, 'socket', None),
+                )
+
+            def _invalidate_generic():
+                nonlocal invalidated_review
+                if not args.dry_run and not invalidated_review:
+                    from .review import invalidate
+                    invalidate(only_url=getattr(args, 'url', None))
+                    invalidated_review = True
+
+            code, root = collect(
+                kl,
+                args,
+                settings=loaded_settings,
+                generic_plan=generic_plan,
+                on_before_mutate=_invalidate_generic,
+            )
+        else:
+            if not args.dry_run:
+                from .review import invalidate
+                invalidate()
+                invalidated_review = True
+            code, root = collect(kl, args, settings=loaded_settings)
         if root and not code:
             what_next(kl, Dataset.open(root), Moonraker(args.url))
         completed = bool(root) and code == 0
@@ -3251,7 +3793,7 @@ def run_collect(args) -> int:
         kl_cfg = summary.kl_settings(kl)
         if kl is not None:
             kl.close()
-        if not args.dry_run:
+        if not args.dry_run and invalidated_review:
             summary.refresh_safely(kl_cfg,
                                    settings_source='live' if kl_cfg else 'offline',
                                    only_if_home_exists=not completed)
@@ -3284,7 +3826,33 @@ def hear_and_save(settings: dict, ds: Dataset, mk) -> 'list[str]':
         return []
     if not manifest.get('winner'):
         return [unconfirmed_advice(ds.root)]
+    from . import review
     from .cli import command_line
+    if manifest.get('carriage'):
+        from . import groups
+        rec_url = groups.normalize_moonraker_url(manifest.get('moonraker_url'))
+        url_kw = {'url': rec_url} if rec_url != groups.DEFAULT_MOONRAKER_URL else {}
+        advice = [
+            'To hear the registers this run found, set them live: '
+            + command_line('analyze', carriage=manifest['carriage'], apply=True, **url_kw),
+        ]
+        if review.compared(manifest):
+            line = review.result_line(
+                manifest, 'Carriage ' + manifest['carriage'],
+                autotune_manages(settings, manifest),
+            )
+            token = review.publish(
+                [line], [manifest], generic=True,
+                moonraker_url=manifest.get('moonraker_url'),
+            )
+            advice.append('To save the registers this run found: ' + save_command([manifest], token))
+        else:
+            advice.append(
+                'Your registers were not compared in paired final rounds; '
+                'inspect the measurements with '
+                + command_line('analyze', carriage=manifest['carriage'], **url_kw)
+            )
+        return advice
     # without MOTOR= ANALYZE takes the newest run of any motor
     return ['To hear the registers this run found, set them live: '
             + command_line('analyze', axis=manifest['axis'], apply=True),
@@ -3317,12 +3885,28 @@ def worth_saving(settings: dict, manifests: 'list[dict]', mk) -> 'list[dict]':
 
 
 def run_motors(manifests: 'list[dict]') -> str:
-    """The motors of these runs as MOTOR= takes them: 'AB'."""
+    """The motors of these runs as MOTOR= takes them ('AB'), or CARRIAGE= list ('xc,ylc')."""
+    if manifests and manifests[0].get('carriage'):
+        return ','.join(str(manifest['carriage']) for manifest in manifests)
     return ''.join(motor_label(manifest['stepper'].rsplit('_', 1)[-1]) for manifest in manifests)
 
 
-def save_command(manifests: 'list[dict]', review: 'str | None' = None) -> str:
+def save_command(manifests: 'list[dict]', review: 'str | None' = None,
+                 *, url: 'str | None' = None) -> str:
+    from . import groups
     from .cli import command_line
+    if manifests and manifests[0].get('carriage'):
+        eff_url = url
+        if eff_url is None:
+            urls = {groups.normalize_moonraker_url(m.get('moonraker_url')) for m in manifests}
+            if len(urls) == 1:
+                only_url = next(iter(urls))
+                if only_url != groups.DEFAULT_MOONRAKER_URL:
+                    eff_url = only_url
+        kw: dict = {'carriage': run_motors(manifests), 'review': review}
+        if eff_url and groups.normalize_moonraker_url(eff_url) != groups.DEFAULT_MOONRAKER_URL:
+            kw['url'] = groups.normalize_moonraker_url(eff_url)
+        return command_line('save', **kw)
     return command_line('save', motor=run_motors(manifests), review=review)
 
 
@@ -3356,15 +3940,29 @@ def extra_moves_on_resume(ds: Dataset, args, plan, done: set, space: tmc.Space,
         tmc.Chopper(r['tbl'], r['toff'], r['hstrt'], r['hend'], r.get('tpfd'))))
 
 
-def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
+def collect(kl: Klippy, args, popup: bool = True, *,
+            settings: 'dict | None' = None,
+            generic_plan=None,
+            on_before_mutate=None) -> 'tuple[int, str | None]':
+    from . import groups
     parameters.check_collect(args)
     args.source = 'csv' if args.csv else 'stream'
     if args.trim is None:
         args.trim = 0.25 if args.csv else 0.1
 
     from .rail import motion_for
-    refuse_multi_motor(kl.settings(), args.axis, rails=True)
-    hw = rail_of(detect_hardware(kl, args.axis))
+    loaded = settings if settings is not None else kl.settings()
+    groups.refuse_classic_generic_flags(loaded, args)
+    if groups.is_generic_cartesian(loaded):
+        plan_ctx = generic_plan or groups.resolve_generic_cartesian_targets(
+            kl, loaded, args, command='collect', allow_multiple=False
+        )
+        target = plan_ctx.targets[0]
+        args.axis = target.axis
+        hw = detect_generic_hardware(kl, loaded, plan_ctx, target)
+    else:
+        refuse_multi_motor(loaded, args.axis, rails=True)
+        hw = rail_of(detect_hardware(kl, args.axis))
     motion = motion_for(kl, hw, args)
     print('Driver tmc%s on %s (motor %s), accelerometer %s, kinematics %s, baseline %s'
           % (hw.driver.name, hw.stepper, hw.motor, hw.accel_chip, hw.kinematics, hw.baseline))
@@ -3379,9 +3977,22 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
     refuse_nothing_to_try(hw.driver, space, hearing)
 
     speeds = list(args.speed.values())
+    if hw.carriage and hasattr(motion, 'caps'):
+        from .rail import refuse_cut
+        try:
+            refuse_cut(motion.caps, max(speeds), 'carriage ' + hw.carriage)
+        except SystemExit as exc:
+            raise groups.GenericCartesianMotionBlocked(exc.code) from None
     accel = motion.accel(args.accel, max(speeds), args.measure_time)
     limit = motion.limit
-    fitted = fit_measure_time(speeds, accel, limit, args.measure_time, keep_limit=bool(hw.twins))
+    try:
+        fitted = fit_measure_time(
+            speeds, accel, limit, args.measure_time, keep_limit=bool(hw.twins or hw.carriage)
+        )
+    except SystemExit as exc:
+        if hw.carriage:
+            raise groups.GenericCartesianMotionBlocked(exc.code) from None
+        raise
     if fitted < args.measure_time:
         print('Cruise %.2fs does not fit the axis at %d mm/s: shrinking to %.2fs '
               '(ranking is window-length invariant down to ~0.4s, measured)'
@@ -3445,6 +4056,40 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
             raw_explicit=is_raw_explicit(args),
             measure_time=args.measure_time),
     ]
+    if args.dataset and (Path(args.dataset) / 'manifest.json').exists():
+        early_ds = Dataset.open(args.dataset)
+        early_saved = early_ds.manifest()
+        if early_saved.get('mode') in NON_TUNING_MODES:
+            raise SystemExit('refusing to resume a scan or demo as a register search. '
+                             'Please start a new dataset without DATASET=')
+        early_run = {
+            'klippy_socket': str(kl.path),
+            'group_key': hw.group_key if hw.carriage else None,
+            'axis': args.axis,
+            'driver': hw.driver.name,
+            'stepper': hw.stepper,
+            'accel_chip': hw.accel_chip,
+            'kinematics': hw.kinematics,
+            'baseline_registers': hw.baseline,
+            **space.manifest_fields(),
+            **motion.manifest_fields(),
+        }
+        pending_managed = (
+            {d.stepper for d in hw.rail if d.autotune is not None}
+            if hw.driver.has_tpfd and space.tpfd is None else None
+        )
+        check_resume(
+            early_saved,
+            speeds,
+            accel,
+            args.measure_time,
+            autotune_tag(hw.driver.name, hw.autotune),
+            early_run,
+            has_moves=bool(early_ds.moves()),
+            pending_managed_tpfd=pending_managed,
+        )
+        check_motor_settings(early_saved, settings)
+        check_dataset_tpfd_records(early_ds, space, hw.driver)
     if args.dry_run:
         require_storage(storage_targets, dry_run=True, prior_motion=prior_motion)
         return 0, None
@@ -3455,6 +4100,32 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
     refuse_if_printing(kl)
     refuse_live_changes(kl, hw)
     _read_managed_tpfd_before_motion(kl, hw, space)
+    if args.dataset and (Path(args.dataset) / 'manifest.json').exists():
+        live_ds = Dataset.open(args.dataset)
+        live_saved = live_ds.manifest()
+        live_run = {
+            'klippy_socket': str(kl.path),
+            'group_key': hw.group_key if hw.carriage else None,
+            'axis': args.axis,
+            'driver': hw.driver.name,
+            'stepper': hw.stepper,
+            'accel_chip': hw.accel_chip,
+            'kinematics': hw.kinematics,
+            'baseline_registers': hw.baseline,
+            **space.manifest_fields(),
+            **motion.manifest_fields(),
+        }
+        check_resume(
+            live_saved,
+            speeds,
+            accel,
+            args.measure_time,
+            autotune_tag(hw.driver.name, hw.autotune),
+            live_run,
+            has_moves=bool(live_ds.moves()),
+        )
+    if callable(on_before_mutate):
+        on_before_mutate()
     on_ready = getattr(args, '_on_motion_ready', None)
     if callable(on_ready):
         on_ready()
@@ -3462,7 +4133,7 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
         kl.subscribe_accel(hw.accel_chip)
 
     root = Path(args.dataset) if args.dataset else default_dataset_root(
-        '%s_%s' % (datetime.now().strftime('%Y%m%d_%H%M%S'), args.axis))
+        '%s_%s' % (datetime.now().strftime('%Y%m%d_%H%M%S'), _dataset_slug(hw, args.axis)))
     resuming = (Path(root) / 'manifest.json').exists()
     manifest = {
         'version': __version__,
@@ -3494,9 +4165,16 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
         'total_moves': n_moves,
         **motion.manifest_fields(),
     }
-    if hasattr(args, 'tune_scan') and not hw.twins and hw.autotune is None:
+    if hasattr(args, 'tune_scan') and hw.autotune is None and (not hw.twins or hw.carriage):
         from .verify import tune_context
-        manifest['verification'] = tune_context(kl, kl.settings(), args.axis, args.tune_scan)
+        manifest['verification'] = tune_context(
+            kl,
+            kl.settings(),
+            args.axis,
+            args.tune_scan,
+            hw=hw if hw.carriage else None,
+            raw_config=(hw.generic_plan.raw_config if hw.carriage and hw.generic_plan else None),
+        )
     try:
         ds = Dataset.create(root, manifest)
         ds._mandatory_reserve_bytes = max(
@@ -3684,7 +4362,7 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
         # Even a grid without validation can be saved later. A killed run must
         # remain ineligible if the printer never acknowledged the restore.
         ds.update_manifest(cleanup_complete=False)
-        save_json(RESULTS_HOME / 'state.json', {args.axis: {}}, merge=True)
+        save_json(RESULTS_HOME / 'state.json', {hw.group_key: {}}, merge=True)
         motion.prepare()
         hold = _SigtermHold()
         restored = False
@@ -3739,7 +4417,7 @@ def collect(kl: Klippy, args, popup: bool = True) -> 'tuple[int, str | None]':
                       'Check the measurements and repeat the run.' % hw.motor)
             print(reason)
             if popup:
-                screen.final(reason, '%s incomplete' % hw.motor)
+                screen.final(reason, lcd_short(hw.motor, 'incomplete'))
             return 2, str(root)
         return (0 if failed == 0 else 2), str(root)
     except OSError as error:

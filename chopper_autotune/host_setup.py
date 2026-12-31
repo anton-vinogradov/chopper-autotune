@@ -12,6 +12,17 @@ import tempfile
 REPO = Path(__file__).resolve().parents[1]
 MACROS = 'chopper_autotune.cfg'
 LEGACY = 'chopper_force_move.cfg'
+GUARD_MODULE = 'chopper_autotune_guard.py'
+GUARD_CFG = Path('chopper-autotune/chopper_autotune_guard.cfg')
+GUARD_CFG_BODY = b'[chopper_autotune_guard]\n'
+GUARD_COMMANDS = frozenset({
+    'CHOPPER_GUARD_CHECK',
+    'CHOPPER_GUARD_HOME',
+    'CHOPPER_GUARD_ACTIVATE_CARRIAGE',
+    'CHOPPER_GUARD_MOVE',
+    'CHOPPER_GUARD_CLEAR_XY_HOMING',
+})
+OLD_GUARDS: 'set[str]' = set()
 MENU = '[menu __main more chopper]'
 UPDATE = '[update_manager chopper-autotune]'
 # Only the unmodified copy shipped by earlier versions can be updated in place.
@@ -185,14 +196,15 @@ def referenced(config, name):
 def warn_conflicts(config):
     # Klipper can silently replace a macro or reject a duplicate in another case.
     target = config / MACROS
+    guard_target = config / GUARD_CFG
     text = target.read_text(encoding='utf-8')
-    names = set(re.findall(r'^\[gcode_macro (CHOPPER_[A-Z_]+)\]$', text, re.M))
+    names = set(re.findall(r'^\[gcode_macro (CHOPPER_[A-Z_]+)\]$', text, re.M)) | set(GUARD_COMMANDS)
     header = re.compile(r'^\s*\[gcode_(?:macro|shell_command)\s+(\w+)\s*\]', re.I)
     complete = True
     conflicts = []
     try:
         for path, lines in config_files(config, target):
-            if path.samefile(target):
+            if path.samefile(target) or (guard_target.is_file() and path.samefile(guard_target)):
                 continue
             for number, line in enumerate(lines, 1):
                 match = header.match(line)
@@ -207,6 +219,146 @@ def warn_conflicts(config):
         print('If Klipper reads both, it keeps one definition per name, and one of the two tools will not run.')
         print('Resolve conflicts before using any macro, even a dry run. See docs/SETUP.md#macro-name-conflicts.')
     return complete and not conflicts
+
+
+def _guard_command_conflicts(config):
+    target = config / MACROS
+    guard_target = config / GUARD_CFG
+    header = re.compile(r'^\s*\[gcode_(?:macro|shell_command)\s+(\w+)\s*\]', re.I)
+    conflicts = []
+    try:
+        for path, lines in config_files(config, target):
+            if ((target.exists() and path.samefile(target))
+                    or (guard_target.is_file() and path.samefile(guard_target))):
+                continue
+            for number, line in enumerate(lines, 1):
+                match = header.match(line)
+                if match and match[1].upper() in GUARD_COMMANDS:
+                    conflicts.append('%s:%d:%s' % (path, number, line))
+    except OSError:
+        return False, []
+    return True, conflicts
+
+
+def _is_our_guard_cfg(raw: 'bytes | None') -> bool:
+    return raw is not None and raw.replace(b'\r\n', b'\n').strip() == GUARD_CFG_BODY.strip()
+
+
+def install_guard(directory, config, repo=REPO, *, enable_cfg=True):
+    source = repo / GUARD_MODULE
+    module = directory / 'extras' / GUARD_MODULE
+    before = read(module)
+    expected = source.read_bytes()
+    if before == expected:
+        mod_ok = True
+    elif module.is_symlink() or (before is not None
+                                 and hashlib.sha256(before).hexdigest() not in OLD_GUARDS):
+        print('Kept your guard module. Compare the files before updating it:')
+        print('diff -u "%s" "%s"' % (module, source))
+        mod_ok = False
+    else:
+        replace(module, before, expected)
+        mod_ok = True
+
+    guard_cfg = config / GUARD_CFG
+    if guard_cfg.is_symlink():
+        print('WARNING: Custom %s link. Kept your settings.' % guard_cfg)
+        return False
+    cfg_before = read(guard_cfg)
+    if cfg_before is not None and not _is_our_guard_cfg(cfg_before):
+        print('WARNING: Custom %s section in %s. Kept your settings.'
+              % ('[chopper_autotune_guard]', guard_cfg))
+        return False
+    if mod_ok and enable_cfg:
+        guard_cfg.parent.mkdir(parents=True, exist_ok=True)
+        replace(guard_cfg, cfg_before, GUARD_CFG_BODY)
+        return True
+    if _is_our_guard_cfg(cfg_before):
+        if _user_references_guard_cfg(config, guard_cfg, config / MACROS):
+            print('Kept %s because another config may include it. Check includes before restarting.'
+                  % guard_cfg)
+        else:
+            guard_cfg.unlink()
+            print('Removed', guard_cfg)
+    return False
+
+
+def _user_references_guard_cfg(config, guard_cfg, macros_path) -> bool:
+    if not (config / 'printer.cfg').is_file():
+        return True
+    try:
+        for path, lines in config_files(config, guard_cfg):
+            if macros_path.exists() and path.samefile(macros_path):
+                continue
+            for line in lines:
+                raw_hdr = line.partition('#')[0].strip()
+                if not raw_hdr.lower().startswith('[include ') or ']' not in raw_hdr:
+                    continue
+                for end in sorted({raw_hdr.index(']'), raw_hdr.rindex(']')}):
+                    spec = raw_hdr[9:end].strip()
+                    if '**' in Path(spec).parts:
+                        return True
+                    candidate = path.parent / spec
+                    if not glob.has_magic(str(candidate)):
+                        if os.path.realpath(candidate) == os.path.realpath(guard_cfg):
+                            return True
+                    else:
+                        for found in glob.iglob(str(candidate)):
+                            if os.path.realpath(found) == os.path.realpath(guard_cfg):
+                                return True
+    except OSError as error:
+        print('WARNING: Could not check includes. Keeping %s. %s' % (guard_cfg, error))
+        return True
+    return False
+
+
+def _guard_section_still_configured(config) -> bool:
+    sec_re = re.compile(r'^\s*\[chopper_autotune_guard\]\s*$', re.I)
+    try:
+        for _path, lines in config_files(config, None):
+            for line in lines:
+                cleaned = re.split(r'[#;]', line, maxsplit=1)[0].strip()
+                if sec_re.match(cleaned):
+                    return True
+    except OSError as error:
+        print('WARNING: Could not check [chopper_autotune_guard] sections. %s' % error)
+        return True
+    return False
+
+
+def remove_guard(directory, config, repo=REPO) -> bool:
+    safe = True
+    macros_path = config / MACROS
+    guard_cfg = config / GUARD_CFG
+    if not guard_cfg.is_symlink() and guard_cfg.is_file() and _is_our_guard_cfg(read(guard_cfg)):
+        if _user_references_guard_cfg(config, guard_cfg, macros_path):
+            safe = False
+            print('Kept %s because another config includes it. Check includes before removing it.'
+                  % guard_cfg)
+        else:
+            guard_cfg.unlink()
+            print('Removed', guard_cfg)
+    still_configured = _guard_section_still_configured(config)
+    if directory is None:
+        return safe and not still_configured
+    module = directory / 'extras' / GUARD_MODULE
+    if module.is_symlink() or not module.is_file():
+        return safe and not still_configured
+    cur = read(module)
+    source = repo / GUARD_MODULE
+    is_ours = (
+        (source.is_file() and cur == source.read_bytes())
+        or (cur is not None and hashlib.sha256(cur).hexdigest() in OLD_GUARDS)
+    )
+    if not is_ours:
+        return safe
+    if still_configured:
+        safe = False
+        print('Kept %s because [chopper_autotune_guard] is still configured.' % module)
+        return False
+    module.unlink()
+    print('Removed', module)
+    return safe
 
 
 def install_module(directory):
@@ -242,11 +394,15 @@ def setup(action, repo=None):
         if (link.exists() or link.is_symlink()) and not (link.is_symlink() and link.resolve() == source):
             raise SystemExit('Keep a copy of %s and resolve this name conflict first.' % link)
 
+    directory = firmware()
     if install:
-        directory = firmware()
         if directory is None:
             raise SystemExit('Cannot select Klipper or Kalico. Set KLIPPY_DIR to the active klippy '
                              'directory containing extras and run install.sh again.')
+    elif directory is None:
+        linked = repo / '.venv/chopper-klippy'
+        if linked.is_symlink() and (linked / 'extras').is_dir():
+            directory = linked.resolve()
     if action == 'check':
         return True
     legacy = config / LEGACY
@@ -291,6 +447,11 @@ def setup(action, repo=None):
     if install:
         (config / 'chopper-autotune/datasets').mkdir(parents=True, exist_ok=True)
         safe = install_module(directory) and safe
+        guard_scan_ok, guard_conflicts = _guard_command_conflicts(config)
+        safe = install_guard(
+            directory, config, repo=repo,
+            enable_cfg=(guard_scan_ok and not guard_conflicts),
+        ) and safe
         # Envelope must load the same firmware's input shaper, including when
         # both Klipper and Kalico are installed.
         shaper = repo / '.venv/chopper-klippy'
@@ -323,6 +484,7 @@ def setup(action, repo=None):
             elif link.is_symlink() and link.resolve() == links[link]:
                 link.unlink()
                 print('Removed', link)
+        safe = remove_guard(directory, config, repo=repo) and safe
         print('Kept datasets and the shared shell module.')
     return safe
 

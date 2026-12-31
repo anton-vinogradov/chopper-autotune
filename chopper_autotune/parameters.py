@@ -31,6 +31,15 @@ def check_launch(args):
     """Reject mistakes before run.sh publishes a log or a new attempt cancels Save.
     Direct calls and stages inside Tune also check the values they actually use.
     """
+    if getattr(args, 'url', None) is not None:
+        from . import groups
+        groups.reject_moonraker_url_secrets(args.url)
+    if getattr(args, 'carriage', None):
+        from .cli import is_motor_explicit
+        if is_motor_explicit(args) or getattr(args, 'motor', None):
+            raise SystemExit(
+                'use either CARRIAGE= (generic_cartesian) or MOTOR= (classic A/B), not both'
+            )
     if args.command == 'tune':
         check_tune(args)
     elif args.command == 'collect':
@@ -50,10 +59,19 @@ def check_launch(args):
         check_bounds(args)
     elif args.command == 'belts' and not args.show:
         check_belts(args)
-    elif args.command == 'demo' and args.axis == 'xy' and args.speed is not None and not args.dry_run:
-        # A dry run can still suggest a specific motor using its last measured speed.
-        raise SystemExit('Add MOTOR=A or B, or leave SPEED out. Each motor has its own resonance speed. '
-                         'Use DRY_RUN=1 to check the settings for both motors.')
+    elif args.command == 'demo' and args.speed is not None and not args.dry_run:
+        if getattr(args, 'carriage', None):
+            carriages = args.carriage.split(',')
+            if len(carriages) > 1:
+                raise SystemExit(
+                    'Choose one carriage (e.g. CARRIAGE=%s), or leave SPEED out. '
+                    'Each carriage has its own resonance speed.'
+                    % carriages[0]
+                )
+        elif args.axis == 'xy':
+            # A dry run can still suggest a specific motor using its last measured speed.
+            raise SystemExit('Add MOTOR=A or B, or leave SPEED out. Each motor has its own resonance speed. '
+                             'Use DRY_RUN=1 to check the settings for both motors.')
     elif args.command == 'verify':
         check_verify(args)
     elif args.command == 'repeatability':
@@ -61,7 +79,7 @@ def check_launch(args):
     elif args.command == 'restore':
         check_restore(args)
     elif args.command == 'save':
-        check_save(args.motor, args.review)
+        check_save(args.motor or getattr(args, 'carriage', None), args.review)
     elif args.command == 'clean':
         check_clean(args)
 
@@ -88,7 +106,16 @@ def check_tune(args):
     if getattr(args, 'allow_autotune', False) and args.save:
         raise SystemExit('drop SAVE=1 or ALLOW_AUTOTUNE=1: results measured under '
                          'klipper_tmc_autotune cannot be saved')
-    if args.speed is not None and args.axis == 'xy':
+    if getattr(args, 'carriage', None):
+        carriages = args.carriage.split(',')
+        if args.speed is not None and len(carriages) > 1:
+            from .cli import command_line
+            raise SystemExit(
+                'choose one carriage when setting SPEED=: each carriage has its own resonance '
+                'speed. For example: %s'
+                % command_line('tune', args, carriage=carriages[0])
+            )
+    elif args.speed is not None and args.axis == 'xy':
         from .cli import command_line
         raise SystemExit('add MOTOR=A or B: each motor has its own resonance speed. For example: %s'
                          % command_line('tune', args, axis='x'))
@@ -176,7 +203,7 @@ def check_belts(args):
 
 
 def check_verify(args):
-    if not args.axis:
+    if not args.axis and not getattr(args, 'carriage', None):
         raise SystemExit('Choose one motor with MOTOR=A or MOTOR=B.')
     if args.speeds is not None and not re.fullmatch(r'[1-9][0-9]{0,3}(,[1-9][0-9]{0,3})*', args.speeds):
         raise SystemExit('Use whole motor speeds in mm/s, for example SPEEDS=25,50')
@@ -193,16 +220,28 @@ def check_restore(args):
     undo_all = getattr(args, 'all', False)
     undo_current = getattr(args, 'current', False)
     token = getattr(args, 'review', None)
+    carriage = getattr(args, 'carriage', None)
     if sum((args.defaults, args.backup, undo_all, undo_current)) != 1:
         raise SystemExit('pick one: DEFAULTS=1 (stock chopper registers), BACKUP=1 (last save), '
                          'CURRENT=1 (latest run_current save) or ALL=1 (preview the series)')
     if token is not None and not (undo_all or undo_current or args.backup):
         raise SystemExit('REVIEW requires ALL=1, CURRENT=1 or BACKUP=1')
-    if undo_all and args.motor:
-        raise SystemExit('leave MOTOR out: ALL=1 covers every motor in the series')
-    if undo_current and args.motor:
-        raise SystemExit('leave MOTOR out: CURRENT=1 restores every motor from the latest '
-                         'run_current save')
+    if undo_all and (args.motor or carriage):
+        flag = 'CARRIAGE' if carriage else 'MOTOR'
+        raise SystemExit('leave %s out: ALL=1 covers every motor in the series' % flag)
+    if undo_current and (args.motor or carriage):
+        flag = 'CARRIAGE' if carriage else 'MOTOR'
+        raise SystemExit('leave %s out: CURRENT=1 restores every motor from the latest '
+                         'run_current save' % flag)
+    if args.backup and carriage:
+        raise SystemExit('leave CARRIAGE out: BACKUP=1 puts back the whole last save. '
+                         'To reset only CARRIAGE=%s to Klipper\'s default registers: '
+                         'CHOPPER_RESTORE DEFAULTS=1 CARRIAGE=%s' % (carriage, carriage))
+    if carriage and args.motor:
+        raise SystemExit(
+            'use either CARRIAGE= (generic_cartesian X/Y) or MOTOR= (classic A/B/E, or E on '
+            'generic_cartesian), not both'
+        )
     if args.backup and args.motor:
         raise SystemExit('leave MOTOR out: BACKUP=1 puts back the whole last save, every motor '
                          'in it. To set only %s to Klipper\'s default registers: CHOPPER_RESTORE '

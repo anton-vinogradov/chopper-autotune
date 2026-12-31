@@ -19,6 +19,7 @@ from . import (
     dataset,
     extruder,
     find_speed,
+    groups,
     peaks,
     resonance_map,
     review,
@@ -291,13 +292,44 @@ def _safe_restore_times(home: Path) -> 'tuple[dict[str, float], bool]':
     if not path.exists():
         return {'A': 0.0, 'B': 0.0, 'E': 0.0}, False
     raw = dataset.load_json(path)
-    times = {key: raw.get(key, raw.get('time', 0.0)) for key in ('A', 'B', 'E')}
-    if (not isinstance(raw, dict)
-            or not (raw.keys() & {'A', 'B', 'E', 'time'})
-            or any(type(v) not in (int, float) or not 0 <= v < float('inf')
+    if not isinstance(raw, dict):
+        return {'A': float('inf'), 'B': float('inf'), 'E': float('inf')}, True
+    default_t = raw.get('time', 0.0)
+    times = {key: raw.get(key, default_t) for key in ('A', 'B', 'E')}
+    generic_prefixes = ('carriage:', 'dual_carriage:', 'extra_carriage:', 'tmc:', 'target:')
+    for key, val in raw.items():
+        if isinstance(key, str) and key.startswith(generic_prefixes):
+            times[key] = val
+    has_known = bool(raw.keys() & {'A', 'B', 'E', 'time'}) or any(
+        isinstance(k, str) and k.startswith(generic_prefixes) for k in raw
+    )
+    if (not has_known
+            or any(type(v) not in (int, float) or isinstance(v, bool) or not 0 <= v < float('inf')
                    for v in times.values())):
         return {'A': float('inf'), 'B': float('inf'), 'E': float('inf')}, True
     return {k: float(v) for k, v in times.items()}, False
+
+
+def _restore_since_for_manifest(manifest: dict, restored: 'dict[str, float]') -> float:
+    if not analyze._is_generic_manifest(manifest):
+        motor = 'A' if manifest.get('axis') == 'x' else 'B'
+        return restored.get(motor, 0.0)
+    from . import groups
+    norm_url = groups.normalize_moonraker_url(manifest.get('moonraker_url'))
+    tag = groups.moonraker_target_tag(norm_url)
+    is_default_url = norm_url == groups.DEFAULT_MOONRAKER_URL
+    stamps = [0.0]
+    gk = manifest.get('group_key')
+    if isinstance(gk, str):
+        stamps.append(restored.get('target:%s|%s' % (tag, gk), 0.0))
+        if is_default_url and gk in restored:
+            stamps.append(restored[gk])
+    for sec in analyze.manifest_tmc_sections(manifest):
+        norm_sec = ' '.join(sec.lower().split())
+        stamps.append(restored.get('target:%s|tmc:%s' % (tag, norm_sec), 0.0))
+        if is_default_url:
+            stamps.append(restored.get('tmc:' + norm_sec, 0.0))
+    return max(stamps)
 
 
 def _safe_mtime(path: Path) -> float:
@@ -343,12 +375,28 @@ def _list_datasets(home: Path) -> 'list[Path]':
     return sorted(found, key=lambda p: (_dataset_mtime(p), dataset.dataset_name_key(p.name)))
 
 
+def _is_standard_or_generic_run_folder(path: Path) -> bool:
+    if dataset.standard_run_parts(path.name) is not None:
+        return True
+    gparts = dataset.generic_run_parts(path.name)
+    if gparts is None:
+        return False
+    man, ok = _read_manifest_safe(path)
+    if not ok or not isinstance(man, dict) or not analyze._is_generic_manifest(man):
+        return False
+    carriage = man.get('carriage')
+    if not isinstance(carriage, str) or not carriage:
+        return False
+    expected_slug = re.sub(r'[^A-Za-z0-9_.-]+', '_', carriage).strip('_') or 'carriage'
+    return gparts[2] == expected_slug
+
+
 def _build_public_dataset_names(all_dirs: 'list[Path]') -> 'dict[Path, tuple[str, bool]]':
     """Keep standard timestamped run folder names and anonymize custom folder names."""
     mapping: 'dict[Path, tuple[str, bool]]' = {}
     custom_idx = 0
     for path in all_dirs:
-        if dataset.standard_run_parts(path.name) is not None:
+        if _is_standard_or_generic_run_folder(path):
             mapping[path] = (path.name, True)
         else:
             custom_idx += 1
@@ -397,11 +445,13 @@ def _combo_text(fields: 'dict | None', driver_name: 'str | None' = None) -> str:
     return '/'.join(vals)
 
 
-def _configured_registers_text(settings: dict, driver_name: str, stepper: str) -> 'tuple[str, bool]':
+def _configured_registers_text(settings: dict, driver_name: str, stepper: str,
+                               *, tmc_section: str = '') -> 'tuple[str, bool]':
     driver = tmc.DRIVERS.get(driver_name)
     if driver is None:
         return '—', False
-    section = settings.get('tmc%s %s' % (driver_name, stepper))
+    sec_key = tmc_section or ('tmc%s %s' % (driver_name, stepper))
+    section = settings.get(sec_key) if sec_key in settings else settings.get(sec_key.lower())
     if not isinstance(section, dict):
         return '—', False
     defaults = driver.default.fields()
@@ -664,9 +714,10 @@ def _svg_verify_deltas(comparisons: 'list[dict]') -> str:
     return ''.join(parts)
 
 
-def _safe_configured(settings: dict, driver_name: str, stepper: str, fields: dict) -> bool:
+def _safe_configured(settings: dict, driver_name: str, stepper: str, fields: dict,
+                     *, tmc_section: str = '') -> bool:
     try:
-        return analyze.configured(settings, driver_name, stepper, fields)
+        return analyze.configured(settings, driver_name, stepper, fields, tmc_section=tmc_section)
     except (ValueError, TypeError, KeyError):
         return False
 
@@ -680,8 +731,12 @@ def _check_motor_conditions(manifest: dict, settings: dict) -> 'tuple[bool, bool
         steppers = dataset.measured_steppers(manifest)
     except (KeyError, TypeError):
         return False, False
+    is_gen = analyze._is_generic_manifest(manifest)
     try:
-        if analyze.rail_mismatch(settings, steppers, driver_name) is not None:
+        if is_gen:
+            if groups.generic_manifest_topology_mismatch(manifest, settings)[0] is not None:
+                return False, False
+        elif analyze.rail_mismatch(settings, steppers, driver_name) is not None:
             return False, False
     except (SystemExit, ValueError, TypeError, KeyError):
         return False, False
@@ -691,11 +746,12 @@ def _check_motor_conditions(manifest: dict, settings: dict) -> 'tuple[bool, bool
         ('slope_control',) if driver_name == '2240' else ()
     )
     complete = isinstance(recorded, dict) and bool(steppers)
-    for stepper in steppers:
+    tmc_secs = analyze.manifest_tmc_sections(manifest)
+    for stepper, tmc_sec in zip(steppers, tmc_secs):
         if collect.driver_of(settings, stepper) != driver_name:
             return False, False
         try:
-            actual = collect.driver_config(settings, stepper)
+            actual = collect.driver_config(settings, stepper, tmc_section=tmc_sec)
         except (SystemExit, ValueError, TypeError, KeyError):
             return False, False
         for req_key in required_keys:
@@ -724,8 +780,10 @@ def _check_motor_conditions(manifest: dict, settings: dict) -> 'tuple[bool, bool
     return True, complete
 
 
-def _valid_active_tune_review(rev_record: dict,
-                              tune_entries: 'dict[str, tuple[Path, dict]]') -> bool:
+def _valid_active_tune_review(
+        rev_record: dict,
+        tune_entries: 'dict[str, tuple[Path, dict]]',
+        generic_tune_entries: 'dict[str, tuple[Path, dict]] | None' = None) -> bool:
     """Confirm review.json cryptographically matches the exact current Tune manifests on disk."""
     if not isinstance(rev_record, dict) or 'kind' in rev_record:
         return False
@@ -734,8 +792,22 @@ def _valid_active_tune_review(rev_record: dict,
     lines = rev_record.get('lines')
     if (not isinstance(token, str) or not token
             or not isinstance(motors, str) or not motors
-            or any(ch not in ('A', 'B') for ch in motors)
             or not isinstance(lines, list)):
+        return False
+    group_keys = rev_record.get('group_keys')
+    if isinstance(group_keys, list) and group_keys:
+        if not generic_tune_entries:
+            return False
+        runs = []
+        for gk in group_keys:
+            pair = generic_tune_entries.get(gk) if isinstance(gk, str) else None
+            if pair is None or not review.compared(pair[1]):
+                return False
+            runs.append(pair[1])
+        if collect.run_motors(runs) != motors:
+            return False
+        return token == review.review_id(lines, runs)
+    if any(ch not in ('A', 'B') for ch in motors):
         return False
     runs = []
     for ch in motors:
@@ -746,6 +818,24 @@ def _valid_active_tune_review(rev_record: dict,
     if collect.run_motors(runs) != motors:
         return False
     return token == review.review_id(lines, runs)
+
+
+def _target_key_and_label(manifest: dict) -> 'tuple[str, str, bool]':
+    if analyze._is_generic_manifest(manifest):
+        carriage = str(manifest.get('carriage') or '?')
+        gk = str(manifest.get('group_key') or ('carriage:' + carriage))
+        return gk, 'carriage ' + carriage, True
+    motor = 'A' if manifest.get('axis') == 'x' else 'B'
+    return motor, motor, False
+
+
+def _in_active_review_for(target_key: str, is_gen: bool, active_tune_review: bool,
+                          rev_record: dict) -> bool:
+    if not active_tune_review or not isinstance(rev_record, dict):
+        return False
+    if is_gen:
+        return target_key in (rev_record.get('group_keys') or ())
+    return target_key in str(rev_record.get('motors') or '')
 
 
 def _inspect_verify_for_run(home: Path, manifest: dict, combo: 'tmc.Chopper | None',
@@ -760,10 +850,15 @@ def _inspect_verify_for_run(home: Path, manifest: dict, combo: 'tmc.Chopper | No
     except Exception:
         return '', '', []
 
+    target_key, disp_target, is_gen = _target_key_and_label(manifest)
+    subject_note = disp_target if is_gen else ('motor ' + motor)
     matched_comparisons: 'list[dict]' = []
     verif_matches = (
         isinstance(verif_record, dict)
-        and verif_record.get('motor') == motor
+        and (
+            verif_record.get('group_key') == target_key
+            if is_gen else verif_record.get('motor') == motor
+        )
         and verif_record.get('run') == run_key
         and verif_record.get('candidate') in (None, combo.fields())
     )
@@ -789,29 +884,34 @@ def _inspect_verify_for_run(home: Path, manifest: dict, combo: 'tmc.Chopper | No
                 return (
                     'unfinished',
                     'Verify %s did not finish at %s mm/s — check verify.log and driver settings '
-                    'before repeating CHOPPER_VERIFY (Save is blocked).' % (motor, speeds_txt),
+                    'before repeating CHOPPER_VERIFY (Save is blocked).' % (disp_target, speeds_txt),
                     matched_comparisons,
                 )
-            warn_line = verify_save._warning(motor, issues)
+            warn_line = verify_save._warning(disp_target, issues)
             if any('change_pct' in point for point in issues if isinstance(point, dict)):
                 return 'higher', warn_line, matched_comparisons
             return 'inconclusive', warn_line, matched_comparisons
 
-    if active_tune_review and motor in str(rev_record.get('motors') or ''):
-        if motor in str(rev_record.get('verify_unfinished') or ''):
+    if _in_active_review_for(target_key, is_gen, active_tune_review, rev_record):
+        raw_unf = rev_record.get('verify_unfinished')
+        is_unf = (
+            (target_key in raw_unf if isinstance(raw_unf, list) else False)
+            if is_gen else (motor in str(raw_unf or ''))
+        )
+        if is_unf:
             return (
                 'unfinished',
-                'CHOPPER_VERIFY did not finish on motor %s — check verify.log before saving.' % motor,
+                'CHOPPER_VERIFY did not finish on %s — check verify.log before saving.' % subject_note,
                 matched_comparisons,
             )
         warnings_map = rev_record.get('verify_warnings')
-        if isinstance(warnings_map, dict) and isinstance(warnings_map.get(motor), str):
-            w_line = warnings_map[motor]
+        if isinstance(warnings_map, dict) and isinstance(warnings_map.get(target_key), str):
+            w_line = warnings_map[target_key]
             kind = 'inconclusive' if 'inconclusive' in w_line.lower() else 'higher'
             return kind, w_line, matched_comparisons
         lower_map = rev_record.get('verify_lower')
-        if isinstance(lower_map, dict) and isinstance(lower_map.get(motor), list):
-            speeds = [s for s in lower_map[motor] if type(s) is int and s > 0]
+        if isinstance(lower_map, dict) and isinstance(lower_map.get(target_key), list):
+            speeds = [s for s in lower_map[target_key] if type(s) is int and s > 0]
             if len(speeds) >= 2:
                 return (
                     'lower',
@@ -824,7 +924,7 @@ def _inspect_verify_for_run(home: Path, manifest: dict, combo: 'tmc.Chopper | No
         if 'incomplete' in verif_issues:
             return (
                 'unfinished',
-                'CHOPPER_VERIFY did not finish on motor %s — check verify.log before saving.' % motor,
+                'CHOPPER_VERIFY did not finish on %s — check verify.log before saving.' % subject_note,
                 matched_comparisons,
             )
         if verif_record.get('outcome') == 'lower' and isinstance(verif_record.get('speeds'), list):
@@ -846,19 +946,22 @@ def _inspect_verify_for_run(home: Path, manifest: dict, combo: 'tmc.Chopper | No
             and (c.get('trend') == 'higher' or verif_record.get('outcome') == 'keep')
         ]
         if higher_pts:
-            return 'higher', verify_save._warning(motor, higher_pts), matched_comparisons
+            return 'higher', verify_save._warning(disp_target, higher_pts), matched_comparisons
         if verif_record.get('outcome') == 'inconclusive':
-            return 'inconclusive', verify_save._warning(motor, []), matched_comparisons
+            return 'inconclusive', verify_save._warning(disp_target, []), matched_comparisons
 
     return '', '', matched_comparisons
 
 
 def _validation_problem_text(public_name: str, is_standard: bool, manifest: dict) -> str:
     shown = public_name if is_standard else '<%s>' % public_name
-    motor = 'A' if manifest.get('axis') == 'x' else 'B'
     if manifest.get('cleanup_complete') is False:
         return ('Run %s is incomplete. Check the log and restore the driver settings before '
                 'homing or repeating the run.' % shown)
+    if analyze._is_generic_manifest(manifest) and manifest.get('carriage'):
+        return ('Validation incomplete for run %s. Check the measurements and preview a fresh run '
+                'with CHOPPER_TUNE CARRIAGE=%s DRY_RUN=1.' % (shown, manifest['carriage']))
+    motor = 'A' if manifest.get('axis') == 'x' else 'B'
     return ('Validation incomplete for run %s. Check the measurements and preview a fresh run '
             'with CHOPPER_TUNE MOTOR=%s DRY_RUN=1.' % (shown, motor))
 
@@ -918,6 +1021,8 @@ def _classify_tune_run(home: Path, run_path: Path, manifest: dict,
                        name_map: 'dict[Path, tuple[str, bool]]') -> 'tuple[str, str, tmc.Chopper | None, str, str, list[dict]]':
     axis = manifest.get('axis')
     motor = 'A' if axis == 'x' else 'B'
+    target_key, disp_target, is_gen = _target_key_and_label(manifest)
+    subject_note = disp_target if is_gen else ('motor ' + motor)
     combo, problem = _resolve_tune_choice(run_path, manifest, name_map)
     if combo is None:
         return STATUS_STALE, problem or 'Run is incomplete; repeat CHOPPER_TUNE.', None, '', '', []
@@ -935,6 +1040,7 @@ def _classify_tune_run(home: Path, run_path: Path, manifest: dict,
     driver_name = manifest['driver']
     driver = tmc.DRIVERS[driver_name]
     steppers = dataset.measured_steppers(manifest)
+    tmc_secs = analyze.manifest_tmc_sections(manifest)
     ds = dataset.Dataset(run_path)
     comparison = manifest.get('tune_comparison')
     uncompared = (
@@ -942,7 +1048,7 @@ def _classify_tune_run(home: Path, run_path: Path, manifest: dict,
         or (manifest.get('search') == 'grid' and manifest.get('validate') == 0
             and not manifest.get('winner'))
     )
-    in_active_review = active_tune_review and motor in str(rev_record.get('motors') or '')
+    in_active_review = _in_active_review_for(target_key, is_gen, active_tune_review, rev_record)
 
     if settings is None:
         offline_tail = (
@@ -999,8 +1105,14 @@ def _classify_tune_run(home: Path, run_path: Path, manifest: dict,
     try:
         tpfd_problem = (driver.has_tpfd
                         and analyze.fixed_tpfd_refusal(manifest, combo.fields(), settings, ds=ds))
-        refusal = analyze.save_refusal(settings, driver_name, *steppers,
-                                       fields=combo.fields(), autotune=manifest.get('autotune'))
+        refusal = analyze.save_refusal(
+            settings,
+            driver_name,
+            *steppers,
+            fields=combo.fields(),
+            autotune=manifest.get('autotune'),
+            manifest=manifest if is_gen else None,
+        )
     except (SystemExit, ValueError, TypeError, KeyError):
         return STATUS_STALE, 'Current config cannot be validated for this run.', combo, verify_kind, verify_note, verif_comps
     if tpfd_problem:
@@ -1017,14 +1129,14 @@ def _classify_tune_run(home: Path, run_path: Path, manifest: dict,
     rev_lines = rev_record.get('lines') if isinstance(rev_record, dict) else None
     if isinstance(rev_lines, list) and any(
             isinstance(line, str) and 'Check config edits pending restart' in line
-            and motor in line.rsplit('for ', 1)[-1]
+            and (str(manifest.get('carriage') or '') if is_gen else motor) in line.rsplit('for ', 1)[-1]
             for line in rev_lines):
         return (STATUS_STALE,
                 'Config files on disk differ from loaded Klipper settings; restart Klipper first.',
                 combo, verify_kind, verify_note, verif_comps)
 
-    all_configured = all(_safe_configured(settings, driver_name, s, combo.fields())
-                         for s in steppers)
+    all_configured = all(_safe_configured(settings, driver_name, s, combo.fields(), tmc_section=sec)
+                         for s, sec in zip(steppers, tmc_secs))
     if not cond_complete:
         if all_configured:
             return (STATUS_MEASURED,
@@ -1045,35 +1157,55 @@ def _classify_tune_run(home: Path, run_path: Path, manifest: dict,
                 combo, verify_kind, verify_note, verif_comps)
 
     if isinstance(comparison, dict) and isinstance(comparison.get('current'), dict):
-        orig_matches = all(_safe_configured(settings, driver_name, s, comparison['current'])
-                           for s in steppers)
+        orig_matches = all(_safe_configured(settings, driver_name, s, comparison['current'],
+                                            tmc_section=sec)
+                           for s, sec in zip(steppers, tmc_secs))
         if not orig_matches:
             return (STATUS_STALE,
                     'Configured driver_* registers changed after this Tune without matching its winner.',
                     combo, verify_kind, verify_note, verif_comps)
 
+    carriage_name = str(manifest.get('carriage') or '<name>')
     if verify_kind == 'unfinished':
         return STATUS_PENDING, verify_note, combo, verify_kind, verify_note, verif_comps
     if verify_kind == 'higher':
         if in_active_review:
+            where = (
+                'in the Klipper console (CHOPPER_SAVE CARRIAGE=%s ...).' % carriage_name
+                if is_gen else 'in Results or the Klipper console.'
+            )
             return (STATUS_PENDING,
-                    '%s Saving motor %s is blocked without an explicit override confirmation '
-                    'in Results or the Klipper console.'
-                    % (verify_note, motor),
+                    '%s Saving %s is blocked without an explicit override confirmation %s'
+                    % (verify_note, subject_note, where),
                     combo, verify_kind, verify_note, verif_comps)
         return (STATUS_PENDING,
-                '%s Saving motor %s is blocked (keep your settings or repeat CHOPPER_TUNE).'
-                % (verify_note, motor),
+                '%s Saving %s is blocked (keep your settings or repeat CHOPPER_TUNE).'
+                % (verify_note, subject_note),
                 combo, verify_kind, verify_note, verif_comps)
     if verify_kind == 'inconclusive':
+        prev_hint = (
+            'preview with CHOPPER_SAVE CARRIAGE=%s DRY_RUN=1.' % carriage_name
+            if is_gen else 'preview in Results or with CHOPPER_SAVE DRY_RUN=1.'
+        )
         return (STATUS_PENDING,
-                '%s (Saving motor %s warns before writing; preview in Results or with '
-                'CHOPPER_SAVE DRY_RUN=1.)' % (verify_note, motor),
+                '%s (Saving %s warns before writing; %s)' % (verify_note, subject_note, prev_hint),
                 combo, verify_kind, verify_note, verif_comps)
     if in_active_review:
+        if is_gen:
+            return (STATUS_PENDING,
+                    'Candidate ready for review — confirm manually in the Klipper console with '
+                    'the CHOPPER_SAVE CARRIAGE=%s REVIEW=… command from tune.log or collect.log.'
+                    % carriage_name,
+                    combo, verify_kind, verify_note, verif_comps)
         return (STATUS_PENDING,
                 'Candidate ready for review — confirm in Results or use the full REVIEW '
                 'command from tune.log or the Klipper console.',
+                combo, verify_kind, verify_note, verif_comps)
+    if is_gen:
+        return (STATUS_PENDING,
+                'Unsaved candidate (active review was cleared; preview with CHOPPER_SAVE '
+                'CARRIAGE=%s DRY_RUN=1 or check tune.log / collect.log before saving).'
+                % carriage_name,
                 combo, verify_kind, verify_note, verif_comps)
     return (STATUS_PENDING,
             'Unsaved candidate (active review was cleared; preview with CHOPPER_SAVE DRY_RUN=1 '
@@ -1135,14 +1267,77 @@ def _render_config_section(settings: 'dict | None', settings_source: str,
                      % _esc(max_acc, home))
     parts.append('</div>')
 
-    groups = (
-        ('A', 'x', analyze._settings_rail_steppers(settings, 'x')),
-        ('B', 'y', analyze._settings_rail_steppers(settings, 'y')),
-        ('E', 'extruder', ['extruder']),
-    )
     rows_html = []
     any_partial = False
-    for motor_label, axis_key, steppers in groups:
+    if groups.is_generic_cartesian(settings):
+        layout = groups.inspect_kinematics(settings)
+        for grp in layout.xy_groups:
+            axis_txt = '/'.join(a.upper() for a in grp.axes) or '?'
+            grp_title = '%s · %s' % (axis_txt, grp.group_key)
+            if not grp.drivers:
+                rows_html.append(
+                    '<tr><td><strong>%s</strong></td><td>—</td><td><code>—</code></td>'
+                    '<td><code>no stepper</code></td><td>—</td><td>—</td><td>—</td></tr>'
+                    % _esc(grp_title, home)
+                )
+                continue
+            for idx, drv_bind in enumerate(grp.drivers):
+                stepper = drv_bind.stepper_section
+                drv = drv_bind.driver_model if drv_bind.supported_driver else None
+                goal = drv_bind.autotune_goal
+                tmc_sec = drv_bind.tmc_section or ''
+                sec = (settings.get(tmc_sec) if tmc_sec in settings
+                       else settings.get(tmc_sec.lower(), {})) if drv else {}
+                default_regs = ('/'.join(str(v) for v in tmc.DRIVERS[drv].default.fields().values())
+                                if drv else '—')
+                if goal is not None:
+                    cfg_regs = 'autotune_tmc (%s)' % goal
+                elif drv:
+                    cfg_regs, partial = _configured_registers_text(
+                        settings, drv, stepper, tmc_section=tmc_sec
+                    )
+                    if partial:
+                        any_partial = True
+                        cfg_regs += '*'
+                else:
+                    cfg_regs = 'no TMC section'
+                cur = sec.get('run_current') if isinstance(sec, dict) else None
+                cur_text = ('%s A' % cur) if cur is not None else '—'
+                st_sec = settings.get(drv_bind.stepper_key)
+                msteps = st_sec.get('microsteps') if isinstance(st_sec, dict) else None
+                extra = []
+                if msteps is not None:
+                    extra.append('%s microsteps' % msteps)
+                if drv == '2240' and isinstance(sec, dict):
+                    sc = sec.get('driver_slope_control', tmc.KLIPPER_DEFAULT_SLOPE_CONTROL)
+                    extra.append('SC=%s' % sc)
+                vib = (
+                    _noise_change_text(grp.group_key, cfg_regs.rstrip('*'), state_data, goal is not None)
+                    if idx == 0 else '—'
+                )
+                name_cell = (
+                    '%s (%s)' % (grp_title, stepper)
+                    if idx == 0 else '↳ %s' % stepper
+                )
+                rows_html.append(
+                    '<tr><td><strong>%s</strong></td><td>%s</td><td><code>%s</code></td>'
+                    '<td><code>%s</code></td><td>%s</td><td>%s</td><td>%s</td></tr>'
+                    % (_esc(name_cell, home),
+                       _esc(('TMC' + drv) if drv else '—', home),
+                       _esc(default_regs, home),
+                       _esc(cfg_regs, home),
+                       _esc(cur_text, home),
+                       _esc(', '.join(extra) or '—', home),
+                       _esc(vib, home))
+                )
+        motor_groups = (('E', 'extruder', ['extruder']),)
+    else:
+        motor_groups = (
+            ('A', 'x', analyze._settings_rail_steppers(settings, 'x')),
+            ('B', 'y', analyze._settings_rail_steppers(settings, 'y')),
+            ('E', 'extruder', ['extruder']),
+        )
+    for motor_label, axis_key, steppers in motor_groups:
         for idx, stepper in enumerate(steppers):
             drv = collect.driver_of(settings, stepper)
             goal = collect.autotune_goal(settings, stepper)
@@ -1191,6 +1386,155 @@ def _render_config_section(settings: 'dict | None', settings_source: str,
         )
         if any_partial:
             parts.append('<p class="muted">* Omitted driver_* lines use Klipper defaults for that chip.</p>')
+    parts.append('</section>')
+    return ''.join(parts)
+
+
+def _render_generic_carriage_section(
+        group_key: str,
+        tune_entry: 'tuple[Path, dict] | None',
+        scan_entry: 'tuple[Path, dict] | None',
+        settings: 'dict | None',
+        settings_source: str,
+        since: float,
+        restore_corrupt: bool,
+        active_tune_review: bool,
+        rev_record: dict,
+        verif_record: dict,
+        home: Path,
+        name_map: 'dict[Path, tuple[str, bool]]') -> str:
+    if tune_entry is None and scan_entry is None:
+        return ''
+    ref_man = tune_entry[1] if tune_entry is not None else scan_entry[1]
+    carriage = str(ref_man.get('carriage') or group_key.partition(':')[2] or group_key)
+    steppers = dataset.measured_steppers(ref_man) if isinstance(ref_man, dict) else []
+    stepper_label = ', '.join(steppers) if steppers else group_key
+    slug = re.sub(r'[^a-z0-9_-]+', '-', group_key.lower()).strip('-') or 'carriage'
+
+    verify_kind, verify_note, verif_comps = '', '', []
+    if tune_entry is not None:
+        tune_path, manifest = tune_entry
+        status, reason, combo, verify_kind, verify_note, verif_comps = _classify_tune_run(
+            home, tune_path, manifest, settings, settings_source, since,
+            restore_corrupt, active_tune_review, rev_record, verif_record, name_map
+        )
+    else:
+        tune_path, manifest, combo = None, None, None
+        scan_path, _ = scan_entry
+        if restore_corrupt or _dataset_mtime(scan_path) < since:
+            status = STATUS_STALE
+            reason = 'Speed scan predates the latest CHOPPER_RESTORE rollback.'
+        else:
+            status = STATUS_MEASURED
+            reason = 'Resonance speed scan recorded; CHOPPER_TUNE register search has not run yet.'
+
+    parts = [
+        '<section data-block="tune-%s">' % escape(slug, quote=True),
+        '<div class="sec-head"><h2>Carriage Chopper Tuning — %s (%s · %s)</h2>%s</div>'
+        % (_esc(carriage, home), _esc(group_key, home), _esc(stepper_label, home), _badge(status)),
+        '<p class="muted">%s</p>' % _esc(reason, home),
+    ]
+    if tune_path is not None and manifest is not None:
+        driver_name = str(manifest.get('driver') or '')
+        driver = tmc.DRIVERS.get(driver_name)
+        speeds = manifest.get('speeds') or []
+        speed_text = (', '.join(str(s) for s in speeds) + ' mm/s') if speeds else '—'
+        comparison = (manifest.get('tune_comparison')
+                      if isinstance(manifest.get('tune_comparison'), dict) else {})
+        orig_fields = (comparison.get('current') if isinstance(comparison.get('current'), dict)
+                       else manifest.get('baseline_registers'))
+        stock_fields = driver.default.fields() if driver else None
+        cand_text = ('/'.join(str(v) for v in combo.fields().values()) if combo
+                     else _combo_text(manifest.get('winner'), driver_name))
+        amps = [row.get('run_current') for row in (manifest.get('motor_settings') or {}).values()
+                if isinstance(row, dict) and row.get('run_current') is not None]
+        amps_text = (' / '.join('%g' % float(a) for a in amps) + ' A') if amps else 'not recorded'
+
+        parts.append('<div class="kv-grid">')
+        parts.append('<div class="kv"><span>Selected registers</span><strong><code>%s</code></strong></div>'
+                     % escape(cand_text, quote=True))
+        parts.append('<div class="kv"><span>Prior / Default</span><strong><code>%s</code> / <code>%s</code></strong></div>'
+                     % (escape(_combo_text(orig_fields, driver_name), quote=True),
+                        escape(_combo_text(stock_fields, driver_name), quote=True)))
+        parts.append('<div class="kv"><span>Tuning speed &amp; current</span><strong>%s · %s</strong></div>'
+                     % (escape(speed_text, quote=True), escape(amps_text, quote=True)))
+        if combo is not None and driver is not None:
+            f_khz = tmc.chopper_freq_hz(combo, driver) / 1000.0
+            h_eff = tmc.effective_hysteresis(combo)
+            parts.append('<div class="kv"><span>Est. f_chop / hysteresis</span><strong>%.1f kHz · h_eff %d</strong></div>'
+                         % (f_khz, h_eff))
+        parts.append('</div>')
+
+        selected_vals = comparison.get('selected') if isinstance(comparison.get('selected'), list) else []
+        yours_vals = comparison.get('yours') if isinstance(comparison.get('yours'), list) else []
+        default_vals = comparison.get('defaults') if isinstance(comparison.get('defaults'), list) else []
+        bars = []
+        if default_vals and all(type(v) in (int, float) for v in default_vals):
+            mean_def = sum(default_vals) / len(default_vals)
+            bars.append(('Klipper defaults', mean_def, '%.0f mean' % mean_def, '#7d93a6'))
+        if yours_vals and all(type(v) in (int, float) for v in yours_vals):
+            mean_yours = sum(yours_vals) / len(yours_vals)
+            bars.append(('Your prior regs', mean_yours, '%.0f mean' % mean_yours, '#3b73a2'))
+        if selected_vals and all(type(v) in (int, float) for v in selected_vals):
+            mean_sel = sum(selected_vals) / len(selected_vals)
+            vs_yours = review.vibration(selected_vals, yours_vals) if yours_vals else ''
+            lbl_txt = '%.0f mean' % mean_sel + (' (%s vs yours)' % vs_yours if vs_yours else '')
+            bars.append(('Selected ' + cand_text, mean_sel, lbl_txt, '#087d77'))
+        if len(bars) >= 2:
+            dir_note = ''
+            dirs = comparison.get('directions')
+            if isinstance(dirs, list) and len(dirs) == 2 and all(type(d) in (int, float) for d in dirs):
+                dir_note = ' Mean vs yours: forward %+.1f%%, reverse %+.1f%%.' % (dirs[0], dirs[1])
+            parts.append(_svg_horizontal_bars(
+                bars,
+                caption='Paired 4-round final comparison at %s (lower vibration).%s' % (speed_text, dir_note),
+            ))
+
+        if status != STATUS_STALE and verify_kind in ('unfinished', 'higher', 'inconclusive', 'lower'):
+            if verify_kind == 'lower':
+                parts.append('<div class="note-box"><strong>Verify passed:</strong> %s</div>'
+                             % _esc(verify_note, home))
+            elif verify_kind == 'inconclusive':
+                parts.append('<div class="note-box note-warn"><strong>Verify inconclusive:</strong> %s</div>'
+                             % _esc(verify_note, home))
+            elif verify_kind == 'unfinished':
+                parts.append('<div class="note-box note-warn"><strong>Verify incomplete:</strong> %s</div>'
+                             % _esc(verify_note, home))
+            else:
+                parts.append('<div class="note-box note-warn"><strong>Verify warning:</strong> %s</div>'
+                             % _esc(verify_note, home))
+
+        if status != STATUS_STALE and verif_comps:
+            parts.append(_svg_verify_deltas(verif_comps))
+
+        parts.append('<p class="muted">Tuning dataset: <code>%s</code></p>'
+                     % escape(_report_ref(tune_path, name_map), quote=True))
+
+    if scan_entry is not None:
+        scan_path, _ = scan_entry
+        try:
+            curve = find_speed.build_curve(dataset.Dataset(scan_path))
+        except (SystemExit, OSError, ValueError, KeyError, TypeError):
+            curve = []
+        if len(curve) >= 2:
+            smoothed = peaks.smooth([m for _, m in curve])
+            peak_idx = peaks.find_peaks(smoothed)
+            peak_speeds = [curve[i][0] for i in peak_idx]
+            primary = None
+            if manifest and isinstance(manifest.get('speeds'), list) and len(manifest['speeds']) == 1:
+                primary = manifest['speeds'][0]
+            elif peak_idx:
+                primary = peaks.recommend(curve, peak_idx)
+            parts.append(_svg_speed_curve(
+                curve,
+                peak_speeds=peak_speeds,
+                primary_speed=primary,
+                caption='Speed scan on Klipper defaults (%s). Red dots mark peaks; dark ring marks tuning speed.'
+                % ('peaks: ' + ', '.join('%d mm/s' % s for s in peak_speeds) if peak_speeds else 'no interior peak'),
+            ))
+        parts.append('<p class="muted">Speed scan report: <code>%s</code></p>'
+                     % escape(_report_ref(scan_path, name_map), quote=True))
+
     parts.append('</section>')
     return ''.join(parts)
 
@@ -2003,18 +2347,28 @@ def _dataset_row_status(home: Path, run_path: Path, manifest: 'dict | None', ok_
                         latest_tune_by_axis: dict, settings: 'dict | None',
                         settings_source: str, restored: dict, restore_corrupt: bool,
                         active_tune_review: bool, rev_record: dict, verif_record: dict,
-                        name_map: 'dict[Path, tuple[str, bool]]') -> 'tuple[str, str]':
+                        name_map: 'dict[Path, tuple[str, bool]]',
+                        *, latest_generic_tune_by_group: 'dict | None' = None) -> 'tuple[str, str]':
     if not ok_manifest or not isinstance(manifest, dict):
         return STATUS_STALE, 'Unreadable manifest'
     mode = manifest.get('mode')
     axis = manifest.get('axis')
+    is_gen = analyze._is_generic_manifest(manifest)
     motor = 'A' if axis == 'x' else 'B' if axis == 'y' else '—'
-    since = restored.get(motor, 0.0) if motor in ('A', 'B') else 0.0
+    since = (
+        _restore_since_for_manifest(manifest, restored)
+        if (is_gen or motor in ('A', 'B')) else 0.0
+    )
     mtime = _dataset_mtime(run_path)
     if manifest.get('cleanup_complete') is False:
         return STATUS_STALE, mode or 'incomplete'
     if mode not in dataset.NON_TUNING_MODES:
-        if axis in ('x', 'y') and latest_tune_by_axis.get(axis) == run_path:
+        gk = manifest.get('group_key') if is_gen else None
+        is_latest = (
+            (isinstance(gk, str) and (latest_generic_tune_by_group or {}).get(gk) == run_path)
+            if is_gen else (axis in ('x', 'y') and latest_tune_by_axis.get(axis) == run_path)
+        )
+        if is_latest:
             st, *_ = _classify_tune_run(
                 home, run_path, manifest, settings, settings_source, since,
                 restore_corrupt, active_tune_review, rev_record, verif_record, name_map)
@@ -2027,7 +2381,7 @@ def _dataset_row_status(home: Path, run_path: Path, manifest: 'dict | None', ok_
         'resonance-map': 'Resonance Map',
         'demo': 'Demo',
     }.get(str(mode), str(mode or 'Run'))
-    if restore_corrupt or (motor in ('A', 'B') and mtime < since):
+    if restore_corrupt or ((is_gen or motor in ('A', 'B')) and mtime < since):
         return STATUS_STALE, label
     return STATUS_MEASURED, label
 
@@ -2039,7 +2393,8 @@ def _render_datasets_section(all_dirs: 'list[Path]',
                              restored: dict, restore_corrupt: bool,
                              active_tune_review: bool, rev_record: dict,
                              verif_record: dict, home: Path,
-                             name_map: 'dict[Path, tuple[str, bool]]') -> str:
+                             name_map: 'dict[Path, tuple[str, bool]]',
+                             *, latest_generic_tune_by_group: 'dict | None' = None) -> str:
     if not all_dirs:
         return ''
     recent = list(reversed(all_dirs[-MAX_RECENT_DATASETS:]))
@@ -2049,11 +2404,15 @@ def _render_datasets_section(all_dirs: 'list[Path]',
         man, ok = manifests_cache.get(path) or _read_manifest_safe(path)
         st, mode_label = _dataset_row_status(
             home, path, man, ok, latest_tune_by_axis, settings, settings_source,
-            restored, restore_corrupt, active_tune_review, rev_record, verif_record, name_map)
+            restored, restore_corrupt, active_tune_review, rev_record, verif_record, name_map,
+            latest_generic_tune_by_group=latest_generic_tune_by_group)
         if idx == 0 and st == STATUS_STALE:
             newest_status = STATUS_STALE
         axis = man.get('axis') if isinstance(man, dict) else None
-        motor = 'A' if axis == 'x' else 'B' if axis == 'y' else '—'
+        if isinstance(man, dict) and analyze._is_generic_manifest(man) and man.get('carriage'):
+            motor = 'carriage %s' % man['carriage']
+        else:
+            motor = 'A' if axis == 'x' else 'B' if axis == 'y' else '—'
         speeds = man.get('speeds') if isinstance(man, dict) else None
         if isinstance(speeds, list) and speeds:
             if len(speeds) <= 3:
@@ -2110,12 +2469,25 @@ def render_summary(settings: 'dict | None' = None, *,
     tune_entries: 'dict[str, tuple[Path, dict]]' = {}
     scan_entries: 'dict[str, tuple[Path, dict]]' = {}
     map_entries: 'dict[str, tuple[Path, dict]]' = {}
+    generic_tune_entries: 'dict[str, tuple[Path, dict]]' = {}
+    generic_scan_entries: 'dict[str, tuple[Path, dict]]' = {}
+    generic_group_order: 'list[str]' = []
+    is_gen_cfg = isinstance(settings, dict) and groups.is_generic_cartesian(settings)
+    if is_gen_cfg:
+        for grp in groups.inspect_kinematics(settings).xy_groups:
+            if grp.group_key not in generic_group_order:
+                generic_group_order.append(grp.group_key)
 
     # Walk newest-first and stop reading old manifests once recent + per-axis latest runs are found.
     for idx, path in enumerate(reversed(all_dirs)):
         need_recent = idx < MAX_RECENT_DATASETS
-        need_axes = any(ax not in tune_entries or ax not in scan_entries or ax not in map_entries
-                        for ax in ('x', 'y'))
+        need_axes = (
+            any(gk not in generic_tune_entries or gk not in generic_scan_entries
+                for gk in generic_group_order)
+            if is_gen_cfg else
+            any(ax not in tune_entries or ax not in scan_entries or ax not in map_entries
+                for ax in ('x', 'y'))
+        )
         if not need_recent and not need_axes:
             break
         man, ok = _read_manifest_safe(path)
@@ -2125,6 +2497,25 @@ def render_summary(settings: 'dict | None' = None, *,
         axis = man.get('axis')
         mode = man.get('mode')
         if axis not in ('x', 'y'):
+            continue
+        if analyze._is_generic_manifest(man):
+            gk = str(man.get('group_key') or ('carriage:' + str(man.get('carriage') or '?')))
+            if gk not in generic_group_order:
+                generic_group_order.append(gk)
+            if mode == 'find-speed':
+                generic_scan_entries.setdefault(gk, (path, man))
+            elif mode not in dataset.NON_TUNING_MODES and 'search' in man:
+                if gk in generic_tune_entries:
+                    continue
+                has_data = bool(man.get('winner')) or dataset.validation_incomplete(man)
+                if not has_data:
+                    try:
+                        has_data = any(r.get('kind') == 'move' and r.get('status') == 'ok'
+                                       for r in dataset.Dataset(path).records())
+                    except OSError:
+                        has_data = False
+                if has_data:
+                    generic_tune_entries[gk] = (path, man)
             continue
         if mode == 'find-speed':
             scan_entries.setdefault(axis, (path, man))
@@ -2143,7 +2534,7 @@ def render_summary(settings: 'dict | None' = None, *,
             if has_data:
                 tune_entries[axis] = (path, man)
 
-    # Prefer the exact speed scan linked by each motor's latest Tune run when present.
+    # Prefer the exact speed scan linked by each motor's or carriage's latest Tune run when present.
     for axis, (_, t_man) in tune_entries.items():
         ver = t_man.get('verification')
         scan_name = ver.get('scan') if isinstance(ver, dict) else None
@@ -2153,9 +2544,21 @@ def render_summary(settings: 'dict | None' = None, *,
             manifests_cache[linked_path] = (l_man, l_ok)
             if l_ok and isinstance(l_man, dict) and l_man.get('mode') == 'find-speed':
                 scan_entries[axis] = (linked_path, l_man)
+    for gk, (_, t_man) in generic_tune_entries.items():
+        ver = t_man.get('verification')
+        scan_name = ver.get('scan') if isinstance(ver, dict) else None
+        if isinstance(scan_name, str) and scan_name in by_name:
+            linked_path = by_name[scan_name]
+            l_man, l_ok = manifests_cache.get(linked_path) or _read_manifest_safe(linked_path)
+            manifests_cache[linked_path] = (l_man, l_ok)
+            if l_ok and isinstance(l_man, dict) and l_man.get('mode') == 'find-speed':
+                generic_scan_entries[gk] = (linked_path, l_man)
 
-    active_tune_review = _valid_active_tune_review(rev_record, tune_entries)
+    active_tune_review = _valid_active_tune_review(
+        rev_record, tune_entries, generic_tune_entries
+    )
     latest_tune_by_axis = {ax: pair[0] for ax, pair in tune_entries.items()}
+    latest_generic_tune_by_group = {gk: pair[0] for gk, pair in generic_tune_entries.items()}
 
     effective_source = (settings_source if isinstance(settings, dict) and settings
                         else ('no_restart' if settings_source == 'no_restart' else 'offline'))
@@ -2165,8 +2568,31 @@ def render_summary(settings: 'dict | None' = None, *,
         'no_restart': 'No Klipper restart sent (live settings not re-queried)',
     }.get(effective_source, 'Offline (printer.cfg not queried)')
 
+    generic_blocks = [
+        _render_generic_carriage_section(
+            gk,
+            generic_tune_entries.get(gk),
+            generic_scan_entries.get(gk),
+            settings,
+            effective_source,
+            _restore_since_for_manifest(
+                (generic_tune_entries.get(gk) or generic_scan_entries.get(gk))[1],
+                restored,
+            ),
+            restore_corrupt,
+            active_tune_review,
+            rev_record,
+            verif_record,
+            home,
+            name_map,
+        )
+        for gk in generic_group_order
+        if gk in generic_tune_entries or gk in generic_scan_entries
+    ]
+
     blocks = [
         _render_config_section(settings, effective_source, state_data, home),
+        *generic_blocks,
         _render_gantry_motor_section('x', tune_entries.get('x'), scan_entries.get('x'),
                                      settings, effective_source, restored['A'], restore_corrupt,
                                      active_tune_review, rev_record, verif_record,
@@ -2187,7 +2613,8 @@ def render_summary(settings: 'dict | None' = None, *,
         _render_datasets_section(all_dirs, manifests_cache, latest_tune_by_axis,
                                  settings, effective_source, restored, restore_corrupt,
                                  active_tune_review, rev_record, verif_record,
-                                 home, name_map),
+                                 home, name_map,
+                                 latest_generic_tune_by_group=latest_generic_tune_by_group),
     ]
     rendered_blocks = [b for b in blocks if b]
     if len(rendered_blocks) == 1:

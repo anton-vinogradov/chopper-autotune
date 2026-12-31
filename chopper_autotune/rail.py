@@ -8,47 +8,34 @@ from __future__ import annotations
 
 import math
 import sys
+from uuid import uuid4
+
+import numpy as np
 
 from . import review, tmc
+from .groups import KINEMATICS, RUNNING_OPTIONS, STEP_OPTIONS, step_option
 from .collect import (DriverTooHot, ForceMove, GantryUnhomed, Hardware, PrinterBusy,
-                      RegistersStuck, RunStopped, Screen, ThermalGuard, _SigtermHold,
-                      _is_stop, _log_restore, _motors_free_to_touch, autotune_goal,
-                      check_force_move_xy, confirm_home_registers, driver_of, exit_spreadcycle,
-                      expected_trial_chopper, finalize_thermal_stop, gear_factor, home_xy,
-                      live_chopper, live_stealth, motion_started, motor_label, rail_steppers,
-                      rail_twins, refuse_after_shutdown, refuse_blind_z_hop,
-                      refuse_if_printing, release_gantry, release_gantry_if_idle,
-                      restore_chopper, restore_drivers, run_restore, set_rail_fields,
-                      travel_for, untouched_autotune, xy_driver_sections)
+                      RegistersStuck, RunStopped, Screen, ShortStreamError, ThermalGuard,
+                      _SigtermHold, _drive_tmc_section, _drive_tmc_stepper, _is_stop, _log_restore,
+                      _motors_free_to_touch, autotune_goal, capture_stream, check_force_move_xy,
+                      confirm_home_registers, driver_of, exit_spreadcycle, expected_trial_chopper,
+                      finalize_thermal_stop, gear_factor, home_xy, live_chopper, live_stealth,
+                      motion_started, motor_label, rail_steppers, rail_twins,
+                      refuse_after_shutdown, refuse_blind_z_hop, refuse_if_printing,
+                      release_gantry, release_gantry_if_idle, restore_chopper, restore_drivers,
+                      run_restore, set_rail_fields, travel_for, untouched_autotune,
+                      validate_generic_stream_window, xy_driver_sections)
+from .parameters import MIN_STEADY_SAMPLES
 from .current import (accel_along, axis_limits, belt_cap, config_limits, free_strokes, live_limits,
                       motion_restores, shaper_freqs, stress_vector, untouched_limits_taken,
                       velocity_caps, velocity_needs)
 from .klippy import Klippy, KlippyDisconnected, KlippyError
 
-KINEMATICS = ('cartesian', 'limited_cartesian', 'corexy', 'limited_corexy')
 EDGE_MM = 25.0              # kept between a move and each bed edge, or EDGE_SHARE of the axis
 EDGE_SHARE = 0.1
 MIN_Z_MM = 5.0
 APPROACH_FEED = 6000
 FAILED_IN_A_ROW = 4         # attempts: then the run stops instead of re-homing before each next
-STEP_OPTIONS = ('rotation_distance', 'gear_ratio', 'full_steps_per_rotation', 'microsteps')
-# what runs a driver otherwise than its twin under the same chopper registers: named
-# before the run, not refused (the current, the mode switch, CoolStep, the high-velocity
-# switch, interpolation)
-RUNNING_OPTIONS = ('run_current', 'hold_current', 'stealthchop_threshold', 'coolstep_threshold',
-                   'driver_semin', 'driver_semax', 'driver_seup', 'driver_sedn', 'driver_seimin',
-                   'driver_sfilt', 'high_velocity_threshold', 'driver_vhighfs', 'driver_vhighchm',
-                   'interpolate')
-
-
-def step_option(settings: dict, stepper: str, option: str):
-    """How the stepper's section sets this part of its step distance, as one number."""
-    section = settings.get(stepper) or {}
-    if option == 'gear_ratio':
-        return gear_factor(section.get('gear_ratio'))
-    default = 200 if option == 'full_steps_per_rotation' else None
-    value = section.get(option, default)
-    return None if value is None else float(value)
 
 
 def refuse_unsupported(settings: dict, axis: str):
@@ -167,7 +154,9 @@ def resync_first(settings: dict, axes: 'list[str]', axis: str) -> str:
 
 
 def motion_for(kl: Klippy, hw: Hardware, args):
-    """How the run moves the motor: a rail when it has twins (rail_of), else FORCE_MOVE."""
+    """How the run moves the motor: guarded generic_cartesian carriage, classic rail, or FORCE_MOVE."""
+    if getattr(hw, 'carriage', ''):
+        return GenericCarriageMove(kl, hw, args)
     return RailMove(kl, hw, args) if hw.twins else ForceMove(kl, hw)
 
 
@@ -222,6 +211,10 @@ class RailMove:
         self._in_flight_xy = None
         self._reply_lost = False
         self._lost_reason = ''
+        self.preserve_review = bool(getattr(args, 'preserve_review', False))
+
+    def _maybe_invalidate_review(self) -> str:
+        return '' if getattr(self, 'preserve_review', False) else review.try_invalidate()
 
     @property
     def drives(self) -> 'list[Hardware]':
@@ -349,8 +342,14 @@ class RailMove:
             if differ:
                 print('WARNING: the drivers of motor %s differ in %s: one register set may run them '
                       'unlike' % (rail.motor, '; '.join(differ)))
-            homing = {drive.stepper: settings['tmc%s %s' % (drive.driver.name, drive.stepper)]
-                      .get('home_current') for drive in rail.rail}
+            homing = {
+                drive.stepper: (
+                    self.settings.get(_drive_tmc_section(drive))
+                    if _drive_tmc_section(drive) in self.settings
+                    else self.settings[_drive_tmc_section(drive).lower()]
+                ).get('home_current')
+                for drive in rail.rail
+            }
             if len(set(map(str, homing.values()))) > 1:
                 print('WARNING: the drivers of motor %s home at different currents (Kalico '
                       'home_current: %s). A change of current can move a stepper, so a G28 can '
@@ -366,7 +365,12 @@ class RailMove:
     def describe(self, drive: Hardware) -> str:
         """One driver as the run finds it in the config."""
         from .analyze import shares_enable
-        section = self.settings['tmc%s %s' % (drive.driver.name, drive.stepper)]
+        sec_key = _drive_tmc_section(drive)
+        section = (
+            self.settings.get(sec_key)
+            if sec_key in self.settings
+            else self.settings[sec_key.lower()]
+        )
         if drive.autotune is not None:
             chopper = ('klipper_tmc_autotune (%s) sets registers and mode, read at the start'
                        % drive.autotune)
@@ -380,8 +384,14 @@ class RailMove:
 
     def differences(self, rail: Hardware) -> 'list[str]':
         """What the drivers of the rail run unlike beside the registers the run sets."""
-        sections = {drive.stepper: self.settings['tmc%s %s' % (drive.driver.name, drive.stepper)]
-                    for drive in rail.rail}
+        sections = {
+            drive.stepper: (
+                self.settings.get(_drive_tmc_section(drive))
+                if _drive_tmc_section(drive) in self.settings
+                else self.settings[_drive_tmc_section(drive).lower()]
+            )
+            for drive in rail.rail
+        }
         found = []
         registers = {drive.stepper: config_registers(drive)
                      for drive in rail.rail if drive.autotune is None}
@@ -415,10 +425,16 @@ class RailMove:
                   'motors_sync does not see it (its applied flag stays true): run SYNC_MOTORS '
                   'by hand after such a stop')
         holding, held = [], []
-        for name in xy_driver_sections(settings):
+        raw_cfg = (
+            self.hw.generic_plan.raw_config
+            if getattr(self.hw, 'generic_plan', None) is not None
+            else None
+        )
+        for name in xy_driver_sections(settings, raw_cfg):
             # Klipper records hold_current's default, the driver's maximum: the full run current
-            hold = float(settings[name].get('hold_current') or float('inf'))
-            run = float(settings[name].get('run_current') or 0)
+            sec = settings.get(name) if name in settings else (settings.get(name.lower()) or {})
+            hold = float(sec.get('hold_current') or float('inf'))
+            run = float(sec.get('run_current') or 0)
             stepper = name.split(' ', 1)[1]
             holding.append('%s %s' % (stepper, '%g A' % hold if hold < run
                                       else 'its run_current %g A' % run))
@@ -471,16 +487,20 @@ class RailMove:
             if hasattr(kl, 'is_printing'):
                 try:
                     printing = bool(kl.is_printing())
-                except BaseException:
+                except BaseException as print_exc:
+                    if _is_stop(print_exc):
+                        raise
                     printing = False
             if printing:
                 self._restore_on_busy(PrinterBusy('printer is busy printing or paused'))
                 raise
             if motion_started(kl):
-                run_restore(*self.restores, *self.reloads, lambda: release_gantry_if_idle(kl))
+                run_restore(*self.restores, *self.reloads, lambda: release_gantry_if_idle(kl),
+                            preserve_review=getattr(self, 'preserve_review', False))
             else:
                 reloads = self.reloads if _motors_free_to_touch(kl) else ()
-                run_restore(*reloads, self.undo_preflight)
+                run_restore(*reloads, self.undo_preflight,
+                            preserve_review=getattr(self, 'preserve_review', False))
             raise
 
     def undo_preflight(self):
@@ -680,22 +700,42 @@ class RailMove:
         all, and a rail left on its own registers would play them in the run's place."""
         kl = self.kl
         print('Re-homing on the drivers\' own registers')
-        try:
-            for drive in self.drives:
+        rehome_errors = []
+        failed_ids: 'set[int]' = set()
+        for drive in self.drives:
+            try:
                 restore_chopper(kl, drive)
-            for drive in self.drives:
+            except KlippyError as failure:
+                failed_ids.add(id(drive))
+                rehome_errors.append(failure)
+        for drive in self.drives:
+            try:
                 exit_spreadcycle(kl, drive)
-            for drive in self.drives:
+            except (KlippyError, GantryUnhomed) as failure:
+                failed_ids.add(id(drive))
+                rehome_errors.append(failure)
+        for drive in self.drives:
+            try:
                 confirm_home_registers(kl, drive)
-                drive._active_chopper = tmc.baseline_chopper(
-                    drive.baseline, default=drive.driver.default).fields()
-                drive._dirty = False
-            for step in self.freed:
+                if id(drive) not in failed_ids:
+                    drive._active_chopper = tmc.baseline_chopper(
+                        drive.baseline, default=drive.driver.default).fields()
+                    drive._dirty = False
+            except (KlippyError, GantryUnhomed) as failure:
+                failed_ids.add(id(drive))
+                rehome_errors.append(failure)
+        for step in self.freed:
+            try:
                 step()
-            for key in ('minimum_cruise_ratio', 'speed_factor', 'input_shaper'):
-                self._applied.pop(key, None)
-        except KlippyError as failure:
-            self.stuck(failure)
+            except KlippyError as failure:
+                rehome_errors.append(failure)
+        for key in ('minimum_cruise_ratio', 'speed_factor', 'input_shaper'):
+            self._applied.pop(key, None)
+        if rehome_errors:
+            first = rehome_errors[0]
+            if isinstance(first, KlippyError):
+                self.stuck(first)
+            raise first
         self.home()
         try:
             for drive in self.drives:
@@ -709,7 +749,7 @@ class RailMove:
             for drive in self.drives:
                 if drive.stealth:
                     field, force, _ = drive.stealth
-                    kl.gcode(tmc.set_fields_script(drive.stepper, {field: force}))
+                    kl.gcode(tmc.set_fields_script(_drive_tmc_stepper(drive), {field: force}))
                     drive._dirty = True
             for rail in self.rails:
                 if rail.candidate:
@@ -736,11 +776,16 @@ class RailMove:
         gcode_xy = tuple(float(v) for v in pos[:2]) if pos and len(pos) >= 2 else None
         mesh_name = (queried.get('bed_mesh') or {}).get('profile_name') or ''
         shaper = shaper_freqs(kl) if 'input_shaper' in self._applied else {}
-        return {'limits': limits, 'gcode_xy': gcode_xy, 'mesh': mesh_name, 'shaper': shaper}
+        return {
+            'limits': limits,
+            'gcode_xy': gcode_xy,
+            'mesh': mesh_name,
+            'shaper': shaper,
+        }
 
     def _warn_unconfirmed_busy(self, busy: BaseException, left: 'list[str]', checks: 'list[str]',
                                note: str = '', *, raise_exc: bool = True) -> str:
-        inv_warn = review.try_invalidate()
+        inv_warn = self._maybe_invalidate_review()
         if inv_warn:
             note = ('%s; %s' % (note, inv_warn)) if note else inv_warn
         checks_text = ', '.join(dict.fromkeys(checks)) or 'active print settings'
@@ -768,7 +813,7 @@ class RailMove:
                 fn()
             except BaseException:
                 pass
-        inv_warn = review.try_invalidate()
+        inv_warn = self._maybe_invalidate_review()
         dirty_drives = [drive for drive in self.drives if getattr(drive, '_dirty', False)]
         changed_items = [item for item in self._applied.values() if item['changed']]
         left = [item['summary'] for item in changed_items]
@@ -801,10 +846,10 @@ class RailMove:
         baseline_fields = tmc.baseline_chopper(
             drive.baseline, default=drive.driver.default).fields()
         trial_fields = expected_trial_chopper(drive)
-        live = live_chopper(self.kl, drive.stepper, drive.driver)
+        live = live_chopper(self.kl, drive.stepper, drive.driver, tmc_stepper=_drive_tmc_stepper(drive))
         if live is None:
             return 'uncertain', 'could not confirm live CHOPCONF on %s' % drive.stepper
-        st = (live_stealth(self.kl, drive.stepper, drive.driver)
+        st = (live_stealth(self.kl, drive.stepper, drive.driver, tmc_stepper=_drive_tmc_stepper(drive))
               if drive.driver.spreadcycle_switch else False)
         if drive.driver.spreadcycle_switch and st is None and drive.stealth:
             return 'uncertain', 'could not confirm live driver mode on %s' % drive.stepper
@@ -836,7 +881,7 @@ class RailMove:
                 fn()
             except BaseException:
                 pass
-        inv_warn = review.try_invalidate()
+        inv_warn = self._maybe_invalidate_review()
         if inv_warn:
             _log_restore('WARNING: ' + inv_warn)
             try:
@@ -1046,8 +1091,9 @@ class RailMove:
                 except DriverTooHot as hot_now:
                     detected_hot = hot_now
                     flying = hot_now
-                except BaseException:
-                    pass
+                except BaseException as exc:
+                    if _is_stop(exc):
+                        raise
         if isinstance(flying, DriverTooHot):
             printing = isinstance(orig_flying, PrinterBusy)
             busy_err = ''
@@ -1094,8 +1140,9 @@ class RailMove:
                 if self.kl.is_printing():
                     busy = PrinterBusy('final homing skipped; leaving the motors to the print')
                     detected_here = True
-            except BaseException:
-                pass
+            except BaseException as exc:
+                if _is_stop(exc):
+                    raise
         if busy is not None:
             if hold is None:
                 hold = _SigtermHold()
@@ -1129,25 +1176,42 @@ class RailMove:
                     return False
             return True
 
+        failed_drive_ids: 'set[int]' = set()
         driver_steps = []
         for drive in self.drives:
             def restore_drive_chopper(drive=drive):
                 if not guard_print():
                     return
-                restore_chopper(self.kl, drive)
-                drive._active_chopper = tmc.baseline_chopper(
-                    drive.baseline, default=drive.driver.default).fields()
+                try:
+                    restore_chopper(self.kl, drive)
+                    drive._active_chopper = tmc.baseline_chopper(
+                        drive.baseline, default=drive.driver.default).fields()
+                except BaseException:
+                    failed_drive_ids.add(id(drive))
+                    raise
             driver_steps.append(restore_drive_chopper)
         for drive in self.drives:
-            driver_steps.append(
-                lambda drive=drive: exit_spreadcycle(self.kl, drive) if guard_print() else None)
+            def restore_drive_mode(drive=drive):
+                if not guard_print():
+                    return
+                try:
+                    exit_spreadcycle(self.kl, drive)
+                except BaseException:
+                    failed_drive_ids.add(id(drive))
+                    raise
+            driver_steps.append(restore_drive_mode)
         for drive in self.drives:
             def confirm_drive(drive=drive):
                 if not guard_print():
                     return
                 if drive.settled:
-                    confirm_home_registers(self.kl, drive)
-                drive._dirty = False
+                    try:
+                        confirm_home_registers(self.kl, drive)
+                    except BaseException:
+                        failed_drive_ids.add(id(drive))
+                        raise
+                if id(drive) not in failed_drive_ids:
+                    drive._dirty = False
             driver_steps.append(confirm_drive)
 
         limit_steps = []
@@ -1176,13 +1240,15 @@ class RailMove:
 
         pre_home_thermal = getattr(self.guard, 'check_thermal', None)
         pre_home = (lambda _kl: pre_home_thermal()) if pre_home_thermal is not None else None
+        home_target = self._closing_home_target()
         try:
             try:
-                result = run_restore(*driver_steps, *limit_steps, home=self.kl,
+                result = run_restore(*driver_steps, *limit_steps, home=home_target,
                                      after=(*reload_steps, *after), resync=self.resync,
                                      before_home=pre_home, banner=banner, hold=hold,
                                      finalize_hot=lambda: mid_busy[0] is None,
-                                     flying_override=detected_hot)
+                                     flying_override=detected_hot,
+                                     preserve_review=getattr(self, 'preserve_review', False))
             except DriverTooHot as hot_from_restore:
                 flying = flying if isinstance(flying, DriverTooHot) else hot_from_restore
                 if mid_busy[0] is not None:
@@ -1224,3 +1290,1061 @@ class RailMove:
             return result
         finally:
             hold.release(normal_return, flying)
+
+    def _closing_home_target(self):
+        return self.kl
+
+
+STREAM_PROBE_MIN_RATIO = 2.0
+STREAM_PROBE_HZ_RANGE = (200.0, 20000.0)
+
+
+def _live_gcode_speed(kl: Klippy) -> 'float | None':
+    """Query modal G-code feedrate (`gcode_move.speed`) separately from classic live_limits()."""
+    try:
+        gm = kl.request('objects/query', {'objects': {'gcode_move': ['speed']}})[
+            'status'
+        ].get('gcode_move') or {}
+    except (KlippyError, OSError, TimeoutError, KeyError, TypeError):
+        return None
+    spd = gm.get('speed')
+    if isinstance(spd, (int, float)) and math.isfinite(spd) and spd > 0.0:
+        return float(spd)
+    return None
+
+
+class GenericCarriageMove(RailMove):
+    """Single-axis guarded motion for generic_cartesian carriages (single, coupled rail,
+    idex_primary, idex_dual).
+
+    Uses CHOPPER_GUARD_HOME for homing, reads IDEX parked carriage coordinates after G28
+    solely via SET_DUAL_CARRIAGE MODE=PRIMARY without G1, verifies continuous X/Y motor
+    holding from homing through every CHOPPER_GUARD_MOVE and before closing G28, preserves
+    Klipper's native motor_off state on firmware G28 errors without touching Z, and runs a
+    stream liveness probe before measurements begin.
+    """
+
+    def __init__(self, kl: Klippy, hw: Hardware, args):
+        from . import groups
+
+        self.kl, self.hw = kl, hw
+        self.rails = [hw]
+        self.settings = settings = kl.settings()
+        self.target = hw.generic_target
+        self.plan_ctx = hw.generic_plan
+        if self.target is None or self.plan_ctx is None:
+            raise groups.GenericCartesianMotionBlocked(
+                'generic_cartesian motion requires a resolved GenericMotionPlan'
+            )
+        refuse_rail_run(kl, args.csv, args.dry_run)
+
+        self.carriage = hw.carriage
+        self.axis_name = hw.axis_name
+        self.axis_idx = 'xy'.index(self.axis_name)
+        self.other_idx = 1 - self.axis_idx
+        self.k = float(self.target.kin_scale)
+        self.unit = (1.0, 0.0) if self.axis_idx == 0 else (0.0, 1.0)
+        self.vec = (self.k, 0.0) if self.axis_idx == 0 else (0.0, self.k)
+
+        lo, hi = self.target.axis_range
+        self.axis_range = (float(lo), float(hi))
+        other_end = float(self.target.other_axis_endstop)
+        self._stationary_gcode_coord = other_end
+        self.bed = (
+            [(lo, hi), (other_end, other_end)]
+            if self.axis_idx == 0
+            else [(other_end, other_end), (lo, hi)]
+        )
+        edge = max(EDGE_MM, EDGE_SHARE * (hi - lo))
+        self.edges = [edge, 0.0] if self.axis_idx == 0 else [0.0, edge]
+        avail_half = (hi - lo) / 2.0 - edge
+        if not (avail_half > 0.0):
+            raise groups.GenericCartesianMotionBlocked(
+                'CARRIAGE=%s safe range [%g, %g] mm is too narrow after keeping %g mm edge margins '
+                'on generic_cartesian'
+                % (self.carriage, lo, hi, edge)
+            )
+        self.limit = 2.0 * self.k * avail_half
+
+        status = kl.request('objects/query', {'objects': {
+            'toolhead': ['homed_axes'],
+            'bed_mesh': ['profile_name', 'profiles'],
+        }})['status']
+        self.homed = status['toolhead']['homed_axes']
+        self.origin = self.offset()
+        self.mesh = status.get('bed_mesh') or {}
+        self.limits = live_limits(kl)
+        self.per_axis, self.per_axis_source = (
+            (config_limits(settings, 'cartesian'), 'by config')
+            if args.dry_run
+            else (axis_limits(kl, 'cartesian'), 'now')
+        )
+        self.caps = velocity_caps(
+            'cartesian', self.vec, self.limits['max_velocity'], self.per_axis
+        )
+        self.cap = belt_cap(self.caps)
+        self.speed_cap = int(math.floor(self.cap + 1e-6))
+        self.asked = self.k * (hw.max_accel / 10.0)
+        self.guard = None
+        self.stumbled = False
+        self.failures = 0
+        self.restores, self.reloads, self.freed = [], [], []
+        self._applied = {}
+        self._expected_xy = None
+        self._prepared_xy = None
+        self._prepared_script = None
+        self._prepared_token = None
+        self._in_flight_xy = None
+        self._reply_lost = False
+        self._lost_reason = ''
+        self.preserve_review = bool(getattr(args, 'preserve_review', False))
+        groups.reject_generic_moonraker_url_secrets(getattr(args, 'url', None))
+        norm_url = groups.normalize_moonraker_url(getattr(args, 'url', None))
+        self._moonraker_url = (
+            norm_url if norm_url != groups.DEFAULT_MOONRAKER_URL else None
+        )
+        raw_sock = getattr(args, 'socket', None)
+        self._explicit_socket = (
+            str(raw_sock).strip()
+            if isinstance(raw_sock, str) and raw_sock.strip()
+            else None
+        )
+        self._preflight_done = False
+        self._expected_hex = self.plan_ctx.expected_xy_hex
+        self._idex_primary: 'dict[str, str]' = {}
+        self._idex_parked: 'dict[str, float]' = {}
+        self._holding_lost = False
+        self._holding_reason = ''
+        self._firmware_g28_motor_off = False
+        self._firmware_g28_reason = ''
+        self._initial_homed = False
+        self._strokes_freed = False
+        self.stream_hz: 'float | None' = None
+
+    def _approach_feed(self) -> float:
+        return min(float(APPROACH_FEED), float(self.limits['max_velocity']) * 60.0)
+
+    def accel(self, asked: 'float | None', top: float, cruise: float) -> float:
+        from . import groups
+
+        max_head_accel = float(self.hw.max_accel)
+        ceiling = self.k * max_head_accel
+        if asked is not None:
+            if asked > ceiling + 1e-6:
+                cap_disp = '%g' % (math.floor(ceiling) if ceiling >= 1.0 else round(ceiling, 3))
+                raise groups.GenericCartesianMotionBlocked(
+                    'lower ACCEL= to %s or less (or raise max_accel to %d): CARRIAGE=%s '
+                    '(kinematic scale %g) needs %.0f mm/s2 head acceleration for ACCEL=%g, '
+                    'above max_accel %.0f. Nothing was moved'
+                    % (
+                        cap_disp,
+                        math.ceil(asked / self.k),
+                        self.carriage,
+                        self.k,
+                        asked / self.k,
+                        asked,
+                        max_head_accel,
+                    )
+                )
+        else:
+            def fits(value):
+                return travel_for(top, self.reach(value), cruise) <= self.limit
+
+            default_head = max_head_accel / 10.0
+            asked = self.k * default_head
+            if not fits(asked):
+                start_step = max(100, int(math.ceil(default_head / 100.0)) * 100)
+                head_choice = next(
+                    (
+                        float(head_a)
+                        for head_a in range(start_step, int(max_head_accel) + 1, 100)
+                        if fits(self.k * head_a)
+                    ),
+                    max_head_accel,
+                )
+                asked = self.k * head_choice
+        self.asked = asked
+        return self.reach(asked)
+
+    @property
+    def motors(self) -> str:
+        return 'carriage ' + self.carriage
+
+    def course(self) -> str:
+        peer_note = (
+            ' (peer %s parked INACTIVE)' % self.target.peer_carriage
+            if self.target.peer_carriage
+            else ''
+        )
+        return 'along %s on carriage %s%s' % (
+            self.axis_name.upper(),
+            self.carriage,
+            peer_note,
+        )
+
+    def ends(self, travel: float, direction: int) -> 'list[list[float]]':
+        half = travel / (2.0 * self.k)
+        center_ax = (self.axis_range[0] + self.axis_range[1]) / 2.0
+        out = []
+        for sign in (-direction, direction):
+            coord = center_ax + sign * half - self.origin[self.axis_idx]
+            pair = [self._stationary_gcode_coord, self._stationary_gcode_coord]
+            pair[self.axis_idx] = coord
+            out.append(pair)
+        return out
+
+    def margin(self, travel: float) -> float:
+        half = travel / (2.0 * self.k)
+        return (self.axis_range[1] - self.axis_range[0]) / 2.0 - half
+
+    def plan(self, moves: 'list[tuple[float, float]]', extension: 'int | None' = None):
+        from . import groups
+
+        hw = self.hw
+        speeds = [speed for speed, _ in moves]
+        try:
+            refuse_cut(self.caps, max(speeds), 'carriage ' + self.carriage)
+        except SystemExit as exc:
+            raise groups.GenericCartesianMotionBlocked(exc.code) from None
+        print(
+            'Carriage %s (%s) uses %d TMC%s driver%s (%s) %s; '
+            'guarded single-axis moves via CHOPPER_GUARD_MOVE, accelerometer %s'
+            % (
+                self.carriage,
+                hw.group_key,
+                len(hw.rail),
+                hw.driver.name,
+                's' if len(hw.rail) > 1 else '',
+                ', '.join(drive.stepper for drive in hw.rail),
+                self.course(),
+                hw.accel_chip,
+            )
+        )
+        low, high = min(speeds), max(speeds)
+        print(
+            '  head: F%s for %s mm/s of motor, M204 S%.0f for %.0f mm/s2%s'
+            % (
+                '%.0f' % (low / self.k * 60)
+                + ('-%.0f' % (high / self.k * 60) if high > low else ''),
+                '%g' % low + ('-%g' % high if high > low else ''),
+                self.asked / self.k,
+                self.asked,
+                self.per_axis_cut(),
+            )
+        )
+        print(
+            '  safe %s range [%.1f, %.1f] mm (edge margin %.1f mm); '
+            'max_velocity %g caps speed at %.0f mm/s'
+            % (
+                self.axis_name.upper(),
+                self.axis_range[0],
+                self.axis_range[1],
+                self.edges[self.axis_idx],
+                self.limits['max_velocity'],
+                self.cap,
+            )
+        )
+        if extension:
+            print('  a curve still rising at the top extends the scan up to %d mm/s' % extension)
+        self.conditions(*max(moves, key=lambda move: move[1]))
+
+    def manifest_fields(self) -> dict:
+        from . import groups
+
+        grp = self.target.group
+        fields = {
+            'motion': 'generic_carriage',
+            'group_key': grp.group_key,
+            'carriage': self.carriage,
+            'carriages': list(grp.carriages),
+            'peer_carriages': list(grp.peer_carriages),
+            'group_kind': grp.kind,
+            'steppers': [drive.stepper for drive in self.hw.rail],
+            'tmc_sections': [drive.tmc_section for drive in self.hw.rail],
+            'tmc_steppers': [drive.tmc_stepper for drive in self.hw.rail],
+            'kin_coeffs': {
+                drv.stepper_section: [[c_name, float(c_val)] for c_name, c_val in drv.kin_coeffs]
+                for drv in grp.drivers
+            },
+            'hardware_binding': groups.extract_group_hardware_binding(
+                self.settings, grp, self.plan_ctx.raw_config
+            ),
+            'raw_hardware_binding': groups.raw_group_explicit_options(
+                self.plan_ctx.raw_config, grp
+            ),
+            'vector': list(self.vec),
+            'head_accel': round(self.asked / self.k, 3),
+            'edges': self.edges,
+            'axis_safe_range': [round(self.axis_range[0], 3), round(self.axis_range[1], 3)],
+            'noise_floor': 'motors holding',
+        }
+        if self._moonraker_url:
+            fields['moonraker_url'] = self._moonraker_url
+        if self._explicit_socket:
+            fields['explicit_socket'] = self._explicit_socket
+        if self.hw.driver.has_tpfd:
+            fields['rail_tpfd'] = {
+                drive.stepper: (drive.baseline or {}).get('tpfd', self.hw.driver.default.tpfd)
+                for drive in self.hw.rail
+            }
+        return fields
+
+    def _query_guard_bundle(self) -> dict:
+        return self.kl.request('objects/query', {
+            'objects': {
+                'chopper_autotune_guard': None,
+                'toolhead': ['homed_axes', 'position'],
+                'gcode_move': [
+                    'homing_origin',
+                    'position',
+                    'gcode_position',
+                    'speed_factor',
+                    'absolute_coordinates',
+                ],
+                'stepper_enable': ['steppers'],
+            },
+        })['status']
+
+    def _abort_on_holding_loss(self, problems) -> None:
+        detail = (
+            ', '.join(str(p) for p in problems)
+            if isinstance(problems, (list, tuple)) and problems
+            else (str(problems) if problems else 'X/Y stepper disabled since homing')
+        )
+        self._holding_lost = True
+        self._holding_reason = detail
+        self._maybe_invalidate_review()
+        raise GantryUnhomed(
+            'X/Y continuous holding lost since homing (%s); stopping without move, '
+            'final parking, or save. Run a fresh G28 before moving again%s'
+            % (detail, self.resync)
+        )
+
+    def _require_guard_receipt(self, expected_token: str, expected_op: str, *,
+                               require_holding: bool = True) -> dict:
+        bundle = self._query_guard_bundle()
+        guard = bundle.get('chopper_autotune_guard')
+        if not isinstance(guard, dict):
+            self._maybe_invalidate_review()
+            raise GantryUnhomed(
+                'chopper_autotune_guard status unavailable after %s; stopping run' % expected_op
+            )
+        if (not guard.get('commands_intact')
+                or not guard.get('g28_intact')
+                or guard.get('dc_intact') is False
+                or guard.get('tmc_intact') is False
+                or guard.get('modal_intact') is False):
+            self._maybe_invalidate_review()
+            raise GantryUnhomed(
+                'CHOPPER_GUARD, G28, SET_DUAL_CARRIAGE, TMC, or modal handler changed at runtime (%s); '
+                'stopping run'
+                % (
+                    guard.get('g28_reason')
+                    or guard.get('dc_reason')
+                    or guard.get('tmc_reason')
+                    or guard.get('modal_reason')
+                    or ', '.join(guard.get('hijacked_commands') or ())
+                )
+            )
+        if guard.get('non_finite'):
+            self._maybe_invalidate_review()
+            raise GantryUnhomed(
+                'non-finite runtime kinematics values detected (%s); stopping run'
+                % ', '.join(str(v) for v in guard['non_finite'])
+            )
+        if guard.get('last_token') != expected_token or guard.get('last_op') != expected_op:
+            self._maybe_invalidate_review()
+            raise GantryUnhomed(
+                'CHOPPER_GUARD_%s receipt mismatch (token %r != %r); command was intercepted'
+                % (expected_op.upper(), guard.get('last_token'), expected_token)
+            )
+        if require_holding and not guard.get('holding_ok'):
+            self._abort_on_holding_loss(guard.get('holding_problems'))
+        return bundle
+
+    def _check_guard_holding_before_action(self) -> dict:
+        bundle = self._query_guard_bundle()
+        guard = bundle.get('chopper_autotune_guard')
+        if not isinstance(guard, dict) or not guard.get('holding_ok'):
+            problems = (guard or {}).get('holding_problems') if isinstance(guard, dict) else None
+            self._abort_on_holding_loss(problems)
+        return bundle
+
+    def _inspect_home_failure(self, exc: BaseException) -> None:
+        refuse_after_shutdown(exc)
+        text = ' '.join(str(exc).split())
+        if 'continuous holding lost' in text:
+            self._abort_on_holding_loss(text)
+        all_off = False
+        z_unhomed = False
+        try:
+            bundle = self._query_guard_bundle()
+            steppers = (bundle.get('stepper_enable') or {}).get('steppers')
+            if isinstance(steppers, dict) and steppers and not any(steppers.values()):
+                all_off = True
+            homed = (bundle.get('toolhead') or {}).get('homed_axes') or ''
+            if 'z' in self.homed and 'z' not in homed:
+                z_unhomed = True
+        except BaseException as probe_exc:
+            if _is_stop(probe_exc):
+                raise
+        if ('Klipper G28 failure' in text) or all_off or z_unhomed:
+            self._firmware_g28_motor_off = True
+            self._firmware_g28_reason = text
+            self._maybe_invalidate_review()
+            raise GantryUnhomed(
+                'firmware G28 failed (%s): Klipper disabled all motors (including Z) and '
+                'cleared homing; leaving motors untouched — check Z position before continuing'
+                % text
+            ) from exc
+
+    def _guard_modal_intact(self) -> bool:
+        try:
+            bundle = self._query_guard_bundle()
+            guard = bundle.get('chopper_autotune_guard')
+            return isinstance(guard, dict) and guard.get('modal_intact') is not False
+        except BaseException as exc:
+            if _is_stop(exc):
+                raise
+            return False
+
+    def _run_guarded_home(self, *, require_holding: bool,
+                          set_accel: bool = True,
+                          set_g90: bool = True) -> dict:
+        refuse_blind_z_hop(self.kl, self.settings)
+        if hasattr(self.kl, 'is_printing'):
+            refuse_if_printing(self.kl)
+        tok = uuid4().hex
+        self.kl._motion_started = True
+        cmd = (
+            'CHOPPER_GUARD_HOME TOKEN=%s AXES=xy EXPECTED=%s REQUIRE_HOLDING=%d SET_G90=%d'
+            % (
+                tok,
+                self._expected_hex,
+                1 if require_holding else 0,
+                1 if set_g90 else 0,
+            )
+        )
+        if set_accel:
+            cmd += ' ACCEL=%.3f' % float(self.limits['max_accel'])
+        try:
+            self.kl.gcode(cmd)
+        except BaseException as exc:
+            self._inspect_home_failure(exc)
+            raise
+        return self._require_guard_receipt(tok, 'home', require_holding=True)
+
+    def _activate_idex_carriage(self, carriage: str) -> dict:
+        if hasattr(self.kl, 'is_printing'):
+            refuse_if_printing(self.kl)
+        tok = uuid4().hex
+        try:
+            self.kl.gcode(
+                'CHOPPER_GUARD_ACTIVATE_CARRIAGE TOKEN=%s EXPECTED=%s CARRIAGE=%s'
+                % (tok, self._expected_hex, carriage)
+            )
+        except BaseException as exc:
+            if 'continuous holding lost' in str(exc):
+                self._abort_on_holding_loss(str(exc))
+            raise
+        return self._require_guard_receipt(tok, 'activate_carriage', require_holding=True)
+
+    def _measure_idex_parked_positions_without_g1(self, home_bundle: dict) -> dict:
+        guard = home_bundle['chopper_autotune_guard']
+        dc_info = guard.get('dual_carriage') or {}
+        self._idex_primary.clear()
+        self._idex_parked.clear()
+        if not isinstance(dc_info, dict) or not dc_info:
+            return home_bundle
+
+        latest_bundle = home_bundle
+        for ax_idx in (0, 1):
+            ax_name = 'xy'[ax_idx]
+            axis_entries = [
+                (c_name, info)
+                for c_name, info in dc_info.items()
+                if isinstance(info, dict) and info.get('axis') == ax_idx
+            ]
+            if not axis_entries:
+                continue
+            current_prim = next(
+                (c_name for c_name, info in axis_entries if info.get('mode') == 'PRIMARY'),
+                axis_entries[0][0],
+            )
+            want_primary = self.carriage if ax_idx == self.axis_idx else current_prim
+            tracked_coords: 'dict[str, float]' = {}
+            for c_name, _info in axis_entries:
+                snap = self._activate_idex_carriage(c_name)
+                pos = snap['toolhead']['position']
+                coord = float(pos[ax_idx])
+                if not math.isfinite(coord):
+                    self._maybe_invalidate_review()
+                    raise GantryUnhomed(
+                        'non-finite post-G28 position on carriage %s' % c_name
+                    )
+                tracked_coords[c_name] = coord
+                print(
+                    '  IDEX axis %s carriage %s: Klipper-tracked post-G28 coordinate %.3f mm '
+                    '(via guarded PRIMARY switch, no G1)'
+                    % (ax_name.upper(), c_name, coord)
+                )
+
+            latest_bundle = self._activate_idex_carriage(want_primary)
+            after_guard = latest_bundle['chopper_autotune_guard']
+            after_dc = after_guard.get('dual_carriage') or {}
+            homed_now = latest_bundle['toolhead']['homed_axes']
+            if not set('xy') <= set(homed_now):
+                self._maybe_invalidate_review()
+                raise GantryUnhomed(
+                    'X/Y homing lost during IDEX carriage activation (homed=%r)' % homed_now
+                )
+            prim_state = after_dc.get(want_primary) or {}
+            if (prim_state.get('mode') != 'PRIMARY'
+                    or abs(float(prim_state.get('scale', 0.0)) - 1.0) > 1e-9
+                    or abs(float(prim_state.get('offset', 1.0))) > 1e-5):
+                self._maybe_invalidate_review()
+                raise GantryUnhomed(
+                    'carriage %s is not cleanly active in PRIMARY mode after switch (%r)'
+                    % (want_primary, prim_state)
+                )
+            self._idex_primary[ax_name] = want_primary
+
+            if len(axis_entries) > 1:
+                peers = [c_name for c_name, _ in axis_entries if c_name != want_primary]
+                peer_name = peers[0]
+                peer_state = after_dc.get(peer_name) or {}
+                peer_coord = tracked_coords[peer_name]
+                sdist = prim_state.get('safe_dist')
+                if (peer_state.get('mode') != 'INACTIVE'
+                        or abs(float(peer_state.get('scale', 1.0))) > 1e-9
+                        or abs(float(peer_state.get('tracked_pos', peer_coord + 999.0)) - peer_coord) > 1e-3
+                        or sdist is None or not (float(sdist) > 0.0)
+                        or abs(tracked_coords[want_primary] - peer_coord) < float(sdist) - 1e-6):
+                    self._maybe_invalidate_review()
+                    raise GantryUnhomed(
+                        'IDEX clearance or INACTIVE park verification failed between %s and %s '
+                        'on axis %s'
+                        % (want_primary, peer_name, ax_name.upper())
+                    )
+                self._idex_parked[ax_name] = peer_coord
+
+            if ax_idx == self.axis_idx:
+                live_ranges = after_guard.get('kin_ranges') or {}
+                if ax_name in live_ranges and len(live_ranges[ax_name]) == 2:
+                    r_lo, r_hi = float(live_ranges[ax_name][0]), float(live_ranges[ax_name][1])
+                    new_lo = max(self.axis_range[0], r_lo)
+                    new_hi = min(self.axis_range[1], r_hi)
+                    if not (new_hi - new_lo > 2.0 * self.edges[self.axis_idx]):
+                        self._maybe_invalidate_review()
+                        raise GantryUnhomed(
+                            'live post-G28 IDEX range [%g, %g] on axis %s is narrower than '
+                            'required margins'
+                            % (new_lo, new_hi, ax_name.upper())
+                        )
+                    self.axis_range = (new_lo, new_hi)
+        return latest_bundle
+
+    def _build_guard_move_cmd(
+        self,
+        coord: float,
+        feed_mm_min: float,
+        *,
+        wait: bool,
+        expected_head_accel: 'float | None' = None,
+        set_accel: bool = False,
+        check_mcr: bool = False,
+    ) -> 'tuple[str, str]':
+        tok = uuid4().hex
+        accel_val = (
+            float(expected_head_accel)
+            if expected_head_accel is not None
+            else float(self.asked) / self.k
+        )
+        parts = [
+            'CHOPPER_GUARD_MOVE',
+            'TOKEN=' + tok,
+            'EXPECTED=' + self._expected_hex,
+            'CARRIAGE=' + self.carriage,
+            'AXIS=' + self.axis_name,
+            '%s=%.3f' % (self.axis_name.upper(), coord),
+            'F=%.3f' % feed_mm_min,
+            'ACCEL=%.3f' % accel_val,
+            'SET_ACCEL=%d' % (1 if set_accel else 0),
+            'CHECK_MCR=%d' % (1 if check_mcr else 0),
+            'BASE_X=0',
+            'BASE_Y=0',
+            'SPEED_FACTOR=1',
+            'WAIT=%d' % (1 if wait else 0),
+        ]
+        for ax_name in ('x', 'y'):
+            if ax_name in self._idex_primary:
+                parts.append('PRIMARY_%s=%s' % (ax_name.upper(), self._idex_primary[ax_name]))
+            if ax_name in self._idex_parked:
+                parts.append('PARKED_%s=%.3f' % (ax_name.upper(), self._idex_parked[ax_name]))
+                if ax_name == self.axis_name:
+                    parts.append('PEER_POS=%.3f' % self._idex_parked[ax_name])
+        return tok, ' '.join(parts)
+
+    def _exec_guard_move(self, coord: float, feed_mm_min: float, *, set_accel: bool = True) -> None:
+        if self.guard is not None:
+            self.guard.check()
+        self._check_guard_holding_before_action()
+        check_force_move_xy(self.kl)
+        if hasattr(self.kl, 'is_printing'):
+            refuse_if_printing(self.kl)
+        head_accel = float(self.asked) / self.k
+        tok, move_cmd = self._build_guard_move_cmd(
+            coord,
+            feed_mm_min,
+            wait=True,
+            expected_head_accel=head_accel,
+            set_accel=set_accel,
+            check_mcr=self._strokes_freed,
+        )
+        pair = [self._stationary_gcode_coord, self._stationary_gcode_coord]
+        pair[self.axis_idx] = coord
+        target_xy = (round(pair[0], 3), round(pair[1], 3))
+        self._clear_prepared_move()
+        self.begin_move(target_xy)
+        try:
+            self.kl.gcode(move_cmd)
+        except BaseException as exc:
+            self.abort_move(exc)
+            if 'continuous holding lost' in str(exc):
+                self._abort_on_holding_loss(str(exc))
+            raise
+        self.confirm_move(target_xy)
+        self._require_guard_receipt(tok, 'move', require_holding=True)
+
+    def home(self):
+        self._clear_prepared_move()
+        self._record_home_changes()
+        req_hold = self._initial_homed
+        home_bundle = self._run_guarded_home(require_holding=req_hold)
+        self._initial_homed = True
+        after_idex = self._measure_idex_parked_positions_without_g1(home_bundle)
+        check_force_move_xy(self.kl)
+        self.origin = [0.0, 0.0]
+        gpos = after_idex['gcode_move']['gcode_position']
+        self._stationary_gcode_coord = float(gpos[self.other_idx])
+        center_ax = (self.axis_range[0] + self.axis_range[1]) / 2.0
+        self._exec_guard_move(center_ax, self._approach_feed(), set_accel=True)
+        if hasattr(self.kl, 'is_printing'):
+            refuse_if_printing(self.kl)
+
+    def probe_stream_liveness(self) -> None:
+        """Verify live finite accelerometer streaming with 0 overflows, plausible sample
+        rate, non-flatline noise floor, and move/idle AC RMS >= 2.0 before measuring."""
+        idle_sec = 0.20
+        settle_sec = 0.05
+        ov_idle = self.kl.overflows
+        try:
+            _t0, idle_data = capture_stream(
+                self.hw,
+                'G4 P%d' % int(round((idle_sec + settle_sec) * 1000)),
+                idle_sec,
+                self.guard.check,
+            )
+        except (KlippyError, ValueError, TimeoutError, OSError) as exc:
+            refuse_after_shutdown(exc)
+            self._maybe_invalidate_review()
+            raise RunStopped(
+                'accelerometer %s stream probe failed at standstill on CARRIAGE=%s (%s); '
+                'check sensor connection'
+                % (self.hw.accel_chip, self.carriage, ' '.join(str(exc).split()))
+            ) from exc
+        if self.kl.overflows != ov_idle:
+            self._maybe_invalidate_review()
+            raise RunStopped(
+                'accelerometer %s reported %d overflow(s) during stream probe standstill '
+                'on CARRIAGE=%s'
+                % (self.hw.accel_chip, self.kl.overflows - ov_idle, self.carriage)
+            )
+        if (idle_data.ndim != 2 or idle_data.shape[1] != 4
+                or len(idle_data) < MIN_STEADY_SAMPLES
+                or not np.isfinite(idle_data).all()):
+            self._maybe_invalidate_review()
+            raise RunStopped(
+                'accelerometer %s returned malformed or non-finite samples during stream probe '
+                'on CARRIAGE=%s'
+                % (self.hw.accel_chip, self.carriage)
+            )
+        dt_idle = np.diff(idle_data[:, 0])
+        span_idle = float(idle_data[-1, 0] - idle_data[0, 0])
+        if not (np.all(dt_idle > 0.0) and span_idle > 0.0):
+            self._maybe_invalidate_review()
+            raise RunStopped(
+                'accelerometer %s returned non-monotonic timestamps during stream probe '
+                'on CARRIAGE=%s'
+                % (self.hw.accel_chip, self.carriage)
+            )
+        fs_idle = (len(idle_data) - 1) / span_idle
+        if not (STREAM_PROBE_HZ_RANGE[0] <= fs_idle <= STREAM_PROBE_HZ_RANGE[1]):
+            self._maybe_invalidate_review()
+            raise RunStopped(
+                'accelerometer %s sample rate %.1f Hz is outside %g..%g Hz on CARRIAGE=%s'
+                % (self.hw.accel_chip, fs_idle, *STREAM_PROBE_HZ_RANGE, self.carriage)
+            )
+        idle_ac = idle_data[:, 1:4] - np.mean(idle_data[:, 1:4], axis=0)
+        rms_idle = float(np.sqrt(np.mean(np.sum(idle_ac * idle_ac, axis=1))))
+        if not (math.isfinite(rms_idle) and rms_idle > 1e-6):
+            self._maybe_invalidate_review()
+            raise RunStopped(
+                'accelerometer %s stream is flatlined (AC RMS %.3g) on CARRIAGE=%s; '
+                'check sensor wiring and bus'
+                % (self.hw.accel_chip, rms_idle, self.carriage)
+            )
+
+        center_ax = (self.axis_range[0] + self.axis_range[1]) / 2.0
+        avail_carriage_mm = (self.limit / (2.0 * self.k)) * 0.8
+        probe_carriage_mm = min(15.0, avail_carriage_mm)
+        max_head_v = float(self.limits['max_velocity'])
+        head_accel = max(1.0, float(self.asked) / self.k)
+        head_speed = min(max_head_v * 0.5, 50.0, max(5.0, probe_carriage_mm / 0.25))
+        head_speed = min(head_speed, max_head_v)
+        if head_speed * head_speed <= head_accel * probe_carriage_mm:
+            probe_dur = probe_carriage_mm / head_speed + head_speed / head_accel
+        else:
+            probe_dur = 2.0 * math.sqrt(probe_carriage_mm / head_accel)
+        probe_target = center_ax + probe_carriage_mm
+
+        if self.guard is not None:
+            self.guard.check()
+        self._check_guard_holding_before_action()
+        check_force_move_xy(self.kl)
+        ov_move = self.kl.overflows
+        tok, move_cmd = self._build_guard_move_cmd(
+            probe_target,
+            head_speed * 60.0,
+            wait=False,
+            expected_head_accel=head_accel,
+            set_accel=True,
+            check_mcr=self._strokes_freed,
+        )
+        pair = [self._stationary_gcode_coord, self._stationary_gcode_coord]
+        pair[self.axis_idx] = probe_target
+        self._prepared_xy = (round(pair[0], 3), round(pair[1], 3))
+        self._prepared_script = move_cmd
+        self._prepared_token = tok
+        self.kl._prepared_rail_move = self
+
+        try:
+            _t1, move_data = capture_stream(self.hw, move_cmd, probe_dur, self.guard.check)
+        except (KlippyError, ValueError, TimeoutError, OSError) as exc:
+            refuse_after_shutdown(exc)
+            self._maybe_invalidate_review()
+            raise RunStopped(
+                'accelerometer %s stream probe failed during move on CARRIAGE=%s (%s); '
+                'check sensor connection'
+                % (self.hw.accel_chip, self.carriage, ' '.join(str(exc).split()))
+            ) from exc
+        self._exec_guard_move(center_ax, self._approach_feed(), set_accel=True)
+
+        if self.kl.overflows != ov_move:
+            self._maybe_invalidate_review()
+            raise RunStopped(
+                'accelerometer %s reported %d overflow(s) during stream probe move on CARRIAGE=%s'
+                % (self.hw.accel_chip, self.kl.overflows - ov_move, self.carriage)
+            )
+        if (move_data.ndim != 2 or move_data.shape[1] != 4
+                or len(move_data) < MIN_STEADY_SAMPLES
+                or not np.isfinite(move_data).all()):
+            self._maybe_invalidate_review()
+            raise RunStopped(
+                'accelerometer %s returned malformed or non-finite samples during probe move '
+                'on CARRIAGE=%s'
+                % (self.hw.accel_chip, self.carriage)
+            )
+        dt_move = np.diff(move_data[:, 0])
+        span_move = float(move_data[-1, 0] - move_data[0, 0])
+        if not (np.all(dt_move > 0.0) and span_move > 0.0):
+            self._maybe_invalidate_review()
+            raise RunStopped(
+                'accelerometer %s returned non-monotonic timestamps during probe move '
+                'on CARRIAGE=%s'
+                % (self.hw.accel_chip, self.carriage)
+            )
+        fs_move = (len(move_data) - 1) / span_move
+        if not (STREAM_PROBE_HZ_RANGE[0] <= fs_move <= STREAM_PROBE_HZ_RANGE[1]):
+            self._maybe_invalidate_review()
+            raise RunStopped(
+                'accelerometer %s move sample rate %.1f Hz is outside %g..%g Hz on CARRIAGE=%s'
+                % (self.hw.accel_chip, fs_move, *STREAM_PROBE_HZ_RANGE, self.carriage)
+            )
+        try:
+            validate_generic_stream_window(
+                move_data,
+                move_data,
+                float(move_data[0, 0]),
+                float(move_data[-1, 0]),
+                expected_hz=fs_idle,
+            )
+        except ShortStreamError as err:
+            self._maybe_invalidate_review()
+            raise RunStopped(
+                'accelerometer %s failed stream integrity check during probe on CARRIAGE=%s (%s)'
+                % (self.hw.accel_chip, self.carriage, err)
+            ) from err
+        self.stream_hz = fs_move
+        move_ac = move_data[:, 1:4] - np.mean(move_data[:, 1:4], axis=0)
+        rms_move = float(np.sqrt(np.mean(np.sum(move_ac * move_ac, axis=1))))
+        ratio = rms_move / rms_idle
+        if not (math.isfinite(ratio) and ratio >= STREAM_PROBE_MIN_RATIO):
+            self._maybe_invalidate_review()
+            raise RunStopped(
+                'accelerometer %s failed stream liveness probe on CARRIAGE=%s '
+                '(move/idle RMS %.2fx < %.1fx; %.1f vs %.1f): verify CHIP=%s is rigidly '
+                'mounted on carriage %s'
+                % (
+                    self.hw.accel_chip,
+                    self.carriage,
+                    ratio,
+                    STREAM_PROBE_MIN_RATIO,
+                    rms_move,
+                    rms_idle,
+                    self.hw.accel_chip,
+                    self.carriage,
+                )
+            )
+        print(
+            '  accelerometer %s stream probe ok: %.0f Hz, move/idle RMS %.1fx (%.0f vs %.0f); '
+            'note: shared-frame crosstalk can still exceed %.1fx on a parked carriage, '
+            'so always confirm physical CHIP=%s mounting on %s'
+            % (
+                self.hw.accel_chip,
+                fs_move,
+                ratio,
+                rms_move,
+                rms_idle,
+                STREAM_PROBE_MIN_RATIO,
+                self.hw.accel_chip,
+                self.carriage,
+            )
+        )
+
+    def preflight(self):
+        self.guard = ThermalGuard(self.kl, self.settings, raw_config=self.plan_ctx.raw_config)
+        refuse_blind_z_hop(self.kl, self.settings)
+        self.guard.preflight()
+        self._preflight_done = True
+
+    def prepare(self):
+        kl, settings = self.kl, self.settings
+        print(
+            'Preparing: guarded G28 XY, verify IDEX clearance and continuous X/Y motor holding '
+            'for carriage %s'
+            % self.carriage
+        )
+        if not getattr(self, '_preflight_done', False):
+            self.preflight()
+        try:
+            self.limits = limits = live_limits(kl)
+            prior_feed = _live_gcode_speed(kl)
+            if hasattr(kl, 'is_printing'):
+                refuse_if_printing(kl)
+            self.clear_mesh()
+            for step_fn in motion_restores(kl, limits):
+                key = getattr(step_fn, '_applied_key', None)
+
+                def _guarded_step(fn=step_fn):
+                    if not self._guard_modal_intact():
+                        raise RunStopped('refusing to execute overridden modal/limit command during restore')
+                    fn()
+
+                if key:
+                    _guarded_step._applied_key = key
+                self.restores.append(_guarded_step)
+            if prior_feed is not None:
+                feed_val = float(prior_feed)
+
+                def _restore_feed_if_changed(f=feed_val):
+                    if not self._guard_modal_intact():
+                        raise RunStopped('refusing to execute overridden G1 command during restore')
+                    cur_f = _live_gcode_speed(kl)
+                    if not (
+                        cur_f is not None
+                        and math.isclose(cur_f, f, rel_tol=0.0, abs_tol=1e-6)
+                    ):
+                        kl.gcode('G1 F%.6g' % f)
+
+                _restore_feed_if_changed._applied_key = 'gcode_speed'
+                self.restores.append(_restore_feed_if_changed)
+            self.home()
+            freed = len(self.restores)
+            free_strokes(
+                kl, settings, dict(limits, speed_factor=1.0), self.restores, self._applied
+            )
+            self.freed = self.restores[freed:]
+            self._strokes_freed = True
+            self.probe_stream_liveness()
+        except PrinterBusy as busy:
+            self._restore_on_busy(busy)
+            raise
+        except BaseException as exc:
+            if self._reply_lost:
+                self._warn_unconfirmed_position(exc)
+            printing = False
+            if hasattr(kl, 'is_printing'):
+                try:
+                    printing = bool(kl.is_printing())
+                except BaseException as print_exc:
+                    if _is_stop(print_exc):
+                        raise
+                    printing = False
+            if printing:
+                self._restore_on_busy(PrinterBusy('printer is busy printing or paused'))
+                raise
+            if self._firmware_g28_motor_off:
+                # Preserve Klipper's native motor_off() state (including Z off / xyz cleared):
+                # restore only host G-code limits / saved mesh name without enabling motors or homing.
+                run_restore(*self.restores, *self.reloads,
+                            preserve_review=getattr(self, 'preserve_review', False))
+            elif isinstance(exc, DriverTooHot) and motion_started(kl):
+                run_restore(*self.restores, home=self._closing_home_target(), after=self.reloads,
+                            preserve_review=getattr(self, 'preserve_review', False))
+            elif motion_started(kl):
+                run_restore(*self.restores, *self.reloads, lambda: release_gantry_if_idle(kl),
+                            preserve_review=getattr(self, 'preserve_review', False))
+            else:
+                reloads = self.reloads if _motors_free_to_touch(kl) else ()
+                run_restore(*reloads, self.undo_preflight,
+                            preserve_review=getattr(self, 'preserve_review', False))
+            if isinstance(exc, KlippyError):
+                refuse_after_shutdown(exc)
+                raise RunStopped(
+                    'guarded setup failed on CARRIAGE=%s (%s)'
+                    % (self.carriage, ' '.join(str(exc).split()))
+                ) from exc
+            raise
+
+    def rehome(self):
+        self._strokes_freed = False
+        super().rehome()
+        self._strokes_freed = True
+
+    def __call__(self, direction: int, travel: float):
+        from . import jobs
+        jobs.raise_if_stopped()
+        self.guard.check()
+        self._check_guard_holding_before_action()
+        if not self.stumbled:
+            self.failures = 0
+        check_force_move_xy(self.kl)
+        self.origin = [0.0, 0.0]
+        if self.stumbled:
+            self.rehome()
+        if hasattr(self.kl, 'is_printing'):
+            refuse_if_printing(self.kl)
+        start, _ = self.ends(travel, direction)
+        self._exec_guard_move(start[self.axis_idx], self._approach_feed(), set_accel=True)
+
+    def _clear_prepared_move(self):
+        self._prepared_token = None
+        super()._clear_prepared_move()
+
+    def script(self, distance: float, speed: float, accel: float) -> str:
+        _, end = self.ends(abs(distance), 1 if distance > 0 else -1)
+        coord = end[self.axis_idx]
+        tok, cmd = self._build_guard_move_cmd(
+            coord,
+            speed / self.k * 60.0,
+            wait=False,
+            expected_head_accel=accel / self.k,
+            set_accel=True,
+            check_mcr=self._strokes_freed,
+        )
+        self._prepared_xy = (round(end[0], 3), round(end[1], 3))
+        self._prepared_script = cmd
+        self._prepared_token = tok
+        self.kl._prepared_rail_move = self
+        return cmd
+
+    def confirm_prepared_move(self):
+        tok = self._prepared_token
+        super().confirm_prepared_move()
+        if tok is not None:
+            self._require_guard_receipt(tok, 'move', require_holding=True)
+
+    def failed(self, error: Exception):
+        from . import jobs
+        jobs.raise_if_stopped()
+        why = ' '.join(str(error).split())
+        if self._reply_lost:
+            raise RunStopped(
+                'last move completion unconfirmed (%s); stopping without re-homing'
+                % (self._lost_reason or why)
+            ) from error
+        if hasattr(self.kl, 'is_printing'):
+            refuse_if_printing(self.kl)
+        if 'continuous holding lost' in why:
+            self._abort_on_holding_loss(why)
+        try:
+            bundle = self._query_guard_bundle()
+        except BaseException as exc:
+            if _is_stop(exc):
+                raise
+            refuse_after_shutdown(exc)
+            self._abort_on_holding_loss(
+                'cannot confirm guard holding state (%s)' % ' '.join(str(exc).split())
+            )
+        guard = bundle.get('chopper_autotune_guard') if isinstance(bundle, dict) else None
+        if not isinstance(guard, dict) or not guard.get('holding_ok'):
+            problems = (
+                guard.get('holding_problems')
+                if isinstance(guard, dict)
+                else 'chopper_autotune_guard status missing'
+            )
+            self._abort_on_holding_loss(problems)
+        guard_fatal_markers = (
+            'exceeds live toolhead max_velocity',
+            'exceeds configured [printer] max_velocity',
+            'does not match expected',
+            'exceeds configured [printer] max_accel',
+            'minimum_cruise_ratio',
+            'max_accel_to_decel',
+            'speed_factor changed',
+            'G-code base offset changed',
+            'G90 absolute coordinates required',
+            'coordinate transform',
+            'outside safe IDEX/kinematic range',
+            'refusing guarded move',
+            'CHOPPER_GUARD',
+            'overridden',
+            'intercepted',
+            'was replaced',
+        )
+        if any(marker in why for marker in guard_fatal_markers):
+            self._maybe_invalidate_review()
+            raise RunStopped(
+                'guarded move refused on CARRIAGE=%s (%s); stopping run'
+                % (self.carriage, why)
+            ) from error
+        super().failed(error)
+
+    def _closing_home(self):
+        flying = sys.exc_info()[1]
+        if isinstance(flying, DriverTooHot):
+            release_on_thermal_stop = __import__(
+                'chopper_autotune.collect', fromlist=['release_on_thermal_stop']
+            ).release_on_thermal_stop
+            release_on_thermal_stop(self.kl, flying, cycle=True)
+            return
+        self._check_guard_holding_before_action()
+        self._run_guarded_home(require_holding=True, set_accel=False, set_g90=False)
+
+    def _closing_home_target(self):
+        def _target():
+            self._closing_home()
+        _target.__chopper_kl__ = self.kl
+        _target.__chopper_skip_release__ = lambda: self._firmware_g28_motor_off
+        return _target
+
+    def restore(self, *after, banner: 'str | None' = None, hold=None):
+        if self._firmware_g28_motor_off:
+            self._maybe_invalidate_review()
+            run_restore(*self.restores, *self.reloads, after=after, banner=banner, hold=hold,
+                        preserve_review=getattr(self, 'preserve_review', False))
+            return False
+        if self._holding_lost:
+            self._maybe_invalidate_review()
+        return super().restore(*after, banner=banner, hold=hold)

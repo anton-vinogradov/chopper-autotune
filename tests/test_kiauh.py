@@ -71,7 +71,8 @@ def menu(host, monkeypatch):
         assert repo == host.repo
         if not repo.exists():
             assert not remove
-            for name in ('chopper_autotune.cfg', 'klipperscreen/chopper.py', 'gcode_shell_command.py'):
+            for name in ('chopper_autotune.cfg', 'klipperscreen/chopper.py',
+                         'gcode_shell_command.py', 'chopper_autotune_guard.py'):
                 target = repo / name
                 target.parent.mkdir(exist_ok=True, parents=True)
                 shutil.copyfile(PACKAGE.parents[2] / name, target)

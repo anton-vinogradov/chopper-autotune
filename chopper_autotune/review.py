@@ -160,10 +160,27 @@ def path() -> Path:
     return dataset.RESULTS_HOME / 'review.json'
 
 
-def invalidate():
-    # A new attempt can fail before it creates a dataset. The previous Save
-    # button must not survive it, even when it is still the newest dataset.
-    target = path()
+def save_preview_path() -> Path:
+    return dataset.RESULTS_HOME / 'save-preview.json'
+
+
+def _target_matches_only_url(target: Path, only_url: str | None) -> bool:
+    if only_url is None:
+        return True
+    from . import groups
+    rec = dataset.load_json(target)
+    if not isinstance(rec, dict) or not isinstance(rec.get('group_keys'), list):
+        return True
+    return (
+        groups.normalize_moonraker_url(rec.get('moonraker_url'))
+        == groups.normalize_moonraker_url(only_url)
+    )
+
+
+def invalidate_save_preview(*, only_url: str | None = None):
+    target = save_preview_path()
+    if not _target_matches_only_url(target, only_url):
+        return
     try:
         target.unlink(missing_ok=True)
     except OSError as exc:
@@ -174,16 +191,35 @@ def invalidate():
         ) from exc
 
 
+def invalidate(*, only_url: str | None = None):
+    # A new attempt can fail before it creates a dataset. The previous Save
+    # button must not survive it, even when it is still the newest dataset.
+    for target in (path(), save_preview_path()):
+        if not _target_matches_only_url(target, only_url):
+            continue
+        try:
+            target.unlink(missing_ok=True)
+        except OSError as exc:
+            raise SystemExit(
+                'Cannot clear the previous Save confirmation (%s: %s). '
+                'Free disk space or remove %s before starting a new command.'
+                % (target, exc.strerror or exc, target)
+            ) from exc
+
+
 def try_invalidate() -> str:
     """Best-effort invalidation during emergency rollback; returns a warning when unlink fails."""
-    target = path()
-    try:
-        target.unlink(missing_ok=True)
-        return ''
-    except OSError as exc:
-        return ('could not remove previous Save confirmation %s (%s); '
+    errors = []
+    for target in (path(), save_preview_path()):
+        try:
+            target.unlink(missing_ok=True)
+        except OSError as exc:
+            errors.append('%s (%s)' % (target, exc.strerror or exc))
+    if errors:
+        return ('could not remove previous Save confirmation %s; '
                 'do not run an older CHOPPER_SAVE REVIEW=... command'
-                % (target, exc.strerror or exc))
+                % ', '.join(errors))
+    return ''
 
 
 def _code(parts: list) -> str:
@@ -196,20 +232,43 @@ def review_id(lines: list, runs: list) -> str:
     return _code([lines, runs])
 
 
-def publish(lines: list, runs: list, unchanged: dict | None = None) -> str:
+def publish(lines: list, runs: list, unchanged: dict | None = None, *,
+            generic: bool = False,
+            moonraker_url: str | None = None) -> str:
+    from . import groups
     from .collect import run_motors
     from .peaks import add_speeds
     token = review_id(lines, runs)
+    is_generic = bool(
+        generic
+        or (runs and runs[0].get('carriage'))
+        or any(':' in str(k) for k in (unchanged or {}))
+    )
     record = {'id': token, 'motors': run_motors(runs), 'lines': lines, 'verify_warnings': {}}
+    if is_generic:
+        record['carriages'] = [run['carriage'] for run in runs]
+        record['group_keys'] = [run['group_key'] for run in runs]
+        eff_url = moonraker_url
+        if eff_url is None and runs:
+            eff_url = runs[0].get('moonraker_url')
+        norm_url = groups.normalize_moonraker_url(eff_url)
+        if norm_url != groups.DEFAULT_MOONRAKER_URL:
+            record['moonraker_url'] = norm_url
     counts = {}
     record['tune_settings'] = {}
-    for motor, run in zip(record['motors'], runs):
-        record['tune_settings'][motor] = dict(driver=run['driver'],
-                                               settings=dataset.recorded_motor_settings(run),
-                                               registers=run['tune_comparison']['current'])
+    keys = [run['group_key'] for run in runs] if is_generic else list(record['motors'])
+    for key, run in zip(keys, runs):
+        entry = dict(driver=run['driver'],
+                     settings=dataset.recorded_motor_settings(run),
+                     registers=run['tune_comparison']['current'])
+        if is_generic:
+            entry['carriage'] = run['carriage']
+            if 'kin_coeffs' in run:
+                entry['kin_coeffs'] = run['kin_coeffs']
+        record['tune_settings'][key] = entry
         source = run.get('verification')
         if source and not source.get('incomplete') and len(run['speeds']) == 1:
-            counts[motor] = len(add_speeds(source['checkpoints'], run['speeds'][0]))
+            counts[key] = len(add_speeds(source['checkpoints'], run['speeds'][0]))
     if counts:
         record['verify_speed_counts'] = counts
     if unchanged:
@@ -245,21 +304,44 @@ def motor_value(key: str, value):
     return float(value) if value is not None else None
 
 
-def check_config(manifest: dict, settings: dict):
+def check_config(manifest: dict, settings: dict, *,
+                 raw_config=(),
+                 live_guard: 'dict | None' = None,
+                 require_live_guard: bool = False):
     """Check both the loaded settings and the files Klipper will read at restart.
     The latter contain strings and omit default options."""
-    from .analyze import configured, fixed_tpfd_refusal, save_refusal
+    from .analyze import (
+        _is_generic_manifest,
+        configured,
+        fixed_tpfd_refusal,
+        manifest_tmc_sections,
+        save_refusal,
+    )
     from .collect import driver_config, driver_of
     driver = manifest['driver']
     steppers = dataset.measured_steppers(manifest)
-    reason = (save_refusal(settings, driver, *steppers, fields=manifest['winner'])
-              or fixed_tpfd_refusal(manifest, manifest.get('winner'), settings))
+    tmc_secs = manifest_tmc_sections(manifest)
+    is_gen = _is_generic_manifest(manifest)
+    reason = (
+        save_refusal(
+            settings,
+            driver,
+            *steppers,
+            fields=manifest['winner'],
+            manifest=manifest if is_gen else None,
+            raw_config=raw_config,
+            live_guard=live_guard,
+            require_live_guard=require_live_guard,
+        )
+        or fixed_tpfd_refusal(manifest, manifest.get('winner'), settings)
+    )
     if reason:
         raise SystemExit(reason)
     recorded = dataset.recorded_motor_settings(manifest)
-    for stepper in steppers:
+    for stepper, tmc_sec in zip(steppers, tmc_secs):
         if driver_of(settings, stepper) != driver or not configured(
-                settings, driver, stepper, manifest['tune_comparison']['current']):
+                settings, driver, stepper, manifest['tune_comparison']['current'],
+                tmc_section=tmc_sec):
             raise SystemExit('Tune review expired. Check the driver settings for ' + stepper)
         measured = recorded.get(stepper)
         if not isinstance(measured, dict):
@@ -267,7 +349,7 @@ def check_config(manifest: dict, settings: dict):
         if driver == '2240' and not tmc.valid_slope_control(measured.get('slope_control')):
             raise SystemExit('Missing slope_control for %s. Repeat CHOPPER_TUNE. Nothing saved.'
                              % stepper)
-        actual = driver_config(settings, stepper)
+        actual = driver_config(settings, stepper, tmc_section=tmc_sec)
         for key, old in measured.items():
             if motor_value(key, actual[key]) != old:
                 raise SystemExit('Tune review expired. Check %s on %s' % (key, stepper))
@@ -283,24 +365,61 @@ class ReviewedSave:
     runs: list
     record: dict | None = None
     warnings_confirmed: bool = False
+    stateless: bool = False
+    preview_file: Path | None = None
 
-    def check(self, settings: dict):
+    def check(self, settings: dict, *, raw_config=(),
+              live_guard: 'dict | None' = None,
+              require_live_guard: bool = False):
         for run in self.runs:
-            check_config(run, settings)
+            check_config(
+                run,
+                settings,
+                raw_config=raw_config,
+                live_guard=live_guard,
+                require_live_guard=require_live_guard,
+            )
 
     def check_result(self):
-        from .analyze import motor_runs
+        from .analyze import _is_generic_manifest, carriage_runs, motor_runs
         for run in self.runs:
-            latest = next(motor_runs(run['axis']), None)
+            if _is_generic_manifest(run):
+                latest = next(
+                    carriage_runs(run['carriage'], moonraker_url=run.get('moonraker_url')),
+                    None,
+                )
+            else:
+                latest = next(motor_runs(run['axis']), None)
             if latest is None or latest[1] != run:
                 raise SystemExit(STALE)
 
     def consume(self):
-        if self.record is None:
-            invalidate()
+        from . import groups
+        run_url = (
+            self.runs[0].get('moonraker_url')
+            if self.runs and isinstance(self.runs[0], dict) and self.runs[0].get('carriage')
+            else None
+        )
+        only_u = run_url if (self.runs and self.runs[0].get('carriage')) else None
+        if self.record is None or self.stateless:
+            if self.stateless:
+                self.check_result()
+            invalidate(only_url=only_u)
             return
         self.check_result()
-        consume_record(self.record, STALE)
+        consume_record(self.record, STALE, self.preview_file)
+        if self.preview_file is not None:
+            saved_gks = {r.get('group_key') for r in self.runs if r.get('group_key')}
+            pending = dataset.load_json(path())
+            if isinstance(pending, dict):
+                pend_url = groups.normalize_moonraker_url(pending.get('moonraker_url'))
+                want_url = groups.normalize_moonraker_url(run_url)
+                pend_gks = set(pending.get('group_keys') or ())
+                if ((not isinstance(pending.get('group_keys'), list) or pend_url == want_url)
+                        and (not pend_gks or not pend_gks.isdisjoint(saved_gks))):
+                    path().unlink(missing_ok=True)
+        else:
+            invalidate_save_preview(only_url=only_u)
 
 
 def consume_record(record: dict, stale: str, file: Path | None = None):
@@ -321,23 +440,34 @@ def consume_record(record: dict, stale: str, file: Path | None = None):
         ) from exc
 
 
-def confirm(token: str | None, motors: str, items: list) -> ReviewedSave:
+def confirm(token: str | None, motors: str, items: list, *,
+            file: Path | None = None,
+            expected_lines: 'list[str] | None' = None) -> ReviewedSave:
     """Never re-rank, switch runs or save a subset after the owner confirmed a result."""
     from .collect import run_motors
     runs = [manifest for manifest, _ in items]
+    combos = [combo.fields() for _, combo in items]
     if any(not compared(run) or combo.fields() != run['winner'] for run, combo in items):
         raise SystemExit(STALE)
     if token is None:
         return ReviewedSave(runs)
-    record = dataset.load_json(path())
+    target_file = path() if file is None else file
+    record = dataset.load_json(target_file)
     if not isinstance(record, dict) or not token:
         raise SystemExit(STALE)
     confirmed = token == warning_id(record)
     if (not confirmed and token != record.get('id')
             or motors != record.get('motors') or motors != run_motors(runs)
+            or ('winners' in record and record.get('winners') != combos)
+            or (expected_lines is not None and record.get('lines') != expected_lines)
             or record.get('id') != review_id(record.get('lines'), runs)):
         raise SystemExit(STALE)
-    return ReviewedSave(runs, record, warnings_confirmed=confirmed)
+    return ReviewedSave(
+        runs,
+        record,
+        warnings_confirmed=confirmed,
+        preview_file=None if file is None else target_file,
+    )
 
 
 EXPIRED = 'Measurement review expired. Repeat the measurement. Nothing saved.'
