@@ -87,6 +87,9 @@ def services(include_stopped=False):
         name = fields.get('Id', '').removesuffix('.service')
         if fields.get('LoadState') != 'loaded':
             continue
+        # klipper-backup uses full klipper-* unit names; bare klipper-backup remains a named printer.
+        if name in ('klipper-backup-filewatch', 'klipper-backup-on-boot'):
+            continue
         # KIAUH allows named instances as well as numbers. Its reserved
         # suffixes belong to helpers such as klipper_mcu and moonraker-obico.
         instance = re.fullmatch(r'(?:klipper|kalico|moonraker)(?:[_@-]([a-zA-Z0-9_-]+)|\d+)', name)

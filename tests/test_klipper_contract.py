@@ -1391,6 +1391,73 @@ def test_a_rail_run_clears_the_bed_mesh_and_loads_its_profile_back_by_klippers_n
     assert 'return self.profiles' in ast.unparse(functions['get_profiles'])
 
 
+@pytest.mark.parametrize('source', fetched('bed_mesh.py'))
+def test_real_bed_mesh_idle_matrix_passes_check_xy_path_while_named_or_unnamed_mesh_blocks(source):
+    import textwrap
+    import types
+    import klipper_front
+    from chopper_autotune import current
+    from test_klipper_front import printer_cfg
+
+    require(source)
+    cfg = printer_cfg(extra=textwrap.dedent("""\
+        [bed_mesh flat_saved]
+        version = 1
+        points =
+            0.00, 0.00, 0.00
+            0.00, 0.00, 0.00
+            0.00, 0.00, 0.00
+        x_count = 3
+        y_count = 3
+        mesh_x_pps = 2
+        mesh_y_pps = 2
+        algo = lagrange
+        tension = 0.2
+        min_x = 10.0
+        max_x = 240.0
+        min_y = 10.0
+        max_y = 240.0
+    """))
+    front = klipper_front.Front(source, cfg)
+    front.printer.objects['webhooks'] = types.SimpleNamespace(
+        register_endpoint=lambda *a, **kw: None,
+    )
+    with klipper_front.release_modules(source, front) as imp:
+        bm_mod = imp('extras.bed_mesh')
+        front.fileconfig.add_section('bed_mesh')
+        front.fileconfig.set('bed_mesh', 'mesh_min', '10, 10')
+        front.fileconfig.set('bed_mesh', 'mesh_max', '240, 240')
+        front.fileconfig.set('bed_mesh', 'probe_count', '3, 3')
+        real_bm = bm_mod.load_config(klipper_front.Config(front, 'bed_mesh'))
+        front.printer.objects['bed_mesh'] = real_bm
+        real_bm.handle_connect()
+    kl = front.connect()
+    try:
+        settings = kl.settings()
+        limits = current.live_limits(kl)
+        assert real_bm.get_status(0.)['mesh_matrix'] == [[]]
+        assert current.active_bed_mesh(real_bm.get_status(0.)) == ''
+        current.check_xy_path(kl, settings, limits)
+
+        assert front.run('BED_MESH_PROFILE LOAD=flat_saved') is None
+        assert current.active_bed_mesh(real_bm.get_status(0.)) == 'flat_saved'
+        with pytest.raises(SystemExit, match='Active bed mesh'):
+            current.check_xy_path(kl, settings, limits)
+
+        real_bm.z_mesh.profile_name = ''
+        real_bm.update_status()
+        assert real_bm.get_status(0.)['profile_name'] == ''
+        assert current.active_bed_mesh(real_bm.get_status(0.)) == 'unnamed'
+        with pytest.raises(SystemExit, match='Active bed mesh'):
+            current.check_xy_path(kl, settings, limits)
+
+        assert front.run('BED_MESH_CLEAR') is None
+        assert real_bm.get_status(0.)['mesh_matrix'] == [[]]
+        current.check_xy_path(kl, settings, limits)
+    finally:
+        kl.close()
+
+
 @pytest.mark.parametrize('source', fetched('input_shaper.py'))
 def test_the_input_shaper_frequencies_come_back_as_klipper_reports_them(source):
     """SET_INPUT_SHAPER without parameters reports each axis; free_strokes reads the

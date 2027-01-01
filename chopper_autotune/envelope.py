@@ -14,7 +14,7 @@ import sys
 from . import parameters
 from .collect import (KLIPPY_DIR, PrinterBusy, Screen, ThermalGuard, _SigtermHold, confirmed,
                       coupled_xy, detect_hardware, enter_spreadcycle, exit_spreadcycle, fit_row,
-                      full_steps_per_mm, home_xy, motion_started, rail_twins, refuse_blind_z_hop,
+                      full_steps_per_mm, motion_started, rail_twins, refuse_blind_z_hop,
                       refuse_corexz, refuse_if_printing, release_gantry_if_idle, run_restore)
 from .current import (MotionSession, SLIP_HEAD_MM, Referee, _session_for, accel_along,
                       planned_limits, belt_cap, belt_top, check_currents, check_xy_path,
@@ -165,6 +165,8 @@ def stress_burst(kl: Klippy, board, motor: str, vec: 'tuple[float, float]',
     start_strokes(kl, board, motor, vec, span, accel, per_axis)
     for _ in range(STRESS_REPS):
         check()
+        if session is not None:
+            session.clear_xy()
         kl.gcode('G1 X%.1f Y%.1f F%.0f\nG1 X%.1f Y%.1f F%.0f\nM400'
                  % (cx + span * vec[0], cy + span * vec[1], feed,
                     cx - span * vec[0], cy - span * vec[1], feed))
@@ -354,9 +356,8 @@ def envelope(kl: Klippy, args) -> int:
     hold = _SigtermHold()
     session.bind()
     try:
-        home_xy(kl, 'G28 X Y\nG90')
+        ref.home_start()
         homed = True
-        session.record_homed(getattr(ref, 'home', board.center))
         guard.check()
         free_strokes(kl, settings, limits, restores)
         if per_axis:

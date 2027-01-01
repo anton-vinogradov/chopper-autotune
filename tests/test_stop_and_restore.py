@@ -632,10 +632,10 @@ def test_stop_during_pre_homing_settings_read_restores_initial_motors_or_leaves_
             _fifo_stop()
         return reply
 
-    def wrapped_home(kl, script):
+    def wrapped_home(kl, script, **kwargs):
         with monkeypatch.context() as patch:
             patch.setattr(Klippy, 'settings', stop_on_home_settings)
-            return real_home(kl, script)
+            return real_home(kl, script, **kwargs)
 
     monkeypatch.setattr(collect, 'home_xy', wrapped_home)
     monkeypatch.setattr(rail, 'home_xy', wrapped_home)
@@ -697,10 +697,10 @@ def test_stop_before_first_home_under_print_takeover_neither_homes_nor_disables_
                 _fifo_stop()
             return reply
 
-        def wrapped_home(kl, script):
+        def wrapped_home(kl, script, **kwargs):
             with monkeypatch.context() as patch:
                 patch.setattr(Klippy, 'settings', stop_on_settings)
-                return real_home(kl, script)
+                return real_home(kl, script, **kwargs)
 
         for mod in (collect, current, envelope, demo, resonance_map, belts):
             if hasattr(mod, 'home_xy'):
@@ -751,12 +751,12 @@ def test_final_homing_takeover_keeps_motors_and_coordinates_and_marks_cleanup_in
         trigger()
         return res
 
-    def on_home(kl, script):
+    def on_home(kl, script, **kwargs):
         if not front.homings or point == 'before_restore':
-            return real_home(kl, script)
+            return real_home(kl, script, **kwargs)
         with monkeypatch.context() as patch:
             patch.setattr(Klippy, 'settings', on_settings)
-            return real_home(kl, script)
+            return real_home(kl, script, **kwargs)
 
     monkeypatch.setattr(collect, 'restore_drivers', on_restore)
     monkeypatch.setattr(collect, 'home_xy', on_home)
@@ -1823,7 +1823,7 @@ def test_rail_queries_recheck_print_before_approach_and_mesh_clear(monkeypatch, 
                     assert front.run('G90\nM204 S3200\nM220 S72') is None
                 boundary.append((len(front.scripts), len(front.head_moves), limits_in_force(front)))
             elif with_mesh and params == {
-                    'objects': {'bed_mesh': ['profile_name', 'profiles']}}:
+                    'objects': {'bed_mesh': ['profile_name', 'profiles', 'mesh_matrix']}}:
                 state['state'] = 'printing'
                 if case == 'mesh_keep_job':
                     assert front.run('BED_MESH_PROFILE LOAD=job') is None

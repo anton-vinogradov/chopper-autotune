@@ -92,7 +92,7 @@ If **⚠ Map** appears, [check for a macro conflict](SETUP.md#macro-name-conflic
 
 **Current** and **Extruder** leave the config unchanged. Saving in **Results** requires a separate confirmation and no further moves or heating.
 
-**Current** and **Envelope** need repeatable homing with physical switches on X and Y. Both show ✗ for sensorless homing, a custom `G28`, `homing_override`, `ratos_homing`, `dual_carriage` or Beacon homing.
+**Current** and **Envelope** need repeatable homing with physical switches on X and Y. Both show ✗ for sensorless homing, a custom `G28`, `homing_override`, `ratos_homing`, `dual_carriage`, Beacon homing or `endstop_phase` on X/Y steppers.
 
 With multiple motors on X or Y, **Current** shows ✗. If one axis has multiple motors, ✗ marks only that choice in **Map**. With multiple motors on both axes, ✗ marks **Map** itself ([#129](https://github.com/anton-vinogradov/chopper-autotune/issues/129)). Tap a marked button for the reason. No command runs. If you skip Current, one Tune is enough.
 

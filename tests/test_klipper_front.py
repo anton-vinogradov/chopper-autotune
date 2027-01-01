@@ -267,9 +267,9 @@ def test_a_changed_current_on_the_other_motor_stops_before_the_next_home(source,
 
     def change_during_calibration(script):
         out = run(script)
-        if ((change_at == 'initial home' and 'G28 X Y' in script and len(front.homings) == 1)
+        if ((change_at == 'initial home' and 'G28 Y\nG28 X' in script and len(front.homings) == 2)
                 or (change_at == 'probe' and 'G1 X6.000 Y3.000 F600' in script)
-                or (change_at == 'repeat home' and 'G28 X Y' in script and len(front.homings) == 2)):
+                or (change_at == 'repeat home' and 'G28 Y\nG28 X' in script and len(front.homings) == 4)):
             changed.append((len(front.homings), len(front.head_moves)))
             run('SET_TMC_CURRENT STEPPER=stepper_y CURRENT=0.55')
         return out
@@ -680,6 +680,12 @@ def test_extruder_stops_when_the_last_hot_reading_goes_stale(source, monkeypatch
     assert heater.can_extrude and heater.get_status(0.)['temperature'] == 200.
     assert heater.get_temp(0.) == (0., 0.)
     assert sum('FORCE_MOVE STEPPER=extruder' in script for script in front.scripts) == 1
+
+
+def test_front_reactor_starts_at_zero_after_accumulated_sleep_clock(monkeypatch):
+    require(SOURCES[-1])
+    monkeypatch.setattr(klipper_front, 'CLOCK', [5000.])
+    test_extruder_stops_when_the_last_hot_reading_goes_stale(SOURCES[-1], monkeypatch)
 
 
 @pytest.mark.parametrize('reply, error, message', [
@@ -1181,7 +1187,7 @@ def test_referee_after_a_slip_only_homes_both_axes(source, end, error):
         assert ref.slipped() == pytest.approx(max(error, key=abs))
         assert kin.head[:2] == [end, end]
         assert len(front.head_moves) == moves
-        assert front.homings[-1]['axes'] == 'xy'
+        assert [h['axes'] for h in front.homings[-2:]] == ['y', 'x']
         assert ref.slipped() == pytest.approx(0.)
         assert not any('SET_KINEMATIC_POSITION' in script for script in front.scripts)
         assert_clean(front)

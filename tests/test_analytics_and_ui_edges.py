@@ -110,6 +110,7 @@ def test_current_recommendation_rounds_up_so_margin_one_covers_threshold(monkeyp
 
     slips = iter([0.0, 1.0])
     monkeypatch.setattr(current, 'Referee', lambda *args: SimpleNamespace(
+        home_start=lambda: None,
         calibrate=lambda: None,
         slipped=lambda: next(slips, 0.0),
     ))

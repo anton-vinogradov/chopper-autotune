@@ -191,7 +191,7 @@ def live_stealth(kl: Klippy, stepper: str, driver: tmc.Driver, *,
     mux_name = _tmc_cmd_stepper(stepper, tmc_stepper)
     try:
         lines = kl.gcode_output('DUMP_TMC STEPPER=%s REGISTER=GCONF' % mux_name)
-    except KlippyError as why:
+    except (KlippyError, TimeoutError, OSError) as why:
         _log_restore('could not read the %s driver mode (%s)' % (stepper, why))
         return None
     value = tmc.parse_dump_field(lines, 'GCONF', field)
@@ -296,7 +296,7 @@ def live_chopper(kl: Klippy, stepper: str, driver: tmc.Driver, *,
     mux_name = _tmc_cmd_stepper(stepper, tmc_stepper)
     try:
         lines = kl.gcode_output('DUMP_TMC STEPPER=%s REGISTER=CHOPCONF' % mux_name)
-    except KlippyError as why:
+    except (KlippyError, TimeoutError, OSError) as why:
         _log_restore('could not read the %s chopper registers (%s)' % (stepper, why))
         return None
     fields = ('tbl', 'toff', 'hstrt', 'hend') + (('tpfd',) if driver.has_tpfd else ())
@@ -705,15 +705,19 @@ def refuse_blind_z_hop(kl: Klippy, settings: dict):
                         'blind)' % hop)
 
 
-def home_xy(kl: Klippy, script: str):
+def home_xy(kl: Klippy, script: str, *, output: bool = False):
     """Every X/Y homing of the tools goes through here. With Z unhomed, a z_hop homing
     lifts Z blindly on each call and leaves it unhomed, so a job re-homing X/Y again and
     again climbed the gantry into the frame (M18 had unhomed Z; a failed G28 does too:
     Klipper then switches every motor off)."""
+    if output and hasattr(kl, 'ensure_output_subscribed'):
+        kl.ensure_output_subscribed()
     refuse_blind_z_hop(kl, kl.settings())
     if hasattr(kl, 'is_printing'):
         refuse_if_printing(kl)
     kl._motion_started = True
+    if output:
+        return kl.gcode_output(script)
     kl.gcode(script)
 
 

@@ -127,6 +127,29 @@ class Panel(ScreenPanel):
         for name in ("homing_override", "gcode_macro G28", "gcode_macro g28", "ratos_homing", "dual_carriage"):
             if isinstance(section(name), dict):  # An empty section can also override homing.
                 return _("Cannot verify repeatable X/Y homing with [%s].") % name
+        xy_steppers = {"stepper_x", "stepper_y"}
+        for root in ("stepper_x", "stepper_y"):
+            for index in range(1, 99):
+                twin = f"{root}{index}"
+                if not isinstance(section(twin), dict):
+                    break
+                xy_steppers.add(twin)
+        get_list = getattr(self.printer, "get_config_section_list", None)
+        if callable(get_list):
+            try:
+                for sec in get_list():
+                    if not isinstance(sec, str):
+                        continue
+                    parts = sec.split()
+                    if (len(parts) == 2 and parts[0].lower() == "endstop_phase"
+                            and parts[1].lower() in xy_steppers):
+                        return _("Cannot verify repeatable X/Y homing with [%s].") % sec
+            except Exception:
+                pass
+        for stepper in sorted(xy_steppers):
+            sec = f"endstop_phase {stepper}"
+            if isinstance(section(sec), dict):
+                return _("Cannot verify repeatable X/Y homing with [%s].") % sec
         if (section("beacon") or {}).get("home_xy_position") is not None:
             return _("Cannot verify repeatable X/Y homing with [beacon] home_xy_position.")
         kinematics = (section("printer") or {}).get("kinematics")
